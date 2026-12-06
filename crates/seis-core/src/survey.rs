@@ -231,6 +231,18 @@ impl TrcKeyZSampling {
         self.z_end.saturating_sub(self.z_start)
     }
 
+    /// Full survey bounding box sampling.
+    pub fn full(survey: &SurvInfo) -> Self {
+        Self {
+            il_start: 0,
+            il_end: survey.n_il(),
+            xl_start: 0,
+            xl_end: survey.n_xl(),
+            z_start: 0,
+            z_end: survey.n_z(),
+        }
+    }
+
     /// Expand this request by a spatial/vertical stepout halo clamped to `bounds`.
     pub fn expanded(
         &self,

@@ -7,16 +7,18 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
-    AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, MojoBackend, RustCpuBackend,
+    AttributeDag, AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig,
+    MojoBackend, RustCpuBackend, compute_structure_tensor_dip, dip_steered_median_filter,
 };
-use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo};
+use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
     FaultSurface, Horizon3D, HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore,
     build_interp_geometry, generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
 };
 use seis_io::{
-    BrickedVolume, DEFAULT_BRICK_DIM, RandomLineSection, SegyHeaderMapping, SyntheticConfig,
-    VolumeStore, extract_random_line, generate_synthetic_volume, load_segy_file, write_segy_file,
+    BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, RandomLineSection, SegyHeaderMapping,
+    SharedVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
+    extract_random_line, generate_synthetic_volume, load_segy_file, write_segy_file,
 };
 use seis_render::{
     LineVertex, MeshVertex, OrbitCamera, RenderFrameParams, SlicePickHit, VolumeRenderParams,
@@ -76,6 +78,7 @@ pub enum DragAction {
 }
 
 pub struct SeisWorkstation {
+    pub volumes: VolumeRegistry,
     pub volume: Box<dyn VolumeStore>,
     pub storage_label: String,
     pub engine: AttributeEngine,
@@ -372,6 +375,15 @@ impl SeisWorkstation {
         };
 
         let survey = volume.survey().clone();
+        let primary_arc: Arc<dyn VolumeStore> = Arc::from(volume);
+        let volumes = VolumeRegistry::new(
+            format!("{} (Raw)", survey.name),
+            VolumeRole::SeismicRaw,
+            storage_label.clone(),
+            "Survey Primary Seismic",
+            primary_arc.clone(),
+        );
+        let volume: Box<dyn VolumeStore> = Box::new(SharedVolume(primary_arc));
         let p98 = volume.stats().p98_abs.max(1e-4);
         let primary_mapper = ColorMapper {
             preset: ColormapPreset::SeismicRwb,
@@ -439,6 +451,7 @@ impl SeisWorkstation {
         ];
 
         Self {
+            volumes,
             volume,
             storage_label,
             engine,
@@ -1168,8 +1181,18 @@ impl SeisWorkstation {
         header_text: String,
         status: String,
     ) {
-        self.volume = volume;
-        self.storage_label = storage_label.into();
+        let label = storage_label.into();
+        let survey = volume.survey().clone();
+        let arc_vol: Arc<dyn VolumeStore> = Arc::from(volume);
+        self.volumes.reset_primary(
+            format!("{} (Raw)", survey.name),
+            VolumeRole::SeismicRaw,
+            label.clone(),
+            "Loaded Survey",
+            arc_vol.clone(),
+        );
+        self.volume = Box::new(SharedVolume(arc_vol));
+        self.storage_label = label;
         self.original_volume_backup = None;
         self.baked_kernel_label = None;
         self.flattener_artifacts = None;
@@ -1520,7 +1543,16 @@ impl SeisWorkstation {
             self.status_msg = "data/f3/f3_netherlands_3d.sbrk not found".into();
             return;
         };
-        self.volume = f3.volume;
+        let f3_survey = f3.volume.survey().clone();
+        let f3_arc: Arc<dyn VolumeStore> = Arc::from(f3.volume);
+        self.volumes.reset_primary(
+            format!("{} (Raw)", f3_survey.name),
+            VolumeRole::SeismicRaw,
+            f3.storage_label.clone(),
+            "F3 Netherlands Offshore 3D",
+            f3_arc.clone(),
+        );
+        self.volume = Box::new(SharedVolume(f3_arc));
         self.storage_label = f3.storage_label;
         self.original_volume_backup = None;
         self.baked_kernel_label = None;
@@ -1592,6 +1624,147 @@ impl SeisWorkstation {
         fft.process(&mut buf);
         let spec: Vec<f32> = (0..=(fft_len / 2)).map(|k| buf[k].norm()).collect();
         (trc, spec)
+    }
+
+    /// Switch the active seismic volume to any registered entry in `self.volumes` (zero-copy).
+    pub fn select_volume(&mut self, id: VolumeId) {
+        if !self.volumes.set_active(id) {
+            return;
+        }
+        let entry = self.volumes.active().clone();
+        self.volume = Box::new(SharedVolume(entry.store.clone()));
+        self.storage_label = entry.meta.storage_label.clone();
+        self.primary_attrib = AttributeKind::RawAmplitude;
+        self.primary_mapper.preset = entry.meta.role.default_colormap();
+        self.primary_mapper.symmetric = entry.meta.role.is_symmetric();
+        self.engine.invalidate();
+        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_img = true;
+        self.dirty_volume_3d = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.dirty_luts = true;
+        self.refresh_all_slices();
+        if entry.meta.role == VolumeRole::RelativeGeologicTime {
+            let s = self.volume.survey();
+            self.primary_mapper.clip_min = s.z.start;
+            self.primary_mapper.clip_max = s.z.stop();
+        } else {
+            self.auto_clip_primary();
+        }
+        self.status_msg = format!(
+            "Active volume -> {} [{}] ({})",
+            entry.meta.name,
+            entry.meta.role.short_badge(),
+            entry.meta.provenance
+        );
+    }
+
+    /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence volumes from the primary raw cube
+    /// and register all of them into the Multi-Volume Registry.
+    pub fn compute_and_register_dip_volumes(&mut self) {
+        let t0 = Instant::now();
+        let raw_entry = self.volumes.primary_raw().clone();
+        let survey = raw_entry.store.survey().clone();
+        let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let dip_set = compute_structure_tensor_dip(&brick, &DipConfig::default());
+
+        let _il_id = self.volumes.upsert(
+            "Dip Inline (GST)",
+            VolumeRole::DipInline,
+            "RAM GST",
+            "3D Structure Tensor dz/dil",
+            Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_il)),
+        );
+        let _xl_id = self.volumes.upsert(
+            "Dip Crossline (GST)",
+            VolumeRole::DipCrossline,
+            "RAM GST",
+            "3D Structure Tensor dz/dxl",
+            Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_xl)),
+        );
+        let mag_id = self.volumes.upsert(
+            "Dip Magnitude (GST)",
+            VolumeRole::DipMagnitude,
+            "RAM GST",
+            "3D Structure Tensor |dip|",
+            Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_magnitude)),
+        );
+        let _coh_id = self.volumes.upsert(
+            "Structure Coherence (GST)",
+            VolumeRole::StructureCoherence,
+            "RAM GST",
+            "3D Structure Tensor planarity",
+            Arc::new(InMemoryVolume::new(survey, dip_set.coherence)),
+        );
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.select_volume(mag_id);
+        self.status_msg = format!(
+            "Computed 4 GST Dip/Coherence volumes in {ms:.0} ms — added to Object Tree"
+        );
+    }
+
+    /// Execute the Sweetness Attribute DAG (`Envelope / sqrt(|InstFreq|)`) and register as a volume.
+    pub fn compute_and_register_sweetness_dag(&mut self) {
+        let t0 = Instant::now();
+        let raw_entry = self.volumes.primary_raw().clone();
+        let survey = raw_entry.store.survey().clone();
+        let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let dag = AttributeDag::preset_sweetness("raw");
+        let mut inputs = std::collections::HashMap::new();
+        inputs.insert("raw".to_string(), &brick);
+        match dag.execute(&inputs, survey.z.step, &mut self.engine) {
+            Ok(sweet_brick) => {
+                let id = self.volumes.upsert(
+                    "Sweetness (DAG)",
+                    VolumeRole::Attribute,
+                    "RAM DAG",
+                    "Envelope / sqrt(|InstFreq|)",
+                    Arc::new(InMemoryVolume::new(survey, sweet_brick)),
+                );
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.select_volume(id);
+                self.status_msg = format!(
+                    "Computed Sweetness DAG volume in {ms:.0} ms — highlights gas/sand anomalies"
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!("Sweetness DAG failed: {e}");
+            }
+        }
+    }
+
+    /// Run structurally-oriented Dip-Steered Median Filter (auto-computing GST dips if needed).
+    pub fn compute_and_register_dip_steered_median(&mut self) {
+        if self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
+            self.compute_and_register_dip_volumes();
+        }
+        let t0 = Instant::now();
+        let raw_entry = self.volumes.primary_raw().clone();
+        let survey = raw_entry.store.survey().clone();
+        let raw_brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let Some(dil_entry) = self.volumes.get_by_role(VolumeRole::DipInline).cloned() else {
+            return;
+        };
+        let Some(dxl_entry) = self.volumes.get_by_role(VolumeRole::DipCrossline).cloned() else {
+            return;
+        };
+        let dil = dil_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let dxl = dxl_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let filtered = dip_steered_median_filter(&raw_brick, &dil, &dxl, 1);
+        let id = self.volumes.upsert(
+            "Dip-Steered Median",
+            VolumeRole::Attribute,
+            "RAM DSM",
+            "Structurally-oriented median filter (r=1)",
+            Arc::new(InMemoryVolume::new(survey, filtered)),
+        );
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.select_volume(id);
+        self.status_msg = format!(
+            "Computed Dip-Steered Median filtered volume in {ms:.0} ms"
+        );
     }
 }
 

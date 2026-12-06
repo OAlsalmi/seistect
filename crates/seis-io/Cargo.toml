@@ -9,4 +9,5 @@ glam.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 seis-core.workspace = true
+serde.workspace = true
 thiserror.workspace = true

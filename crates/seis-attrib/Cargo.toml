@@ -10,4 +10,5 @@ rayon.workspace = true
 rustfft.workspace = true
 seis-core.workspace = true
 seis-io.workspace = true
+serde.workspace = true
 thiserror.workspace = true

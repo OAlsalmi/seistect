@@ -1,7 +1,8 @@
 use rayon::prelude::*;
 use seis_core::{SliceAxis, SliceData, SurvInfo, TrcKeyZSampling, VolumeBrick};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VolumeStats {
     pub min: f32,
     pub max: f32,

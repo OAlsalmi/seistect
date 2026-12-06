@@ -121,6 +121,7 @@ pub struct FlattenerMetrics {
     pub used_barrier: bool,
 }
 
+#[derive(Clone)]
 pub struct FlattenerArtifacts {
     pub survey: SurvInfo,
     pub flattened_brick: VolumeBrick,
@@ -386,7 +387,30 @@ impl SeisWorkstation {
                                 m.mean_stretch,
                                 m.p99_shift_samples
                             );
-                            this.flattener_artifacts = Some(art);
+                            this.flattener_artifacts = Some(art.clone());
+                            // Register Flattened & RGT volumes as first-class cubes in the Multi-Volume Registry
+                            let flat_vol = std::sync::Arc::new(InMemoryVolume::new(
+                                art.survey.clone(),
+                                art.flattened_brick.clone(),
+                            ));
+                            let rgt_vol = std::sync::Arc::new(InMemoryVolume::new(
+                                art.survey.clone(),
+                                art.rgt_brick.clone(),
+                            ));
+                            this.volumes.upsert(
+                                "Flattened Seismic (Wheeler)",
+                                seis_io::VolumeRole::Flattened,
+                                format!("RAM ({})", art.metrics.backend),
+                                format!("Flattener {} ({:.2}s)", art.metrics.method, art.metrics.elapsed_ms / 1000.0),
+                                flat_vol,
+                            );
+                            this.volumes.upsert(
+                                "Relative Geologic Time (RGT)",
+                                seis_io::VolumeRole::RelativeGeologicTime,
+                                format!("RAM ({})", art.metrics.backend),
+                                format!("Flattener {} u1", art.metrics.method),
+                                rgt_vol,
+                            );
                             // Automatically switch into Flattened (Wheeler/Stratal) view so user immediately sees the flattened cube!
                             this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
                         }

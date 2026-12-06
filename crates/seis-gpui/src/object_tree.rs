@@ -182,11 +182,12 @@ impl SeisWorkstation {
             || cloud_sup.is_supported();
 
         if any_seismic_sup || !filter_compat {
+            let vol_count_str = self.volumes.len().to_string();
             let mut surveys_sec = tree_section_header(
                 "tree-sec-surveys",
                 Icon::Cube3D,
-                "SEISMIC SURVEYS",
-                "1",
+                "SEISMIC VOLUMES",
+                &vol_count_str,
                 self.tree_open_surveys,
                 ACCENT_ZSLICE,
                 any_seismic_sup,
@@ -199,6 +200,151 @@ impl SeisWorkstation {
             );
 
             if self.tree_open_surveys {
+                let active_vol_id = self.volumes.active_id();
+                let mut vol_list = div().flex().flex_col().gap(px(3.));
+                for entry in self.volumes.entries() {
+                    let vid = entry.meta.id;
+                    let is_active = vid == active_vol_id;
+                    let role = entry.meta.role;
+                    let accent = role.accent_hex();
+                    let name = entry.meta.name.clone();
+                    let badge = role.short_badge();
+                    vol_list = vol_list.child(
+                        div()
+                            .id(("tree-vol-entry", vid.0))
+                            .px(px(6.))
+                            .py(px(3.5))
+                            .rounded(px(5.))
+                            .bg(if is_active {
+                                c(BG_ACTIVE_TINT)
+                            } else {
+                                c(0x111722)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(5.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_volume(vid);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(radio_box(
+                                        ("tvol-rad", vid.0),
+                                        is_active,
+                                        accent,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.select_volume(vid);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                c(TEXT_PRIMARY)
+                                            } else {
+                                                c(TEXT_SECONDARY)
+                                            })
+                                            .child(name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(c(accent))
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x0b0e14))
+                                    .child(badge),
+                            ),
+                    );
+                }
+
+                // Quick 1-click derived volume computation chips (Dip GST, Sweetness DAG, Dip-Steered Median)
+                let quick_vol_actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .id("btn-compute-dip-gst")
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(9.))
+                            .text_color(c(0xa78bfa))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.compute_and_register_dip_volumes();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ Dip/Coh"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-compute-sweetness-dag")
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(9.))
+                            .text_color(c(0xfbbf24))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.compute_and_register_sweetness_dag();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ Sweetness"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-compute-dsm")
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(9.))
+                            .text_color(c(0x22d3ee))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.compute_and_register_dip_steered_median();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ DipFilter"),
+                    );
+
                 let survey_badge = format!(
                     "{} · {}×{}×{}",
                     self.storage_label,
@@ -227,32 +373,21 @@ impl SeisWorkstation {
                 let cloud_checked = cloud_sup.is_supported()
                     && active_tab.as_ref().is_some_and(|t| t.vis.show_cloud);
 
-                let mut survey_body = div().flex().flex_col().gap(px(5.)).pl(px(4.)).child(
-                    div()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(5.))
-                        .bg(c(0x111722))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if any_seismic_sup {
-                                    c(TEXT_PRIMARY)
-                                } else {
-                                    c(TEXT_MUTED)
-                                })
-                                .child(s.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(c(TEXT_MUTED))
-                                .child(survey_badge),
-                        ),
-                );
+                let mut survey_body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .pl(px(4.))
+                    .child(vol_list)
+                    .child(quick_vol_actions)
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(9.5))
+                            .text_color(c(TEXT_MUTED))
+                            .child(survey_badge),
+                    );
 
                 if il_sup.is_supported() || !filter_compat {
                     survey_body = survey_body.child(self.tree_slice_item(
