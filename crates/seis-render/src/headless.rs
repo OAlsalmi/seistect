@@ -1,0 +1,191 @@
+use std::time::Instant;
+
+use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
+
+use crate::renderer::{LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer};
+
+/// Standalone headless `wgpu` 3D seismic renderer that renders directly to `Bgra8Unorm`
+/// (native pixel layout for GPUI's `RenderImage` with zero CPU channel-swapping!).
+pub struct HeadlessSeismicRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: SeismicRenderer,
+    staging_buf: Option<wgpu::Buffer>,
+    staging_bytes_per_row: u32,
+    staging_height: u32,
+}
+
+impl HeadlessSeismicRenderer {
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("Failed to find wgpu GPU adapter: {e}"))?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("seistect_gpui_wgpu_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| format!("Failed to create wgpu device: {e}"))?;
+
+        // Bgra8Unorm matches GPUI RenderImage pixel order directly (zero R/B swap!).
+        let renderer = SeismicRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+            staging_buf: None,
+            staging_bytes_per_row: 0,
+            staging_height: 0,
+        })
+    }
+
+    pub fn update_luts(&mut self, primary: &ColorMapper, overlay: &ColorMapper) {
+        self.renderer.update_luts(&self.queue, primary, overlay);
+    }
+
+    pub fn upload_slice(
+        &mut self,
+        axis: SliceAxis,
+        primary: &SliceData,
+        overlay: Option<&SliceData>,
+    ) {
+        self.renderer
+            .upload_slice(&self.device, &self.queue, axis, primary, overlay);
+    }
+
+    pub fn upload_volume_3d(&mut self, brick: &VolumeBrick) {
+        self.renderer
+            .upload_volume_3d(&self.device, &self.queue, brick);
+    }
+
+    pub fn upload_interp_geometry(
+        &mut self,
+        mesh_verts: &[MeshVertex],
+        mesh_indices: &[u32],
+        line_verts: &[LineVertex],
+    ) {
+        self.renderer.upload_interp_geometry(
+            &self.device,
+            &self.queue,
+            mesh_verts,
+            mesh_indices,
+            line_verts,
+        );
+    }
+
+    pub fn update_geometry(
+        &mut self,
+        survey: &SurvInfo,
+        il_idx: usize,
+        xl_idx: usize,
+        z_idx: usize,
+        z_exaggeration: f32,
+    ) {
+        self.renderer.update_geometry(
+            &self.queue,
+            survey,
+            il_idx,
+            xl_idx,
+            z_idx,
+            z_exaggeration,
+        );
+    }
+
+    /// Render the full depth-tested 3D seismic scene + optional raymarched volume and return
+    /// tightly-packed `BGRA8` pixels (`width * height * 4` bytes) + render time in ms.
+    ///
+    /// Width is aligned to a multiple of 64 pixels (256 bytes = `COPY_BYTES_PER_ROW_ALIGNMENT`)
+    /// so readback is always a single flat `memcpy` with zero row-striding overhead.
+    pub fn render_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        params: &RenderFrameParams,
+    ) -> (u32, u32, Vec<u8>, f32) {
+        let t0 = Instant::now();
+        // Align width to 64px (256-byte row alignment) so GPU staging copy is flat contiguous!
+        let w = (width.clamp(64, 3840).div_ceil(64) * 64).min(3840);
+        let h = height.clamp(64, 2160);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless_seismic_encoder"),
+            });
+
+        self.renderer
+            .render_offscreen(&self.device, &self.queue, &mut encoder, w, h, params);
+
+        let bpr = w * 4;
+        debug_assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+
+        if self.staging_buf.is_none()
+            || self.staging_bytes_per_row != bpr
+            || self.staging_height != h
+        {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("headless_bgra_readback"),
+                size: (bpr as u64) * (h as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.staging_buf = Some(buf);
+            self.staging_bytes_per_row = bpr;
+            self.staging_height = h;
+        }
+
+        let staging = self.staging_buf.as_ref().unwrap();
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.renderer.offscreen_color_texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let byte_len = (w * h * 4) as usize;
+        let mut out = vec![0u8; byte_len];
+        if rx.recv().ok().and_then(Result::ok).is_some() {
+            if let Ok(mapped) = slice.get_mapped_range() {
+                out.copy_from_slice(&mapped[..byte_len]);
+            }
+            staging.unmap();
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        (w, h, out, elapsed_ms)
+    }
+}

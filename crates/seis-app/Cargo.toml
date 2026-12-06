@@ -1,0 +1,28 @@
+[package]
+name = "seis-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seistect"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+egui_plot.workspace = true
+env_logger.workspace = true
+glam.workspace = true
+log.workspace = true
+rfd.workspace = true
+rustfft.workspace = true
+seis-attrib.workspace = true
+seis-core.workspace = true
+seis-interp.workspace = true
+seis-io.workspace = true
+seis-render.workspace = true
+wgpu.workspace = true

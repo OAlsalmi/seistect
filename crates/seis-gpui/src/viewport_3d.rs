@@ -1,0 +1,1103 @@
+use gpui::{
+    AnyElement, Bounds, Context, Corners, ElementId, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta,
+    ScrollWheelEvent, SharedString, Styled, Window, canvas, div, point, px, rgb, rgba,
+};
+use seis_core::{ColormapPreset, SliceAxis};
+use seis_render::SlicePickHit;
+
+use crate::icons::{Icon, icon};
+use crate::state::{DragAction, InteractionMode, SeisWorkstation};
+use crate::theme::{
+    ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
+    ACCENT_WELL, ACCENT_ZSLICE, BG_CONTROL, BG_HOVER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, c, glass_chip_bg, glass_chip_border, hud_bg, hud_border,
+};
+
+impl SeisWorkstation {
+    pub fn render_viewport_3d(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Sync dirty GPU buffers & render BGRA frame if anything changed.
+        self.ensure_rendered_frame(window, cx);
+
+        let bounds_cell = self.viewport_bounds.clone();
+        let last_logical = self.last_logical_px;
+        let frame_img = self.frame_image.clone();
+
+        let mut container = div()
+            .id("viewport-3d-root")
+            .flex_1()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .bg(c(0x0a0d13))
+            // 3D Mouse Down: Orbit, Pan, Slide Slice, Pick Horizon Seed / Fault, Double-Click Focus
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    this.context_menu_pos = None;
+                    this.last_mouse_pos = Some(ev.position);
+                    let hit = this.raycast_viewport_pos(ev.position);
+                    this.hovered_hit = hit;
+
+                    // Double-click focuses camera target on clicked 3D geological feature!
+                    if ev.click_count >= 2 {
+                        if let Some(h) = hit {
+                            this.camera.target = seis_interp::grid_to_scene(
+                                this.volume.survey(),
+                                h.il_f,
+                                h.xl_f,
+                                h.z_f,
+                                this.z_exaggeration,
+                            );
+                            this.status_msg =
+                                format!("Focused camera on {} feature", h.axis.label());
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }
+                        return;
+                    }
+
+                    // Shift+Click or Pick modes drop seeds/faults/points directly on 3D slices!
+                    if ev.modifiers.shift
+                        || matches!(
+                            this.interaction_mode,
+                            InteractionMode::PickHorizonSeed
+                                | InteractionMode::PickFaultStick
+                                | InteractionMode::PickPoint
+                        )
+                    {
+                        if let Some(h) = hit {
+                            if ev.modifiers.shift
+                                || this.interaction_mode == InteractionMode::PickHorizonSeed
+                            {
+                                this.pick_horizon_seed_at_hit(h);
+                            } else if this.interaction_mode == InteractionMode::PickFaultStick {
+                                this.pick_fault_at_hit(h);
+                            } else if this.interaction_mode == InteractionMode::PickPoint {
+                                this.pick_point_at(h.il_f, h.xl_f, h.z_f);
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
+
+                    // Ctrl+Left-Drag or SlideSlice mode grabs and slides the clicked slice in 3D!
+                    let want_slide = this.interaction_mode == InteractionMode::SlideSlice
+                        || ev.modifiers.control
+                        || ev.modifiers.platform;
+                    if want_slide && let Some(h) = hit {
+                        let start = this.slice_index(h.axis);
+                        this.drag_accum_f = start as f32;
+                        this.drag_action = Some(DragAction::SlideSlice {
+                            axis: h.axis,
+                            accum_idx: start as u32,
+                        });
+                        this.mark_frame_dirty();
+                        cx.notify();
+                        return;
+                    }
+
+                    this.drag_action = Some(DragAction::Orbit);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                    this.last_mouse_pos = Some(ev.position);
+                    this.rmb_down_pos = Some(ev.position);
+                    this.drag_action = Some(DragAction::Pan);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                    this.last_mouse_pos = Some(ev.position);
+                    this.drag_action = Some(DragAction::Pan);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    let was_busy = this.drag_action.is_some() || this.colorbar_dragging;
+                    this.drag_action = None;
+                    this.colorbar_dragging = false;
+                    if was_busy {
+                        // Immediately fire full-resolution 100% HiDPI refinement frame on release!
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                    let was_panning = this.drag_action.is_some();
+                    this.drag_action = None;
+                    if was_panning {
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                    if let Some(down) = this.rmb_down_pos.take() {
+                        let dx = f32::from(ev.position.x - down.x);
+                        let dy = f32::from(ev.position.y - down.y);
+                        if dx * dx + dy * dy < 36.0 {
+                            let b = this.viewport_bounds.get();
+                            this.context_menu_pos = Some(point(
+                                ev.position.x - b.origin.x,
+                                ev.position.y - b.origin.y,
+                            ));
+                            this.context_menu_hit = this.raycast_viewport_pos(ev.position);
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.drag_action.is_some() {
+                        this.drag_action = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                // Handle colorbar vertical gain drag if active
+                if this.colorbar_dragging && ev.pressed_button == Some(MouseButton::Left) {
+                    let y = f32::from(ev.position.y);
+                    let dy = y - this.colorbar_last_y;
+                    this.colorbar_last_y = y;
+                    if dy.abs() > 0.1 {
+                        let factor = (dy * 0.009).exp();
+                        if this.primary_mapper.symmetric {
+                            let b = (this.primary_mapper.clip_max.abs() * factor).clamp(1e-4, 1e9);
+                            this.primary_mapper.clip_min = -b;
+                            this.primary_mapper.clip_max = b;
+                        } else {
+                            let mid =
+                                0.5 * (this.primary_mapper.clip_min + this.primary_mapper.clip_max);
+                            let half = (0.5
+                                * (this.primary_mapper.clip_max - this.primary_mapper.clip_min)
+                                * factor)
+                                .max(1e-4);
+                            this.primary_mapper.clip_min = mid - half;
+                            this.primary_mapper.clip_max = mid + half;
+                        }
+                        this.dirty_random_img = true;
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }
+                    return;
+                } else if ev.pressed_button != Some(MouseButton::Left) && this.colorbar_dragging {
+                    this.colorbar_dragging = false;
+                    this.last_interact_at = None;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                }
+
+                // Active camera / 3D slice drag
+                if let Some(action) = this.drag_action {
+                    if ev.pressed_button.is_none() {
+                        this.drag_action = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    } else if let Some(prev) = this.last_mouse_pos {
+                        let dx = f32::from(ev.position.x - prev.x);
+                        let dy = f32::from(ev.position.y - prev.y);
+                        this.last_mouse_pos = Some(ev.position);
+                        match action {
+                            DragAction::Orbit => {
+                                this.camera.orbit(dx, dy);
+                                this.note_interactive_motion();
+                                cx.notify();
+                            }
+                            DragAction::Pan => {
+                                this.camera.pan(dx, dy);
+                                this.note_interactive_motion();
+                                cx.notify();
+                            }
+                            DragAction::SlideSlice { axis, .. } => {
+                                let b = this.viewport_bounds.get();
+                                let frac_delta = this.camera.project_slice_drag(
+                                    axis,
+                                    dx,
+                                    dy,
+                                    f32::from(b.size.width).max(1.0),
+                                    f32::from(b.size.height).max(1.0),
+                                    this.volume.survey(),
+                                    this.z_exaggeration,
+                                );
+                                let max_idx = this.slice_max_index(axis) as f32;
+                                this.drag_accum_f =
+                                    (this.drag_accum_f + frac_delta * max_idx).clamp(0.0, max_idx);
+                                this.set_slice_index(axis, this.drag_accum_f.round() as usize);
+                                this.note_interactive_motion();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                // Throttled hover raycast: only repaint when rounded voxel changes; only re-render 3D when slice axis changes!
+                if this.context_menu_pos.is_none() {
+                    let prev_axis = this.hovered_hit.map(|h| h.axis);
+                    let prev_voxel = this.hovered_voxel;
+                    let hit = this.raycast_viewport_pos(ev.position);
+                    let new_axis = hit.map(|h| h.axis);
+                    let new_voxel = hit.map(|h| {
+                        (
+                            h.axis,
+                            h.il_f.round() as usize,
+                            h.xl_f.round() as usize,
+                            h.z_f.round() as usize,
+                        )
+                    });
+                    this.hovered_hit = hit;
+                    if new_voxel != prev_voxel {
+                        this.hovered_voxel = new_voxel;
+                        this.hovered_amp = hit.map(|h| this.sample_volume_at_hit(&h));
+                        if prev_axis != new_axis {
+                            this.mark_frame_dirty();
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y * 28.0,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                if (ev.modifiers.shift || ev.modifiers.alt)
+                    && let Some(h) = this.hovered_hit
+                {
+                    this.nudge_slice(h.axis, if dy > 0.0 { 1 } else { -1 });
+                    this.note_interactive_motion();
+                } else {
+                    this.camera.zoom(dy);
+                    this.note_interactive_motion();
+                }
+                cx.notify();
+            }))
+            // Live GPU-rendered 3D seismic canvas
+            .child(
+                canvas(
+                    move |bounds, window, _cx| {
+                        let scale = window.scale_factor();
+                        let bw = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 2560);
+                        let bh = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 1600);
+                        bounds_cell.set(bounds);
+                        if (bw, bh) != last_logical {
+                            window.refresh();
+                        }
+                    },
+                    move |bounds, _, window, _cx| {
+                        if let Some(img) = frame_img.clone() {
+                            let _ = window.paint_image(
+                                bounds,
+                                Corners::all(px(0.)),
+                                img,
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            );
+
+        // If wgpu failed to init, show clear error card
+        if let Some(err) = &self.renderer_err {
+            container = container.child(
+                div()
+                    .absolute()
+                    .top(px(64.))
+                    .left(px(24.))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x3a1218))
+                    .border_1()
+                    .border_color(rgb(0xf87171))
+                    .text_color(rgb(0xffffff))
+                    .child(format!("3D Renderer Error: {err}")),
+            );
+        }
+
+        // Floating Zed-glass HUD overlays directly on the 3D scene
+        container = container
+            .child(self.render_hud_top_left(cx))
+            .child(self.render_hud_top_right(cx))
+            .child(self.render_hud_right_colorbar(cx))
+            .child(self.render_hud_bottom_left())
+            .child(self.render_hud_bottom_right(cx));
+
+        if let Some(menu) = self.render_context_menu(cx) {
+            container = container.child(menu);
+        }
+
+        container.into_any_element()
+    }
+
+    fn raycast_viewport_pos(&self, pos: gpui::Point<Pixels>) -> Option<SlicePickHit> {
+        let b = self.viewport_bounds.get();
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        if w < 16.0 || h < 16.0 {
+            return None;
+        }
+        let lx = f32::from(pos.x - b.origin.x);
+        let ly = f32::from(pos.y - b.origin.y);
+        if lx < 0.0 || ly < 0.0 || lx > w || ly > h {
+            return None;
+        }
+        let ndc_x = (lx / w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (ly / h) * 2.0;
+        self.camera.pick_active_slice(
+            ndc_x,
+            ndc_y,
+            w / h,
+            self.volume.survey(),
+            self.il_idx,
+            self.xl_idx,
+            self.z_idx,
+            self.z_exaggeration,
+            self.show_inline,
+            self.show_crossline,
+            self.show_zslice,
+        )
+    }
+
+    fn render_hud_top_left(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.volume.survey();
+        let il_lbl = format!("IL {}", s.inline.value_at(self.il_idx));
+        let xl_lbl = format!("XL {}", s.crossline.value_at(self.xl_idx));
+        let z_lbl = format!(
+            "Z {:.0}{}",
+            s.z.value_at(self.z_idx),
+            s.z_domain.unit_label()
+        );
+        let hor_vis = self.horizons.first().is_some_and(|h| h.visible);
+        let well_vis = self.wells.first().is_some_and(|w| w.visible);
+
+        div()
+            .absolute()
+            .top(px(12.))
+            .left(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(9.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.hud_slice_chip(
+                "chip-il",
+                il_lbl,
+                self.show_inline,
+                ACCENT_INLINE,
+                Some(SliceAxis::Inline),
+                cx,
+            ))
+            .child(self.hud_slice_chip(
+                "chip-xl",
+                xl_lbl,
+                self.show_crossline,
+                ACCENT_CROSSLINE,
+                Some(SliceAxis::Crossline),
+                cx,
+            ))
+            .child(self.hud_slice_chip(
+                "chip-z",
+                z_lbl,
+                self.show_zslice,
+                ACCENT_ZSLICE,
+                Some(SliceAxis::ZSlice),
+                cx,
+            ))
+            .child(div().w(px(1.)).h(px(14.)).bg(rgba(0xffffff22)).mx(px(2.)))
+            .child(
+                div()
+                    .id("chip-cloud")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_CLOUD, self.vol_render.enabled))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_CLOUD, self.vol_render.enabled))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if self.vol_render.enabled {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.vol_render.enabled = !this.vol_render.enabled;
+                            this.sync_runtime_into_active_tab();
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("3D Cloud"),
+            )
+            .child(
+                div()
+                    .id("chip-hor")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_HORIZON, hor_vis))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_HORIZON, hor_vis))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if hor_vis {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            for h in &mut this.horizons {
+                                h.visible = !hor_vis;
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.dirty_interp = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Horizon"),
+            )
+            .child(
+                div()
+                    .id("chip-well")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_WELL, well_vis))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_WELL, well_vis))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if well_vis {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            for w in &mut this.wells {
+                                w.visible = !well_vis;
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.dirty_interp = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Well"),
+            )
+            .child(
+                div()
+                    .id("chip-coh")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_FAULT, self.overlay_enabled))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_FAULT, self.overlay_enabled))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if self.overlay_enabled {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.overlay_enabled = !this.overlay_enabled;
+                            this.refresh_all_slices();
+                            if this.overlay_enabled {
+                                this.auto_clip_overlay();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("Coherence"),
+            )
+            .into_any_element()
+    }
+
+    fn hud_slice_chip(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        accent: u32,
+        axis: Option<SliceAxis>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .bg(glass_chip_bg(accent, active))
+            .border_1()
+            .border_color(glass_chip_border(accent, active))
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .text_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c(TEXT_MUTED)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(ax) = axis {
+                        match ax {
+                            SliceAxis::Inline => this.show_inline = !this.show_inline,
+                            SliceAxis::Crossline => this.show_crossline = !this.show_crossline,
+                            SliceAxis::ZSlice => this.show_zslice = !this.show_zslice,
+                        }
+                        this.sync_runtime_into_active_tab();
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(ax) = axis {
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y,
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    if dy.abs() > 0.01 {
+                        this.nudge_slice(ax, if dy > 0.0 { 1 } else { -1 });
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(c(accent)))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_hud_top_right(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .top(px(12.))
+            .right(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .p(px(5.))
+            .rounded(px(9.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.mode_chip("mode-orbit", InteractionMode::Navigate, Icon::Orbit, "Orbit", cx))
+            .child(self.mode_chip("mode-slide", InteractionMode::SlideSlice, Icon::MoveSlice, "Slide", cx))
+            .child(self.mode_chip("mode-seed", InteractionMode::PickHorizonSeed, Icon::Horizon, "Seed", cx))
+            .child(self.mode_chip("mode-fault", InteractionMode::PickFaultStick, Icon::Fault, "Fault", cx))
+            .child(self.mode_chip("mode-point", InteractionMode::PickPoint, Icon::TargetPin, "Point", cx))
+            .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_STRONG)).mx(px(2.)))
+            .child(
+                div()
+                    .id("hud-undo-pick")
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .text_color(if self.pick_undo_stack.is_empty() {
+                        c(TEXT_MUTED)
+                    } else {
+                        c(TEXT_PRIMARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.undo_last_pick();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(
+                        Icon::Undo,
+                        12.5,
+                        if self.pick_undo_stack.is_empty() {
+                            TEXT_MUTED
+                        } else {
+                            ACCENT_HORIZON
+                        },
+                    ))
+                    .child("Undo"),
+            )
+            .child(
+                div()
+                    .id("hud-snap-png")
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .text_color(c(TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.export_3d_png_dialog();
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Icon::Camera, 12.5, ACCENT_ZSLICE))
+                    .child("PNG"),
+            )
+            .into_any_element()
+    }
+
+    fn mode_chip(
+        &self,
+        id: &'static str,
+        mode: InteractionMode,
+        ic: Icon,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.interaction_mode == mode;
+        div()
+            .id(id)
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(if active { c(ACCENT_BLUE) } else { rgba(0x00000000) })
+            .hover(move |s| {
+                if active {
+                    s.bg(c(ACCENT_BLUE))
+                } else {
+                    s.bg(c(BG_HOVER))
+                }
+            })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.5))
+            .font_weight(if active {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .text_color(if active {
+                rgb(0xffffff)
+            } else {
+                c(TEXT_SECONDARY)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.interaction_mode = mode;
+                    cx.notify();
+                }),
+            )
+            .child(icon(ic, 12.5, if active { 0xffffff } else { TEXT_SECONDARY }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_hud_right_colorbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (lo, hi) = self.primary_mapper.effective_range();
+        let lut = self.primary_mapper.build_lut_256();
+        let preset_short = match self.primary_mapper.preset {
+            ColormapPreset::SeismicRwb => "RWB",
+            ColormapPreset::SeismicBwr => "BWR",
+            ColormapPreset::Grayscale => "Gray",
+            ColormapPreset::Spectrum => "Spec",
+            ColormapPreset::Viridis => "Viri",
+            ColormapPreset::Turbo => "Turb",
+            ColormapPreset::Coherence => "Coh",
+        };
+
+        div()
+            .absolute()
+            .right(px(12.))
+            .top(px(64.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .px(px(7.))
+            .py(px(8.))
+            .rounded(px(9.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!("{hi:.2}")),
+            )
+            .child(
+                div()
+                    .id("hud-colorbar-drag")
+                    .w(px(16.))
+                    .h(px(164.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .cursor_ns_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.auto_clip_primary();
+                                cx.notify();
+                                return;
+                            }
+                            this.colorbar_dragging = true;
+                            this.colorbar_last_y = f32::from(ev.position.y);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let steps = 64usize;
+                                let sh = f32::from(bounds.size.height) / steps as f32;
+                                for s in 0..steps {
+                                    let idx = 255 - (s * 255) / (steps - 1);
+                                    let col = lut[idx];
+                                    let hex = ((col[0] as u32) << 16)
+                                        | ((col[1] as u32) << 8)
+                                        | (col[2] as u32);
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(
+                                                bounds.origin.x,
+                                                bounds.origin.y + px(s as f32 * sh),
+                                            ),
+                                            gpui::size(bounds.size.width, px(sh + 0.6)),
+                                        ),
+                                        rgb(hex),
+                                    ));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!("{lo:.2}")),
+            )
+            .child(
+                div()
+                    .id("hud-cycle-cmap")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(c(BG_CONTROL))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cycle_primary_colormap();
+                            cx.notify();
+                        }),
+                    )
+                    .child(preset_short),
+            )
+            .into_any_element()
+    }
+
+    fn render_hud_bottom_left(&self) -> AnyElement {
+        let s = self.volume.survey();
+        let probe = if let Some(h) = self.hovered_hit {
+            let il_v = s.inline.start as f32 + h.il_f * s.inline.step as f32;
+            let xl_v = s.crossline.start as f32 + h.xl_f * s.crossline.step as f32;
+            let z_v = s.z.start + h.z_f * s.z.step;
+            let amp = self
+                .hovered_amp
+                .map(|a| format!("  ·  Amp {a:+.3}"))
+                .unwrap_or_default();
+            format!(
+                "{}  ·  IL {:.0}  XL {:.0}  Z {:.1} {}{amp}",
+                h.axis.label(),
+                il_v,
+                xl_v,
+                z_v,
+                s.z_domain.unit_label()
+            )
+        } else {
+            format!(
+                "{}  ·  Ctrl+Drag: Slide Slice  ·  Shift+Click: Horizon Seed  ·  Right-Click: Menu  ·  Dbl-Click: Focus",
+                self.primary_attrib.display_name()
+            )
+        };
+
+        div()
+            .absolute()
+            .bottom(px(12.))
+            .left(px(12.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .text_size(px(11.5))
+            .text_color(c(TEXT_PRIMARY))
+            .child(probe)
+            .into_any_element()
+    }
+
+    fn render_hud_bottom_right(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cam_btn = |id: &'static str,
+                       label: &'static str,
+                       cb: Box<dyn Fn(&mut SeisWorkstation)>| {
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .bg(rgba(0x00000000))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(c(TEXT_PRIMARY))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cb(this);
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        div()
+            .absolute()
+            .bottom(px(12.))
+            .right(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(cam_btn("cam-iso", "Iso", Box::new(|w| w.camera.reset_isometric())))
+            .child(cam_btn("cam-top", "Top", Box::new(|w| w.camera.view_top_down())))
+            .child(cam_btn("cam-il", "IL", Box::new(|w| w.camera.view_inline())))
+            .child(cam_btn("cam-xl", "XL", Box::new(|w| w.camera.view_crossline())))
+            .into_any_element()
+    }
+
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pos = self.context_menu_pos?;
+        let hit = self.context_menu_hit;
+        let b = self.viewport_bounds.get();
+        let max_x = (f32::from(b.size.width) - 220.0).max(8.0);
+        let max_y = (f32::from(b.size.height) - 280.0).max(8.0);
+        let mx = f32::from(pos.x).clamp(8.0, max_x);
+        let my = f32::from(pos.y).clamp(8.0, max_y);
+
+        let mut menu = div()
+            .id("viewport-ctx-menu")
+            .absolute()
+            .left(px(mx))
+            .top(px(my))
+            .w(px(210.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(6.))
+            .rounded(px(9.))
+            .bg(c(0x161c28))
+            .border_1()
+            .border_color(c(BORDER_STRONG))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(h) = hit {
+            let s = self.volume.survey();
+            menu = menu
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(ACCENT_ZSLICE))
+                        .child(format!(
+                            "{} · IL {:.0} XL {:.0} Z {:.0}{}",
+                            h.axis.label(),
+                            s.inline.start as f32 + h.il_f * s.inline.step as f32,
+                            s.crossline.start as f32 + h.xl_f * s.crossline.step as f32,
+                            s.z.start + h.z_f * s.z.step,
+                            s.z_domain.unit_label()
+                        )),
+                )
+                .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
+                .child(ctx_item(
+                    "ctx-open-2d",
+                    format!("Open 2D {} Window", h.axis.label()),
+                    cx,
+                    move |this| {
+                        this.open_2d_window_for(h.axis);
+                    },
+                ))
+                .child(ctx_item("ctx-move-here", "Move All Slices Here", cx, move |this| {
+                    this.set_slice_index(SliceAxis::Inline, h.il_f.round() as usize);
+                    this.set_slice_index(SliceAxis::Crossline, h.xl_f.round() as usize);
+                    this.set_slice_index(SliceAxis::ZSlice, h.z_f.round() as usize);
+                }))
+                .child(ctx_item("ctx-seed", "Drop Horizon Seed & Track", cx, move |this| {
+                    this.pick_horizon_seed_at_hit(h);
+                }))
+                .child(ctx_item("ctx-point", "Add 3D Point Here", cx, move |this| {
+                    this.pick_point_at(h.il_f, h.xl_f, h.z_f);
+                }))
+                .child(ctx_item("ctx-fault", "Add Fault Stick Point", cx, move |this| {
+                    this.pick_fault_at_hit(h);
+                }))
+                .child(ctx_item("ctx-focus", "Focus Camera Here", cx, move |this| {
+                    this.camera.target = seis_interp::grid_to_scene(
+                        this.volume.survey(),
+                        h.il_f,
+                        h.xl_f,
+                        h.z_f,
+                        this.z_exaggeration,
+                    );
+                    this.mark_frame_dirty();
+                }))
+                .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
+                .child(ctx_item(
+                    "ctx-solo",
+                    format!("Solo {}", h.axis.label()),
+                    cx,
+                    move |this| {
+                        this.show_inline = h.axis == SliceAxis::Inline;
+                        this.show_crossline = h.axis == SliceAxis::Crossline;
+                        this.show_zslice = h.axis == SliceAxis::ZSlice;
+                        this.mark_frame_dirty();
+                    },
+                ))
+                .child(ctx_item(
+                    "ctx-hide",
+                    format!("Hide {}", h.axis.label()),
+                    cx,
+                    move |this| {
+                        match h.axis {
+                            SliceAxis::Inline => this.show_inline = false,
+                            SliceAxis::Crossline => this.show_crossline = false,
+                            SliceAxis::ZSlice => this.show_zslice = false,
+                        }
+                        this.mark_frame_dirty();
+                    },
+                ));
+        }
+
+        menu = menu
+            .child(ctx_item("ctx-show-all", "Show All 3 Slices", cx, |this| {
+                this.show_inline = true;
+                this.show_crossline = true;
+                this.show_zslice = true;
+                this.mark_frame_dirty();
+            }))
+            .child(ctx_item("ctx-cloud", "Toggle 3D Volume Cloud", cx, |this| {
+                this.vol_render.enabled = !this.vol_render.enabled;
+                this.mark_frame_dirty();
+            }))
+            .child(ctx_item("ctx-reset", "Reset Camera (Iso)", cx, |this| {
+                this.camera.reset_isometric();
+                this.mark_frame_dirty();
+            }));
+
+        Some(menu.into_any_element())
+    }
+}
+
+fn ctx_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &mut Context<SeisWorkstation>,
+    action: impl Fn(&mut SeisWorkstation) + 'static,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(5.))
+        .hover(|s| s.bg(c(BG_HOVER)))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(c(TEXT_PRIMARY))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.context_menu_pos = None;
+                action(this);
+                cx.notify();
+            }),
+        )
+        .child(label.into())
+        .into_any_element()
+}

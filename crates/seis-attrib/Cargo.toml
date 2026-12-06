@@ -1,0 +1,13 @@
+[package]
+name = "seis-attrib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libloading.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+seis-core.workspace = true
+seis-io.workspace = true
+thiserror.workspace = true

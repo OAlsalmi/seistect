@@ -1,0 +1,11 @@
+[package]
+name = "seis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true

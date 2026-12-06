@@ -1,0 +1,360 @@
+// ============================================================================
+// 1. Seismic 3D Slice Shader (Dual-Attribute R32Float + GPU ColTab LUT)
+// ============================================================================
+
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    camera_eye: vec4<f32>,
+};
+
+struct SliceUniform {
+    prim_clip_min: f32,
+    prim_clip_max: f32,
+    prim_opacity: f32,
+    smooth_interp: u32,
+    ovl_clip_min: f32,
+    ovl_clip_max: f32,
+    ovl_opacity: f32,
+    ovl_enabled: u32,
+    border_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_cam: CameraUniform;
+@group(0) @binding(1) var u_prim_lut: texture_2d<f32>;
+@group(0) @binding(2) var u_ovl_lut: texture_2d<f32>;
+@group(0) @binding(3) var u_lut_sampler: sampler;
+
+@group(1) @binding(0) var u_prim_tex: texture_2d<f32>;
+@group(1) @binding(1) var u_ovl_tex: texture_2d<f32>;
+@group(1) @binding(2) var<uniform> u_slice: SliceUniform;
+
+struct SliceVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+struct SliceVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_slice(in: SliceVertIn) -> SliceVertOut {
+    var out: SliceVertOut;
+    out.clip_pos = u_cam.view_proj * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+
+// Portable manual bilinear interpolation for non-filterable R32Float textures.
+fn sample_r32_bilinear(tex: texture_2d<f32>, uv: vec2<f32>, smooth_flag: u32) -> f32 {
+    let dims = vec2<i32>(textureDimensions(tex, 0));
+    let max_coord = max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let fcoord = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(max_coord);
+
+    if (smooth_flag == 0u) {
+        let p = clamp(vec2<i32>(round(fcoord)), vec2<i32>(0, 0), max_coord);
+        return textureLoad(tex, p, 0).r;
+    }
+
+    let p0 = clamp(vec2<i32>(floor(fcoord)), vec2<i32>(0, 0), max_coord);
+    let p1 = min(p0 + vec2<i32>(1, 1), max_coord);
+    let frac = fcoord - vec2<f32>(p0);
+
+    let v00 = textureLoad(tex, vec2<i32>(p0.x, p0.y), 0).r;
+    let v10 = textureLoad(tex, vec2<i32>(p1.x, p0.y), 0).r;
+    let v01 = textureLoad(tex, vec2<i32>(p0.x, p1.y), 0).r;
+    let v11 = textureLoad(tex, vec2<i32>(p1.x, p1.y), 0).r;
+
+    let top = mix(v00, v10, frac.x);
+    let bot = mix(v01, v11, frac.x);
+    return mix(top, bot, frac.y);
+}
+
+@fragment
+fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
+    // Crisp colored slice border frame (brighter & thicker when hovered/dragged!).
+    // border_color.a encodes border width multiplier (1.0 = normal, >1.5 = active highlight).
+    let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
+    let border_w = 0.0055 * max(u_slice.border_color.a, 1.0);
+    if (edge < border_w) {
+        return vec4<f32>(u_slice.border_color.rgb, 1.0);
+    }
+
+    let val = sample_r32_bilinear(u_prim_tex, in.uv, u_slice.smooth_interp);
+    let span = max(u_slice.prim_clip_max - u_slice.prim_clip_min, 1e-6);
+    let t = clamp((val - u_slice.prim_clip_min) / span, 0.0, 1.0);
+    var col = textureSample(u_prim_lut, u_lut_sampler, vec2<f32>(t, 0.5));
+    col.a = col.a * u_slice.prim_opacity;
+
+    if (u_slice.ovl_enabled != 0u && u_slice.ovl_opacity > 0.001) {
+        let ov = sample_r32_bilinear(u_ovl_tex, in.uv, u_slice.smooth_interp);
+        let ospan = max(u_slice.ovl_clip_max - u_slice.ovl_clip_min, 1e-6);
+        let ot = clamp((ov - u_slice.ovl_clip_min) / ospan, 0.0, 1.0);
+        let ocol = textureSample(u_ovl_lut, u_lut_sampler, vec2<f32>(ot, 0.5));
+        let alpha = clamp(ocol.a * u_slice.ovl_opacity, 0.0, 1.0);
+        let rgb = mix(col.rgb, ocol.rgb, alpha);
+        col = vec4<f32>(rgb, max(col.a, alpha));
+    }
+
+    return col;
+}
+
+// ============================================================================
+// 2. Wireframe Survey Bounding Box & Coordinate Triad Shader
+// ============================================================================
+
+struct LineVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LineVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_line(in: LineVertIn) -> LineVertOut {
+    var out: LineVertOut;
+    out.clip_pos = u_cam.view_proj * vec4<f32>(in.pos, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineVertOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+
+// ============================================================================
+// 3. Fullscreen Zero-Copy Blit Shader (Offscreen 3D Target -> egui Pass)
+// ============================================================================
+
+@group(0) @binding(0) var u_scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var u_scene_sampler: sampler;
+
+struct BlitOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let p = pos[vid];
+    var out: BlitOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
+    return textureSample(u_scene_tex, u_scene_sampler, in.uv);
+}
+
+// ============================================================================
+// 4. 3D Volume Raymarching Shader (visSurvey::VolumeDisplay, Depth-Composited)
+// ============================================================================
+
+struct VolumeUniform {
+    inv_view_proj: mat4x4<f32>,
+    camera_eye: vec4<f32>,      // xyz = eye, w = unused
+    survey_half: vec4<f32>,     // xyz = full survey half-extents, w = unused
+    crop_min: vec4<f32>,        // xyz = cropped AABB min in scene space, w = symmetric (0/1)
+    crop_max: vec4<f32>,        // xyz = cropped AABB max in scene space, w = step_count
+    clip_min: f32,
+    clip_max: f32,
+    deadband: f32,              // [0..0.95] transparency deadband around 0 (or below threshold)
+    density: f32,               // opacity density gain
+    viewport_size: vec4<f32>,   // xy = offscreen width/height
+};
+
+@group(1) @binding(0) var u_vol_tex: texture_3d<f32>;
+@group(1) @binding(1) var u_vol_sampler: sampler;
+@group(1) @binding(2) var<uniform> u_vol: VolumeUniform;
+@group(1) @binding(3) var u_depth_tex: texture_depth_2d;
+
+struct VolVertIn {
+    @location(0) unit_pos: vec3<f32>, // [0, 1]^3 unit cube corner
+};
+
+struct VolVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_volume(in: VolVertIn) -> VolVertOut {
+    let world_pos = mix(u_vol.crop_min.xyz, u_vol.crop_max.xyz, in.unit_pos);
+    var out: VolVertOut;
+    out.clip_pos = u_cam.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    return out;
+}
+
+fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
+    let inv_rd = 1.0 / rd;
+    let t0 = (bmin - ro) * inv_rd;
+    let t1 = (bmax - ro) * inv_rd;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let t_enter = max(max(tmin.x, tmin.y), tmin.z);
+    let t_exit = min(min(tmax.x, tmax.y), tmax.z);
+    return vec2<f32>(t_enter, t_exit);
+}
+
+fn hash_screen(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+@fragment
+fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
+    let ro = u_vol.camera_eye.xyz;
+    let rd = normalize(in.world_pos - ro);
+    let hit = intersect_aabb(ro, rd, u_vol.crop_min.xyz, u_vol.crop_max.xyz);
+    let t_start = max(hit.x, 0.0);
+
+    // Clamp ray exit against opaque scene depth (slices, horizons, wells, bbox)!
+    let px = clamp(
+        vec2<i32>(floor(in.clip_pos.xy)),
+        vec2<i32>(0, 0),
+        max(vec2<i32>(u_vol.viewport_size.xy) - vec2<i32>(1, 1), vec2<i32>(0, 0)),
+    );
+    let depth_z = textureLoad(u_depth_tex, px, 0);
+    var t_end = hit.y;
+    if (depth_z < 0.99999) {
+        let ndc_xy = vec2<f32>(
+            (in.clip_pos.x / max(u_vol.viewport_size.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (in.clip_pos.y / max(u_vol.viewport_size.y, 1.0)) * 2.0,
+        );
+        let world_h = u_vol.inv_view_proj * vec4<f32>(ndc_xy, depth_z, 1.0);
+        let world_opaque = world_h.xyz / max(world_h.w, 1e-6);
+        let t_opaque = dot(world_opaque - ro, rd);
+        t_end = min(t_end, t_opaque);
+    }
+
+    if (t_end <= t_start) {
+        discard;
+    }
+
+    let steps = max(u32(u_vol.crop_max.w), 16u);
+    let span_t = t_end - t_start;
+    let dt = span_t / f32(steps);
+    let jitter = hash_screen(in.clip_pos.xy) * dt;
+
+    let half_ext = max(u_vol.survey_half.xyz, vec3<f32>(1e-4));
+    let val_span = max(u_vol.clip_max - u_vol.clip_min, 1e-6);
+    let is_sym = u_vol.crop_min.w > 0.5;
+    let deadband = clamp(u_vol.deadband, 0.0, 0.96);
+
+    var accum_rgb = vec3<f32>(0.0);
+    var accum_a = 0.0;
+
+    for (var i = 0u; i < steps; i = i + 1u) {
+        let t = t_start + (f32(i) + 0.5) * dt + jitter;
+        if (t > t_end) {
+            break;
+        }
+        let pos = ro + rd * t;
+        let u = (pos.x / half_ext.x) * 0.5 + 0.5;
+        let v = 0.5 - (pos.y / half_ext.y) * 0.5;
+        let w = (pos.z / half_ext.z) * 0.5 + 0.5;
+
+        let val = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(u, v, w), 0.0).r;
+        let norm_v = clamp((val - u_vol.clip_min) / val_span, 0.0, 1.0);
+
+        var strength = 0.0;
+        if (is_sym) {
+            let mag = abs(norm_v * 2.0 - 1.0);
+            strength = clamp((mag - deadband) / max(1.0 - deadband, 0.04), 0.0, 1.0);
+        } else {
+            strength = clamp((norm_v - deadband) / max(1.0 - deadband, 0.04), 0.0, 1.0);
+        }
+
+        if (strength > 0.002) {
+            let lut_col = textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(norm_v, 0.5), 0.0);
+            let local_op = strength * strength * lut_col.a;
+            let step_a = 1.0 - exp(-local_op * u_vol.density * dt * 22.0);
+            accum_rgb = accum_rgb + (1.0 - accum_a) * lut_col.rgb * step_a;
+            accum_a = accum_a + (1.0 - accum_a) * step_a;
+            if (accum_a >= 0.985) {
+                break;
+            }
+        }
+    }
+
+    if (accum_a < 0.004) {
+        discard;
+    }
+    return vec4<f32>(accum_rgb / max(accum_a, 1e-4), accum_a);
+}
+
+// ============================================================================
+// 5. Lit 3D Interpretation Mesh Shader (Horizons, Fault Surfaces, Well Tubes)
+// ============================================================================
+
+struct MeshVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct MeshVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_mesh(in: MeshVertIn) -> MeshVertOut {
+    var out: MeshVertOut;
+    out.clip_pos = u_cam.view_proj * vec4<f32>(in.pos, 1.0);
+    out.world_pos = in.pos;
+    out.normal = in.normal;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    let view_dir = normalize(u_cam.camera_eye.xyz - in.world_pos);
+    // Flip normal for back-facing surfaces so undersides of horizons catch clean specular light too.
+    if (dot(n, view_dir) < 0.0) {
+        n = -n;
+    }
+    let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.35));
+    let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.60));
+    let diff_key = max(dot(n, key_dir), 0.0);
+    let diff_fill = max(dot(n, fill_dir), 0.0) * 0.35;
+    let half_vec = normalize(key_dir + view_dir);
+    let spec = pow(max(dot(n, half_vec), 0.0), 36.0) * 0.28;
+    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.14;
+
+    let base = in.color.rgb * (0.28 + 0.68 * diff_key + diff_fill);
+    let rgb = clamp(base + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, in.color.a);
+}
+
+// ============================================================================
+// 6. Studio Radial Gradient Backdrop Shader
+// ============================================================================
+
+@fragment
+fn fs_backdrop(in: BlitOut) -> @location(0) vec4<f32> {
+    let center = vec2<f32>(0.5, 0.44);
+    let d = length((in.uv - center) * vec2<f32>(1.35, 1.0));
+    let inner = vec3<f32>(0.095, 0.118, 0.158);
+    let outer = vec3<f32>(0.038, 0.046, 0.064);
+    let t = smoothstep(0.0, 1.05, d);
+    return vec4<f32>(mix(inner, outer, t), 1.0);
+}
+

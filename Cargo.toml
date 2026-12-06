@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/seis-core",
+    "crates/seis-io",
+    "crates/seis-attrib",
+    "crates/seis-interp",
+    "crates/seis-render",
+    "crates/seis-app",
+    "crates/seis-gpui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = { version = "1.22", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
+half = "2.7"
+libloading = "0.8"
+memmap2 = "0.9"
+rayon = "1.10"
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11"
+rfd = "0.15"
+
+egui = { version = "0.38", features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui-wgpu = "0.38"
+egui_plot = "0.39"
+egui_dock = "0.23"
+wgpu = "30.0"
+
+seis-core = { path = "crates/seis-core" }
+seis-io = { path = "crates/seis-io" }
+seis-attrib = { path = "crates/seis-attrib" }
+seis-interp = { path = "crates/seis-interp" }
+seis-render = { path = "crates/seis-render" }
+
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

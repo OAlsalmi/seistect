@@ -1,0 +1,28 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled Mojo / C shared library plugins
+*.so
+*.dylib
+*.dll
+*.o
+
+# Generated flattener / temporary outputs
+data/f3/flattener_out/
+__pycache__/
+*.py[cod]
+
+# User exports & local project snapshots
+*.stproj.json
+*.sgy
+*.segy
+*.png
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

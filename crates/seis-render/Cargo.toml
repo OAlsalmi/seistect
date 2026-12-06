@@ -1,0 +1,17 @@
+[package]
+name = "seis-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+half.workspace = true
+pollster = "0.4"
+rayon.workspace = true
+seis-core.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+naga = { version = "30.0", features = ["wgsl-in"] }

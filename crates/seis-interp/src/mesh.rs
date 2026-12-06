@@ -1,0 +1,460 @@
+use glam::Vec3;
+use seis_core::{ColormapPreset, SurvInfo};
+
+use crate::fault::FaultSurface;
+use crate::horizon::Horizon3D;
+use crate::pointset::PointSet3D;
+use crate::well::WellBore;
+
+/// Lit 3D mesh vertex (matches `seis-render`'s `vs_mesh` layout).
+#[derive(Debug, Clone, Copy)]
+pub struct InterpMeshVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// 3D colored line segment endpoint (wells, fault sticks, seed crosshairs).
+#[derive(Debug, Clone, Copy)]
+pub struct InterpLineVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Complete triangulated interpretation geometry ready for `seis-render` GPU upload.
+#[derive(Debug, Clone, Default)]
+pub struct InterpSceneGeometry {
+    pub mesh_vertices: Vec<InterpMeshVertex>,
+    pub mesh_indices: Vec<u32>,
+    pub line_vertices: Vec<InterpLineVertex>,
+}
+
+/// Convert a `(il_f, xl_f, z_f)` grid coordinate to 3D scene space.
+#[inline]
+pub fn grid_to_scene(
+    survey: &SurvInfo,
+    il: f32,
+    xl: f32,
+    z: f32,
+    z_exaggeration: f32,
+) -> Vec3 {
+    let u_il = if survey.n_il() > 1 {
+        il / (survey.n_il() - 1) as f32
+    } else {
+        0.5
+    };
+    let u_xl = if survey.n_xl() > 1 {
+        xl / (survey.n_xl() - 1) as f32
+    } else {
+        0.5
+    };
+    let u_z = if survey.n_z() > 1 {
+        z / (survey.n_z() - 1) as f32
+    } else {
+        0.5
+    };
+    survey.norm_to_scene(u_il, u_xl, u_z, z_exaggeration)
+}
+
+pub fn build_interp_geometry(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    max_fault_tear: f32,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    point_sets: &[PointSet3D],
+) -> InterpSceneGeometry {
+    let mut out = InterpSceneGeometry::default();
+
+    for h in horizons {
+        if h.visible {
+            append_horizon_mesh(survey, z_exaggeration, h, max_fault_tear, &mut out);
+        }
+    }
+    for f in faults {
+        if f.visible {
+            append_fault_geometry(survey, z_exaggeration, f, &mut out);
+        }
+    }
+    for w in wells {
+        if w.visible {
+            append_well_geometry(survey, z_exaggeration, w, &mut out);
+        }
+    }
+    for ps in point_sets {
+        if ps.visible {
+            append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
+        }
+    }
+    out
+}
+
+fn append_horizon_mesh(
+    survey: &SurvInfo,
+    z_exag: f32,
+    horizon: &Horizon3D,
+    max_tear: f32,
+    out: &mut InterpSceneGeometry,
+) {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    if n_il < 2 || n_xl < 2 {
+        return;
+    }
+
+    let (z_lo, z_hi) = horizon.z_bounds().unwrap_or((0.0, 1.0));
+    let z_span = (z_hi - z_lo).max(1e-4);
+
+    // Map each picked grid cell to a vertex index.
+    let mut vert_map = vec![u32::MAX; n_il * n_xl];
+    let base_v = out.mesh_vertices.len() as u32;
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let Some(z) = horizon.get(il, xl) else {
+                continue;
+            };
+            let pos = grid_to_scene(survey, il as f32, xl as f32, z, z_exag);
+
+            // Estimate smooth surface normal via finite differences where neighbors exist.
+            let p_l = if xl > 0 {
+                horizon.get(il, xl - 1).map(|zn| grid_to_scene(survey, il as f32, (xl - 1) as f32, zn, z_exag))
+            } else {
+                None
+            };
+            let p_r = if xl + 1 < n_xl {
+                horizon.get(il, xl + 1).map(|zn| grid_to_scene(survey, il as f32, (xl + 1) as f32, zn, z_exag))
+            } else {
+                None
+            };
+            let p_u = if il > 0 {
+                horizon.get(il - 1, xl).map(|zn| grid_to_scene(survey, (il - 1) as f32, xl as f32, zn, z_exag))
+            } else {
+                None
+            };
+            let p_d = if il + 1 < n_il {
+                horizon.get(il + 1, xl).map(|zn| grid_to_scene(survey, (il + 1) as f32, xl as f32, zn, z_exag))
+            } else {
+                None
+            };
+
+            let dx = match (p_l, p_r) {
+                (Some(a), Some(b)) => b - a,
+                (Some(a), None) => pos - a,
+                (None, Some(b)) => b - pos,
+                (None, None) => Vec3::X,
+            };
+            let dz = match (p_u, p_d) {
+                (Some(a), Some(b)) => b - a,
+                (Some(a), None) => pos - a,
+                (None, Some(b)) => b - pos,
+                (None, None) => Vec3::Z,
+            };
+            let mut normal = dz.cross(dx).normalize_or_zero();
+            if normal.length_squared() < 0.01 {
+                normal = Vec3::Y;
+            } else if normal.y < 0.0 {
+                normal = -normal;
+            }
+
+            let color = if horizon.color_by_depth {
+                // Shallow = warm/red-yellow, deep = cool/blue (inverted spectrum like Petrel/OpendTect!)
+                let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
+                let c = ColormapPreset::Turbo.sample_rgba(t);
+                [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.96]
+            } else {
+                horizon.color
+            };
+
+            let idx = (out.mesh_vertices.len() as u32) - base_v;
+            vert_map[il * n_xl + xl] = base_v + idx;
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: pos.to_array(),
+                normal: normal.to_array(),
+                color,
+            });
+        }
+    }
+
+    // Triangulate cells whose 4 corners are valid and don't jump across a fault tear.
+    for il in 0..(n_il - 1) {
+        for xl in 0..(n_xl - 1) {
+            let v00 = vert_map[il * n_xl + xl];
+            let v10 = vert_map[il * n_xl + xl + 1];
+            let v01 = vert_map[(il + 1) * n_xl + xl];
+            let v11 = vert_map[(il + 1) * n_xl + xl + 1];
+
+            let z00 = horizon.z_grid[il * n_xl + xl];
+            let z10 = horizon.z_grid[il * n_xl + xl + 1];
+            let z01 = horizon.z_grid[(il + 1) * n_xl + xl];
+            let z11 = horizon.z_grid[(il + 1) * n_xl + xl + 1];
+
+            if v00 != u32::MAX
+                && v10 != u32::MAX
+                && v11 != u32::MAX
+                && (z00 - z10).abs() <= max_tear
+                && (z10 - z11).abs() <= max_tear
+                && (z00 - z11).abs() <= max_tear
+            {
+                out.mesh_indices.extend_from_slice(&[v00, v10, v11]);
+            }
+            if v00 != u32::MAX
+                && v11 != u32::MAX
+                && v01 != u32::MAX
+                && (z00 - z01).abs() <= max_tear
+                && (z01 - z11).abs() <= max_tear
+                && (z00 - z11).abs() <= max_tear
+            {
+                out.mesh_indices.extend_from_slice(&[v00, v11, v01]);
+            }
+        }
+    }
+
+    // Draw crisp 3D seed crosshairs
+    let r = 0.022;
+    let seed_col = [1.0, 1.0, 0.25, 1.0];
+    for s in &horizon.seeds {
+        let p = grid_to_scene(survey, s.il_idx as f32, s.xl_idx as f32, s.z_idx, z_exag);
+        for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p - axis).to_array(),
+                color: seed_col,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p + axis).to_array(),
+                color: seed_col,
+            });
+        }
+    }
+}
+
+fn append_fault_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    fault: &FaultSurface,
+    out: &mut InterpSceneGeometry,
+) {
+    let stick_col = [fault.color[0], fault.color[1], fault.color[2], 1.0];
+    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.72];
+
+    // Draw stick polylines + tick marks
+    for stick in &fault.sticks {
+        for w in stick.points.windows(2) {
+            let a = grid_to_scene(survey, w[0][0], w[0][1], w[0][2], z_exag);
+            let b = grid_to_scene(survey, w[1][0], w[1][1], w[1][2], z_exag);
+            out.line_vertices.push(InterpLineVertex {
+                pos: a.to_array(),
+                color: stick_col,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: b.to_array(),
+                color: stick_col,
+            });
+        }
+        for pt in &stick.points {
+            let p = grid_to_scene(survey, pt[0], pt[1], pt[2], z_exag);
+            let r = 0.014;
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p - Vec3::X * r).to_array(),
+                color: stick_col,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p + Vec3::X * r).to_array(),
+                color: stick_col,
+            });
+        }
+    }
+
+    // Triangulate ribbon between consecutive sticks (with >= 2 points each)
+    let valid_sticks: Vec<&Vec<[f32; 3]>> = fault
+        .sticks
+        .iter()
+        .filter(|s| s.points.len() >= 2)
+        .map(|s| &s.points)
+        .collect();
+
+    for pair in valid_sticks.windows(2) {
+        let s0 = pair[0];
+        let s1 = pair[1];
+        let segs = s0.len().max(s1.len()).max(2);
+        let base = out.mesh_vertices.len() as u32;
+
+        for k in 0..segs {
+            let t = k as f32 / (segs - 1) as f32;
+            let p0 = sample_polyline(s0, t);
+            let p1 = sample_polyline(s1, t);
+            let v0 = grid_to_scene(survey, p0[0], p0[1], p0[2], z_exag);
+            let v1 = grid_to_scene(survey, p1[0], p1[1], p1[2], z_exag);
+            let tangent_h = (v1 - v0).normalize_or_zero();
+            let normal = tangent_h.cross(Vec3::Y).normalize_or_zero();
+            let n = if normal.length_squared() < 0.01 {
+                Vec3::X
+            } else {
+                normal
+            };
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: v0.to_array(),
+                normal: n.to_array(),
+                color: surf_col,
+            });
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: v1.to_array(),
+                normal: n.to_array(),
+                color: surf_col,
+            });
+        }
+        for k in 0..(segs - 1) as u32 {
+            let a = base + k * 2;
+            let b = base + k * 2 + 1;
+            let c = base + (k + 1) * 2;
+            let d = base + (k + 1) * 2 + 1;
+            out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+}
+
+fn sample_polyline(pts: &[[f32; 3]], t: f32) -> [f32; 3] {
+    let f = t.clamp(0.0, 1.0) * (pts.len() - 1) as f32;
+    let i0 = f.floor() as usize;
+    let i1 = (i0 + 1).min(pts.len() - 1);
+    let frac = f - i0 as f32;
+    [
+        pts[i0][0] * (1.0 - frac) + pts[i1][0] * frac,
+        pts[i0][1] * (1.0 - frac) + pts[i1][1] * frac,
+        pts[i0][2] * (1.0 - frac) + pts[i1][2] * frac,
+    ]
+}
+
+fn append_well_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    well: &WellBore,
+    out: &mut InterpSceneGeometry,
+) {
+    if well.trajectory.len() < 2 {
+        return;
+    }
+
+    // Build a thin 3D octagonal tube mesh around the wellbore trajectory so it's bold & crisp in 3D!
+    let radius = 0.0085f32;
+    let sides = 6usize;
+    let stride = (well.trajectory.len() / 64).max(1);
+    let mut pts: Vec<Vec3> = well
+        .trajectory
+        .iter()
+        .step_by(stride)
+        .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
+        .collect();
+    if let Some(last) = well.trajectory.last() {
+        pts.push(grid_to_scene(survey, last[0], last[1], last[2], z_exag));
+    }
+
+    let base = out.mesh_vertices.len() as u32;
+    for (i, &p) in pts.iter().enumerate() {
+        let dir = if i + 1 < pts.len() {
+            (pts[i + 1] - p).normalize_or_zero()
+        } else {
+            (p - pts[i - 1]).normalize_or_zero()
+        };
+        let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let u = dir.cross(ref_v).normalize_or_zero();
+        let v = dir.cross(u).normalize_or_zero();
+
+        for s in 0..sides {
+            let ang = (s as f32 / sides as f32) * std::f32::consts::TAU;
+            let n = (u * ang.cos() + v * ang.sin()).normalize_or_zero();
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: (p + n * radius).to_array(),
+                normal: n.to_array(),
+                color: well.color,
+            });
+        }
+    }
+    for i in 0..(pts.len().saturating_sub(1)) as u32 {
+        for s in 0..sides as u32 {
+            let sn = (s + 1) % sides as u32;
+            let a = base + i * sides as u32 + s;
+            let b = base + i * sides as u32 + sn;
+            let c = base + (i + 1) * sides as u32 + s;
+            let d = base + (i + 1) * sides as u32 + sn;
+            out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+
+    // Draw horizontal formation marker discs/crosses along the wellbore
+    for m in &well.markers {
+        let z_idx = ((m.z_value - survey.z.start) / survey.z.step.max(1e-6))
+            .clamp(0.0, (survey.n_z().saturating_sub(1)) as f32);
+        let idx = (z_idx.round() as usize).min(well.trajectory.len() - 1);
+        let wp = well.trajectory[idx];
+        let p = grid_to_scene(survey, wp[0], wp[1], z_idx, z_exag);
+        let r = 0.032;
+        for axis in [Vec3::X * r, Vec3::Z * r] {
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p - axis).to_array(),
+                color: m.color,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p + axis).to_array(),
+                color: m.color,
+            });
+        }
+    }
+}
+
+fn append_pointset_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    ps: &PointSet3D,
+    out: &mut InterpSceneGeometry,
+) {
+    let r = 0.018f32;
+    let cross_r = 0.032f32;
+    // Octahedron vertex offsets & 8 triangular faces
+    let offsets = [
+        Vec3::new(r, 0.0, 0.0),
+        Vec3::new(-r, 0.0, 0.0),
+        Vec3::new(0.0, r, 0.0),
+        Vec3::new(0.0, -r, 0.0),
+        Vec3::new(0.0, 0.0, r),
+        Vec3::new(0.0, 0.0, -r),
+    ];
+    let faces: [[usize; 3]; 8] = [
+        [2, 4, 0],
+        [2, 0, 5],
+        [2, 5, 1],
+        [2, 1, 4],
+        [3, 0, 4],
+        [3, 5, 0],
+        [3, 1, 5],
+        [3, 4, 1],
+    ];
+
+    for pt in &ps.points {
+        let center = grid_to_scene(survey, pt.il_f, pt.xl_f, pt.z_f, z_exag);
+        let base = out.mesh_vertices.len() as u32;
+        for &off in &offsets {
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: (center + off).to_array(),
+                normal: off.normalize_or_zero().to_array(),
+                color: ps.color,
+            });
+        }
+        for [a, b, c] in faces {
+            out.mesh_indices
+                .extend_from_slice(&[base + a as u32, base + b as u32, base + c as u32]);
+        }
+        // Subtle glowing 3D crosshair lines so point stays readable even when intersecting slices
+        for axis in [Vec3::X * cross_r, Vec3::Y * cross_r, Vec3::Z * cross_r] {
+            out.line_vertices.push(InterpLineVertex {
+                pos: (center - axis).to_array(),
+                color: ps.color,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: (center + axis).to_array(),
+                color: ps.color,
+            });
+        }
+    }
+}

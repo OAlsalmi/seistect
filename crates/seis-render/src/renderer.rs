@@ -1,0 +1,1616 @@
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use half::f16;
+use rayon::prelude::*;
+use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
+
+use crate::camera::OrbitCamera;
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CameraUniform {
+    view_proj: [[f32; 4]; 4],
+    camera_eye: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SliceUniform {
+    prim_clip_min: f32,
+    prim_clip_max: f32,
+    prim_opacity: f32,
+    smooth_interp: u32,
+    ovl_clip_min: f32,
+    ovl_clip_max: f32,
+    ovl_opacity: f32,
+    ovl_enabled: u32,
+    border_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VolumeUniform {
+    inv_view_proj: [[f32; 4]; 4],
+    camera_eye: [f32; 4],
+    survey_half: [f32; 4],
+    crop_min: [f32; 4],
+    crop_max: [f32; 4],
+    clip_min: f32,
+    clip_max: f32,
+    deadband: f32,
+    density: f32,
+    viewport_size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VolVertex {
+    unit_pos: [f32; 3],
+}
+
+/// 3D volume raymarching parameters (`visSurvey::VolumeDisplay`).
+#[derive(Debug, Clone)]
+pub struct VolumeRenderParams {
+    pub enabled: bool,
+    pub deadband: f32,
+    pub density: f32,
+    pub steps: u32,
+    pub crop_il: [f32; 2],
+    pub crop_xl: [f32; 2],
+    pub crop_z: [f32; 2],
+    pub survey_half: Vec3,
+}
+
+impl Default for VolumeRenderParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deadband: 0.42,
+            density: 2.2,
+            steps: 128,
+            crop_il: [0.0, 1.0],
+            crop_xl: [0.0, 1.0],
+            crop_z: [0.0, 1.0],
+            survey_half: Vec3::new(0.5, 0.35, 0.5),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SliceVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct LineVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct MeshVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Live frame parameters passed from the UI to the GPU renderer.
+#[derive(Debug, Clone)]
+pub struct RenderFrameParams {
+    pub camera: OrbitCamera,
+    pub show_inline: bool,
+    pub show_crossline: bool,
+    pub show_zslice: bool,
+    pub show_bbox: bool,
+    pub smooth_interp: bool,
+    pub highlighted_slice: Option<SliceAxis>,
+    pub primary_mapper: ColorMapper,
+    pub overlay_mapper: ColorMapper,
+    pub overlay_enabled: bool,
+    pub volume: VolumeRenderParams,
+    pub background: [f64; 3],
+}
+
+struct SlicePlaneGpu {
+    vertex_buffer: wgpu::Buffer,
+    uniform_buffer: wgpu::Buffer,
+    prim_tex: wgpu::Texture,
+    ovl_tex: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    prim_dims: (u32, u32),
+    ovl_dims: (u32, u32),
+    border_color: [f32; 4],
+}
+
+/// Hardware-accelerated `wgpu` 3D seismic scene renderer with depth-tested offscreen target
+/// and zero-copy fullscreen blit into `egui`'s render pass.
+pub struct SeismicRenderer {
+    backdrop_pipeline: wgpu::RenderPipeline,
+    slice_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    mesh_pipeline: wgpu::RenderPipeline,
+    volume_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+
+    slice_bgl: wgpu::BindGroupLayout,
+    volume_bgl: wgpu::BindGroupLayout,
+    blit_bgl: wgpu::BindGroupLayout,
+    scene_sampler: wgpu::Sampler,
+    vol_sampler: wgpu::Sampler,
+
+    camera_buffer: wgpu::Buffer,
+    prim_lut_tex: wgpu::Texture,
+    ovl_lut_tex: wgpu::Texture,
+    global_bg: wgpu::BindGroup,
+
+    inline_plane: SlicePlaneGpu,
+    crossline_plane: SlicePlaneGpu,
+    zslice_plane: SlicePlaneGpu,
+
+    vol_cube_vb: wgpu::Buffer,
+    vol_uniform_buf: wgpu::Buffer,
+    vol_tex: wgpu::Texture,
+    vol_bg: wgpu::BindGroup,
+
+    bbox_vertex_buffer: wgpu::Buffer,
+    bbox_vertex_count: u32,
+
+    interp_mesh_vb: Option<wgpu::Buffer>,
+    interp_mesh_ib: Option<wgpu::Buffer>,
+    interp_mesh_index_count: u32,
+    interp_line_vb: Option<wgpu::Buffer>,
+    interp_line_count: u32,
+
+    offscreen_format: wgpu::TextureFormat,
+    offscreen_size: (u32, u32),
+    offscreen_color: wgpu::Texture,
+    offscreen_color_view: wgpu::TextureView,
+    offscreen_depth: wgpu::Texture,
+    offscreen_depth_view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+}
+
+impl SeismicRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        egui_target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("seistect_shaders"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera_uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let offscreen_format = egui_target_format;
+        let lut_format = if egui_target_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+
+        let prim_lut_tex = create_lut_texture(device, "primary_lut", lut_format);
+        let ovl_lut_tex = create_lut_texture(device, "overlay_lut", lut_format);
+        let lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lut_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("global_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("global_bg"),
+            layout: &global_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &prim_lut_tex.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &ovl_lut_tex.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&lut_sampler),
+                },
+            ],
+        });
+
+        let slice_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("slice_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let backdrop_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("backdrop_pipeline_layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+
+        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("backdrop_pipeline"),
+            layout: Some(&backdrop_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_blit"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_backdrop"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let slice_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("slice_pipeline_layout"),
+                bind_group_layouts: &[Some(&global_bgl), Some(&slice_bgl)],
+                immediate_size: 0,
+            });
+
+        let slice_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("slice_pipeline"),
+            layout: Some(&slice_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_slice"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SliceVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_slice"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // Slices are visible from both front and back!
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let line_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("line_pipeline_layout"),
+            bind_group_layouts: &[Some(&global_bgl)],
+            immediate_size: 0,
+        });
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("line_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LineVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("interp_mesh_pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x4
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Zero-copy blit pipeline targeting egui's swapchain format.
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit_pipeline_layout"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit_pipeline"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_blit"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_blit"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: egui_target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scene_blit_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // 3D Volume Raymarching pipeline (Pass 2, depth-composited against offscreen_depth)
+        let vol_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vol_trilinear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let volume_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("volume_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let volume_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("volume_pipeline_layout"),
+                bind_group_layouts: &[Some(&global_bgl), Some(&volume_bgl)],
+                immediate_size: 0,
+            });
+
+        let volume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("volume_pipeline"),
+            layout: Some(&volume_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_volume"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<VolVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_volume"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: offscreen_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Front), // Render back faces so flying inside works!
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cube_verts = build_unit_cube_verts();
+        let vol_cube_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vol_cube_vb"),
+            size: (cube_verts.len() * std::mem::size_of::<VolVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vol_cube_vb, 0, bytemuck::cast_slice(&cube_verts));
+
+        let vol_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vol_uniform_buf"),
+            size: std::mem::size_of::<VolumeUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let vol_tex = create_r16_volume_texture(device, 2, 2, 2);
+
+        let inline_plane = create_slice_plane(device, &slice_bgl, [0.95, 0.35, 0.30, 1.0]);
+        let crossline_plane = create_slice_plane(device, &slice_bgl, [0.25, 0.85, 0.45, 1.0]);
+        let zslice_plane = create_slice_plane(device, &slice_bgl, [0.25, 0.65, 0.98, 1.0]);
+
+        let bbox_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bbox_verts"),
+            size: (256 * std::mem::size_of::<LineVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let (offscreen_color, offscreen_color_view, offscreen_depth, offscreen_depth_view, blit_bg) =
+            create_offscreen_targets(device, &blit_bgl, &scene_sampler, offscreen_format, 256, 256);
+
+        let vol_bg = build_volume_bind_group(
+            device,
+            &volume_bgl,
+            &vol_tex,
+            &vol_sampler,
+            &vol_uniform_buf,
+            &offscreen_depth_view,
+        );
+
+        let mut renderer = Self {
+            backdrop_pipeline,
+            slice_pipeline,
+            line_pipeline,
+            mesh_pipeline,
+            volume_pipeline,
+            blit_pipeline,
+            slice_bgl,
+            volume_bgl,
+            blit_bgl,
+            scene_sampler,
+            vol_sampler,
+            camera_buffer,
+            prim_lut_tex,
+            ovl_lut_tex,
+            global_bg,
+            inline_plane,
+            crossline_plane,
+            zslice_plane,
+            vol_cube_vb,
+            vol_uniform_buf,
+            vol_tex,
+            vol_bg,
+            bbox_vertex_buffer,
+            bbox_vertex_count: 0,
+            interp_mesh_vb: None,
+            interp_mesh_ib: None,
+            interp_mesh_index_count: 0,
+            interp_line_vb: None,
+            interp_line_count: 0,
+            offscreen_format,
+            offscreen_size: (256, 256),
+            offscreen_color,
+            offscreen_color_view,
+            offscreen_depth,
+            offscreen_depth_view,
+            blit_bg,
+        };
+
+        renderer.update_luts(queue, &ColorMapper::default(), &ColorMapper::default());
+        renderer
+    }
+
+    pub fn update_luts(
+        &mut self,
+        queue: &wgpu::Queue,
+        primary: &ColorMapper,
+        overlay: &ColorMapper,
+    ) {
+        let p_lut = primary.build_lut_256();
+        upload_lut(queue, &self.prim_lut_tex, &p_lut);
+        let o_lut = overlay.build_lut_256();
+        upload_lut(queue, &self.ovl_lut_tex, &o_lut);
+    }
+
+    pub fn upload_slice(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        axis: SliceAxis,
+        primary: &SliceData,
+        overlay: Option<&SliceData>,
+    ) {
+        let plane = match axis {
+            SliceAxis::Inline => &mut self.inline_plane,
+            SliceAxis::Crossline => &mut self.crossline_plane,
+            SliceAxis::ZSlice => &mut self.zslice_plane,
+        };
+
+        let mut rebuild_bg = false;
+        let pw = (primary.width as u32).max(1);
+        let ph = (primary.height as u32).max(1);
+        if plane.prim_dims != (pw, ph) {
+            plane.prim_tex = create_r32_texture(device, pw, ph, "slice_prim");
+            plane.prim_dims = (pw, ph);
+            rebuild_bg = true;
+        }
+        upload_r32(queue, &plane.prim_tex, pw, ph, &primary.values);
+
+        if let Some(ov) = overlay {
+            let ow = (ov.width as u32).max(1);
+            let oh = (ov.height as u32).max(1);
+            if plane.ovl_dims != (ow, oh) {
+                plane.ovl_tex = create_r32_texture(device, ow, oh, "slice_ovl");
+                plane.ovl_dims = (ow, oh);
+                rebuild_bg = true;
+            }
+            upload_r32(queue, &plane.ovl_tex, ow, oh, &ov.values);
+        }
+
+        if rebuild_bg {
+            plane.bind_group = build_slice_bind_group(
+                device,
+                &self.slice_bgl,
+                &plane.prim_tex,
+                &plane.ovl_tex,
+                &plane.uniform_buffer,
+            );
+        }
+    }
+
+    pub fn upload_volume_3d(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brick: &VolumeBrick,
+    ) {
+        const MAX_DIM: usize = 256;
+        let src_il = brick.layout.n_il.max(1);
+        let src_xl = brick.layout.n_xl.max(1);
+        let src_z = brick.layout.n_z.max(1);
+
+        let dst_il = src_il.min(MAX_DIM);
+        let dst_xl = src_xl.min(MAX_DIM);
+        let dst_z = src_z.min(MAX_DIM);
+
+        // Pack into 3D texture order in parallel via rayon: width = XL, height = Z, depth = IL
+        let mut f16_bits = vec![0u16; dst_il * dst_z * dst_xl];
+        let plane_len = dst_z * dst_xl;
+        f16_bits
+            .par_chunks_mut(plane_len)
+            .enumerate()
+            .for_each(|(il, plane)| {
+                let s_il = (il * src_il) / dst_il;
+                for z in 0..dst_z {
+                    let s_z = (z * src_z) / dst_z;
+                    let row_off = z * dst_xl;
+                    for xl in 0..dst_xl {
+                        let s_xl = (xl * src_xl) / dst_xl;
+                        let v = brick.get(s_il, s_xl, s_z);
+                        plane[row_off + xl] = f16::from_f32(v).to_bits();
+                    }
+                }
+            });
+
+        self.vol_tex = create_r16_volume_texture(device, dst_xl as u32, dst_z as u32, dst_il as u32);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.vol_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&f16_bits),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((dst_xl * 2) as u32),
+                rows_per_image: Some(dst_z as u32),
+            },
+            wgpu::Extent3d {
+                width: dst_xl as u32,
+                height: dst_z as u32,
+                depth_or_array_layers: dst_il as u32,
+            },
+        );
+
+        self.vol_bg = build_volume_bind_group(
+            device,
+            &self.volume_bgl,
+            &self.vol_tex,
+            &self.vol_sampler,
+            &self.vol_uniform_buf,
+            &self.offscreen_depth_view,
+        );
+    }
+
+    pub fn upload_interp_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh_verts: &[MeshVertex],
+        mesh_indices: &[u32],
+        line_verts: &[LineVertex],
+    ) {
+        if !mesh_verts.is_empty() && !mesh_indices.is_empty() {
+            let vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("interp_mesh_vb"),
+                size: std::mem::size_of_val(mesh_verts) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&vb, 0, bytemuck::cast_slice(mesh_verts));
+
+            let ib = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("interp_mesh_ib"),
+                size: std::mem::size_of_val(mesh_indices) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&ib, 0, bytemuck::cast_slice(mesh_indices));
+
+            self.interp_mesh_vb = Some(vb);
+            self.interp_mesh_ib = Some(ib);
+            self.interp_mesh_index_count = mesh_indices.len() as u32;
+        } else {
+            self.interp_mesh_vb = None;
+            self.interp_mesh_ib = None;
+            self.interp_mesh_index_count = 0;
+        }
+
+        if !line_verts.is_empty() {
+            let lb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("interp_line_vb"),
+                size: std::mem::size_of_val(line_verts) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&lb, 0, bytemuck::cast_slice(line_verts));
+            self.interp_line_vb = Some(lb);
+            self.interp_line_count = line_verts.len() as u32;
+        } else {
+            self.interp_line_vb = None;
+            self.interp_line_count = 0;
+        }
+    }
+
+    pub fn update_geometry(
+        &mut self,
+        queue: &wgpu::Queue,
+        survey: &SurvInfo,
+        il_idx: usize,
+        xl_idx: usize,
+        z_idx: usize,
+        z_exaggeration: f32,
+    ) {
+        let u_il = if survey.n_il() > 1 {
+            il_idx as f32 / (survey.n_il() - 1) as f32
+        } else {
+            0.5
+        };
+        let u_xl = if survey.n_xl() > 1 {
+            xl_idx as f32 / (survey.n_xl() - 1) as f32
+        } else {
+            0.5
+        };
+        let u_z = if survey.n_z() > 1 {
+            z_idx as f32 / (survey.n_z() - 1) as f32
+        } else {
+            0.5
+        };
+
+        // Inline slice: constant u_il, u = xl [0..1], v = z [0..1]
+        let p00 = survey.norm_to_scene(u_il, 0.0, 0.0, z_exaggeration);
+        let p10 = survey.norm_to_scene(u_il, 1.0, 0.0, z_exaggeration);
+        let p01 = survey.norm_to_scene(u_il, 0.0, 1.0, z_exaggeration);
+        let p11 = survey.norm_to_scene(u_il, 1.0, 1.0, z_exaggeration);
+        queue.write_buffer(
+            &self.inline_plane.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&make_quad(p00, p10, p01, p11)),
+        );
+
+        // Crossline slice: constant u_xl, u = il [0..1], v = z [0..1]
+        let c00 = survey.norm_to_scene(0.0, u_xl, 0.0, z_exaggeration);
+        let c10 = survey.norm_to_scene(1.0, u_xl, 0.0, z_exaggeration);
+        let c01 = survey.norm_to_scene(0.0, u_xl, 1.0, z_exaggeration);
+        let c11 = survey.norm_to_scene(1.0, u_xl, 1.0, z_exaggeration);
+        queue.write_buffer(
+            &self.crossline_plane.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&make_quad(c00, c10, c01, c11)),
+        );
+
+        // Z-slice: constant u_z, u = xl [0..1], v = il [0..1]
+        let z00 = survey.norm_to_scene(0.0, 0.0, u_z, z_exaggeration);
+        let z10 = survey.norm_to_scene(0.0, 1.0, u_z, z_exaggeration);
+        let z01 = survey.norm_to_scene(1.0, 0.0, u_z, z_exaggeration);
+        let z11 = survey.norm_to_scene(1.0, 1.0, u_z, z_exaggeration);
+        queue.write_buffer(
+            &self.zslice_plane.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&make_quad(z00, z10, z01, z11)),
+        );
+
+        // Survey wireframe bounding box + RGB axis triad at origin corner.
+        let h = survey.scene_half_extents(z_exaggeration);
+        let verts = build_bbox_lines(h);
+        self.bbox_vertex_count = verts.len() as u32;
+        queue.write_buffer(&self.bbox_vertex_buffer, 0, bytemuck::cast_slice(&verts));
+    }
+
+    pub fn render_offscreen(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        params: &RenderFrameParams,
+    ) {
+        let w = width.clamp(16, 4096);
+        let h = height.clamp(16, 4096);
+        if self.offscreen_size != (w, h) {
+            let (c, cv, d, dv, bg) = create_offscreen_targets(
+                device,
+                &self.blit_bgl,
+                &self.scene_sampler,
+                self.offscreen_format,
+                w,
+                h,
+            );
+            self.offscreen_color = c;
+            self.offscreen_color_view = cv;
+            self.offscreen_depth = d;
+            self.offscreen_depth_view = dv;
+            self.blit_bg = bg;
+            self.offscreen_size = (w, h);
+            self.vol_bg = build_volume_bind_group(
+                device,
+                &self.volume_bgl,
+                &self.vol_tex,
+                &self.vol_sampler,
+                &self.vol_uniform_buf,
+                &self.offscreen_depth_view,
+            );
+        }
+
+        let aspect = w as f32 / h as f32;
+        let vp: Mat4 = params.camera.view_proj(aspect);
+        let eye = params.camera.eye();
+        let cam_u = CameraUniform {
+            view_proj: vp.to_cols_array_2d(),
+            camera_eye: [eye.x, eye.y, eye.z, 1.0],
+        };
+        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
+
+        let (p_min, p_max) = params.primary_mapper.effective_range();
+        let (o_min, o_max) = params.overlay_mapper.effective_range();
+
+        for (axis, plane) in [
+            (SliceAxis::Inline, &self.inline_plane),
+            (SliceAxis::Crossline, &self.crossline_plane),
+            (SliceAxis::ZSlice, &self.zslice_plane),
+        ] {
+            let is_hl = params.highlighted_slice == Some(axis);
+            let border_color = if is_hl {
+                [1.0, 0.94, 0.45, 2.2]
+            } else {
+                plane.border_color
+            };
+            let su = SliceUniform {
+                prim_clip_min: p_min,
+                prim_clip_max: p_max,
+                prim_opacity: params.primary_mapper.opacity,
+                smooth_interp: u32::from(params.smooth_interp),
+                ovl_clip_min: o_min,
+                ovl_clip_max: o_max,
+                ovl_opacity: params.overlay_mapper.opacity,
+                ovl_enabled: u32::from(params.overlay_enabled),
+                border_color,
+            };
+            queue.write_buffer(&plane.uniform_buffer, 0, bytemuck::bytes_of(&su));
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("seismic_3d_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.offscreen_color_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: params.background[0],
+                        g: params.background[1],
+                        b: params.background[2],
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.offscreen_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        // 0. Draw studio radial gradient backdrop (depth-write disabled).
+        pass.set_pipeline(&self.backdrop_pipeline);
+        pass.draw(0..3, 0..1);
+
+        // 1. Draw orthogonal seismic slices with full 32-bit Z-buffer depth testing.
+        pass.set_pipeline(&self.slice_pipeline);
+        pass.set_bind_group(0, &self.global_bg, &[]);
+
+        if params.show_inline {
+            pass.set_bind_group(1, &self.inline_plane.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.inline_plane.vertex_buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        if params.show_crossline {
+            pass.set_bind_group(1, &self.crossline_plane.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.crossline_plane.vertex_buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        if params.show_zslice {
+            pass.set_bind_group(1, &self.zslice_plane.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.zslice_plane.vertex_buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+
+        // 2. Draw lit 3D interpretation meshes (Horizons, Fault Surfaces, Well Tubes).
+        if let (Some(vb), Some(ib)) = (&self.interp_mesh_vb, &self.interp_mesh_ib)
+            && self.interp_mesh_index_count > 0
+        {
+            pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_bind_group(0, &self.global_bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.interp_mesh_index_count, 0, 0..1);
+        }
+
+        // 3. Draw survey bounding box, colored axes, and interpretation lines (seeds, fault sticks, markers).
+        pass.set_pipeline(&self.line_pipeline);
+        pass.set_bind_group(0, &self.global_bg, &[]);
+        if params.show_bbox && self.bbox_vertex_count > 0 {
+            pass.set_vertex_buffer(0, self.bbox_vertex_buffer.slice(..));
+            pass.draw(0..self.bbox_vertex_count, 0..1);
+        }
+        if let Some(lb) = &self.interp_line_vb
+            && self.interp_line_count > 0
+        {
+            pass.set_vertex_buffer(0, lb.slice(..));
+            pass.draw(0..self.interp_line_count, 0..1);
+        }
+        drop(pass);
+
+        // Pass 2: Translucent 3D Volume Raymarching (depth-clamped against opaque Pass 1!)
+        if params.volume.enabled {
+            let sh = params.volume.survey_half;
+            let xl0 = (params.volume.crop_xl[0].clamp(0.0, 0.99) * 2.0 - 1.0) * sh.x;
+            let xl1 = (params.volume.crop_xl[1].clamp(0.01, 1.0) * 2.0 - 1.0) * sh.x;
+            let il0 = (params.volume.crop_il[0].clamp(0.0, 0.99) * 2.0 - 1.0) * sh.z;
+            let il1 = (params.volume.crop_il[1].clamp(0.01, 1.0) * 2.0 - 1.0) * sh.z;
+            // Remember Z=0 is top (+sh.y) and Z=1 is bottom (-sh.y)
+            let y_top = (1.0 - params.volume.crop_z[0].clamp(0.0, 0.99) * 2.0) * sh.y;
+            let y_bot = (1.0 - params.volume.crop_z[1].clamp(0.01, 1.0) * 2.0) * sh.y;
+
+            let crop_min = [xl0.min(xl1), y_bot.min(y_top), il0.min(il1)];
+            let crop_max = [xl0.max(xl1), y_bot.max(y_top), il0.max(il1)];
+            let eye = params.camera.eye();
+            let inv_vp = vp.inverse();
+
+            let vu = VolumeUniform {
+                inv_view_proj: inv_vp.to_cols_array_2d(),
+                camera_eye: [eye.x, eye.y, eye.z, 1.0],
+                survey_half: [sh.x, sh.y, sh.z, 0.0],
+                crop_min: [
+                    crop_min[0],
+                    crop_min[1],
+                    crop_min[2],
+                    if params.primary_mapper.symmetric { 1.0 } else { 0.0 },
+                ],
+                crop_max: [
+                    crop_max[0],
+                    crop_max[1],
+                    crop_max[2],
+                    params.volume.steps.clamp(32, 256) as f32,
+                ],
+                clip_min: p_min,
+                clip_max: p_max,
+                deadband: params.volume.deadband,
+                density: params.volume.density,
+                viewport_size: [w as f32, h as f32, 0.0, 0.0],
+            };
+            queue.write_buffer(&self.vol_uniform_buf, 0, bytemuck::bytes_of(&vu));
+
+            let mut vol_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("seismic_volume_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.offscreen_color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            vol_pass.set_pipeline(&self.volume_pipeline);
+            vol_pass.set_bind_group(0, &self.global_bg, &[]);
+            vol_pass.set_bind_group(1, &self.vol_bg, &[]);
+            vol_pass.set_vertex_buffer(0, self.vol_cube_vb.slice(..));
+            vol_pass.draw(0..36, 0..1);
+        }
+    }
+
+    pub fn paint_blit(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        render_pass.set_pipeline(&self.blit_pipeline);
+        render_pass.set_bind_group(0, &self.blit_bg, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+
+    pub fn offscreen_color_texture(&self) -> &wgpu::Texture {
+        &self.offscreen_color
+    }
+
+    pub fn offscreen_size(&self) -> (u32, u32) {
+        self.offscreen_size
+    }
+}
+
+fn make_quad(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3) -> [SliceVertex; 6] {
+    let v00 = SliceVertex {
+        pos: p00.to_array(),
+        uv: [0.0, 0.0],
+    };
+    let v10 = SliceVertex {
+        pos: p10.to_array(),
+        uv: [1.0, 0.0],
+    };
+    let v01 = SliceVertex {
+        pos: p01.to_array(),
+        uv: [0.0, 1.0],
+    };
+    let v11 = SliceVertex {
+        pos: p11.to_array(),
+        uv: [1.0, 1.0],
+    };
+    [v00, v10, v11, v00, v11, v01]
+}
+
+fn build_bbox_lines(h: Vec3) -> Vec<LineVertex> {
+    let c = [0.48, 0.54, 0.62, 0.85];
+    let p = [
+        [-h.x, -h.y, -h.z],
+        [h.x, -h.y, -h.z],
+        [h.x, h.y, -h.z],
+        [-h.x, h.y, -h.z],
+        [-h.x, -h.y, h.z],
+        [h.x, -h.y, h.z],
+        [h.x, h.y, h.z],
+        [-h.x, h.y, h.z],
+    ];
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let mut out = Vec::with_capacity(30);
+    for (a, b) in edges {
+        out.push(LineVertex { pos: p[a], color: c });
+        out.push(LineVertex { pos: p[b], color: c });
+    }
+
+    // Highlighted axis origin triad at top-north-west corner (-hx, +hy, -hz):
+    let o = [-h.x, h.y, -h.z];
+    // Crossline (+X): emerald green
+    out.push(LineVertex {
+        pos: o,
+        color: [0.25, 0.90, 0.45, 1.0],
+    });
+    out.push(LineVertex {
+        pos: [-h.x + h.x * 0.55, h.y, -h.z],
+        color: [0.25, 0.90, 0.45, 1.0],
+    });
+    // Inline (+Z): coral red
+    out.push(LineVertex {
+        pos: o,
+        color: [0.95, 0.35, 0.30, 1.0],
+    });
+    out.push(LineVertex {
+        pos: [-h.x, h.y, -h.z + h.z * 0.55],
+        color: [0.95, 0.35, 0.30, 1.0],
+    });
+    // Z / Time (-Y downward): sky blue
+    out.push(LineVertex {
+        pos: o,
+        color: [0.25, 0.65, 0.98, 1.0],
+    });
+    out.push(LineVertex {
+        pos: [-h.x, h.y - h.y * 0.55, -h.z],
+        color: [0.25, 0.65, 0.98, 1.0],
+    });
+
+    // Subtle floor reference grid under the survey box for crisp 3D spatial grounding.
+    let grid_c = [0.26, 0.31, 0.39, 0.35];
+    let grid_y = -h.y - 0.002;
+    let divs = 8;
+    for i in 1..divs {
+        let f = -1.0 + 2.0 * (i as f32 / divs as f32);
+        let gx = f * h.x;
+        let gz = f * h.z;
+        out.push(LineVertex {
+            pos: [gx, grid_y, -h.z],
+            color: grid_c,
+        });
+        out.push(LineVertex {
+            pos: [gx, grid_y, h.z],
+            color: grid_c,
+        });
+        out.push(LineVertex {
+            pos: [-h.x, grid_y, gz],
+            color: grid_c,
+        });
+        out.push(LineVertex {
+            pos: [h.x, grid_y, gz],
+            color: grid_c,
+        });
+    }
+
+    out
+}
+
+fn create_slice_plane(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    border_color: [f32; 4],
+) -> SlicePlaneGpu {
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("slice_quad_vb"),
+        size: (6 * std::mem::size_of::<SliceVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("slice_ub"),
+        size: std::mem::size_of::<SliceUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let prim_tex = create_r32_texture(device, 2, 2, "slice_prim_init");
+    let ovl_tex = create_r32_texture(device, 2, 2, "slice_ovl_init");
+    let bind_group = build_slice_bind_group(device, bgl, &prim_tex, &ovl_tex, &uniform_buffer);
+
+    SlicePlaneGpu {
+        vertex_buffer,
+        uniform_buffer,
+        prim_tex,
+        ovl_tex,
+        bind_group,
+        prim_dims: (2, 2),
+        ovl_dims: (2, 2),
+        border_color,
+    }
+}
+
+fn build_slice_bind_group(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    prim_tex: &wgpu::Texture,
+    ovl_tex: &wgpu::Texture,
+    uniform_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("slice_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &prim_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(
+                    &ovl_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn create_lut_texture(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn upload_lut(queue: &wgpu::Queue, tex: &wgpu::Texture, lut: &[[u8; 4]; 256]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(lut),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(256 * 4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn create_r32_texture(device: &wgpu::Device, width: u32, height: u32, label: &str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn upload_r32(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32, values: &[f32]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(values),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn create_offscreen_targets(
+    device: &wgpu::Device,
+    blit_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    color_format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::BindGroup,
+) {
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_offscreen_color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_offscreen_depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let depth_view = depth.create_view(&Default::default());
+
+    let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("seismic_blit_bg"),
+        layout: blit_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+
+    (color, color_view, depth, depth_view, blit_bg)
+}
+
+fn create_r16_volume_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_volume_3d"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: depth.max(1),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn build_volume_bind_group(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    vol_tex: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+    uniform_buf: &wgpu::Buffer,
+    depth_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("volume_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &vol_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+        ],
+    })
+}
+
+fn build_unit_cube_verts() -> [VolVertex; 36] {
+    // 12 triangles (CCW outward winding) for unit cube [0, 1]^3.
+    let c = [
+        [0.0, 0.0, 0.0], // 0
+        [1.0, 0.0, 0.0], // 1
+        [1.0, 1.0, 0.0], // 2
+        [0.0, 1.0, 0.0], // 3
+        [0.0, 0.0, 1.0], // 4
+        [1.0, 0.0, 1.0], // 5
+        [1.0, 1.0, 1.0], // 6
+        [0.0, 1.0, 1.0], // 7
+    ];
+    let idx: [usize; 36] = [
+        // +Z front
+        4, 5, 6, 4, 6, 7,
+        // -Z back
+        1, 0, 3, 1, 3, 2,
+        // +X right
+        5, 1, 2, 5, 2, 6,
+        // -X left
+        0, 4, 7, 0, 7, 3,
+        // +Y top
+        7, 6, 2, 7, 2, 3,
+        // -Y bottom
+        0, 1, 5, 0, 5, 4,
+    ];
+    let mut out = [VolVertex { unit_pos: [0.0; 3] }; 36];
+    for (i, &vi) in idx.iter().enumerate() {
+        out[i] = VolVertex { unit_pos: c[vi] };
+    }
+    out
+}
