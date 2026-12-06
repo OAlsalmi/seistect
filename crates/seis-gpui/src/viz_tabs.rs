@@ -1380,97 +1380,64 @@ impl SeisWorkstation {
             );
         }
 
-        // Manual "+ New Window" buttons right next to the tabs
-        let add_pill = |id: &'static str,
-                        ic: Icon,
-                        col: u32,
-                        label: &'static str,
-                        on_click: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>| {
-            div()
-                .id(id)
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(px(5.))
-                .bg(c(BG_CONTROL))
-                .hover(|s| s.bg(c(BG_HOVER)))
-                .border_1()
-                .border_color(c(BORDER_SUBTLE))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(10.5))
-                .text_color(c(TEXT_SECONDARY))
-                .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_click(ev, w, cx))
-                .child(icon(ic, 11.5, col))
-                .child(label)
-        };
-
+        // Single clean "+" button that opens the intentional New Window Popover Menu
         let add_bar = div()
             .flex()
             .items_center()
-            .gap(px(4.))
             .pl(px(4.))
-            .child(add_pill(
-                "tab-add-3d",
-                Icon::Cube3D,
-                ACCENT_ZSLICE,
-                "+ 3D",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_3d_tab();
-                    cx.notify();
-                })),
-            ))
-            .child(add_pill(
-                "tab-add-2d",
-                Icon::Section2D,
-                ACCENT_INLINE,
-                "+ 2D",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_2d_tab(SliceAxis::Inline);
-                    cx.notify();
-                })),
-            ))
-            .child(add_pill(
-                "tab-add-map",
-                Icon::Map2D,
-                ACCENT_HORIZON,
-                "+ Map",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_map_tab();
-                    cx.notify();
-                })),
-            ))
-            .child(add_pill(
-                "tab-add-log",
-                Icon::LogTracks,
-                ACCENT_WELL,
-                "+ Log",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_log_tab();
-                    cx.notify();
-                })),
-            ))
-            .child(add_pill(
-                "tab-add-wheeler",
-                Icon::Layers,
-                0x34d399,
-                "+ Wheeler",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_wheeler_tab();
-                    cx.notify();
-                })),
-            ))
-            .child(add_pill(
-                "tab-add-xplot",
-                Icon::Gauge,
-                0xf472b6,
-                "+ XPlot",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_crossplot_tab();
-                    cx.notify();
-                })),
-            ));
+            .child(
+                div()
+                    .id("tab-add-menu-btn")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(if self.new_window_menu_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(move |s| {
+                        if self.new_window_menu_open {
+                            s.bg(c(ACCENT_BLUE))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .border_1()
+                    .border_color(if self.new_window_menu_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if self.new_window_menu_open {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = !this.new_window_menu_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(
+                        Icon::Plus,
+                        11.0,
+                        if self.new_window_menu_open {
+                            0xffffff
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    ))
+                    .child("New"),
+            );
 
         // Tile 2-Up / Single switcher
         let can_tile = self.viz_tabs.len() >= 2;
@@ -1831,6 +1798,173 @@ impl SeisWorkstation {
             VizWindowKind::Wheeler => self.render_wheeler_view(tab_idx, window, cx),
             VizWindowKind::Crossplot => self.render_crossplot_view(tab_idx, cx),
         }
+    }
+
+    /// Clean floating New Window launcher popover triggered by the single `+ New` tab-bar button.
+    pub fn render_new_window_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let item = |id: &'static str,
+                    ic: Icon,
+                    accent: u32,
+                    title: &'static str,
+                    subtitle: &'static str,
+                    on_click: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(7.))
+                .bg(rgba(0x00000000))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_click(ev, w, cx))
+                .child(
+                    div()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .bg(c(0x111827))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(ic, 14.0, accent)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(c(TEXT_MUTED))
+                                .child(subtitle),
+                        ),
+                )
+        };
+
+        div()
+            .id("new-win-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000055))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(80.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.new_window_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("new-win-card")
+                    .w(px(340.))
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .bg(c(BG_CARD))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("NEW VISUALIZATION WINDOW"),
+                    )
+                    .child(item(
+                        "nw-3d",
+                        Icon::Cube3D,
+                        ACCENT_ZSLICE,
+                        "3D Scene",
+                        VizWindowKind::Scene3D.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_3d_tab();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-2d",
+                        Icon::Section2D,
+                        ACCENT_INLINE,
+                        "2D Seismic Section",
+                        VizWindowKind::Section2D.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_2d_tab(SliceAxis::Inline);
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-map",
+                        Icon::Map2D,
+                        ACCENT_HORIZON,
+                        "2D Map / Geomorphology",
+                        VizWindowKind::Map2D.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_map_tab();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-log",
+                        Icon::LogTracks,
+                        ACCENT_WELL,
+                        "Well Logs",
+                        VizWindowKind::WellLogs.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_log_tab();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-wheeler",
+                        Icon::Layers,
+                        0x34d399,
+                        "Wheeler Chronostrat",
+                        VizWindowKind::Wheeler.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_wheeler_tab();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-xplot",
+                        Icon::Gauge,
+                        0xf472b6,
+                        "Rock-Physics Crossplot",
+                        VizWindowKind::Crossplot.supported_summary(),
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_crossplot_tab();
+                            cx.notify();
+                        })),
+                    )),
+            )
+            .into_any_element()
     }
 }
 

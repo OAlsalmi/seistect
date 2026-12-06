@@ -252,46 +252,6 @@ impl SeisWorkstation {
                     .gap(px(5.))
                     .child(
                         div()
-                            .id("xplot-run-oracles")
-                            .px(px(7.))
-                            .py(px(2.5))
-                            .rounded(px(4.))
-                            .bg(c(ACCENT_BLUE))
-                            .cursor_pointer()
-                            .text_size(px(10.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.run_all_geoscientific_oracles();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Run Oracles QC"),
-                    )
-                    .child(
-                        div()
-                            .id("xplot-extract-gb")
-                            .px(px(7.))
-                            .py(px(2.5))
-                            .rounded(px(4.))
-                            .bg(c(BG_CONTROL))
-                            .hover(|s| s.bg(c(BG_HOVER)))
-                            .cursor_pointer()
-                            .text_size(px(10.))
-                            .text_color(c(ACCENT_HORIZON))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.extract_bright_spot_geobodies();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("+ Extract Geobodies"),
-                    )
-                    .child(
-                        div()
                             .id("xplot-close")
                             .px(px(7.))
                             .py(px(2.5))
@@ -437,79 +397,26 @@ impl SeisWorkstation {
                 .size_full(),
             );
 
-        // Live Geoscientific Oracles QC Strip
-        let oracle_strip = div()
+        // Clean single-line Crossplot Cluster Statistics bar (pure Rock-Physics, zero unrelated controls)
+        let stats_bar = div()
+            .h(px(26.))
             .px(px(12.))
-            .py(px(8.))
-            .mx(px(12.))
-            .mb(px(8.))
-            .rounded(px(8.))
-            .bg(c(BG_CARD))
-            .border_1()
+            .bg(c(BG_HEADER))
+            .border_t_1()
             .border_color(c(BORDER_SUBTLE))
             .flex()
-            .flex_col()
-            .gap(px(4.))
+            .items_center()
+            .justify_between()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_SECONDARY))
+            .child(cluster_summary)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child("Geoscientific Oracles & Geobody QC"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(cluster_summary),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(10.))
-                    .child(if let Some(hr) = &self.last_horizon_oracle {
-                        div()
-                            .text_color(if hr.passed { c(0x34d399) } else { c(0xfbbf24) })
-                            .child(format!(
-                                "Horizon '{}': {} · score {:.0}% · corr {:.2} · cov {:.0}% · misties {}",
-                                hr.horizon_name,
-                                if hr.passed { "PASS" } else { "WARN" },
-                                hr.quality_score * 100.0,
-                                hr.mean_neighbor_corr,
-                                hr.coverage_pct,
-                                hr.well_misties.len()
-                            ))
-                    } else {
-                        div()
-                            .text_color(c(TEXT_MUTED))
-                            .child("Click 'Run Oracles QC' to verify Horizon consistency, Well-Tie correlation, and RGT monotonicity")
-                    })
-                    .child(if let Some(wt) = &self.last_well_tie_oracle {
-                        div()
-                            .text_color(if wt.passed { c(0x34d399) } else { c(0xfbbf24) })
-                            .child(format!(
-                                "Well-Tie '{}': |r|={:.2} (lag {:+} samp)",
-                                wt.well_name, wt.best_corr, wt.best_lag_samples
-                            ))
-                    } else {
-                        div()
-                    })
-                    .child(
-                        div()
-                            .text_color(c(ACCENT_HORIZON))
-                            .child(format!("Geobodies: {}", self.geobodies.len())),
-                    ),
+                    .text_color(c(TEXT_MUTED))
+                    .child("Drag on scatter plot to brush cluster"),
             );
 
-        let _ = (ACCENT_WELL, ACCENT_ZSLICE);
+        let _ = (ACCENT_BLUE, ACCENT_HORIZON, ACCENT_WELL, ACCENT_ZSLICE, BG_CARD);
         div()
             .flex_1()
             .h_full()
@@ -519,7 +426,7 @@ impl SeisWorkstation {
             .overflow_hidden()
             .child(header)
             .child(plot_canvas)
-            .child(oracle_strip)
+            .child(stats_bar)
             .into_any_element()
     }
 

@@ -18,82 +18,53 @@ use crate::widgets::{
 };
 
 impl SeisWorkstation {
-    /// Sleek 40px Zed-style top command bar with Quick New Window buttons, Project/Export, and Guide.
+    /// Clean 40px Zed-style top command bar: Brand + File/Export | Active Survey Pill | Live MCP + Panel Toggles.
     pub fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let new_win_pill = |id: &'static str,
-                            ic: Icon,
-                            ic_col: u32,
-                            label: &'static str,
-                            on_click: Box<
-                                dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App),
-                            >| {
-            div()
-                .id(id)
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .bg(rgba(0x00000000))
-                .hover(|s| s.bg(c(BG_HOVER)))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_size(px(11.5))
-                .text_color(c(TEXT_SECONDARY))
-                .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_click(ev, w, cx))
-                .child(icon(ic, 13.0, ic_col))
-                .child(label)
-        };
-
-        let view_switcher = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(8.))
+        let s = self.volume.survey();
+        let active_vol_badge = self.volumes.active().meta.role.short_badge();
+        let survey_pill = div()
+            .id("hdr-survey-pill")
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(7.))
             .bg(c(0x0b0e14))
+            .hover(|st| st.bg(c(BG_HOVER)))
             .border_1()
             .border_color(c(BORDER_SUBTLE))
-            .child(new_win_pill(
-                "hdr-new-3d",
-                Icon::Cube3D,
-                ACCENT_ZSLICE,
-                "+ 3D Window",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_3d_tab();
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.sidebar_open = true;
+                    this.sidebar_tab = SidebarTab::Data;
                     cx.notify();
-                })),
-            ))
-            .child(new_win_pill(
-                "hdr-new-2d",
-                Icon::Section2D,
-                ACCENT_INLINE,
-                "+ 2D Section",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_2d_tab(seis_core::SliceAxis::Inline);
-                    cx.notify();
-                })),
-            ))
-            .child(new_win_pill(
-                "hdr-new-map",
-                Icon::Map2D,
-                ACCENT_HORIZON,
-                "+ 2D Map",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_map_tab();
-                    cx.notify();
-                })),
-            ))
-            .child(new_win_pill(
-                "hdr-new-log",
-                Icon::LogTracks,
-                ACCENT_WELL,
-                "+ Well Logs",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.add_log_tab();
-                    cx.notify();
-                })),
-            ));
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(s.name.clone()),
+            )
+            .child(
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(c(BG_CONTROL))
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!(
+                        "{active_vol_badge} · {}×{}×{}",
+                        s.n_il(),
+                        s.n_xl(),
+                        s.n_z()
+                    )),
+            );
 
         div()
             .w_full()
@@ -161,7 +132,7 @@ impl SeisWorkstation {
                         }),
                     )),
             )
-            .child(view_switcher)
+            .child(survey_pill)
             .child(
                 // Live MCP Co-Presence Pill + Panel visibility & Quick-Start Guide
                 div()
@@ -212,7 +183,8 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.agent_modal_open = !this.agent_modal_open;
+                                    this.sidebar_open = true;
+                                    this.sidebar_tab = SidebarTab::Agent;
                                     this.export_modal_open = false;
                                     this.guide_modal_open = false;
                                     cx.notify();
@@ -333,9 +305,10 @@ impl SeisWorkstation {
             .border_1()
             .border_color(c(BORDER_SUBTLE))
             .child(make_tab_btn("stab-tree", SidebarTab::ObjectTree, Icon::Tree, "Tree", cx))
-            .child(make_tab_btn("stab-attr", SidebarTab::Attributes, Icon::Palette, "Looks", cx))
+            .child(make_tab_btn("stab-attr", SidebarTab::Attributes, Icon::Palette, "Attrib", cx))
             .child(make_tab_btn("stab-interp", SidebarTab::Interpret, Icon::Horizon, "Interp", cx))
             .child(make_tab_btn("stab-mojo", SidebarTab::Mojo, Icon::Bolt, "Mojo", cx))
+            .child(make_tab_btn("stab-agent", SidebarTab::Agent, Icon::Gauge, "Agent", cx))
             .child(make_tab_btn("stab-data", SidebarTab::Data, Icon::Database, "Data", cx));
 
         let body = match self.sidebar_tab {
@@ -343,11 +316,12 @@ impl SeisWorkstation {
             SidebarTab::Attributes => self.render_tab_attributes(cx),
             SidebarTab::Interpret => self.render_tab_interpret(cx),
             SidebarTab::Mojo => self.render_tab_mojo(cx),
+            SidebarTab::Agent => self.render_tab_agent(cx),
             SidebarTab::Data => self.render_tab_data(cx),
         };
 
         div()
-            .w(px(296.))
+            .w(px(304.))
             .h_full()
             .bg(c(BG_SIDEBAR))
             .border_r_1()
@@ -606,12 +580,73 @@ impl SeisWorkstation {
             ));
         }
 
+        let derived_card = card("DERIVED 3D VOLUMES (GST / DAG)")
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "attr-dip-gst",
+                        Icon::Layers,
+                        0xa78bfa,
+                        "Dip & Coh",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.compute_and_register_dip_volumes();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "attr-sweetness",
+                        Icon::Bolt,
+                        0xfbbf24,
+                        "Sweetness",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.compute_and_register_sweetness_dag();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "attr-dip-filter",
+                        Icon::Sliders,
+                        0x22d3ee,
+                        "Dip-Steered Filter",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.compute_and_register_dip_steered_median();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "attr-spec-rgb",
+                        Icon::Map2D,
+                        ACCENT_HORIZON,
+                        "Spectral RGB Map",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.add_map_tab();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.map_mode = crate::viz_tabs::Map2DMode::SpectralRgb;
+                            }
+                            this.map_attr_cache_key = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(looks_card)
             .child(attr_card)
+            .child(derived_card)
             .child(cmap_card)
             .into_any_element()
     }
@@ -727,6 +762,28 @@ impl SeisWorkstation {
                     cx.notify();
                 }),
             ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Dip-Guided MPE (GST)"),
+                    )
+                    .child(toggle_switch(
+                        "sw-dip-mpe",
+                        self.dip_guided_tracking,
+                        0xa78bfa,
+                        cx.listener(|this, _, _, cx| {
+                            this.dip_guided_tracking = !this.dip_guided_tracking;
+                            this.retrack_active_horizon();
+                            cx.notify();
+                        }),
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -981,35 +1038,320 @@ impl SeisWorkstation {
                     )),
             );
 
-        let flatten_shortcut_card = card("3D SEISMIC FLATTENING (RGT)")
+        let qc_geobody_card = card("3D GEOBODIES & ORACLES QC")
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(c(TEXT_MUTED))
-                    .child("Run Hale / Wu 2022 Mojo 3D flattening for Wheeler stratal slices & automatic RGT horizons."),
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "interp-scan-gb",
+                        Icon::Cloud3D,
+                        ACCENT_HORIZON,
+                        format!("Geobodies ({})", self.geobodies.len()),
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.extract_bright_spot_geobodies();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "interp-run-oracles",
+                        Icon::Gauge,
+                        0xffffff,
+                        "Verify Oracles",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_all_geoscientific_oracles();
+                            cx.notify();
+                        }),
+                    )),
             )
-            .child(icon_action_button(
-                "interp-open-flattener",
-                Icon::Layers,
-                0xffffff,
-                "Open 3D Flattener (Mojo RGT)",
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.sidebar_tab = SidebarTab::Mojo;
-                    this.mojo_sub_tab = crate::flattener_ui::MojoSubTab::Flattener;
-                    cx.notify();
-                }),
-            ));
+            .child(if let Some(hr) = &self.last_horizon_oracle {
+                div()
+                    .text_size(px(10.5))
+                    .text_color(if hr.passed { c(0x34d399) } else { c(0xfbbf24) })
+                    .child(format!(
+                        "Horizon '{}': {} ({:.0}% · r={:.2} · cov {:.0}%)",
+                        hr.horizon_name,
+                        if hr.passed { "PASS" } else { "WARN" },
+                        hr.quality_score * 100.0,
+                        hr.mean_neighbor_corr,
+                        hr.coverage_pct,
+                    ))
+            } else {
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Run Verify Oracles for horizon correlation, well-marker mistie, and well-tie QC.")
+            })
+            .child(if let Some(wt) = &self.last_well_tie_oracle {
+                div()
+                    .text_size(px(10.5))
+                    .text_color(if wt.passed { c(0x34d399) } else { c(0xfbbf24) })
+                    .child(format!(
+                        "Well-Tie '{}': |r|={:.2} (lag {:+} samp)",
+                        wt.well_name, wt.best_corr, wt.best_lag_samples
+                    ))
+            } else {
+                div()
+            });
 
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(hor_card)
-            .child(flatten_shortcut_card)
+            .child(qc_geobody_card)
             .child(fault_card)
             .child(point_card)
             .child(well_card)
+            .into_any_element()
+    }
+
+    /// Dedicated Agent Co-Presence, Autonomous Discovery & Hypothesis Staging Review Tab.
+    fn render_tab_agent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let listening = self
+            .agent_bridge
+            .as_ref()
+            .is_some_and(|b| b.is_listening());
+        let read_only = self.agent_read_only;
+        let (st_lbl, st_col) = if !listening {
+            ("OFFLINE", 0xf43f5e)
+        } else if read_only {
+            ("READ-ONLY", 0xf59e0b)
+        } else {
+            ("LIVE", 0x34d399)
+        };
+
+        let bridge_card = card("LIVE MCP CO-PRESENCE")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(st_col)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(format!("{st_lbl} · {} ops", self.agent_ops_count)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ag-tab-ro")
+                            .px(px(7.))
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(if read_only { c(0xf59e0b) } else { c(BG_CONTROL) })
+                            .hover(move |s| {
+                                if read_only {
+                                    s.bg(c(0xf59e0b))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if read_only {
+                                rgb(0x0b0e14)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.agent_read_only = !this.agent_read_only;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if read_only { "Unlock" } else { "Read-Only" }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!("CLI: ./target/release/seistect-mcp")),
+            );
+
+        let mut hyp_card = card("DISCOVERY & HYPOTHESIS REVIEW").child(icon_action_button(
+            "ag-run-discover",
+            Icon::Bolt,
+            0xffffff,
+            "Run Autonomous Discovery Scan",
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.run_discovery_scan();
+                cx.notify();
+            }),
+        ));
+
+        if self.hypotheses.is_empty() {
+            hyp_card = hyp_card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Run a scan or connect an MCP agent to stage Proposed geological findings for review."),
+            );
+        } else {
+            for hyp in &self.hypotheses {
+                let hid = hyp.id;
+                let focus = hyp.focus_grid;
+                let status_col = hyp.status.accent_hex();
+                let status_lbl = hyp.status.badge();
+                let first_ev = hyp
+                    .evidence
+                    .first()
+                    .map(|e| e.summary.clone())
+                    .unwrap_or_else(|| hyp.claim.clone());
+                hyp_card = hyp_card.child(
+                    div()
+                        .id(("ag-hyp-row", hid))
+                        .p(px(7.))
+                        .rounded(px(6.))
+                        .bg(c(0x0d121b))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_grid_point(focus);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(c(status_col))
+                                        .text_size(px(8.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(0x0b0e14))
+                                        .child(status_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .child(format!("{:.0}% conf", hyp.confidence * 100.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(hyp.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(first_ev),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .pt(px(2.))
+                                .child(
+                                    div()
+                                        .id(("ag-hyp-acc", hid))
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(c(BG_CONTROL))
+                                        .hover(|s| s.bg(rgba(0x34d39944)))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(c(0x34d399))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_hypothesis_status(
+                                                    hid,
+                                                    seis_interp::FindingStatus::Accepted,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("✓ Accept"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ag-hyp-rej", hid))
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(c(BG_CONTROL))
+                                        .hover(|s| s.bg(rgba(0xf43f5e44)))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(c(0xf43f5e))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_hypothesis_status(
+                                                    hid,
+                                                    seis_interp::FindingStatus::Rejected,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("✕ Reject"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut prov_card = card("LIVE PROVENANCE LOG");
+        if self.agent_provenance.is_empty() {
+            prov_card = prov_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Audit trail of live agent commands appears here."),
+            );
+        } else {
+            for e in self.agent_provenance.iter().rev().take(8) {
+                prov_card = prov_card.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("#{} {} · {} ({:.0}ms)", e.seq, e.command_name, e.summary, e.elapsed_ms)),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(bridge_card)
+            .child(hyp_card)
+            .child(prov_card)
             .into_any_element()
     }
 

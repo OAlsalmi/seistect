@@ -109,6 +109,7 @@ impl Render for SeisWorkstation {
                         this.export_modal_open = false;
                         this.guide_modal_open = false;
                         this.agent_modal_open = false;
+                        this.new_window_menu_open = false;
                         this.interaction_mode = InteractionMode::Navigate;
                         cx.notify();
                     }
@@ -127,6 +128,9 @@ impl Render for SeisWorkstation {
         }
         if self.agent_modal_open {
             root = root.child(self.render_agent_modal(cx));
+        }
+        if self.new_window_menu_open {
+            root = root.child(self.render_new_window_popover(cx));
         }
         root
     }

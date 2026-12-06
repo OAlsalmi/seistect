@@ -63,6 +63,7 @@ pub enum SidebarTab {
     Attributes,
     Interpret,
     Mojo,
+    Agent,
     Data,
 }
 
@@ -243,6 +244,7 @@ pub struct SeisWorkstation {
     // Export Center, Quick-Start Guide & Undo Stack
     pub export_modal_open: bool,
     pub guide_modal_open: bool,
+    pub new_window_menu_open: bool,
     pub pick_undo_stack: Vec<PickUndoEntry>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
@@ -635,6 +637,7 @@ impl SeisWorkstation {
             baked_kernel_label: None,
             export_modal_open: false,
             guide_modal_open: false,
+            new_window_menu_open: false,
             pick_undo_stack: Vec::new(),
             mojo_sub_tab: MojoSubTab::Kernels,
             flattener_env: detect_flattener_python(),
