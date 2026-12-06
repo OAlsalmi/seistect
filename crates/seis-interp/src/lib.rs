@@ -24,7 +24,8 @@ pub use oracles::{
     compute_well_tie_oracle, verify_horizon_oracle, verify_rgt_oracle,
 };
 pub use mesh::{
-    InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry, grid_to_scene,
+    InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry,
+    build_interp_geometry_with_geobodies, grid_to_scene,
 };
 pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
 pub use well::{

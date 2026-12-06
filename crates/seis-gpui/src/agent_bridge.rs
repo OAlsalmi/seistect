@@ -254,6 +254,7 @@ impl SeisWorkstation {
                             && let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
                         {
                             tab.map_mode = match mm.to_ascii_lowercase().as_str() {
+                                "spectral_rgb" | "rgb" => Map2DMode::SpectralRgb,
                                 "horizon_rms" => Map2DMode::HorizonRms,
                                 "horizon_amp" => Map2DMode::HorizonAmplitude,
                                 "isopach" => Map2DMode::Isopach,
@@ -515,7 +516,9 @@ impl SeisWorkstation {
             self.dirty_frame = true;
         }
         if flags.geobodies_changed {
+            self.normalize_all_window_vis();
             self.tree_open_geobodies = true;
+            self.dirty_interp = true;
             self.dirty_frame = true;
         }
         if flags.hypotheses_changed {

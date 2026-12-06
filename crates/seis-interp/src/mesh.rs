@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+
 use glam::Vec3;
 use seis_core::{ColormapPreset, SurvInfo};
 
 use crate::fault::FaultSurface;
+use crate::geobody::Geobody3D;
 use crate::horizon::Horizon3D;
 use crate::pointset::PointSet3D;
 use crate::well::WellBore;
@@ -65,6 +68,29 @@ pub fn build_interp_geometry(
     wells: &[WellBore],
     point_sets: &[PointSet3D],
 ) -> InterpSceneGeometry {
+    build_interp_geometry_with_geobodies(
+        survey,
+        z_exaggeration,
+        horizons,
+        max_fault_tear,
+        faults,
+        wells,
+        point_sets,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_interp_geometry_with_geobodies(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    max_fault_tear: f32,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    point_sets: &[PointSet3D],
+    geobodies: &[Geobody3D],
+) -> InterpSceneGeometry {
     let mut out = InterpSceneGeometry::default();
 
     for h in horizons {
@@ -85,6 +111,11 @@ pub fn build_interp_geometry(
     for ps in point_sets {
         if ps.visible {
             append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
+        }
+    }
+    for gb in geobodies {
+        if gb.visible {
+            append_geobody_geometry(survey, z_exaggeration, gb, &mut out);
         }
     }
     out
@@ -456,5 +487,104 @@ fn append_pointset_geometry(
                 color: ps.color,
             });
         }
+    }
+}
+
+/// Emit exposed exterior faces of a 3D connected-component `Geobody3D` as a lit solid 3D mesh.
+fn append_geobody_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    body: &Geobody3D,
+    out: &mut InterpSceneGeometry,
+) {
+    if body.voxels.is_empty() {
+        return;
+    }
+    // Cap voxel shell emission gracefully for ultra-dense anomalies by keeping every voxel up to 35k
+    let stride = (body.voxels.len() / 35_000).max(1);
+    let occupied: HashSet<[u32; 3]> = body.voxels.iter().copied().collect();
+
+    let p000 = grid_to_scene(survey, 0.0, 0.0, 0.0, z_exag);
+    let p_di = grid_to_scene(survey, 1.0, 0.0, 0.0, z_exag) - p000;
+    let p_dx = grid_to_scene(survey, 0.0, 1.0, 0.0, z_exag) - p000;
+    let p_dz = grid_to_scene(survey, 0.0, 0.0, 1.0, z_exag) - p000;
+    let hi = p_di * 0.52;
+    let hx = p_dx * 0.52;
+    let hz = p_dz * 0.52;
+
+    let n_di = p_di.normalize_or_zero();
+    let n_dx = p_dx.normalize_or_zero();
+    let n_dz = p_dz.normalize_or_zero();
+
+    // 6 face descriptors: (neighbor delta, outward normal, 4 quad corner offsets)
+    let faces: [([i32; 3], Vec3, [Vec3; 4]); 6] = [
+        ([1, 0, 0], n_di, [hi - hx - hz, hi + hx - hz, hi + hx + hz, hi - hx + hz]),
+        ([-1, 0, 0], -n_di, [-hi - hx - hz, -hi - hx + hz, -hi + hx + hz, -hi + hx - hz]),
+        ([0, 1, 0], n_dx, [-hi + hx - hz, -hi + hx + hz, hi + hx + hz, hi + hx - hz]),
+        ([0, -1, 0], -n_dx, [-hi - hx - hz, hi - hx - hz, hi - hx + hz, -hi - hx + hz]),
+        ([0, 0, 1], n_dz, [-hi - hx + hz, hi - hx + hz, hi + hx + hz, -hi + hx + hz]),
+        ([0, 0, -1], -n_dz, [-hi - hx - hz, -hi + hx - hz, hi + hx - hz, hi - hx - hz]),
+    ];
+
+    for &[il, xl, z] in body.voxels.iter().step_by(stride) {
+        let center = grid_to_scene(survey, il as f32, xl as f32, z as f32, z_exag);
+        for &(delta, normal, corners) in &faces {
+            let ni = il as i32 + delta[0];
+            let nx = xl as i32 + delta[1];
+            let nz = z as i32 + delta[2];
+            let has_neighbor = ni >= 0
+                && nx >= 0
+                && nz >= 0
+                && occupied.contains(&[ni as u32, nx as u32, nz as u32]);
+            if has_neighbor {
+                continue;
+            }
+            let base = out.mesh_vertices.len() as u32;
+            for c_off in corners {
+                out.mesh_vertices.push(InterpMeshVertex {
+                    pos: (center + c_off).to_array(),
+                    normal: normal.to_array(),
+                    color: body.color,
+                });
+            }
+            out.mesh_indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geobody::extract_geobodies;
+    use seis_core::{RangeStep, VolumeBrick, ZDomain, ZRange};
+
+    #[test]
+    fn geobody_mesh_emits_only_exposed_exterior_faces() {
+        let survey = SurvInfo {
+            name: "MeshTest".into(),
+            inline: RangeStep::new(1, 8, 1),
+            crossline: RangeStep::new(1, 8, 1),
+            z: ZRange::new(0.0, 4.0, 8),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut brick = VolumeBrick::zeros(8, 8, 8);
+        // 2x2x2 solid cube = 8 voxels -> exactly 24 exterior faces -> 48 triangles -> 144 indices
+        for il in 2..4 {
+            for xl in 2..4 {
+                for z in 2..4 {
+                    brick.set(il, xl, z, 5.0);
+                }
+            }
+        }
+        let bodies = extract_geobodies(&brick, &survey, 3.0, true, 1, 4, "test");
+        assert_eq!(bodies.len(), 1);
+        let geom = build_interp_geometry_with_geobodies(&survey, 1.0, &[], 5.0, &[], &[], &[], &bodies);
+        assert_eq!(geom.mesh_indices.len(), 24 * 6);
+        assert_eq!(geom.mesh_vertices.len(), 24 * 4);
     }
 }

@@ -51,10 +51,11 @@ impl DisplaySupport {
     }
 }
 
-/// Display mode for a horizontal `Map2D` window (Z-Slice, Horizon Attribute, Isopach, or RGT Stratal).
+/// Display mode for a horizontal `Map2D` window (Z-Slice, Spectral RGB, Horizon Attribute, Isopach, or Stratal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Map2DMode {
     ZSlice,
+    SpectralRgb,
     HorizonRms,
     HorizonAmplitude,
     Isopach,
@@ -65,6 +66,7 @@ impl Map2DMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::ZSlice => "Z-Slice",
+            Self::SpectralRgb => "Spectral RGB",
             Self::HorizonRms => "Hor RMS",
             Self::HorizonAmplitude => "Hor Amp",
             Self::Isopach => "Isopach",
@@ -270,6 +272,7 @@ pub struct WindowVisibility {
     pub horizons: Vec<bool>,
     pub faults: Vec<bool>,
     pub point_sets: Vec<bool>,
+    pub geobodies: Vec<bool>,
     /// Per-well visibility: 3D/2D wellbore visibility OR whether a well appears in a Well Log window.
     pub wells: Vec<bool>,
     /// Explicit per-well, per-curve visibility for Well Log windows: `well_log_curves[w_idx][c_idx]`.
@@ -301,6 +304,7 @@ impl WindowVisibility {
             horizons,
             faults: vec![true; n_flt],
             point_sets: vec![true; n_pts],
+            geobodies: Vec::new(),
             wells: vec![true; n_wells],
             well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
             well_seismic_tie: vec![false; n_wells],
@@ -325,6 +329,7 @@ impl WindowVisibility {
             horizons: vec![false; n_hor],
             faults: vec![false; n_flt],
             point_sets: vec![false; n_pts],
+            geobodies: Vec::new(),
             wells: vec![false; n_wells],
             well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
             well_seismic_tie: vec![false; n_wells],
@@ -526,6 +531,7 @@ impl SeisWorkstation {
                 &well_curve_counts,
                 default_new_wells_on,
             );
+            tab.vis.geobodies.resize(self.geobodies.len(), tab.kind != VizWindowKind::WellLogs);
             if n_wells > 0 && tab.active_well >= n_wells {
                 tab.active_well = 0;
             }
@@ -626,6 +632,13 @@ impl SeisWorkstation {
                         interp_changed = true;
                     }
                 }
+                for (i, gb) in self.geobodies.iter_mut().enumerate() {
+                    let v = tab.vis.geobodies.get(i).copied().unwrap_or(gb.visible);
+                    if gb.visible != v {
+                        gb.visible = v;
+                        interp_changed = true;
+                    }
+                }
 
                 if interp_changed {
                     self.dirty_interp = true;
@@ -666,6 +679,7 @@ impl SeisWorkstation {
         let flt_vis: Vec<bool> = self.faults.iter().map(|f| f.visible).collect();
         let pts_vis: Vec<bool> = self.point_sets.iter().map(|p| p.visible).collect();
         let well_vis: Vec<bool> = self.wells.iter().map(|w| w.visible).collect();
+        let gb_vis: Vec<bool> = self.geobodies.iter().map(|g| g.visible).collect();
         let ax = self.section_2d_axis;
         let wig = self.section_2d_show_wiggles;
         let ovl = self.section_2d_show_overlays;
@@ -683,6 +697,7 @@ impl SeisWorkstation {
                     tab.vis.faults = flt_vis;
                     tab.vis.point_sets = pts_vis;
                     tab.vis.wells = well_vis;
+                    tab.vis.geobodies = gb_vis;
                 }
                 VizWindowKind::Section2D => {
                     tab.section_axis = ax;

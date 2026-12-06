@@ -167,6 +167,7 @@ impl SeisWorkstation {
             left_controls = left_controls.child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON));
             for (mi, m) in [
                 Map2DMode::ZSlice,
+                Map2DMode::SpectralRgb,
                 Map2DMode::HorizonRms,
                 Map2DMode::HorizonAmplitude,
                 Map2DMode::Isopach,
@@ -995,6 +996,7 @@ impl SeisWorkstation {
             Map2DMode::HorizonAmplitude => 2u8,
             Map2DMode::Isopach => 3u8,
             Map2DMode::StratalRgt => 4u8,
+            Map2DMode::SpectralRgb => 5u8,
         };
         let key = (
             self.volumes.active_id().0,
@@ -1007,6 +1009,57 @@ impl SeisWorkstation {
         }
         if let Some(old) = self.map_attr_image.take() {
             window.drop_image(old).ok();
+        }
+
+        // Fast 3-Band Spectral Decomposition RGB Blending (10-22 Hz R · 22-38 Hz G · 38-62 Hz B)
+        if mode == Map2DMode::SpectralRgb {
+            let z_idx = self.z_idx;
+            let s = self.volume.survey().clone();
+            let z_phys = s.z.value_at(z_idx);
+            let z_unit = s.z_domain.unit_label();
+            let Some(rgb_res) = self.ensure_spectral_rgb_cache() else {
+                return None;
+            };
+            let n_il = rgb_res.low_band.layout.n_il;
+            let n_xl = rgb_res.low_band.layout.n_xl;
+            let zc = z_idx.min(rgb_res.low_band.layout.n_z.saturating_sub(1));
+
+            let band_scale = |brick: &seis_core::VolumeBrick| -> f32 {
+                let mut vals = Vec::with_capacity(n_il * n_xl);
+                for il in 0..n_il {
+                    for xl in 0..n_xl {
+                        vals.push(brick.get(il, xl, zc).abs());
+                    }
+                }
+                if vals.is_empty() {
+                    return 1.0;
+                }
+                let k = ((vals.len() - 1) as f32 * 0.97) as usize;
+                let (_, nth, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                (*nth).max(1e-5)
+            };
+            let sr = band_scale(&rgb_res.low_band);
+            let sg = band_scale(&rgb_res.mid_band);
+            let sb = band_scale(&rgb_res.high_band);
+
+            let mut rgba = RgbaImage::new(n_xl as u32, n_il as u32);
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let r = ((rgb_res.low_band.get(il, xl, zc) / sr).clamp(0.0, 1.0) * 255.0) as u8;
+                    let g = ((rgb_res.mid_band.get(il, xl, zc) / sg).clamp(0.0, 1.0) * 255.0) as u8;
+                    let b =
+                        ((rgb_res.high_band.get(il, xl, zc) / sb).clamp(0.0, 1.0) * 255.0) as u8;
+                    rgba.put_pixel(xl as u32, il as u32, image::Rgba([r, g, b, 255]));
+                }
+            }
+            self.map_attr_summary = format!(
+                "Spectral RGB · Z={z_phys:.0} {z_unit} · R:10-22 G:22-38 B:38-62 Hz"
+            );
+            let frame = Frame::new(rgba);
+            let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+            self.map_attr_image = Some(ri.clone());
+            self.map_attr_cache_key = Some(key);
+            return Some(ri);
         }
         let survey = self.volume.survey().clone();
         let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
@@ -1049,7 +1102,7 @@ impl SeisWorkstation {
                     return None;
                 }
             }
-            Map2DMode::ZSlice => return None,
+            Map2DMode::ZSlice | Map2DMode::SpectralRgb => return None,
         };
 
         if mode != Map2DMode::Isopach {

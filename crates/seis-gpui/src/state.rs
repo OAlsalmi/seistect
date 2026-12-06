@@ -8,14 +8,15 @@ use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
     AttributeDag, AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig,
-    MojoBackend, RustCpuBackend, compute_structure_tensor_dip, dip_steered_median_filter,
+    MojoBackend, RustCpuBackend, SpectralRgbResult, compute_spectral_rgb,
+    compute_structure_tensor_dip, dip_steered_median_filter,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
     FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonOracleReport,
     HorizonTracker, PointSet3D, RgtOracleReport, SeedPoint, TrackerConfig, WellBore, WellTieReport,
-    build_interp_geometry, generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
-    run_autonomous_discovery_scan,
+    build_interp_geometry_with_geobodies, generate_synthetic_pointsets, generate_synthetic_wells,
+    parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, RandomLineSection, SegyHeaderMapping,
@@ -132,6 +133,7 @@ pub struct SeisWorkstation {
     // Interpretation
     pub interaction_mode: InteractionMode,
     pub tracker_cfg: TrackerConfig,
+    pub dip_guided_tracking: bool,
     pub horizons: Vec<Horizon3D>,
     pub active_horizon: usize,
     pub faults: Vec<FaultSurface>,
@@ -160,6 +162,7 @@ pub struct SeisWorkstation {
     pub map_attr_image: Option<Arc<RenderImage>>,
     pub map_attr_cache_key: Option<(usize, usize, usize, u8)>,
     pub map_attr_summary: String,
+    pub spectral_rgb_cache: Option<(usize, SpectralRgbResult)>,
     pub well_section_image: Option<Arc<RenderImage>>,
     pub well_section_cache_key: Option<(usize, Vec<usize>)>,
     pub well_section_markers: Vec<(String, f32, [f32; 4], Vec<(String, f32)>)>,
@@ -538,6 +541,7 @@ impl SeisWorkstation {
             dirty_frame: true,
             interaction_mode: InteractionMode::Navigate,
             tracker_cfg,
+            dip_guided_tracking: false,
             horizons,
             active_horizon: 0,
             faults,
@@ -564,6 +568,7 @@ impl SeisWorkstation {
             map_attr_image: None,
             map_attr_cache_key: None,
             map_attr_summary: String::new(),
+            spectral_rgb_cache: None,
             well_section_image: None,
             well_section_cache_key: None,
             well_section_markers: Vec::new(),
@@ -732,7 +737,7 @@ impl SeisWorkstation {
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {
-            let geom = build_interp_geometry(
+            let geom = build_interp_geometry_with_geobodies(
                 self.volume.survey(),
                 self.z_exaggeration,
                 &self.horizons,
@@ -740,6 +745,7 @@ impl SeisWorkstation {
                 &self.faults,
                 &self.wells,
                 &self.point_sets,
+                &self.geobodies,
             );
             let mesh_verts = geom
                 .mesh_vertices
@@ -1306,25 +1312,80 @@ impl SeisWorkstation {
     }
 
     pub fn retrack_active_horizon(&mut self) {
-        let Some(hor) = self.horizons.get_mut(self.active_horizon) else {
+        if self.active_horizon >= self.horizons.len() {
             return;
-        };
-        if hor.seeds.is_empty() {
-            hor.z_grid.fill(f32::NAN);
+        }
+        if self.horizons[self.active_horizon].seeds.is_empty() {
+            self.horizons[self.active_horizon].z_grid.fill(f32::NAN);
             self.dirty_interp = true;
             self.dirty_frame = true;
             return;
         }
-        let brick = self.volume.read_brick(self.volume.survey().full_sampling());
-        let count = HorizonTracker::track_from_seeds(&brick, hor, &self.tracker_cfg);
+        let use_dip = self.dip_guided_tracking;
+        if use_dip && self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
+            // Auto-compute GST dip volumes silently without switching away from the active seismic volume
+            let active_before = self.volumes.active_id();
+            self.compute_and_register_dip_volumes();
+            self.select_volume(active_before);
+        }
+        let survey = self.volume.survey().clone();
+        let brick = self.volume.read_brick(survey.full_sampling());
+        let dip_pair = if use_dip {
+            match (
+                self.volumes.get_by_role(VolumeRole::DipInline),
+                self.volumes.get_by_role(VolumeRole::DipCrossline),
+            ) {
+                (Some(dil), Some(dxl)) => Some((
+                    dil.store.read_brick(survey.full_sampling()),
+                    dxl.store.read_brick(survey.full_sampling()),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let hor = &mut self.horizons[self.active_horizon];
+        let count = if let Some((dil, dxl)) = &dip_pair {
+            HorizonTracker::track_from_seeds_dip_guided(&brick, dil, dxl, hor, &self.tracker_cfg)
+        } else {
+            HorizonTracker::track_from_seeds(&brick, hor, &self.tracker_cfg)
+        };
+        let mode_lbl = if dip_pair.is_some() {
+            "Dip-Guided MPE"
+        } else {
+            "MPE"
+        };
         self.status_msg = format!(
-            "MPE Horizon '{}' tracked {} traces from {} seed(s)",
+            "{mode_lbl} Horizon '{}' tracked {} traces from {} seed(s)",
             hor.name,
             count,
             hor.seeds.len()
         );
         self.dirty_interp = true;
         self.dirty_frame = true;
+    }
+
+    /// Compute and cache 3-band Spectral Decomposition RGB envelopes (10-22 / 22-38 / 38-62 Hz).
+    pub fn ensure_spectral_rgb_cache(&mut self) -> Option<&SpectralRgbResult> {
+        let vid = self.volumes.active_id().0;
+        let needs = self
+            .spectral_rgb_cache
+            .as_ref()
+            .is_none_or(|(cached_id, _)| *cached_id != vid);
+        if needs {
+            let entry = self.volumes.active().clone();
+            let s = entry.store.survey().clone();
+            let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+            let res = compute_spectral_rgb(
+                &brick,
+                s.z.step.max(1.0),
+                [(10.0, 22.0), (22.0, 38.0), (38.0, 62.0)],
+                &mut self.engine,
+            );
+            self.spectral_rgb_cache = Some((vid, res));
+        }
+        self.spectral_rgb_cache.as_ref().map(|(_, r)| r)
     }
 
     pub fn pick_horizon_seed_at_hit(&mut self, hit: SlicePickHit) {
@@ -1855,6 +1916,9 @@ impl SeisWorkstation {
         let ng = scan.geobodies.len();
         self.hypotheses = scan.hypotheses;
         self.geobodies = scan.geobodies;
+        self.normalize_all_window_vis();
+        self.dirty_interp = true;
+        self.dirty_frame = true;
         self.tree_open_hypotheses = true;
         self.tree_open_geobodies = true;
         let ms = t0.elapsed().as_secs_f32() * 1000.0;

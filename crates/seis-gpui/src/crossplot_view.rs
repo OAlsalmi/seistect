@@ -583,6 +583,8 @@ impl SeisWorkstation {
             .unwrap_or(0.0);
         self.geobodies = bodies;
         self.normalize_all_window_vis();
+        self.dirty_interp = true;
+        self.dirty_frame = true;
         self.status_msg = format!(
             "Extracted {n} 3D geobodies (largest {:.2}M m³) from {}",
             top_grv, entry.meta.name

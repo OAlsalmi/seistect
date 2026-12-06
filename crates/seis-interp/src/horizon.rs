@@ -281,6 +281,102 @@ impl HorizonTracker {
 
         horizon.pick_count()
     }
+
+    /// Dip-Guided 3D Horizon Auto-Tracking (OpendTect Dip-Steering MPE):
+    /// uses GST `dip_il` and `dip_xl` slopes to project each candidate step along the local
+    /// reflector dip (`z_pred = z + dip_il*di + dip_xl*dx`) before snapping and correlating.
+    pub fn track_from_seeds_dip_guided(
+        brick: &VolumeBrick,
+        dip_il: &VolumeBrick,
+        dip_xl: &VolumeBrick,
+        horizon: &mut Horizon3D,
+        cfg: &TrackerConfig,
+    ) -> usize {
+        let n_il = brick.layout.n_il.min(horizon.n_il).min(dip_il.layout.n_il);
+        let n_xl = brick.layout.n_xl.min(horizon.n_xl).min(dip_xl.layout.n_xl);
+        let n_z = brick.layout.n_z;
+        horizon.z_grid.fill(f32::NAN);
+
+        let mut heap = BinaryHeap::new();
+        let mut best_corr = vec![-2.0f32; n_il * n_xl];
+
+        for seed in &horizon.seeds {
+            if seed.il_idx < n_il && seed.xl_idx < n_xl {
+                let snapped = Self::snap_seed(brick, seed.il_idx, seed.xl_idx, seed.z_idx, cfg);
+                let flat = seed.il_idx * n_xl + seed.xl_idx;
+                horizon.z_grid[flat] = snapped;
+                best_corr[flat] = 1.0;
+                heap.push(HeapNode {
+                    corr: 1.0,
+                    il: seed.il_idx,
+                    xl: seed.xl_idx,
+                    z_idx: snapped,
+                });
+            }
+        }
+
+        const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+        while let Some(node) = heap.pop() {
+            let flat = node.il * n_xl + node.xl;
+            if node.corr < best_corr[flat] - 1e-6 {
+                continue;
+            }
+            let src_trc = brick.trace(node.il, node.xl);
+            let zc = node.z_idx.round().clamp(0.0, (n_z - 1) as f32) as usize;
+            let p_il = dip_il.get(node.il, node.xl, zc);
+            let p_xl = dip_xl.get(node.il, node.xl, zc);
+
+            for &(di, dx) in &DIRS {
+                let ni = node.il as isize + di;
+                let nx = node.xl as isize + dx;
+                if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                    continue;
+                }
+                let ni = ni as usize;
+                let nx = nx as usize;
+                let nflat = ni * n_xl + nx;
+                if best_corr[nflat] >= cfg.min_correlation {
+                    continue;
+                }
+
+                // Predict neighbor reflector depth along local structural dip!
+                let z_pred = (node.z_idx + p_il * di as f32 + p_xl * dx as f32)
+                    .clamp(1.0, (n_z.saturating_sub(2)) as f32);
+
+                let dst_trc = brick.trace(ni, nx);
+                let search_win = (cfg.max_dip_samples / 2).max(2);
+                let Some(cand_z) = find_event_near(dst_trc, z_pred, search_win, cfg.event) else {
+                    continue;
+                };
+
+                if (cand_z - z_pred).abs() > search_win as f32 + 0.75 {
+                    continue;
+                }
+
+                let corr = local_waveform_correlation(
+                    src_trc,
+                    node.z_idx,
+                    dst_trc,
+                    cand_z,
+                    cfg.corr_half_window,
+                );
+
+                if corr >= cfg.min_correlation && corr > best_corr[nflat] {
+                    best_corr[nflat] = corr;
+                    horizon.z_grid[nflat] = cand_z;
+                    heap.push(HeapNode {
+                        corr,
+                        il: ni,
+                        xl: nx,
+                        z_idx: cand_z,
+                    });
+                }
+            }
+        }
+
+        horizon.pick_count()
+    }
 }
 
 fn find_event_near(
@@ -442,5 +538,42 @@ mod tests {
         );
         let ascii = hor.export_ascii(vol.survey());
         assert!(ascii.contains("SeisTect Horizon Export"));
+    }
+
+    #[test]
+    fn dip_guided_tracker_follows_steep_reflector() {
+        // Steep dipping plane: z(il, xl) = 10 + 1.5*il + 0.5*xl
+        let (n_il, n_xl, n_z) = (16, 16, 64);
+        let mut brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let z0 = 10.0 + 1.5 * il as f32 + 0.5 * xl as f32;
+                for z in 0..n_z {
+                    let dz = z as f32 - z0;
+                    brick.set(il, xl, z, (-(dz * dz) / 3.5).exp());
+                    dip_il.set(il, xl, z, 1.5);
+                    dip_xl.set(il, xl, z, 0.5);
+                }
+            }
+        }
+        let cfg = TrackerConfig {
+            event: TrackEvent::Peak,
+            min_correlation: 0.75,
+            max_dip_samples: 4,
+            ..Default::default()
+        };
+        let mut hor = Horizon3D::new("Steep Clinoform", n_il, n_xl, [0.2, 0.9, 0.6, 1.0]);
+        hor.seeds.push(SeedPoint {
+            il_idx: 8,
+            xl_idx: 8,
+            z_idx: 10.0 + 1.5 * 8.0 + 0.5 * 8.0,
+        });
+        let picked = HorizonTracker::track_from_seeds_dip_guided(&brick, &dip_il, &dip_xl, &mut hor, &cfg);
+        assert!(picked >= 200, "dip-guided tracker should cover steep plane: got {picked}");
+        let z_end = hor.get(14, 14).expect("picked at (14,14)");
+        let expected = 10.0 + 1.5 * 14.0 + 0.5 * 14.0;
+        assert!((z_end - expected).abs() < 0.6, "expected {expected}, got {z_end}");
     }
 }
