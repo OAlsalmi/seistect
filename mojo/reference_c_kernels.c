@@ -375,3 +375,65 @@ int32_t seis_mojo_similarity(
     }
     return 0;
 }
+
+/* ============================================================================
+ * ABI v2 Multi-Volume Kernel: Dip-Steered Structural Coherence
+ * Inputs: inputs[0] = Seismic, inputs[1] = Dip_IL, inputs[2] = Dip_XL
+ * ============================================================================ */
+size_t seis_mojo_v2_kernel_count(void) {
+    return 1;
+}
+
+int32_t seis_mojo_v2_run_multi(
+    size_t kernel_index,
+    const CBrickView* inputs,
+    size_t input_count,
+    const CBrickViewMut* out_view,
+    const float* params,
+    size_t param_count
+) {
+    if (kernel_index != 0 || !inputs || input_count < 3 || !out_view) return -1;
+    const CBrickView* seis = &inputs[0];
+    const CBrickView* dip_il = &inputs[1];
+    const CBrickView* dip_xl = &inputs[2];
+    const BrickLayout* L = &seis->layout;
+    const BrickLayout* OL = &out_view->layout;
+    float gain = get_param(params, param_count, 0, 1.0f);
+
+    for (size_t il = 0; il < L->n_il; ++il) {
+        size_t im = clamp_sz((ptrdiff_t)il - 1, L->n_il);
+        size_t ip = clamp_sz((ptrdiff_t)il + 1, L->n_il);
+        for (size_t xl = 0; xl < L->n_xl; ++xl) {
+            size_t xm = clamp_sz((ptrdiff_t)xl - 1, L->n_xl);
+            size_t xp = clamp_sz((ptrdiff_t)xl + 1, L->n_xl);
+            const float* tc = seis->ptr + brick_off(L, il, xl, 0);
+            const float* til = dip_il->ptr + brick_off(&dip_il->layout, il, xl, 0);
+            const float* txl = dip_xl->ptr + brick_off(&dip_xl->layout, il, xl, 0);
+            float* dst = out_view->ptr + brick_off(OL, il, xl, 0);
+
+            for (size_t z = 0; z < L->n_z; ++z) {
+                float p_i = til[z];
+                float p_x = txl[z];
+                size_t z_im = clamp_sz((ptrdiff_t)lroundf((float)z - p_i), L->n_z);
+                size_t z_ip = clamp_sz((ptrdiff_t)lroundf((float)z + p_i), L->n_z);
+                size_t z_xm = clamp_sz((ptrdiff_t)lroundf((float)z - p_x), L->n_z);
+                size_t z_xp = clamp_sz((ptrdiff_t)lroundf((float)z + p_x), L->n_z);
+
+                float v0 = tc[z];
+                float v1 = seis->ptr[brick_off(L, im, xl, z_im)];
+                float v2 = seis->ptr[brick_off(L, ip, xl, z_ip)];
+                float v3 = seis->ptr[brick_off(L, il, xm, z_xm)];
+                float v4 = seis->ptr[brick_off(L, il, xp, z_xp)];
+
+                float mean = 0.2f * (v0 + v1 + v2 + v3 + v4);
+                float num = 5.0f * mean * mean;
+                float den = v0*v0 + v1*v1 + v2*v2 + v3*v3 + v4*v4 + 1e-6f;
+                float coh = (num / den) * gain;
+                if (coh < 0.0f) coh = 0.0f;
+                if (coh > 1.0f) coh = 1.0f;
+                dst[z] = coh;
+            }
+        }
+    }
+    return 0;
+}

@@ -2,6 +2,7 @@ pub mod fault;
 pub mod geobody;
 pub mod horizon;
 pub mod horizon_ops;
+pub mod hypothesis;
 pub mod mesh;
 pub mod oracles;
 pub mod pointset;
@@ -13,6 +14,10 @@ pub use horizon::{Horizon3D, HorizonTracker, SeedPoint, TrackEvent, TrackerConfi
 pub use horizon_ops::{
     HorizonAttrMode, HorizonAttributeMap, WheelerSection, build_wheeler_section, compute_isopach,
     extract_horizon_attribute, extract_proportional_stratal_slice, extract_rgt_stratal_slice,
+};
+pub use hypothesis::{
+    DiscoveryScanResult, EvidenceItem, FindingStatus, GeologicalHypothesis,
+    run_autonomous_discovery_scan,
 };
 pub use oracles::{
     HorizonOracleReport, RgtOracleReport, TimeDepthTable, WellMarkerMistie, WellTieReport,

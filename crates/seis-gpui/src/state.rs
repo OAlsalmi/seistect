@@ -12,9 +12,10 @@ use seis_attrib::{
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
-    FaultSurface, Geobody3D, Horizon3D, HorizonOracleReport, HorizonTracker, PointSet3D,
-    RgtOracleReport, SeedPoint, TrackerConfig, WellBore, WellTieReport, build_interp_geometry,
-    generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonOracleReport,
+    HorizonTracker, PointSet3D, RgtOracleReport, SeedPoint, TrackerConfig, WellBore, WellTieReport,
+    build_interp_geometry, generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
+    run_autonomous_discovery_scan,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, RandomLineSection, SegyHeaderMapping,
@@ -138,6 +139,7 @@ pub struct SeisWorkstation {
     pub wells: Vec<WellBore>,
     pub active_well: usize,
     pub geobodies: Vec<Geobody3D>,
+    pub hypotheses: Vec<GeologicalHypothesis>,
     pub last_horizon_oracle: Option<HorizonOracleReport>,
     pub last_well_tie_oracle: Option<WellTieReport>,
     pub last_rgt_oracle: Option<RgtOracleReport>,
@@ -177,6 +179,8 @@ pub struct SeisWorkstation {
     pub tree_open_faults: bool,
     pub tree_open_points: bool,
     pub tree_open_wells: bool,
+    pub tree_open_geobodies: bool,
+    pub tree_open_hypotheses: bool,
     pub tree_filter_compatible: bool,
     pub expanded_wells: Vec<bool>,
     pub selected_node: TreeSelection,
@@ -517,6 +521,7 @@ impl SeisWorkstation {
             wells,
             active_well: 0,
             geobodies: Vec::new(),
+            hypotheses: Vec::new(),
             last_horizon_oracle: None,
             last_well_tie_oracle: None,
             last_rgt_oracle: None,
@@ -550,6 +555,8 @@ impl SeisWorkstation {
             tree_open_faults: true,
             tree_open_points: true,
             tree_open_wells: true,
+            tree_open_geobodies: true,
+            tree_open_hypotheses: true,
             tree_filter_compatible: false,
             expanded_wells,
             selected_node: TreeSelection::Survey,
@@ -1801,6 +1808,53 @@ impl SeisWorkstation {
         self.select_volume(id);
         self.status_msg = format!(
             "Computed Dip-Steered Median filtered volume in {ms:.0} ms"
+        );
+    }
+
+    /// Run SeisTect's Autonomous Geological Discovery Scan on the primary seismic cube,
+    /// populating 3D Geobodies and staged `Proposed` Hypotheses for human review.
+    pub fn run_discovery_scan(&mut self) {
+        let t0 = Instant::now();
+        let raw_entry = self.volumes.primary_raw().clone();
+        let survey = raw_entry.store.survey().clone();
+        let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let scan = run_autonomous_discovery_scan(&brick, &survey, &self.horizons, &self.wells);
+        let nh = scan.hypotheses.len();
+        let ng = scan.geobodies.len();
+        self.hypotheses = scan.hypotheses;
+        self.geobodies = scan.geobodies;
+        self.tree_open_hypotheses = true;
+        self.tree_open_geobodies = true;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.status_msg = format!(
+            "Autonomous Discovery Scan ({ms:.0} ms): {nh} Proposed hypotheses · {ng} 3D geobodies ready for review"
+        );
+    }
+
+    /// Review a staged hypothesis (Accept / Reject) in the human-in-the-loop staging queue.
+    pub fn set_hypothesis_status(&mut self, id: usize, status: FindingStatus) {
+        if let Some(h) = self.hypotheses.iter_mut().find(|h| h.id == id) {
+            h.status = status;
+            self.status_msg = format!("Hypothesis #{id} '{}' -> {}", h.title, status.badge());
+        }
+    }
+
+    /// Jump all 3D/2D slices directly to a grid coordinate `[il, xl, z]` (e.g. a Hypothesis ROI or Geobody centroid).
+    pub fn focus_grid_point(&mut self, grid: [usize; 3]) {
+        let s = self.volume.survey().clone();
+        self.il_idx = grid[0].min(s.n_il().saturating_sub(1));
+        self.xl_idx = grid[1].min(s.n_xl().saturating_sub(1));
+        self.z_idx = grid[2].min(s.n_z().saturating_sub(1));
+        self.refresh_all_slices();
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.dirty_frame = true;
+        self.status_msg = format!(
+            "Focused IL {} · XL {} · Z {:.0} {}",
+            s.inline.value_at(self.il_idx),
+            s.crossline.value_at(self.xl_idx),
+            s.z.value_at(self.z_idx),
+            s.z_domain.unit_label()
         );
     }
 }

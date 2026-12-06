@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use libloading::Library;
 use seis_core::{ColormapPreset, VolumeBrick};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::backend::{
@@ -10,8 +12,9 @@ use crate::backend::{
 };
 use crate::spec::AttributeKind;
 
-/// Current SeisTect Mojo Plugin C-ABI version.
+/// SeisTect Mojo Plugin C-ABI v1 (single-volume) & v2 (multi-volume) versions.
 pub const SEIS_MOJO_ABI_VERSION: u32 = 1;
+pub const SEIS_MOJO_ABI_VERSION_V2: u32 = 2;
 
 /// C-ABI metadata descriptor returned by `seis_mojo_kernel_meta(index, out_meta)` for each
 /// custom user-defined Mojo kernel in a loaded shared library.
@@ -96,6 +99,36 @@ pub type MojoRunKernelFn = unsafe extern "C" fn(
     params: *const f32,
     param_count: usize,
 ) -> i32;
+
+/// ABI v2 C signature for `seis_mojo_v2_kernel_count`.
+pub type MojoV2KernelCountFn = unsafe extern "C" fn() -> usize;
+
+/// ABI v2 C signature for `seis_mojo_v2_run_multi`: accepts `input_count` multi-volume bricks
+/// (e.g. Seismic + Dip_IL + Dip_XL + RGT) and writes one output brick.
+pub type MojoV2RunMultiFn = unsafe extern "C" fn(
+    kernel_index: usize,
+    inputs: *const CBrickView,
+    input_count: usize,
+    output: *const CBrickViewMut,
+    params: *const f32,
+    param_count: usize,
+) -> i32;
+
+/// Quantitative safety + throughput verification report for an agent-authored Mojo/C kernel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelVerificationReport {
+    pub kernel_name: String,
+    pub voxels_tested: usize,
+    pub nan_count: usize,
+    pub inf_count: usize,
+    pub min: f32,
+    pub max: f32,
+    pub rms: f32,
+    pub elapsed_ms: f32,
+    pub mega_voxels_per_sec: f32,
+    pub passed: bool,
+    pub diagnostics: String,
+}
 
 #[derive(Debug, Error)]
 pub enum MojoLoadError {
@@ -188,6 +221,8 @@ pub struct MojoBackend {
     rms_energy_fn: Option<MojoRmsEnergyFn>,
     similarity_fn: Option<MojoSimilarityFn>,
     run_kernel_fn: Option<MojoRunKernelFn>,
+    v2_kernel_count: usize,
+    v2_run_multi_fn: Option<MojoV2RunMultiFn>,
     custom_kernels: Vec<CustomKernelInfo>,
     fallback: RustCpuBackend,
 }
@@ -207,7 +242,7 @@ impl MojoBackend {
 
         if let Ok(abi_fn) = unsafe { lib.get::<MojoAbiVersionFn>(b"seis_mojo_abi_version\0") } {
             let ver = unsafe { (*abi_fn)() };
-            if ver != SEIS_MOJO_ABI_VERSION {
+            if ver != SEIS_MOJO_ABI_VERSION && ver != SEIS_MOJO_ABI_VERSION_V2 {
                 return Err(MojoLoadError::UnsupportedAbi(ver));
             }
         }
@@ -237,6 +272,20 @@ impl MojoBackend {
             lib.get::<MojoRunKernelFn>(b"seis_mojo_run_kernel\0")
                 .ok()
                 .map(|sym| *sym)
+        };
+        let v2_count_fn = unsafe {
+            lib.get::<MojoV2KernelCountFn>(b"seis_mojo_v2_kernel_count\0")
+                .ok()
+                .map(|sym| *sym)
+        };
+        let v2_run_multi_fn = unsafe {
+            lib.get::<MojoV2RunMultiFn>(b"seis_mojo_v2_run_multi\0")
+                .ok()
+                .map(|sym| *sym)
+        };
+        let v2_kernel_count = match (v2_count_fn, v2_run_multi_fn) {
+            (Some(cf), Some(_)) => unsafe { cf() }.min(64),
+            _ => 0,
         };
 
         let mut custom_kernels = Vec::new();
@@ -273,6 +322,8 @@ impl MojoBackend {
             rms_energy_fn,
             similarity_fn,
             run_kernel_fn,
+            v2_kernel_count,
+            v2_run_multi_fn,
             custom_kernels,
             fallback: RustCpuBackend,
         })
@@ -313,9 +364,136 @@ impl MojoBackend {
             rms_energy_fn,
             similarity_fn,
             run_kernel_fn,
+            v2_kernel_count: 0,
+            v2_run_multi_fn: None,
             custom_kernels,
             fallback: RustCpuBackend,
         }
+    }
+
+    /// Attach ABI v2 multi-volume function pointers (for tests or static builds).
+    pub fn with_v2_multi_fn(mut self, count: usize, f: MojoV2RunMultiFn) -> Self {
+        self.v2_kernel_count = count;
+        self.v2_run_multi_fn = Some(f);
+        self
+    }
+
+    pub fn v2_kernel_count(&self) -> usize {
+        self.v2_kernel_count
+    }
+
+    /// Execute an ABI v2 multi-volume kernel (e.g. Seismic + Dip_IL + Dip_XL -> Dip-Steered Coherence).
+    pub fn run_multi_volume_v2(
+        &self,
+        kernel_index: usize,
+        inputs: &[&VolumeBrick],
+        dt_ms: f32,
+        params: &[f32],
+    ) -> Result<VolumeBrick, String> {
+        let Some(run_fn) = self.v2_run_multi_fn else {
+            return Err("Loaded Mojo library does not export ABI v2 seis_mojo_v2_run_multi".into());
+        };
+        if inputs.is_empty() {
+            return Err("ABI v2 multi-volume kernel requires >= 1 input brick".into());
+        }
+        let layout = inputs[0].layout;
+        for (i, b) in inputs.iter().enumerate().skip(1) {
+            if b.layout != layout {
+                return Err(format!("Input brick {i} layout mismatch"));
+            }
+        }
+        let views: Vec<CBrickView> = inputs
+            .iter()
+            .map(|b| CBrickView {
+                ptr: b.data.as_ptr(),
+                layout: b.layout,
+                dt_ms,
+            })
+            .collect();
+        let mut out = VolumeBrick::zeros(layout.n_il, layout.n_xl, layout.n_z);
+        let out_view = CBrickViewMut {
+            ptr: out.data.as_mut_ptr(),
+            layout: out.layout,
+            dt_ms,
+        };
+        let rc = unsafe {
+            run_fn(
+                kernel_index,
+                views.as_ptr(),
+                views.len(),
+                &out_view,
+                params.as_ptr(),
+                params.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("Mojo ABI v2 kernel {kernel_index} returned error code {rc}"));
+        }
+        Ok(out)
+    }
+
+    /// Safety & Throughput Verification Harness for newly compiled / agent-authored kernels:
+    /// checks NaN/Inf freedom, value range, RMS, and throughput in MVox/s.
+    pub fn verify_kernel_safety(
+        &self,
+        kernel_index: usize,
+        sample_brick: &VolumeBrick,
+        dt_ms: f32,
+    ) -> Result<KernelVerificationReport, String> {
+        let info = self
+            .custom_kernels
+            .get(kernel_index)
+            .ok_or_else(|| format!("Custom kernel index {kernel_index} out of range"))?;
+        let kind = info.to_attribute_kind(None);
+        let t0 = Instant::now();
+        let out = self.compute_brick(sample_brick, &kind, dt_ms);
+        let elapsed_ms = (t0.elapsed().as_secs_f32() * 1000.0).max(0.001);
+
+        let mut nan_count = 0usize;
+        let mut inf_count = 0usize;
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut ss = 0.0f64;
+        let mut fin_cnt = 0usize;
+        for &v in &out.data {
+            if v.is_nan() {
+                nan_count += 1;
+            } else if v.is_infinite() {
+                inf_count += 1;
+            } else {
+                min = min.min(v);
+                max = max.max(v);
+                ss += (v as f64) * (v as f64);
+                fin_cnt += 1;
+            }
+        }
+        if fin_cnt == 0 {
+            min = 0.0;
+            max = 0.0;
+        }
+        let rms = (ss / fin_cnt.max(1) as f64).sqrt() as f32;
+        let voxels = out.data.len();
+        let mvox = (voxels as f32 / 1_000_000.0) / (elapsed_ms * 0.001);
+        let passed = nan_count == 0 && inf_count == 0 && fin_cnt == voxels;
+        let diagnostics = if passed {
+            format!("PASS: 0 NaN/Inf across {voxels} voxels ({mvox:.1} MVox/s)")
+        } else {
+            format!("FAIL: {nan_count} NaN, {inf_count} Inf outputs detected")
+        };
+
+        Ok(KernelVerificationReport {
+            kernel_name: info.name.clone(),
+            voxels_tested: voxels,
+            nan_count,
+            inf_count,
+            min,
+            max,
+            rms,
+            elapsed_ms,
+            mega_voxels_per_sec: mvox,
+            passed,
+            diagnostics,
+        })
     }
 }
 
@@ -574,5 +752,51 @@ mod tests {
         let kind = info.to_attribute_kind(Some([3.0, 0.0, 0.0, 0.0]));
         let out = backend.compute_brick(&brick, &kind, 4.0);
         assert!((out.get(1, 1, 4) - 1.5).abs() < 1e-6);
+
+        // Verify safety harness reports PASS with 0 NaN/Inf
+        let rep = backend
+            .verify_kernel_safety(0, &brick, 4.0)
+            .expect("safety harness");
+        assert!(rep.passed);
+        assert_eq!(rep.nan_count, 0);
+        assert_eq!(rep.inf_count, 0);
+    }
+
+    unsafe extern "C" fn mock_v2_multi(
+        kernel_index: usize,
+        inputs: *const CBrickView,
+        input_count: usize,
+        output: *const CBrickViewMut,
+        _params: *const f32,
+        _param_count: usize,
+    ) -> i32 {
+        if kernel_index != 0 || input_count < 2 {
+            return -1;
+        }
+        let in0 = unsafe { &*inputs };
+        let in1 = unsafe { &*inputs.add(1) };
+        let out = unsafe { &*output };
+        let n = in0.layout.len();
+        let s0 = unsafe { std::slice::from_raw_parts(in0.ptr, n) };
+        let s1 = unsafe { std::slice::from_raw_parts(in1.ptr, n) };
+        let d = unsafe { std::slice::from_raw_parts_mut(out.ptr, n) };
+        for i in 0..n {
+            d[i] = s0[i] + 2.0 * s1[i];
+        }
+        0
+    }
+
+    #[test]
+    fn mojo_abi_v2_multi_volume_executes() {
+        let backend = MojoBackend::from_fn_ptrs(None, None).with_v2_multi_fn(1, mock_v2_multi);
+        assert_eq!(backend.v2_kernel_count(), 1);
+        let mut a = VolumeBrick::zeros(2, 2, 4);
+        let mut b = VolumeBrick::zeros(2, 2, 4);
+        a.set(1, 0, 2, 1.5);
+        b.set(1, 0, 2, 2.0);
+        let out = backend
+            .run_multi_volume_v2(0, &[&a, &b], 4.0, &[])
+            .expect("v2 multi-volume");
+        assert!((out.get(1, 0, 2) - 5.5).abs() < 1e-6);
     }
 }

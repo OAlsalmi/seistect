@@ -8,9 +8,10 @@ use seis_attrib::{
 };
 use seis_core::{SliceAxis, TrcKeyZSampling};
 use seis_interp::{
-    FaultSurface, Geobody3D, Horizon3D, HorizonAttrMode, HorizonTracker, PointSet3D, SeedPoint,
-    TrackerConfig, WellBore, compute_well_tie_oracle, extract_geobodies, extract_horizon_attribute,
-    generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonAttrMode,
+    HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore, compute_well_tie_oracle,
+    extract_geobodies, extract_horizon_attribute, generate_synthetic_pointsets,
+    generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt, run_autonomous_discovery_scan,
     verify_horizon_oracle, verify_rgt_oracle,
 };
 use seis_io::{
@@ -102,6 +103,12 @@ pub enum AgentCommand {
         x_curve: Option<String>,
         y_curve: Option<String>,
     },
+    RunDiscoveryScan,
+    ListHypotheses,
+    ReviewHypothesis {
+        hypothesis_id: usize,
+        accept: bool,
+    },
     GetProvenanceLog,
 }
 
@@ -115,6 +122,7 @@ pub struct WorkspaceKernel {
     pub point_sets: Vec<PointSet3D>,
     pub wells: Vec<WellBore>,
     pub geobodies: Vec<Geobody3D>,
+    pub hypotheses: Vec<GeologicalHypothesis>,
     pub provenance: Vec<ProvenanceEntry>,
     next_seq: u64,
 }
@@ -160,6 +168,7 @@ impl WorkspaceKernel {
             point_sets,
             wells,
             geobodies: Vec::new(),
+            hypotheses: Vec::new(),
             provenance: Vec::new(),
             next_seq: 1,
         }
@@ -213,6 +222,7 @@ impl WorkspaceKernel {
                 point_sets: Vec::new(),
                 wells,
                 geobodies: Vec::new(),
+                hypotheses: Vec::new(),
                 provenance: Vec::new(),
                 next_seq: 1,
             };
@@ -744,6 +754,62 @@ impl WorkspaceKernel {
                     ms,
                 );
                 serde_json::to_value(&meta).map_err(|e| e.to_string())
+            }
+
+            AgentCommand::RunDiscoveryScan => {
+                let raw = self.volumes.primary_raw().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let scan = run_autonomous_discovery_scan(&brick, &s, &self.horizons, &self.wells);
+                self.geobodies = scan.geobodies;
+                self.hypotheses = scan.hypotheses;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "run_discovery_scan",
+                    format!(
+                        "Emitted {} proposed hypotheses + {} geobodies in {ms:.0} ms",
+                        self.hypotheses.len(),
+                        self.geobodies.len()
+                    ),
+                    ms,
+                );
+                Ok(json!({
+                    "hypotheses": &self.hypotheses,
+                    "geobody_count": self.geobodies.len(),
+                    "elapsed_ms": ms,
+                }))
+            }
+
+            AgentCommand::ListHypotheses => {
+                serde_json::to_value(&self.hypotheses).map_err(|e| e.to_string())
+            }
+
+            AgentCommand::ReviewHypothesis {
+                hypothesis_id,
+                accept,
+            } => {
+                let Some(h) = self.hypotheses.iter_mut().find(|h| h.id == hypothesis_id) else {
+                    return Err(format!("Hypothesis #{hypothesis_id} not found"));
+                };
+                h.status = if accept {
+                    FindingStatus::Accepted
+                } else {
+                    FindingStatus::Rejected
+                };
+                let title = h.title.clone();
+                let status_str = h.status.badge().to_string();
+                self.record_provenance(
+                    actor,
+                    "review_hypothesis",
+                    format!("Hypothesis #{hypothesis_id} ('{title}') -> {status_str}"),
+                    t0.elapsed().as_secs_f32() * 1000.0,
+                );
+                Ok(json!({
+                    "hypothesis_id": hypothesis_id,
+                    "title": title,
+                    "status": status_str,
+                }))
             }
 
             AgentCommand::GetProvenanceLog => {

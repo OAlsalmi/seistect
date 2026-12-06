@@ -1453,6 +1453,279 @@ impl SeisWorkstation {
         root = root.child(wells_sec);
 
         // ---------------------------------------------------------------------
+        // 5b. 3D GEOBODIES (Bright Spots / Channels / Anomalies)
+        // ---------------------------------------------------------------------
+        let gb_sup = support_of(TreeObjectKind::Geobody);
+        if gb_sup.is_supported() || !filter_compat {
+            let gb_count = self.geobodies.len().to_string();
+            let mut gb_sec = tree_section_header(
+                "tree-sec-geobodies",
+                Icon::Cloud3D,
+                "3D GEOBODIES",
+                &gb_count,
+                self.tree_open_geobodies,
+                ACCENT_HORIZON,
+                gb_sup.is_supported(),
+                active_kind.map(|k| k.badge()),
+                Some((
+                    "tree-extract-gb",
+                    "+ Scan",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.extract_bright_spot_geobodies();
+                        cx.notify();
+                    })),
+                )),
+                cx.listener(|this, _, _, cx| {
+                    this.tree_open_geobodies = !this.tree_open_geobodies;
+                    cx.notify();
+                }),
+            );
+            if self.tree_open_geobodies {
+                let mut g_list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+                if self.geobodies.is_empty() {
+                    g_list = g_list.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_MUTED))
+                            .child("Click + Scan to extract 3D bright-spot anomalies & GRV"),
+                    );
+                } else {
+                    for gb in &self.geobodies {
+                        let gid = gb.id;
+                        let focus = [
+                            gb.centroid_grid[0].round() as usize,
+                            gb.centroid_grid[1].round() as usize,
+                            gb.centroid_grid[2].round() as usize,
+                        ];
+                        g_list = g_list.child(
+                            div()
+                                .id(("tree-gb-row", gid))
+                                .px(px(6.))
+                                .py(px(3.5))
+                                .rounded(px(5.))
+                                .bg(c(0x111722))
+                                .hover(|st| st.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.focus_grid_point(focus);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(c(TEXT_PRIMARY))
+                                                .child(gb.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.))
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(format!(
+                                                    "GRV {:.2}M m³ · SNR {:.1}x",
+                                                    gb.gross_rock_volume_m3 / 1e6,
+                                                    gb.snr
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(c(ACCENT_HORIZON))
+                                        .child("Focus →"),
+                                ),
+                        );
+                    }
+                }
+                gb_sec = gb_sec.child(g_list);
+            }
+            root = root.child(gb_sec);
+        }
+
+        // ---------------------------------------------------------------------
+        // 5c. SCIENTIFIC HYPOTHESES & STAGING REVIEW ("PR Review for Geology")
+        // ---------------------------------------------------------------------
+        {
+            let hyp_count = self.hypotheses.len().to_string();
+            let mut hyp_sec = tree_section_header(
+                "tree-sec-hypotheses",
+                Icon::Bolt,
+                "HYPOTHESES & STAGING",
+                &hyp_count,
+                self.tree_open_hypotheses,
+                0xf59e0b,
+                true,
+                None,
+                Some((
+                    "tree-auto-discover",
+                    "Auto Scan",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.run_discovery_scan();
+                        cx.notify();
+                    })),
+                )),
+                cx.listener(|this, _, _, cx| {
+                    this.tree_open_hypotheses = !this.tree_open_hypotheses;
+                    cx.notify();
+                }),
+            );
+            if self.tree_open_hypotheses {
+                let mut h_list = div().flex().flex_col().gap(px(4.)).pl(px(4.));
+                if self.hypotheses.is_empty() {
+                    h_list = h_list.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_MUTED))
+                            .child("Click Auto Scan (or connect seistect-mcp) to stage Proposed findings"),
+                    );
+                } else {
+                    for hyp in &self.hypotheses {
+                        let hid = hyp.id;
+                        let focus = hyp.focus_grid;
+                        let status_col = hyp.status.accent_hex();
+                        let status_lbl = hyp.status.badge();
+                        let first_ev = hyp
+                            .evidence
+                            .first()
+                            .map(|e| e.summary.clone())
+                            .unwrap_or_else(|| hyp.claim.clone());
+                        h_list = h_list.child(
+                            div()
+                                .id(("tree-hyp-row", hid))
+                                .px(px(6.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(c(0x111722))
+                                .border_1()
+                                .border_color(c(BORDER_SUBTLE))
+                                .hover(|st| st.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.focus_grid_point(focus);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(c(status_col))
+                                                .text_size(px(8.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(0x0b0e14))
+                                                .child(status_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(c(TEXT_SECONDARY))
+                                                .child(format!("{:.0}% conf", hyp.confidence * 100.0)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(hyp.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(first_ev),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .pt(px(2.))
+                                        .child(
+                                            div()
+                                                .id(("hyp-acc", hid))
+                                                .px(px(6.))
+                                                .py(px(1.5))
+                                                .rounded(px(4.))
+                                                .bg(c(BG_CONTROL))
+                                                .hover(|st| st.bg(rgba(0x34d39944)))
+                                                .cursor_pointer()
+                                                .text_size(px(9.))
+                                                .text_color(c(0x34d399))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_hypothesis_status(
+                                                            hid,
+                                                            seis_interp::FindingStatus::Accepted,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("✓ Accept"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("hyp-rej", hid))
+                                                .px(px(6.))
+                                                .py(px(1.5))
+                                                .rounded(px(4.))
+                                                .bg(c(BG_CONTROL))
+                                                .hover(|st| st.bg(rgba(0xf43f5e44)))
+                                                .cursor_pointer()
+                                                .text_size(px(9.))
+                                                .text_color(c(0xf43f5e))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_hypothesis_status(
+                                                            hid,
+                                                            seis_interp::FindingStatus::Rejected,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("✕ Reject"),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+                hyp_sec = hyp_sec.child(h_list);
+            }
+            root = root.child(hyp_sec);
+        }
+
+        // ---------------------------------------------------------------------
         // 6. 3D SCENE DISPLAY CARD (only applicable when active window is Scene3D!)
         // ---------------------------------------------------------------------
         if is_3d {

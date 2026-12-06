@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define SEIS_MOJO_ABI_VERSION 1u
+#define SEIS_MOJO_ABI_VERSION_V2 2u
 
 typedef struct {
     size_t n_il;
@@ -76,6 +77,17 @@ int32_t seis_mojo_similarity(
     size_t il_stepout,
     size_t xl_stepout,
     size_t z_half_window
+);
+
+/* Optional ABI v2 Multi-Volume Kernel Entry Points (e.g. Seismic + Dip_IL + Dip_XL + RGT) */
+size_t  seis_mojo_v2_kernel_count(void);
+int32_t seis_mojo_v2_run_multi(
+    size_t kernel_index,
+    const CBrickView* inputs,
+    size_t input_count,
+    const CBrickViewMut* out_view,
+    const float* params,
+    size_t param_count
 );
 
 #ifdef __cplusplus

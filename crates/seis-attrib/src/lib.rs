@@ -12,7 +12,8 @@ pub use dip::{DipConfig, DipVolumeSet, compute_structure_tensor_dip, dip_steered
 pub use engine::{AttributeEngine, BackendBenchmark};
 pub use graph::{AttributeDag, DagOp, SpectralRgbResult, compute_spectral_rgb};
 pub use mojo::{
-    CKernelMeta, MojoAbiVersionFn, MojoBackend, MojoKernelCountFn, MojoKernelMetaFn, MojoLoadError,
-    MojoRmsEnergyFn, MojoRunKernelFn, MojoSimilarityFn, SEIS_MOJO_ABI_VERSION,
+    CKernelMeta, KernelVerificationReport, MojoAbiVersionFn, MojoBackend, MojoKernelCountFn,
+    MojoKernelMetaFn, MojoLoadError, MojoRmsEnergyFn, MojoRunKernelFn, MojoSimilarityFn,
+    MojoV2KernelCountFn, MojoV2RunMultiFn, SEIS_MOJO_ABI_VERSION, SEIS_MOJO_ABI_VERSION_V2,
 };
 pub use spec::{AttributeKind, AttributeSpec};

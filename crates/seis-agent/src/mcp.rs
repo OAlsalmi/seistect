@@ -182,6 +182,12 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
             },
+            "seistect_run_discovery_scan" => AgentCommand::RunDiscoveryScan,
+            "seistect_list_hypotheses" => AgentCommand::ListHypotheses,
+            "seistect_review_hypothesis" => AgentCommand::ReviewHypothesis {
+                hypothesis_id: args["hypothesis_id"].as_u64().unwrap_or(1) as usize,
+                accept: args["accept"].as_bool().unwrap_or(true),
+            },
             "seistect_provenance_log" => AgentCommand::GetProvenanceLog,
             other => return Err((-32602, format!("Unknown tool: {other}"))),
         };
@@ -327,6 +333,28 @@ impl McpServer {
                 }
             }),
             json!({
+                "name": "seistect_run_discovery_scan",
+                "description": "Run the autonomous multi-domain geological discovery scan (3D bright-spot geobodies + well petrophysics + horizon & well-tie oracles) and stage Proposed hypotheses for review.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "seistect_list_hypotheses",
+                "description": "List all staged geological hypotheses with Proposed/Accepted/Rejected review status, confidence scores, and evidence.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "seistect_review_hypothesis",
+                "description": "Accept or Reject a staged Proposed geological hypothesis.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "hypothesis_id": { "type": "integer" },
+                        "accept": { "type": "boolean" }
+                    },
+                    "required": ["hypothesis_id", "accept"]
+                }
+            }),
+            json!({
                 "name": "seistect_provenance_log",
                 "description": "Return the replayable provenance audit trail of all workspace commands executed.",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -407,7 +435,23 @@ mod tests {
         assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]); // PNG magic
         let _ = std::fs::remove_file(&tmp_png);
 
-        // 6. Verify provenance log captured all autonomous steps
-        assert!(srv.kernel.provenance.len() >= 3);
+        // 6. Run Autonomous Discovery Scan & Accept Hypothesis #1 via MCP
+        let scan_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"seistect_run_discovery_scan","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(scan_resp.contains("hypotheses"));
+        assert!(!srv.kernel.hypotheses.is_empty());
+
+        let rev_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"seistect_review_hypothesis","arguments":{"hypothesis_id":1,"accept":true}}}"#,
+            )
+            .unwrap();
+        assert!(rev_resp.contains("ACCEPTED"));
+
+        // 7. Verify provenance log captured all autonomous steps
+        assert!(srv.kernel.provenance.len() >= 5);
     }
 }
