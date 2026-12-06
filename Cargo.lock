@@ -5962,6 +5962,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "seis-agent"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "seis-attrib",
+ "seis-core",
+ "seis-interp",
+ "seis-io",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "seis-app"
 version = "0.1.0"
 dependencies = [
@@ -5993,6 +6006,7 @@ dependencies = [
  "rustfft",
  "seis-core",
  "seis-io",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -6046,6 +6060,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "seis-core",
+ "serde",
  "thiserror 2.0.21",
 ]
 

@@ -6,6 +6,7 @@ members = [
     "crates/seis-attrib",
     "crates/seis-interp",
     "crates/seis-render",
+    "crates/seis-agent",
     "crates/seis-app",
     "crates/seis-gpui",
 ]
@@ -41,6 +42,7 @@ seis-io = { path = "crates/seis-io" }
 seis-attrib = { path = "crates/seis-attrib" }
 seis-interp = { path = "crates/seis-interp" }
 seis-render = { path = "crates/seis-render" }
+seis-agent = { path = "crates/seis-agent" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
