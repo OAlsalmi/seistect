@@ -50,17 +50,41 @@ impl DisplaySupport {
     }
 }
 
+/// Display mode for a horizontal `Map2D` window (Z-Slice, Horizon Attribute, Isopach, or RGT Stratal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Map2DMode {
+    ZSlice,
+    HorizonRms,
+    HorizonAmplitude,
+    Isopach,
+    StratalRgt,
+}
+
+impl Map2DMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ZSlice => "Z-Slice",
+            Self::HorizonRms => "Hor RMS",
+            Self::HorizonAmplitude => "Hor Amp",
+            Self::Isopach => "Isopach",
+            Self::StratalRgt => "Stratal",
+        }
+    }
+}
+
 /// Type of visualization hosted inside a closable tab / tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizWindowKind {
     /// Full 3D spatial scene (slices, volumetric cloud, 3D surfaces, faults, points, wellbores).
     Scene3D,
-    /// Vertical 2D seismic cross-section along Inline or Crossline (with projected overlays).
+    /// Vertical 2D seismic cross-section along Inline, Crossline, or Arbitrary Well Composite Line.
     Section2D,
-    /// Horizontal 2D plan-view map at a Time/Depth Z-Slice (Z-slice + contours + pierce points).
+    /// Horizontal 2D plan-view map (Z-Slice, Horizon Attribute, Isopach, or RGT Stratal slice).
     Map2D,
     /// Vertical 1D petrophysical multi-track Well Log viewer (active well, curves, seismic tie).
     WellLogs,
+    /// Chronostratigraphic Wheeler Diagram (Geologic Time via RGT vs. Space + Hiatus gaps).
+    Wheeler,
 }
 
 impl VizWindowKind {
@@ -70,6 +94,7 @@ impl VizWindowKind {
             Self::Section2D => Icon::Section2D,
             Self::Map2D => Icon::Map2D,
             Self::WellLogs => Icon::LogTracks,
+            Self::Wheeler => Icon::Layers,
         }
     }
 
@@ -79,6 +104,7 @@ impl VizWindowKind {
             Self::Section2D => ACCENT_INLINE,
             Self::Map2D => ACCENT_HORIZON,
             Self::WellLogs => ACCENT_WELL,
+            Self::Wheeler => 0x34d399,
         }
     }
 
@@ -88,6 +114,7 @@ impl VizWindowKind {
             Self::Section2D => "2D SEC",
             Self::Map2D => "2D MAP",
             Self::WellLogs => "LOG",
+            Self::Wheeler => "WHEELER",
         }
     }
 
@@ -147,6 +174,19 @@ impl VizWindowKind {
                 | FaultSurface
                 | PointSet,
             ) => Unsupported,
+
+            // Chronostratigraphic Wheeler Window: vertical Inline/Crossline in Geologic Time + horizons/wells
+            (Self::Wheeler, SeismicInline | SeismicCrossline) => ExclusiveSelect,
+            (Self::Wheeler, HorizonSurface | WellTrajectory) => MultiToggle,
+            (
+                Self::Wheeler,
+                SeismicZSlice
+                | SeismicVolumeCloud
+                | FaultSurface
+                | PointSet
+                | WellLogCurve
+                | SeismicWellTie,
+            ) => Unsupported,
         }
     }
 
@@ -157,9 +197,10 @@ impl VizWindowKind {
     pub fn supported_summary(self) -> &'static str {
         match self {
             Self::Scene3D => "Slices · 3D Cloud · Horizons · Faults · Points · Wells",
-            Self::Section2D => "Inline / Crossline · Horizons · Faults · Points · Wells",
-            Self::Map2D => "Z-Slice · Horizon Contours · Fault Traces · Points · Wells",
+            Self::Section2D => "Inline / Crossline / Well-Line · Horizons · Faults · Points · Wells",
+            Self::Map2D => "Z-Slice / Horizon Attr / Isopach / Stratal · Contours · Wells",
             Self::WellLogs => "Wells (multi) · Log Curves · Seismic Tie / Synthetic",
+            Self::Wheeler => "Chronostrat Inline/Crossline (RGT) · Horizons · Wells",
         }
     }
 }
@@ -300,7 +341,7 @@ impl WindowVisibility {
     }
 }
 
-/// An open visualization window tab (3D Scene, 2D Section, 2D Map, or Well Log Window).
+/// An open visualization window tab (3D Scene, 2D Section, 2D Map, Well Log, or Wheeler Window).
 #[derive(Debug, Clone)]
 pub struct VizWindow {
     pub id: u64,
@@ -309,6 +350,8 @@ pub struct VizWindow {
     pub section_axis: SliceAxis,
     pub section_wiggles: bool,
     pub section_overlays: bool,
+    pub section_well_composite: bool,
+    pub map_mode: Map2DMode,
     pub active_well: usize,
     pub log_fixed_scale: bool,
     pub vis: WindowVisibility,
@@ -323,6 +366,8 @@ impl VizWindow {
             section_axis: SliceAxis::Inline,
             section_wiggles: false,
             section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
             vis,
@@ -345,6 +390,8 @@ impl VizWindow {
             section_axis: vert_axis,
             section_wiggles: false,
             section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
             vis,
@@ -359,6 +406,8 @@ impl VizWindow {
             section_axis: SliceAxis::ZSlice,
             section_wiggles: false,
             section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
             vis,
@@ -378,6 +427,24 @@ impl VizWindow {
             section_axis: SliceAxis::Inline,
             section_wiggles: false,
             section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
+            active_well: 0,
+            log_fixed_scale: true,
+            vis,
+        }
+    }
+
+    pub fn new_wheeler(id: u64, seq: usize, vis: WindowVisibility) -> Self {
+        Self {
+            id,
+            kind: VizWindowKind::Wheeler,
+            title: format!("Wheeler #{seq}"),
+            section_axis: SliceAxis::Inline,
+            section_wiggles: false,
+            section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
             vis,
@@ -538,6 +605,9 @@ impl SeisWorkstation {
                 }
                 self.log_fixed_scale = tab.log_fixed_scale;
             }
+            VizWindowKind::Wheeler => {
+                self.section_2d_axis = tab.section_axis;
+            }
         }
     }
 
@@ -581,6 +651,9 @@ impl SeisWorkstation {
                 VizWindowKind::WellLogs => {
                     tab.active_well = well_idx;
                     tab.log_fixed_scale = fixed;
+                }
+                VizWindowKind::Wheeler => {
+                    tab.section_axis = ax;
                 }
             }
         }
@@ -712,7 +785,33 @@ impl SeisWorkstation {
             VizWindowKind::WellLogs => {
                 self.add_log_tab();
             }
+            VizWindowKind::Wheeler => {
+                self.add_wheeler_tab();
+            }
         }
+    }
+
+    /// Manually add a new Chronostratigraphic Wheeler Diagram tab and focus it.
+    pub fn add_wheeler_tab(&mut self) {
+        self.sync_runtime_into_active_tab();
+        let id = self.next_viz_tab_id;
+        self.next_viz_tab_id += 1;
+        let seq = self
+            .viz_tabs
+            .iter()
+            .filter(|t| t.kind == VizWindowKind::Wheeler)
+            .count()
+            + 1;
+        let vis = self.make_default_window_vis();
+        let tab = VizWindow::new_wheeler(id, seq, vis);
+        if !self.viz_tabs.is_empty() {
+            self.secondary_viz_tab = Some(self.active_viz_tab);
+        }
+        self.viz_tabs.push(tab);
+        let new_idx = self.viz_tabs.len() - 1;
+        self.active_viz_tab = new_idx;
+        self.wheeler_cache_key = None;
+        self.status_msg = format!("Opened Wheeler #{seq} (Chronostratigraphic RGT view)");
     }
 
     /// Manually add a new Well Log Window tab and focus it.
@@ -1265,6 +1364,16 @@ impl SeisWorkstation {
                     this.add_log_tab();
                     cx.notify();
                 })),
+            ))
+            .child(add_pill(
+                "tab-add-wheeler",
+                Icon::Layers,
+                0x34d399,
+                "+ Wheeler",
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.add_wheeler_tab();
+                    cx.notify();
+                })),
             ));
 
         // Tile 2-Up / Single switcher
@@ -1623,6 +1732,7 @@ impl SeisWorkstation {
                 self.render_view_2d(tab_idx, window, cx)
             }
             VizWindowKind::WellLogs => self.render_log_view(tab_idx, cx),
+            VizWindowKind::Wheeler => self.render_wheeler_view(tab_idx, window, cx),
         }
     }
 }
@@ -1763,6 +1873,14 @@ mod tests {
         assert_eq!(Map2D.supports(SeismicCrossline), Unsupported);
         assert_eq!(Map2D.supports(SeismicVolumeCloud), Unsupported);
         assert_eq!(Map2D.supports(WellLogCurve), Unsupported);
+
+        // Wheeler Chronostratigraphic Window supports vertical IL/XL + horizons + wells, NOT Z-Slice or Log Curves
+        assert_eq!(Wheeler.supports(SeismicInline), ExclusiveSelect);
+        assert_eq!(Wheeler.supports(SeismicCrossline), ExclusiveSelect);
+        assert_eq!(Wheeler.supports(HorizonSurface), MultiToggle);
+        assert_eq!(Wheeler.supports(WellTrajectory), MultiToggle);
+        assert_eq!(Wheeler.supports(SeismicZSlice), Unsupported);
+        assert_eq!(Wheeler.supports(WellLogCurve), Unsupported);
 
         // Every object's preferred_window() MUST be able to display that object!
         for obj in [

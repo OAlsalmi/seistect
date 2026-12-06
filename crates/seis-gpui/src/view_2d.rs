@@ -1,19 +1,29 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, ScrollDelta,
+    MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, RenderImage, ScrollDelta,
     ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb, rgba,
 };
-use seis_core::SliceAxis;
+use image::{Frame, RgbaImage};
+use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
+use seis_interp::{
+    HorizonAttrMode, compute_isopach, extract_horizon_attribute, extract_proportional_stratal_slice,
+    extract_rgt_stratal_slice,
+};
+use seis_io::{VolumeRole, extract_random_line};
+use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
 use crate::state::{InteractionMode, SeisWorkstation};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_ZSLICE,
-    BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
+    ACCENT_ZSLICE, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, c,
 };
+use crate::viz_tabs::Map2DMode;
 use crate::widgets::step_btn;
 
 impl SeisWorkstation {
@@ -30,7 +40,7 @@ impl SeisWorkstation {
             .viz_tabs
             .get(tab_idx)
             .is_some_and(|t| t.kind == crate::viz_tabs::VizWindowKind::Map2D);
-        let (axis, show_wiggles_raw, show_overlays, tab_vis) = self
+        let (axis, show_wiggles_raw, show_overlays, well_composite, map_mode, tab_vis) = self
             .viz_tabs
             .get(tab_idx)
             .map(|t| {
@@ -41,7 +51,14 @@ impl SeisWorkstation {
                 } else {
                     t.section_axis
                 };
-                (ax, t.section_wiggles, t.section_overlays, Some(t.vis.clone()))
+                (
+                    ax,
+                    t.section_wiggles,
+                    t.section_overlays,
+                    !is_map && t.section_well_composite,
+                    if is_map { t.map_mode } else { Map2DMode::ZSlice },
+                    Some(t.vis.clone()),
+                )
             })
             .unwrap_or((
                 if is_map {
@@ -51,15 +68,31 @@ impl SeisWorkstation {
                 },
                 self.section_2d_show_wiggles,
                 self.section_2d_show_overlays,
+                false,
+                Map2DMode::ZSlice,
                 None,
             ));
 
+        let checked_wells_for_comp: Vec<usize> = (0..self.wells.len())
+            .filter(|&wi| {
+                tab_vis
+                    .as_ref()
+                    .and_then(|v| v.wells.get(wi).copied())
+                    .unwrap_or(true)
+            })
+            .collect();
+
         let show_zslice_bg = !is_map
+            || map_mode != Map2DMode::ZSlice
             || tab_vis
                 .as_ref()
                 .map(|v| v.show_zslice)
                 .unwrap_or(true);
-        let img = if show_zslice_bg {
+        let img = if well_composite {
+            self.ensure_well_composite_image(&checked_wells_for_comp, window)
+        } else if is_map && map_mode != Map2DMode::ZSlice {
+            self.ensure_map_attr_image(map_mode, window)
+        } else if show_zslice_bg {
             self.ensure_section_2d_image_for(axis, window, cx)
         } else {
             None
@@ -67,18 +100,28 @@ impl SeisWorkstation {
 
         let survey = self.volume.survey().clone();
         let idx = self.slice_index(axis);
-        let title = match axis {
-            SliceAxis::Inline => format!("Inline {}", survey.inline.value_at(idx)),
-            SliceAxis::Crossline => format!("Crossline {}", survey.crossline.value_at(idx)),
-            SliceAxis::ZSlice => format!(
-                "Z-Slice {:.0} {}",
-                survey.z.value_at(idx),
-                survey.z_domain.unit_label()
-            ),
+        let title = if well_composite {
+            format!("Well Composite ({} wells)", checked_wells_for_comp.len())
+        } else if is_map && map_mode != Map2DMode::ZSlice {
+            if self.map_attr_summary.is_empty() {
+                map_mode.label().to_string()
+            } else {
+                self.map_attr_summary.clone()
+            }
+        } else {
+            match axis {
+                SliceAxis::Inline => format!("Inline {}", survey.inline.value_at(idx)),
+                SliceAxis::Crossline => format!("Crossline {}", survey.crossline.value_at(idx)),
+                SliceAxis::ZSlice => format!(
+                    "Z-Slice {:.0} {}",
+                    survey.z.value_at(idx),
+                    survey.z_domain.unit_label()
+                ),
+            }
         };
 
         let axis_btn = |id: &'static str, target: SliceAxis, lbl: &'static str, accent: u32| {
-            let active = axis == target;
+            let active = !well_composite && axis == target;
             div()
                 .id(id)
                 .px(px(8.))
@@ -109,6 +152,7 @@ impl SeisWorkstation {
                             && tab.kind == crate::viz_tabs::VizWindowKind::Section2D
                         {
                             tab.section_axis = target;
+                            tab.section_well_composite = false;
                             tab.title = format!("2D {}", target.label());
                         }
                         this.dirty_section_2d = true;
@@ -120,15 +164,62 @@ impl SeisWorkstation {
 
         let mut left_controls = div().flex().items_center().gap(px(5.));
         if is_map {
-            left_controls = left_controls
-                .child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON))
-                .child(
+            left_controls = left_controls.child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON));
+            for (mi, m) in [
+                Map2DMode::ZSlice,
+                Map2DMode::HorizonRms,
+                Map2DMode::HorizonAmplitude,
+                Map2DMode::Isopach,
+                Map2DMode::StratalRgt,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = map_mode == m;
+                left_controls = left_controls.child(
                     div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(c(ACCENT_HORIZON))
-                        .child("Plan Map"),
+                        .id(("map-mode-btn", mi))
+                        .px(px(6.))
+                        .py(px(2.5))
+                        .rounded(px(4.))
+                        .bg(if active {
+                            c(ACCENT_HORIZON)
+                        } else {
+                            c(BG_CONTROL)
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(c(ACCENT_HORIZON))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            rgb(0x0b0e14)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_viz_tab(tab_idx);
+                                if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                    tab.map_mode = m;
+                                }
+                                this.map_attr_cache_key = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(m.label()),
                 );
+            }
         } else {
             left_controls = left_controls
                 .child(axis_btn("v2d-il", SliceAxis::Inline, "Inline", ACCENT_INLINE))
@@ -137,7 +228,57 @@ impl SeisWorkstation {
                     SliceAxis::Crossline,
                     "Crossline",
                     ACCENT_CROSSLINE,
-                ));
+                ))
+                .child(
+                    div()
+                        .id("v2d-well-comp")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(if well_composite {
+                            c(ACCENT_WELL)
+                        } else {
+                            c(BG_CONTROL)
+                        })
+                        .hover(move |s| {
+                            if well_composite {
+                                s.bg(c(ACCENT_WELL))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(if well_composite {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if well_composite {
+                            rgb(0x0b0e14)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_viz_tab(tab_idx);
+                                if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
+                                    && tab.kind == crate::viz_tabs::VizWindowKind::Section2D
+                                {
+                                    tab.section_well_composite = !tab.section_well_composite;
+                                    tab.title = if tab.section_well_composite {
+                                        "2D Well Section".into()
+                                    } else {
+                                        format!("2D {}", tab.section_axis.label())
+                                    };
+                                }
+                                this.well_section_cache_key = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("Well Line"),
+                );
         }
         left_controls = left_controls
             .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
@@ -840,6 +981,210 @@ impl SeisWorkstation {
             SliceAxis::Crossline => (u * max_il, self.xl_idx as f32, v * max_z),
             SliceAxis::ZSlice => (v * max_il, u * max_xl, self.z_idx as f32),
         })
+    }
+
+    /// Build/cache a 2D Plan Map image for Horizon Attribute, Isopach, or Stratal RGT slicing.
+    fn ensure_map_attr_image(
+        &mut self,
+        mode: Map2DMode,
+        window: &mut Window,
+    ) -> Option<Arc<RenderImage>> {
+        let mode_tag = match mode {
+            Map2DMode::ZSlice => return None,
+            Map2DMode::HorizonRms => 1u8,
+            Map2DMode::HorizonAmplitude => 2u8,
+            Map2DMode::Isopach => 3u8,
+            Map2DMode::StratalRgt => 4u8,
+        };
+        let key = (
+            self.volumes.active_id().0,
+            self.active_horizon,
+            self.z_idx,
+            mode_tag,
+        );
+        if self.map_attr_cache_key == Some(key) && self.map_attr_image.is_some() {
+            return self.map_attr_image.clone();
+        }
+        if let Some(old) = self.map_attr_image.take() {
+            window.drop_image(old).ok();
+        }
+        let survey = self.volume.survey().clone();
+        let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
+        let map = match mode {
+            Map2DMode::HorizonRms => {
+                let h = self.horizons.get(self.active_horizon)?;
+                extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::RmsWindow { half_window: 4 })
+            }
+            Map2DMode::HorizonAmplitude => {
+                let h = self.horizons.get(self.active_horizon)?;
+                extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::Amplitude)
+            }
+            Map2DMode::Isopach => {
+                if self.horizons.len() < 2 {
+                    self.map_attr_summary = "Isopach requires >= 2 horizons".into();
+                    return None;
+                }
+                let (m, crossings) = compute_isopach(&self.horizons[0], &self.horizons[1], &survey);
+                self.map_attr_summary = format!(
+                    "{} · mean {:.1} {} ({crossings} cross)",
+                    m.name, m.mean, m.unit
+                );
+                m
+            }
+            Map2DMode::StratalRgt => {
+                if let Some(rgt_e) = self.volumes.get_by_role(VolumeRole::RelativeGeologicTime) {
+                    let rgt_brick = rgt_e.store.read_brick(TrcKeyZSampling::full(&survey));
+                    let target_rgt = survey.z.value_at(self.z_idx);
+                    extract_rgt_stratal_slice(&raw_brick, &rgt_brick, target_rgt)
+                } else if self.horizons.len() >= 2 {
+                    let alpha = self.z_idx as f32 / survey.n_z().saturating_sub(1).max(1) as f32;
+                    extract_proportional_stratal_slice(
+                        &raw_brick,
+                        &self.horizons[0],
+                        &self.horizons[1],
+                        alpha,
+                    )
+                } else {
+                    self.map_attr_summary = "Run Flattener or pick 2 horizons for Stratal slice".into();
+                    return None;
+                }
+            }
+            Map2DMode::ZSlice => return None,
+        };
+
+        if mode != Map2DMode::Isopach {
+            self.map_attr_summary = format!(
+                "{} · [{:.2} .. {:.2}] ({} pts)",
+                map.name, map.min, map.max, map.valid_count
+            );
+        }
+        let abs_max = map.min.abs().max(map.max.abs()).max(1e-5);
+        let mapper = ColorMapper {
+            preset: if map.symmetric {
+                ColormapPreset::SeismicRwb
+            } else {
+                ColormapPreset::Turbo
+            },
+            clip_min: if map.symmetric { -abs_max } else { map.min },
+            clip_max: if map.symmetric {
+                abs_max
+            } else {
+                map.max.max(map.min + 1e-5)
+            },
+            symmetric: map.symmetric,
+            reverse: false,
+            opacity: 1.0,
+        };
+        let mut rgba = RgbaImage::new(map.n_xl as u32, map.n_il as u32);
+        for il in 0..map.n_il {
+            for xl in 0..map.n_xl {
+                let v = map.values[il * map.n_xl + xl];
+                let px_rgba = if v.is_finite() {
+                    mapper.map_rgba(v)
+                } else {
+                    [13, 17, 24, 255]
+                };
+                rgba.put_pixel(xl as u32, il as u32, image::Rgba(px_rgba));
+            }
+        }
+        let frame = Frame::new(rgba);
+        let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+        self.map_attr_image = Some(ri.clone());
+        self.map_attr_cache_key = Some(key);
+        Some(ri)
+    }
+
+    /// Build/cache a composite arbitrary seismic section threading through all checked wells!
+    fn ensure_well_composite_image(
+        &mut self,
+        checked_wells: &[usize],
+        window: &mut Window,
+    ) -> Option<Arc<RenderImage>> {
+        let key = (self.volumes.active_id().0, checked_wells.to_vec());
+        if self.well_section_cache_key == Some(key.clone()) && self.well_section_image.is_some() {
+            return self.well_section_image.clone();
+        }
+        if let Some(old) = self.well_section_image.take() {
+            window.drop_image(old).ok();
+        }
+        let survey = self.volume.survey().clone();
+        let mut waypoints: Vec<[f32; 2]> = Vec::new();
+        let mut well_indices: Vec<usize> = Vec::new();
+        for &wi in checked_wells {
+            if let Some(w) = self.wells.get(wi)
+                && let Some(&top) = w.trajectory.first()
+            {
+                waypoints.push([top[0], top[1]]);
+                well_indices.push(wi);
+            }
+        }
+        if waypoints.len() < 2 {
+            waypoints = crate::state::default_random_waypoints(&survey);
+        }
+        let sec = extract_random_line(self.volume.as_ref(), &waypoints);
+        let width = sec.slice.width.max(1);
+        let height = sec.slice.height.max(1);
+        let mut rgba = RgbaImage::new(width as u32, height as u32);
+        for z in 0..height {
+            for x in 0..width {
+                let v = sec.slice.values[z * width + x];
+                rgba.put_pixel(
+                    x as u32,
+                    z as u32,
+                    image::Rgba(self.primary_mapper.map_rgba(v)),
+                );
+            }
+        }
+        // Compute normalized u position of each well along the composite line + draw vertical well sticks
+        self.well_section_markers.clear();
+        let z_span = (survey.z.stop() - survey.z.start).max(1e-5);
+        for &wi in &well_indices {
+            let w = &self.wells[wi];
+            let Some(&top) = w.trajectory.first() else {
+                continue;
+            };
+            let mut best_x = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            for (x, &[ci, cx_p]) in sec.trace_coords.iter().enumerate() {
+                let d2 = (ci - top[0]).powi(2) + (cx_p - top[1]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_x = x;
+                }
+            }
+            let u = best_x as f32 / (width.saturating_sub(1).max(1) as f32);
+            let mlist: Vec<(String, f32)> = w
+                .markers
+                .iter()
+                .map(|m| (m.name.clone(), ((m.z_value - survey.z.start) / z_span).clamp(0.0, 1.0)))
+                .collect();
+            // Paint crisp bright vertical well stick directly onto the composite section raster
+            let col_px = [
+                (w.color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (w.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (w.color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                255u8,
+            ];
+            for z in 0..height {
+                rgba.put_pixel(best_x as u32, z as u32, image::Rgba(col_px));
+            }
+            for (_, mv) in &mlist {
+                let mz = (mv * (height - 1) as f32).round() as usize;
+                let lo = best_x.saturating_sub(3);
+                let hi = (best_x + 3).min(width - 1);
+                for x in lo..=hi {
+                    rgba.put_pixel(x as u32, mz as u32, image::Rgba([255, 255, 255, 255]));
+                }
+            }
+            self.well_section_markers
+                .push((w.name.clone(), u, w.color, mlist));
+        }
+
+        let frame = Frame::new(rgba);
+        let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+        self.well_section_image = Some(ri.clone());
+        self.well_section_cache_key = Some(key);
+        Some(ri)
     }
 }
 

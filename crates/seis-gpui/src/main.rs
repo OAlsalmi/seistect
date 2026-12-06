@@ -12,6 +12,7 @@ mod theme;
 mod view_2d;
 mod viewport_3d;
 mod viz_tabs;
+mod wheeler_view;
 mod widgets;
 
 use gpui::{

@@ -137,7 +137,7 @@ pub struct SeisWorkstation {
     pub wells: Vec<WellBore>,
     pub active_well: usize,
 
-    // 2D Seismic Section Window state (Inline / Crossline / Z-Slice)
+    // 2D Seismic Section Window state (Inline / Crossline / Z-Slice / Well Composite / Map Attr)
     pub section_2d_axis: SliceAxis,
     pub section_2d_show_wiggles: bool,
     pub section_2d_show_overlays: bool,
@@ -145,6 +145,16 @@ pub struct SeisWorkstation {
     pub section_2d_dirty_axes: [bool; 3],
     pub dirty_section_2d: bool,
     pub section_2d_hover: Option<(f32, f32, f32, f32)>,
+    pub map_attr_image: Option<Arc<RenderImage>>,
+    pub map_attr_cache_key: Option<(usize, usize, usize, u8)>,
+    pub map_attr_summary: String,
+    pub well_section_image: Option<Arc<RenderImage>>,
+    pub well_section_cache_key: Option<(usize, Vec<usize>)>,
+    pub well_section_markers: Vec<(String, f32, [f32; 4], Vec<(String, f32)>)>,
+    pub wheeler_image: Option<Arc<RenderImage>>,
+    pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize)>,
+    pub wheeler_last_hiatus: f32,
+    pub wheeler_last_rgt_span: String,
 
     // Explicit Multi-Well Log View & Pinning state (zero presets — explicit unless pinned!)
     pub log_fixed_scale: bool,
@@ -504,6 +514,16 @@ impl SeisWorkstation {
             section_2d_dirty_axes: [true, true, true],
             dirty_section_2d: true,
             section_2d_hover: None,
+            map_attr_image: None,
+            map_attr_cache_key: None,
+            map_attr_summary: String::new(),
+            well_section_image: None,
+            well_section_cache_key: None,
+            well_section_markers: Vec::new(),
+            wheeler_image: None,
+            wheeler_cache_key: None,
+            wheeler_last_hiatus: 0.0,
+            wheeler_last_rgt_span: String::new(),
             log_fixed_scale: true,
             highlighted_log_curve: None,
             pinned_log_wells: Vec::new(),

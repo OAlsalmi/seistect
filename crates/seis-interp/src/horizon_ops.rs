@@ -1,0 +1,450 @@
+use seis_core::{SliceAxis, SurvInfo, VolumeBrick};
+use serde::{Deserialize, Serialize};
+
+use crate::horizon::Horizon3D;
+
+/// Attribute operator to extract along a 3D interpreted horizon surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HorizonAttrMode {
+    /// Trilinearly-interpolated instantaneous seismic amplitude directly on the surface.
+    Amplitude,
+    /// Root-Mean-Square amplitude in `[z - half_window, z + half_window]` around the surface.
+    RmsWindow { half_window: usize },
+    /// Peak absolute amplitude in `[z - half_window, z + half_window]` around the surface.
+    MaxAbsWindow { half_window: usize },
+    /// Mean positive-lobe amplitude (bright-spot indicator) in `[z - half_window, z + half_window]`.
+    MeanPositive { half_window: usize },
+}
+
+impl HorizonAttrMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Amplitude => "Amplitude",
+            Self::RmsWindow { .. } => "RMS Window",
+            Self::MaxAbsWindow { .. } => "Max |Amp|",
+            Self::MeanPositive { .. } => "Mean Pos",
+        }
+    }
+}
+
+/// 2D map grid `(n_il x n_xl)` extracted onto a horizon, isopach, or RGT stratal surface.
+/// Unpicked or undefined cells store `f32::NAN`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonAttributeMap {
+    pub name: String,
+    pub unit: String,
+    pub n_il: usize,
+    pub n_xl: usize,
+    pub values: Vec<f32>,
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+    pub valid_count: usize,
+    pub symmetric: bool,
+}
+
+impl HorizonAttributeMap {
+    pub fn from_grid(
+        name: impl Into<String>,
+        unit: impl Into<String>,
+        n_il: usize,
+        n_xl: usize,
+        values: Vec<f32>,
+        symmetric: bool,
+    ) -> Self {
+        assert_eq!(values.len(), n_il * n_xl);
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0f64;
+        let mut valid_count = 0usize;
+        for &v in &values {
+            if v.is_finite() {
+                if v < min {
+                    min = v;
+                }
+                if v > max {
+                    max = v;
+                }
+                sum += v as f64;
+                valid_count += 1;
+            }
+        }
+        if valid_count == 0 {
+            min = 0.0;
+            max = 1.0;
+        }
+        let mean = if valid_count > 0 {
+            (sum / valid_count as f64) as f32
+        } else {
+            0.0
+        };
+        Self {
+            name: name.into(),
+            unit: unit.into(),
+            n_il,
+            n_xl,
+            values,
+            min,
+            max,
+            mean,
+            valid_count,
+            symmetric,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, il: usize, xl: usize) -> Option<f32> {
+        let v = self.values[il * self.n_xl + xl];
+        v.is_finite().then_some(v)
+    }
+}
+
+/// 2D Chronostratigraphic Wheeler Diagram (`width` traces x `n_geo_time` geologic time bins).
+/// Bins where no seismic sample maps (erosion / non-deposition hiatus) are stored as `f32::NAN`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WheelerSection {
+    pub axis: SliceAxis,
+    pub slice_idx: usize,
+    pub width: usize,
+    pub n_geo_time: usize,
+    pub rgt_min: f32,
+    pub rgt_max: f32,
+    /// Row-major `[geo_time * width + x]`: amplitude in geologic time (`NaN` = hiatus).
+    pub values: Vec<f32>,
+    /// Fraction of grid cells occupied by hiatus / non-deposition gaps `[0, 1]`.
+    pub hiatus_fraction: f32,
+}
+
+#[inline]
+fn sample_trace_linear(trace: &[f32], zf: f32) -> f32 {
+    if trace.is_empty() {
+        return 0.0;
+    }
+    let zc = zf.clamp(0.0, (trace.len() - 1) as f32);
+    let z0 = zc.floor() as usize;
+    let z1 = (z0 + 1).min(trace.len() - 1);
+    let f = zc - z0 as f32;
+    trace[z0] * (1.0 - f) + trace[z1] * f
+}
+
+/// Extract a seismic attribute along an interpreted 3D horizon surface.
+pub fn extract_horizon_attribute(
+    brick: &VolumeBrick,
+    horizon: &Horizon3D,
+    mode: HorizonAttrMode,
+) -> HorizonAttributeMap {
+    let n_il = horizon.n_il.min(brick.layout.n_il);
+    let n_xl = horizon.n_xl.min(brick.layout.n_xl);
+    let n_z = brick.layout.n_z;
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let Some(zf) = horizon.get(il, xl) else {
+                continue;
+            };
+            let trc = brick.trace(il, xl);
+            let out = match mode {
+                HorizonAttrMode::Amplitude => sample_trace_linear(trc, zf),
+                HorizonAttrMode::RmsWindow { half_window } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    let mut ss = 0.0f64;
+                    let cnt = (hi - lo + 1).max(1);
+                    for &s in &trc[lo..=hi] {
+                        ss += (s as f64) * (s as f64);
+                    }
+                    (ss / cnt as f64).sqrt() as f32
+                }
+                HorizonAttrMode::MaxAbsWindow { half_window } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    trc[lo..=hi]
+                        .iter()
+                        .fold(0.0f32, |acc, &s| acc.max(s.abs()))
+                }
+                HorizonAttrMode::MeanPositive { half_window } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    let mut sum = 0.0f32;
+                    let cnt = (hi - lo + 1).max(1) as f32;
+                    for &s in &trc[lo..=hi] {
+                        if s > 0.0 {
+                            sum += s;
+                        }
+                    }
+                    sum / cnt
+                }
+            };
+            vals[il * n_xl + xl] = out;
+        }
+    }
+
+    HorizonAttributeMap::from_grid(
+        format!("{} · {}", horizon.name, mode.label()),
+        "amp",
+        n_il,
+        n_xl,
+        vals,
+        matches!(mode, HorizonAttrMode::Amplitude),
+    )
+}
+
+/// Compute vertical isopach / isochore thickness map `lower - upper` in physical survey Z units.
+pub fn compute_isopach(
+    upper: &Horizon3D,
+    lower: &Horizon3D,
+    survey: &SurvInfo,
+) -> (HorizonAttributeMap, usize) {
+    let n_il = upper.n_il.min(lower.n_il);
+    let n_xl = upper.n_xl.min(lower.n_xl);
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+    let mut crossings = 0usize;
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            if let (Some(zu), Some(zl)) = (upper.get(il, xl), lower.get(il, xl)) {
+                let dz = (zl - zu) * survey.z.step;
+                if dz < 0.0 {
+                    crossings += 1;
+                }
+                vals[il * n_xl + xl] = dz;
+            }
+        }
+    }
+
+    let map = HorizonAttributeMap::from_grid(
+        format!("Isopach ({} - {})", lower.name, upper.name),
+        survey.z_domain.unit_label(),
+        n_il,
+        n_xl,
+        vals,
+        false,
+    );
+    (map, crossings)
+}
+
+/// Extract an iso-chronostratigraphic stratal slice where `rgt(il, xl, z) == target_rgt`.
+pub fn extract_rgt_stratal_slice(
+    seismic: &VolumeBrick,
+    rgt: &VolumeBrick,
+    target_rgt: f32,
+) -> HorizonAttributeMap {
+    let n_il = seismic.layout.n_il.min(rgt.layout.n_il);
+    let n_xl = seismic.layout.n_xl.min(rgt.layout.n_xl);
+    let n_z = seismic.layout.n_z.min(rgt.layout.n_z);
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let rtrc = rgt.trace(il, xl);
+            let strc = seismic.trace(il, xl);
+            for z in 0..n_z.saturating_sub(1) {
+                let r0 = rtrc[z];
+                let r1 = rtrc[z + 1];
+                if (r0 <= target_rgt && target_rgt <= r1) || (r1 <= target_rgt && target_rgt <= r0)
+                {
+                    let denom = r1 - r0;
+                    let f = if denom.abs() > 1e-6 {
+                        ((target_rgt - r0) / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    vals[il * n_xl + xl] = strc[z] * (1.0 - f) + strc[z + 1] * f;
+                    break;
+                }
+            }
+        }
+    }
+
+    HorizonAttributeMap::from_grid(
+        format!("Stratal Slice (RGT={target_rgt:.1})"),
+        "amp",
+        n_il,
+        n_xl,
+        vals,
+        true,
+    )
+}
+
+/// Proportional stratal slice between two horizons (`alpha = 0.0` at upper, `1.0` at lower).
+pub fn extract_proportional_stratal_slice(
+    seismic: &VolumeBrick,
+    upper: &Horizon3D,
+    lower: &Horizon3D,
+    alpha: f32,
+) -> HorizonAttributeMap {
+    let a = alpha.clamp(0.0, 1.0);
+    let n_il = seismic.layout.n_il.min(upper.n_il).min(lower.n_il);
+    let n_xl = seismic.layout.n_xl.min(upper.n_xl).min(lower.n_xl);
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            if let (Some(zu), Some(zl)) = (upper.get(il, xl), lower.get(il, xl)) {
+                let zf = zu + a * (zl - zu);
+                vals[il * n_xl + xl] = sample_trace_linear(seismic.trace(il, xl), zf);
+            }
+        }
+    }
+
+    HorizonAttributeMap::from_grid(
+        format!("Proportional Stratal ({:.0}%)", a * 100.0),
+        "amp",
+        n_il,
+        n_xl,
+        vals,
+        true,
+    )
+}
+
+/// Build a 2D Chronostratigraphic Wheeler Diagram from a 3D seismic cube + 3D RGT volume.
+/// Maps each vertical trace's seismic samples into uniform geologic time bins `[rgt_min, rgt_max]`
+/// and leaves eroded / non-depositional gaps as `NaN` (hiatus).
+pub fn build_wheeler_section(
+    seismic: &VolumeBrick,
+    rgt: &VolumeBrick,
+    axis: SliceAxis,
+    slice_idx: usize,
+    n_geo_time: usize,
+) -> WheelerSection {
+    let n_il = seismic.layout.n_il.min(rgt.layout.n_il);
+    let n_xl = seismic.layout.n_xl.min(rgt.layout.n_xl);
+    let n_z = seismic.layout.n_z.min(rgt.layout.n_z);
+    let n_gt = n_geo_time.max(16);
+
+    let (width, clamped_idx) = match axis {
+        SliceAxis::Crossline => (n_il, slice_idx.min(n_xl.saturating_sub(1))),
+        _ => (n_xl, slice_idx.min(n_il.saturating_sub(1))),
+    };
+
+    // Determine global RGT bounds along this section
+    let mut rgt_min = f32::INFINITY;
+    let mut rgt_max = f32::NEG_INFINITY;
+    for x in 0..width {
+        let (il, xl) = if axis == SliceAxis::Crossline {
+            (x, clamped_idx)
+        } else {
+            (clamped_idx, x)
+        };
+        for &rv in rgt.trace(il, xl) {
+            if rv.is_finite() {
+                rgt_min = rgt_min.min(rv);
+                rgt_max = rgt_max.max(rv);
+            }
+        }
+    }
+    if !rgt_min.is_finite() || !rgt_max.is_finite() || (rgt_max - rgt_min).abs() < 1e-5 {
+        rgt_min = 0.0;
+        rgt_max = (n_z.saturating_sub(1)).max(1) as f32;
+    }
+
+    let span = (rgt_max - rgt_min).max(1e-5);
+    let mut sum_grid = vec![0.0f32; width * n_gt];
+    let mut cnt_grid = vec![0u32; width * n_gt];
+
+    for x in 0..width {
+        let (il, xl) = if axis == SliceAxis::Crossline {
+            (x, clamped_idx)
+        } else {
+            (clamped_idx, x)
+        };
+        let strc = seismic.trace(il, xl);
+        let rtrc = rgt.trace(il, xl);
+
+        for z in 0..n_z {
+            let rv = rtrc[z];
+            if !rv.is_finite() {
+                continue;
+            }
+            let gt_f = ((rv - rgt_min) / span) * (n_gt - 1) as f32;
+            let gt = gt_f.round().clamp(0.0, (n_gt - 1) as f32) as usize;
+            let idx = gt * width + x;
+            sum_grid[idx] += strc[z];
+            cnt_grid[idx] += 1;
+        }
+    }
+
+    let mut values = vec![f32::NAN; width * n_gt];
+    let mut hiatus_cells = 0usize;
+    for i in 0..values.len() {
+        if cnt_grid[i] > 0 {
+            values[i] = sum_grid[i] / cnt_grid[i] as f32;
+        } else {
+            hiatus_cells += 1;
+        }
+    }
+
+    let hiatus_fraction = hiatus_cells as f32 / (values.len().max(1) as f32);
+    WheelerSection {
+        axis,
+        slice_idx: clamped_idx,
+        width,
+        n_geo_time: n_gt,
+        rgt_min,
+        rgt_max,
+        values,
+        hiatus_fraction,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seis_core::{RangeStep, ZDomain, ZRange};
+
+    #[test]
+    fn horizon_attr_isopach_stratal_and_wheeler_work() {
+        let survey = SurvInfo {
+            name: "Test".into(),
+            inline: RangeStep::new(100, 107, 1),
+            crossline: RangeStep::new(200, 207, 1),
+            z: ZRange::new(1000.0, 4.0, 32),
+            z_domain: ZDomain::DepthMeters,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut seismic = VolumeBrick::zeros(8, 8, 32);
+        let mut rgt = VolumeBrick::zeros(8, 8, 32);
+        let mut h1 = Horizon3D::new("Top", 8, 8, [1.0, 0.8, 0.2, 1.0]);
+        let mut h2 = Horizon3D::new("Base", 8, 8, [0.2, 0.8, 1.0, 1.0]);
+
+        for il in 0..8 {
+            for xl in 0..8 {
+                let z_top = 8.0 + 0.5 * il as f32;
+                let z_bot = 18.0 + 0.5 * il as f32;
+                h1.set(il, xl, z_top);
+                h2.set(il, xl, z_bot);
+                for z in 0..32 {
+                    let g = z as f32 - 0.5 * il as f32;
+                    rgt.set(il, xl, z, g);
+                    seismic.set(il, xl, z, (g * 0.7).cos());
+                }
+            }
+        }
+
+        let rms = extract_horizon_attribute(&seismic, &h1, HorizonAttrMode::RmsWindow { half_window: 2 });
+        assert_eq!(rms.valid_count, 64);
+        assert!(rms.min >= 0.0 && rms.max > 0.1);
+
+        let (iso, crossings) = compute_isopach(&h1, &h2, &survey);
+        assert_eq!(crossings, 0);
+        assert!((iso.mean - 40.0).abs() < 1e-3);
+
+        let stratal = extract_rgt_stratal_slice(&seismic, &rgt, 8.0);
+        assert!(stratal.valid_count >= 50);
+
+        let prop = extract_proportional_stratal_slice(&seismic, &h1, &h2, 0.5);
+        assert_eq!(prop.valid_count, 64);
+
+        let wheeler = build_wheeler_section(&seismic, &rgt, SliceAxis::Inline, 4, 32);
+        assert_eq!(wheeler.width, 8);
+        assert_eq!(wheeler.n_geo_time, 32);
+        assert!(wheeler.hiatus_fraction < 0.5);
+    }
+}
