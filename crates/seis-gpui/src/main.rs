@@ -1,3 +1,4 @@
+mod crossplot_view;
 mod export_hub;
 mod f3_dataset;
 mod flattener_ui;

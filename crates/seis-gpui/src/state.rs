@@ -12,8 +12,9 @@ use seis_attrib::{
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
-    FaultSurface, Horizon3D, HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore,
-    build_interp_geometry, generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
+    FaultSurface, Geobody3D, Horizon3D, HorizonOracleReport, HorizonTracker, PointSet3D,
+    RgtOracleReport, SeedPoint, TrackerConfig, WellBore, WellTieReport, build_interp_geometry,
+    generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, RandomLineSection, SegyHeaderMapping,
@@ -136,6 +137,14 @@ pub struct SeisWorkstation {
     pub active_pointset: usize,
     pub wells: Vec<WellBore>,
     pub active_well: usize,
+    pub geobodies: Vec<Geobody3D>,
+    pub last_horizon_oracle: Option<HorizonOracleReport>,
+    pub last_well_tie_oracle: Option<WellTieReport>,
+    pub last_rgt_oracle: Option<RgtOracleReport>,
+    pub xplot_x_curve: String,
+    pub xplot_y_curve: String,
+    pub xplot_brush: Option<(f32, f32, f32, f32)>,
+    pub xplot_dragging: bool,
 
     // 2D Seismic Section Window state (Inline / Crossline / Z-Slice / Well Composite / Map Attr)
     pub section_2d_axis: SliceAxis,
@@ -507,6 +516,14 @@ impl SeisWorkstation {
             active_pointset: 0,
             wells,
             active_well: 0,
+            geobodies: Vec::new(),
+            last_horizon_oracle: None,
+            last_well_tie_oracle: None,
+            last_rgt_oracle: None,
+            xplot_x_curve: "GR".into(),
+            xplot_y_curve: "RHOB".into(),
+            xplot_brush: None,
+            xplot_dragging: false,
             section_2d_axis: SliceAxis::Inline,
             section_2d_show_wiggles: false,
             section_2d_show_overlays: true,

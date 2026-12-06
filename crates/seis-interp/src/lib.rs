@@ -1,15 +1,22 @@
 pub mod fault;
+pub mod geobody;
 pub mod horizon;
 pub mod horizon_ops;
 pub mod mesh;
+pub mod oracles;
 pub mod pointset;
 pub mod well;
 
 pub use fault::{FaultStick, FaultSurface};
+pub use geobody::{Geobody3D, extract_geobodies};
 pub use horizon::{Horizon3D, HorizonTracker, SeedPoint, TrackEvent, TrackerConfig};
 pub use horizon_ops::{
     HorizonAttrMode, HorizonAttributeMap, WheelerSection, build_wheeler_section, compute_isopach,
     extract_horizon_attribute, extract_proportional_stratal_slice, extract_rgt_stratal_slice,
+};
+pub use oracles::{
+    HorizonOracleReport, RgtOracleReport, TimeDepthTable, WellMarkerMistie, WellTieReport,
+    compute_well_tie_oracle, verify_horizon_oracle, verify_rgt_oracle,
 };
 pub use mesh::{
     InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry, grid_to_scene,

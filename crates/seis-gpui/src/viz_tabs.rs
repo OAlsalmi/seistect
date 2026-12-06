@@ -31,6 +31,7 @@ pub enum TreeObjectKind {
     WellTrajectory,
     WellLogCurve,
     SeismicWellTie,
+    Geobody,
 }
 
 /// How a visualization window supports displaying a given `TreeObjectKind`.
@@ -85,6 +86,8 @@ pub enum VizWindowKind {
     WellLogs,
     /// Chronostratigraphic Wheeler Diagram (Geologic Time via RGT vs. Space + Hiatus gaps).
     Wheeler,
+    /// Interactive Rock-Physics Crossplot (X vs Y curves/attributes + cluster brushing + Oracles QC).
+    Crossplot,
 }
 
 impl VizWindowKind {
@@ -95,6 +98,7 @@ impl VizWindowKind {
             Self::Map2D => Icon::Map2D,
             Self::WellLogs => Icon::LogTracks,
             Self::Wheeler => Icon::Layers,
+            Self::Crossplot => Icon::Gauge,
         }
     }
 
@@ -105,6 +109,7 @@ impl VizWindowKind {
             Self::Map2D => ACCENT_HORIZON,
             Self::WellLogs => ACCENT_WELL,
             Self::Wheeler => 0x34d399,
+            Self::Crossplot => 0xf472b6,
         }
     }
 
@@ -115,6 +120,7 @@ impl VizWindowKind {
             Self::Map2D => "2D MAP",
             Self::WellLogs => "LOG",
             Self::Wheeler => "WHEELER",
+            Self::Crossplot => "XPLOT",
         }
     }
 
@@ -133,7 +139,8 @@ impl VizWindowKind {
                 | HorizonSurface
                 | FaultSurface
                 | PointSet
-                | WellTrajectory,
+                | WellTrajectory
+                | Geobody,
             ) => MultiToggle,
             (Self::Scene3D, WellLogCurve | SeismicWellTie) => Unsupported,
 
@@ -141,7 +148,7 @@ impl VizWindowKind {
             (Self::Section2D, SeismicInline | SeismicCrossline) => ExclusiveSelect,
             (
                 Self::Section2D,
-                HorizonSurface | FaultSurface | PointSet | WellTrajectory,
+                HorizonSurface | FaultSurface | PointSet | WellTrajectory | Geobody,
             ) => MultiToggle,
             (
                 Self::Section2D,
@@ -151,7 +158,7 @@ impl VizWindowKind {
             // 2D Map / Z-Slice (plan view): Z-Slice + horizon Z-contours + fault traces + pierce pts
             (
                 Self::Map2D,
-                SeismicZSlice | HorizonSurface | FaultSurface | PointSet | WellTrajectory,
+                SeismicZSlice | HorizonSurface | FaultSurface | PointSet | WellTrajectory | Geobody,
             ) => MultiToggle,
             (
                 Self::Map2D,
@@ -172,7 +179,8 @@ impl VizWindowKind {
                 | SeismicVolumeCloud
                 | HorizonSurface
                 | FaultSurface
-                | PointSet,
+                | PointSet
+                | Geobody,
             ) => Unsupported,
 
             // Chronostratigraphic Wheeler Window: vertical Inline/Crossline in Geologic Time + horizons/wells
@@ -185,6 +193,23 @@ impl VizWindowKind {
                 | FaultSurface
                 | PointSet
                 | WellLogCurve
+                | SeismicWellTie
+                | Geobody,
+            ) => Unsupported,
+
+            // Rock-Physics Crossplot Window: Well Curves, Wells, Horizons & Geobodies ONLY
+            (
+                Self::Crossplot,
+                WellTrajectory | WellLogCurve | HorizonSurface | Geobody,
+            ) => MultiToggle,
+            (
+                Self::Crossplot,
+                SeismicInline
+                | SeismicCrossline
+                | SeismicZSlice
+                | SeismicVolumeCloud
+                | FaultSurface
+                | PointSet
                 | SeismicWellTie,
             ) => Unsupported,
         }
@@ -196,11 +221,12 @@ impl VizWindowKind {
 
     pub fn supported_summary(self) -> &'static str {
         match self {
-            Self::Scene3D => "Slices · 3D Cloud · Horizons · Faults · Points · Wells",
-            Self::Section2D => "Inline / Crossline / Well-Line · Horizons · Faults · Points · Wells",
-            Self::Map2D => "Z-Slice / Horizon Attr / Isopach / Stratal · Contours · Wells",
+            Self::Scene3D => "Slices · 3D Cloud · Horizons · Faults · Points · Wells · Geobodies",
+            Self::Section2D => "Inline / Crossline / Well-Line · Horizons · Faults · Wells · Geobodies",
+            Self::Map2D => "Z-Slice / Horizon Attr / Isopach / Stratal · Contours · Geobodies",
             Self::WellLogs => "Wells (multi) · Log Curves · Seismic Tie / Synthetic",
             Self::Wheeler => "Chronostrat Inline/Crossline (RGT) · Horizons · Wells",
+            Self::Crossplot => "Wells · Log Curves · Horizon Attrs · Geobodies + Oracles QC",
         }
     }
 }
@@ -214,7 +240,8 @@ impl TreeObjectKind {
             | Self::HorizonSurface
             | Self::FaultSurface
             | Self::PointSet
-            | Self::WellTrajectory => VizWindowKind::Scene3D,
+            | Self::WellTrajectory
+            | Self::Geobody => VizWindowKind::Scene3D,
             Self::WellLogCurve | Self::SeismicWellTie => VizWindowKind::WellLogs,
         }
     }
@@ -227,7 +254,8 @@ impl TreeObjectKind {
             Self::SeismicVolumeCloud => "3D only",
             Self::HorizonSurface | Self::FaultSurface | Self::PointSet => "3D / 2D",
             Self::WellTrajectory => "3D / 2D / Log",
-            Self::WellLogCurve | Self::SeismicWellTie => "Log only",
+            Self::WellLogCurve | Self::SeismicWellTie => "Log / XPlot",
+            Self::Geobody => "3D / 2D / XPlot",
         }
     }
 }
@@ -450,6 +478,22 @@ impl VizWindow {
             vis,
         }
     }
+
+    pub fn new_crossplot(id: u64, seq: usize, vis: WindowVisibility) -> Self {
+        Self {
+            id,
+            kind: VizWindowKind::Crossplot,
+            title: format!("Crossplot #{seq}"),
+            section_axis: SliceAxis::Inline,
+            section_wiggles: false,
+            section_overlays: true,
+            section_well_composite: false,
+            map_mode: Map2DMode::ZSlice,
+            active_well: 0,
+            log_fixed_scale: true,
+            vis,
+        }
+    }
 }
 
 impl SeisWorkstation {
@@ -608,6 +652,7 @@ impl SeisWorkstation {
             VizWindowKind::Wheeler => {
                 self.section_2d_axis = tab.section_axis;
             }
+            VizWindowKind::Crossplot => {}
         }
     }
 
@@ -655,6 +700,7 @@ impl SeisWorkstation {
                 VizWindowKind::Wheeler => {
                     tab.section_axis = ax;
                 }
+                VizWindowKind::Crossplot => {}
             }
         }
     }
@@ -788,7 +834,32 @@ impl SeisWorkstation {
             VizWindowKind::Wheeler => {
                 self.add_wheeler_tab();
             }
+            VizWindowKind::Crossplot => {
+                self.add_crossplot_tab();
+            }
         }
+    }
+
+    /// Manually add a new Rock-Physics Crossplot + Oracles QC tab and focus it.
+    pub fn add_crossplot_tab(&mut self) {
+        self.sync_runtime_into_active_tab();
+        let id = self.next_viz_tab_id;
+        self.next_viz_tab_id += 1;
+        let seq = self
+            .viz_tabs
+            .iter()
+            .filter(|t| t.kind == VizWindowKind::Crossplot)
+            .count()
+            + 1;
+        let vis = self.make_default_window_vis();
+        let tab = VizWindow::new_crossplot(id, seq, vis);
+        if !self.viz_tabs.is_empty() {
+            self.secondary_viz_tab = Some(self.active_viz_tab);
+        }
+        self.viz_tabs.push(tab);
+        let new_idx = self.viz_tabs.len() - 1;
+        self.active_viz_tab = new_idx;
+        self.status_msg = format!("Opened Crossplot #{seq} (Rock-Physics + Oracles QC)");
     }
 
     /// Manually add a new Chronostratigraphic Wheeler Diagram tab and focus it.
@@ -1374,6 +1445,16 @@ impl SeisWorkstation {
                     this.add_wheeler_tab();
                     cx.notify();
                 })),
+            ))
+            .child(add_pill(
+                "tab-add-xplot",
+                Icon::Gauge,
+                0xf472b6,
+                "+ XPlot",
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.add_crossplot_tab();
+                    cx.notify();
+                })),
             ));
 
         // Tile 2-Up / Single switcher
@@ -1733,6 +1814,7 @@ impl SeisWorkstation {
             }
             VizWindowKind::WellLogs => self.render_log_view(tab_idx, cx),
             VizWindowKind::Wheeler => self.render_wheeler_view(tab_idx, window, cx),
+            VizWindowKind::Crossplot => self.render_crossplot_view(tab_idx, cx),
         }
     }
 }
@@ -1882,6 +1964,14 @@ mod tests {
         assert_eq!(Wheeler.supports(SeismicZSlice), Unsupported);
         assert_eq!(Wheeler.supports(WellLogCurve), Unsupported);
 
+        // Crossplot Window supports Wells, Log Curves, Horizons & Geobodies, NOT seismic slices
+        assert_eq!(Crossplot.supports(WellTrajectory), MultiToggle);
+        assert_eq!(Crossplot.supports(WellLogCurve), MultiToggle);
+        assert_eq!(Crossplot.supports(HorizonSurface), MultiToggle);
+        assert_eq!(Crossplot.supports(Geobody), MultiToggle);
+        assert_eq!(Crossplot.supports(SeismicInline), Unsupported);
+        assert_eq!(Crossplot.supports(SeismicZSlice), Unsupported);
+
         // Every object's preferred_window() MUST be able to display that object!
         for obj in [
             SeismicInline,
@@ -1894,6 +1984,7 @@ mod tests {
             WellTrajectory,
             WellLogCurve,
             SeismicWellTie,
+            Geobody,
         ] {
             assert!(
                 obj.preferred_window().can_display(obj),
