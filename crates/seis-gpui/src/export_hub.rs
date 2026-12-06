@@ -71,7 +71,7 @@ fn slice_to_rgba_image(slice: &SliceData, mapper: &ColorMapper) -> Option<RgbaIm
 }
 
 /// Convert GPUI's BGRA `RenderImage` frame 0 back into an RGBA `RgbaImage` for PNG export.
-fn render_image_to_rgba(img: &gpui::RenderImage) -> Option<RgbaImage> {
+pub(crate) fn render_image_to_rgba(img: &gpui::RenderImage) -> Option<RgbaImage> {
     let bytes = img.as_bytes(0)?;
     let sz = img.size(0);
     let w = sz.width.0 as u32;

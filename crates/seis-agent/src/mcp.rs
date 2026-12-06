@@ -1,16 +1,99 @@
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
 
+use crate::ipc::{BridgeClientError, LiveBridgeRequest, send_request};
 use crate::kernel::{AgentCommand, WorkspaceKernel};
 
+/// Execution mode for `McpServer`:
+/// - `AutoLive`: probes the running `seistect-gpui` Unix socket on every command for real-time
+///   desktop Co-Presence; transparently falls back to a lazily-loaded headless `WorkspaceKernel`
+///   when no desktop window is running.
+/// - `HeadlessOnly`: always executes against an in-process `WorkspaceKernel` (e.g., `--headless` or unit tests).
+pub enum McpDispatchMode {
+    AutoLive {
+        socket_path: PathBuf,
+        workspace_root: PathBuf,
+        headless_fallback: Option<WorkspaceKernel>,
+    },
+    HeadlessOnly(WorkspaceKernel),
+}
+
 /// Standards-compliant JSON-RPC 2.0 Model Context Protocol (MCP) server
-/// exposing SeisTect's `WorkspaceKernel` to autonomous geoscience agents.
+/// exposing SeisTect's `WorkspaceKernel` (and live `seistect-gpui` desktop sessions)
+/// to autonomous geoscience agents.
 pub struct McpServer {
-    pub kernel: WorkspaceKernel,
+    pub mode: McpDispatchMode,
+    next_ipc_id: u64,
 }
 
 impl McpServer {
+    /// Construct a standalone headless MCP server around an explicit `WorkspaceKernel`.
     pub fn new(kernel: WorkspaceKernel) -> Self {
-        Self { kernel }
+        Self {
+            mode: McpDispatchMode::HeadlessOnly(kernel),
+            next_ipc_id: 1,
+        }
+    }
+
+    /// Construct an auto-attaching MCP server that forwards live to `seistect-gpui` when running
+    /// and lazily falls back to a headless `WorkspaceKernel` otherwise.
+    pub fn new_auto_live(socket_path: PathBuf, workspace_root: PathBuf) -> Self {
+        Self {
+            mode: McpDispatchMode::AutoLive {
+                socket_path,
+                workspace_root,
+                headless_fallback: None,
+            },
+            next_ipc_id: 1,
+        }
+    }
+
+    /// Access the in-process headless kernel (if initialized).
+    pub fn headless_kernel(&self) -> Option<&WorkspaceKernel> {
+        match &self.mode {
+            McpDispatchMode::HeadlessOnly(k) => Some(k),
+            McpDispatchMode::AutoLive {
+                headless_fallback, ..
+            } => headless_fallback.as_ref(),
+        }
+    }
+
+    fn execute_command(&mut self, actor: &str, cmd: AgentCommand) -> Result<Value, String> {
+        let req_id = self.next_ipc_id;
+        self.next_ipc_id += 1;
+        match &mut self.mode {
+            McpDispatchMode::HeadlessOnly(k) => k.execute(actor, cmd),
+            McpDispatchMode::AutoLive {
+                socket_path,
+                workspace_root,
+                headless_fallback,
+            } => {
+                let req = LiveBridgeRequest {
+                    id: req_id,
+                    actor: actor.to_string(),
+                    command: cmd.clone(),
+                };
+                match send_request(socket_path, &req) {
+                    Ok(resp) => {
+                        if resp.ok {
+                            Ok(resp.data.unwrap_or_else(|| json!({ "ok": true })))
+                        } else {
+                            Err(resp
+                                .error
+                                .unwrap_or_else(|| "Live desktop command failed".to_string()))
+                        }
+                    }
+                    Err(BridgeClientError::Unavailable(_)) => {
+                        // Desktop window not running -> transparently fall back to lazy headless kernel
+                        let kernel = headless_fallback
+                            .get_or_insert_with(|| WorkspaceKernel::load_f3_or_synthetic(workspace_root));
+                        kernel.execute(actor, cmd)
+                    }
+                    Err(BridgeClientError::Protocol(msg)) => Err(msg),
+                }
+            }
+        }
     }
 
     /// Process a single JSON-RPC 2.0 request line and return an optional JSON-RPC response line
@@ -70,6 +153,11 @@ impl McpServer {
                         "uri": "seistect://workspace/provenance",
                         "name": "SeisTect Provenance Log",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "seistect://workspace/ui_state",
+                        "name": "SeisTect Live Desktop UI State",
+                        "mimeType": "application/json"
                     }
                 ]
             })),
@@ -77,9 +165,10 @@ impl McpServer {
                 let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
                 let cmd = match uri {
                     "seistect://workspace/provenance" => AgentCommand::GetProvenanceLog,
+                    "seistect://workspace/ui_state" => AgentCommand::GetLiveUiState,
                     _ => AgentCommand::ListWorkspace,
                 };
-                match self.kernel.execute("MCP-Resource", cmd) {
+                match self.execute_command("MCP-Resource", cmd) {
                     Ok(v) => Ok(json!({
                         "contents": [{
                             "uri": uri,
@@ -124,7 +213,10 @@ impl McpServer {
                 let z0 = args["z_start"].as_u64().unwrap_or(0) as usize;
                 let z1 = args["z_end"].as_u64().unwrap_or(32) as usize;
                 AgentCommand::StatsRoi {
-                    volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    volume_id: args
+                        .get("volume_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
                     il_range: [il0, il1],
                     xl_range: [xl0, xl1],
                     z_range: [z0, z1],
@@ -132,7 +224,10 @@ impl McpServer {
             }
             "seistect_sample_along_well" => AgentCommand::SampleAlongWell {
                 well_name: args["well_name"].as_str().unwrap_or("").to_string(),
-                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
             },
             "seistect_compute_dip_volumes" => AgentCommand::ComputeDipVolumes,
             "seistect_compute_sweetness" => AgentCommand::ComputeSweetnessDag,
@@ -149,7 +244,10 @@ impl McpServer {
                 half_window: args["half_window"].as_u64().unwrap_or(4) as usize,
             },
             "seistect_extract_geobodies" => AgentCommand::ExtractGeobodies {
-                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
                 threshold_sigma: args["threshold_sigma"].as_f64().unwrap_or(2.2) as f32,
                 min_voxels: args["min_voxels"].as_u64().unwrap_or(15) as usize,
                 max_bodies: args["max_bodies"].as_u64().unwrap_or(8) as usize,
@@ -168,7 +266,10 @@ impl McpServer {
                     .as_str()
                     .unwrap_or("/tmp/seistect_probe.png")
                     .to_string(),
-                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
                 horizon_name: args
                     .get("horizon_name")
                     .and_then(|v| v.as_str())
@@ -189,10 +290,50 @@ impl McpServer {
                 accept: args["accept"].as_bool().unwrap_or(true),
             },
             "seistect_provenance_log" => AgentCommand::GetProvenanceLog,
+            // Live Desktop Co-Presence UI Tools
+            "seistect_focus_grid" => AgentCommand::FocusGrid {
+                il_idx: args["il_idx"].as_u64().unwrap_or(0) as usize,
+                xl_idx: args["xl_idx"].as_u64().unwrap_or(0) as usize,
+                z_idx: args["z_idx"].as_u64().unwrap_or(0) as usize,
+            },
+            "seistect_set_camera" => AgentCommand::SetCamera {
+                yaw_deg: args.get("yaw_deg").and_then(|v| v.as_f64()).map(|v| v as f32),
+                pitch_deg: args
+                    .get("pitch_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                distance: args
+                    .get("distance")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                reset: args["reset"].as_bool().unwrap_or(false),
+            },
+            "seistect_open_window" => AgentCommand::OpenVizWindow {
+                kind: args["kind"].as_str().unwrap_or("3d").to_string(),
+                tile_2up: args.get("tile_2up").and_then(|v| v.as_bool()),
+                axis: args
+                    .get("axis")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                map_mode: args
+                    .get("map_mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            },
+            "seistect_select_volume" => AgentCommand::SelectVolume {
+                volume_id: args["volume_id"].as_u64().unwrap_or(0) as usize,
+            },
+            "seistect_capture_live_viewport" => AgentCommand::CaptureLiveViewport {
+                output_path: args["output_path"]
+                    .as_str()
+                    .unwrap_or("/tmp/seistect_live_viewport.png")
+                    .to_string(),
+            },
+            "seistect_get_ui_state" => AgentCommand::GetLiveUiState,
             other => return Err((-32602, format!("Unknown tool: {other}"))),
         };
 
-        match self.kernel.execute("MCP-Agent", cmd) {
+        match self.execute_command("MCP-Agent", cmd) {
             Ok(data) => Ok(json!({
                 "content": [{
                     "type": "text",
@@ -214,7 +355,7 @@ impl McpServer {
         vec![
             json!({
                 "name": "seistect_list_workspace",
-                "description": "List survey geometry, registered 3D volumes, interpreted horizons, wells, and extracted 3D geobodies.",
+                "description": "List survey geometry, execution_mode (live_desktop vs headless), registered 3D volumes, horizons, wells, geobodies, and hypotheses.",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
@@ -359,6 +500,69 @@ impl McpServer {
                 "description": "Return the replayable provenance audit trail of all workspace commands executed.",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
+            json!({
+                "name": "seistect_focus_grid",
+                "description": "Navigate the live desktop 3D/2D crosshair and active Inline/Crossline/Z-Slice indices to a target grid coordinate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "il_idx": { "type": "integer" },
+                        "xl_idx": { "type": "integer" },
+                        "z_idx": { "type": "integer" }
+                    },
+                    "required": ["il_idx", "xl_idx", "z_idx"]
+                }
+            }),
+            json!({
+                "name": "seistect_set_camera",
+                "description": "Orbit, zoom, or reset the live desktop 3D wgpu camera.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "yaw_deg": { "type": "number" },
+                        "pitch_deg": { "type": "number" },
+                        "distance": { "type": "number" },
+                        "reset": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_open_window",
+                "description": "Open or focus a live desktop visualization window (3d, 2d, map, log, wheeler, crossplot) and optionally enable 2-Up tiling.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["3d", "2d", "map", "log", "wheeler", "crossplot"] },
+                        "tile_2up": { "type": "boolean" },
+                        "axis": { "type": "string", "enum": ["inline", "crossline", "well_composite"] },
+                        "map_mode": { "type": "string", "enum": ["zslice", "horizon_rms", "horizon_amp", "isopach", "stratal"] }
+                    },
+                    "required": ["kind"]
+                }
+            }),
+            json!({
+                "name": "seistect_select_volume",
+                "description": "Switch the active 3D/2D seismic volume in the live desktop workstation to any registered VolumeId.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "volume_id": { "type": "integer" } },
+                    "required": ["volume_id"]
+                }
+            }),
+            json!({
+                "name": "seistect_capture_live_viewport",
+                "description": "Capture the exact live desktop 3D wgpu framebuffer (or active 2D/Map/Wheeler texture) as a PNG image for multimodal vision inspection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "output_path": { "type": "string" } },
+                    "required": ["output_path"]
+                }
+            }),
+            json!({
+                "name": "seistect_get_ui_state",
+                "description": "Inspect the live desktop workstation UI state (open tabs, active tab, tile mode, slices, camera, active volume, and read-only lock status).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
         ]
     }
 }
@@ -366,7 +570,10 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{LiveBridgeListener, LiveBridgeResponse, serve_connection};
     use seis_io::SyntheticConfig;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     #[test]
     fn mcp_server_handles_full_autonomous_geology_session() {
@@ -378,7 +585,7 @@ mod tests {
         });
         let mut srv = McpServer::new(kernel);
 
-        // 1. Initialize & list tools
+        // 1. Initialize & list tools (now 21 tools including live UI co-presence tools)
         let init = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .unwrap();
@@ -388,9 +595,9 @@ mod tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
             .unwrap();
         let tools_v: Value = serde_json::from_str(&tools).unwrap();
-        assert!(tools_v["result"]["tools"].as_array().unwrap().len() >= 11);
+        assert!(tools_v["result"]["tools"].as_array().unwrap().len() >= 20);
 
-        // 2. Compute Dip volumes & Sweetness DAG via MCP
+        // 2. Compute Dip volumes via MCP
         let dip_resp = srv
             .handle_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"seistect_compute_dip_volumes","arguments":{}}}"#,
@@ -432,7 +639,7 @@ mod tests {
         let probe_resp = srv.handle_line(&req.to_string()).unwrap();
         assert!(probe_resp.contains("width_px"));
         let bytes = std::fs::read(&tmp_png).expect("probe png written");
-        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]); // PNG magic
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let _ = std::fs::remove_file(&tmp_png);
 
         // 6. Run Autonomous Discovery Scan & Accept Hypothesis #1 via MCP
@@ -442,7 +649,7 @@ mod tests {
             )
             .unwrap();
         assert!(scan_resp.contains("hypotheses"));
-        assert!(!srv.kernel.hypotheses.is_empty());
+        assert!(!srv.headless_kernel().unwrap().hypotheses.is_empty());
 
         let rev_resp = srv
             .handle_line(
@@ -452,6 +659,94 @@ mod tests {
         assert!(rev_resp.contains("ACCEPTED"));
 
         // 7. Verify provenance log captured all autonomous steps
-        assert!(srv.kernel.provenance.len() >= 5);
+        assert!(srv.headless_kernel().unwrap().provenance.len() >= 5);
+    }
+
+    #[test]
+    fn mcp_auto_live_attaches_to_socket_and_falls_back_when_absent() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "seistect_mcp_autolive_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let listener = LiveBridgeListener::bind(&sock_path).expect("bind test socket");
+        let live_kernel = Arc::new(Mutex::new(WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il: 16,
+            n_xl: 16,
+            n_z: 32,
+            ..Default::default()
+        })));
+        let lk_srv = live_kernel.clone();
+
+        let srv_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(stream) = listener.accept() {
+                    let k = lk_srv.clone();
+                    serve_connection(stream, move |req| {
+                        let mut guard = k.lock().unwrap();
+                        let g = &mut *guard;
+                        let mut seq = 100u64;
+                        let mut view = crate::kernel::DomainViewMut {
+                            volumes: &mut g.volumes,
+                            engine: &mut g.engine,
+                            horizons: &mut g.horizons,
+                            faults: &mut g.faults,
+                            point_sets: &mut g.point_sets,
+                            wells: &mut g.wells,
+                            geobodies: &mut g.geobodies,
+                            hypotheses: &mut g.hypotheses,
+                            provenance: &mut g.provenance,
+                            next_seq: &mut seq,
+                        };
+                        match view.execute(&req.actor, req.command, "live_desktop") {
+                            Ok((data, _)) => LiveBridgeResponse::ok(req.id, data),
+                            Err(err) => LiveBridgeResponse::err(req.id, err),
+                        }
+                    });
+                }
+            }
+        });
+
+        let mut mcp = McpServer::new_auto_live(sock_path.clone(), PathBuf::from("."));
+        let r_list = mcp
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"seistect_list_workspace","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(r_list.contains("live_desktop"));
+
+        let r_scan = mcp
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"seistect_run_discovery_scan","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(r_scan.contains("hypotheses"));
+        srv_thread.join().expect("live server thread joined");
+        assert!(!live_kernel.lock().unwrap().hypotheses.is_empty());
+
+        // Now verify read-only classification helper
+        assert!(!AgentCommand::ListWorkspace.is_mutating());
+        assert!(!AgentCommand::GetLiveUiState.is_mutating());
+        assert!(AgentCommand::RunDiscoveryScan.is_mutating());
+        assert!(AgentCommand::OpenVizWindow {
+            kind: "crossplot".into(),
+            tile_2up: Some(true),
+            axis: None,
+            map_mode: None,
+        }
+        .is_mutating());
+
+        // Fallback test: non-existent socket path falls back to headless seamlessly
+        let absent = std::env::temp_dir().join("seistect_definitely_not_running_99999.sock");
+        let mut mcp_fb = McpServer::new_auto_live(absent, PathBuf::from("/nonexistent_dir"));
+        let r_fb = mcp_fb
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"seistect_list_workspace","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(r_fb.contains("headless"));
     }
 }

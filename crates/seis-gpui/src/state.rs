@@ -27,6 +27,7 @@ use seis_render::{
 };
 use smallvec::SmallVec;
 
+use crate::agent_bridge::LiveBridgeHandle;
 use crate::export_hub::PickUndoEntry;
 use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, MojoSubTab, detect_flattener_python,
@@ -258,6 +259,15 @@ pub struct SeisWorkstation {
     pub secondary_viz_tab: Option<usize>,
     pub tile_split_mode: bool,
     pub next_viz_tab_id: u64,
+
+    // Live Agent <-> GPUI Co-Presence IPC Bridge
+    pub agent_bridge: Option<LiveBridgeHandle>,
+    pub agent_socket_path: PathBuf,
+    pub agent_read_only: bool,
+    pub agent_modal_open: bool,
+    pub agent_provenance: Vec<seis_agent::ProvenanceEntry>,
+    pub agent_next_seq: u64,
+    pub agent_ops_count: usize,
 }
 
 impl SeisWorkstation {
@@ -270,6 +280,21 @@ impl SeisWorkstation {
             while wake_rx.recv().await.is_ok() {
                 let updated = this.update_in(cx, |this, window, cx| {
                     this.consume_completed_frame(window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Spawn the zero-polling Live Agent <-> GPUI IPC Bridge on a per-user Unix socket
+        let (bridge_handle, ipc_rx) = LiveBridgeHandle::spawn();
+        let agent_socket_path = bridge_handle.socket_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(call) = ipc_rx.recv().await {
+                let updated = this.update_in(cx, |this, window, cx| {
+                    this.handle_live_ipc_call(call, window, cx);
                 });
                 if updated.is_err() {
                     break;
@@ -620,6 +645,13 @@ impl SeisWorkstation {
             secondary_viz_tab: Some(1),
             tile_split_mode: false,
             next_viz_tab_id: 4,
+            agent_bridge: Some(bridge_handle),
+            agent_socket_path,
+            agent_read_only: false,
+            agent_modal_open: false,
+            agent_provenance: Vec::new(),
+            agent_next_seq: 1,
+            agent_ops_count: 0,
         }
     }
 

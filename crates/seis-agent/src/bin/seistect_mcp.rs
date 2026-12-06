@@ -1,16 +1,38 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use seis_agent::{McpServer, WorkspaceKernel};
+use seis_agent::{McpServer, WorkspaceKernel, default_socket_path};
 
 fn main() {
-    let root = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut headless = false;
+    let mut root: Option<PathBuf> = None;
+    let mut socket_override: Option<PathBuf> = None;
 
-    let kernel = WorkspaceKernel::load_f3_or_synthetic(&root);
-    let mut server = McpServer::new(kernel);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--headless" => headless = true,
+            "--socket" => {
+                if let Some(p) = args.next() {
+                    socket_override = Some(PathBuf::from(p));
+                }
+            }
+            other if !other.starts_with('-') && root.is_none() => {
+                root = Some(PathBuf::from(other));
+            }
+            _ => {}
+        }
+    }
+
+    let workspace_root =
+        root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut server = if headless {
+        let kernel = WorkspaceKernel::load_f3_or_synthetic(&workspace_root);
+        McpServer::new(kernel)
+    } else {
+        let sock = socket_override.unwrap_or_else(default_socket_path);
+        McpServer::new_auto_live(sock, workspace_root)
+    };
 
     let stdin = io::stdin();
     let stdout = io::stdout();

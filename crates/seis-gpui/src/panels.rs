@@ -163,11 +163,70 @@ impl SeisWorkstation {
             )
             .child(view_switcher)
             .child(
-                // Panel visibility & Quick-Start Guide
+                // Live MCP Co-Presence Pill + Panel visibility & Quick-Start Guide
                 div()
                     .flex()
                     .items_center()
                     .gap(px(5.))
+                    .child({
+                        let listening = self
+                            .agent_bridge
+                            .as_ref()
+                            .is_some_and(|b| b.is_listening());
+                        let dot_col = if !listening {
+                            0xf43f5e
+                        } else if self.agent_read_only {
+                            0xf59e0b
+                        } else {
+                            0x34d399
+                        };
+                        let label = if !listening {
+                            "MCP Off".to_string()
+                        } else if self.agent_read_only {
+                            format!("MCP RO · {}", self.agent_ops_count)
+                        } else if self.agent_ops_count > 0 {
+                            format!("MCP Live · {}", self.agent_ops_count)
+                        } else {
+                            "MCP Live".to_string()
+                        };
+                        div()
+                            .id("hdr-mcp-live")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(if self.agent_modal_open {
+                                c(BG_ACTIVE_TINT)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.agent_modal_open = !this.agent_modal_open;
+                                    this.export_modal_open = false;
+                                    this.guide_modal_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(4.))
+                                    .bg(c(dot_col)),
+                            )
+                            .child(label)
+                    })
                     .child(icon_action_button(
                         "hdr-toggle-sidebar",
                         Icon::Sidebar,
@@ -1350,7 +1409,13 @@ impl SeisWorkstation {
             .text_color(c(TEXT_MUTED))
             .child(self.status_msg.clone())
             .child(format!(
-                "{gpu_tag}  ·  {}  ·  {}",
+                "MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
+                if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
+                    if self.agent_read_only { "RO" } else { "Live" }
+                } else {
+                    "Off"
+                },
+                self.agent_ops_count,
                 self.storage_label,
                 self.engine.backend_name()
             ))

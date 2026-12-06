@@ -110,6 +110,103 @@ pub enum AgentCommand {
         accept: bool,
     },
     GetProvenanceLog,
+    // Live Desktop Co-Presence UI Commands (gracefully report headless metadata when no GUI is attached)
+    FocusGrid {
+        il_idx: usize,
+        xl_idx: usize,
+        z_idx: usize,
+    },
+    SetCamera {
+        yaw_deg: Option<f32>,
+        pitch_deg: Option<f32>,
+        distance: Option<f32>,
+        reset: bool,
+    },
+    OpenVizWindow {
+        kind: String,
+        tile_2up: Option<bool>,
+        axis: Option<String>,
+        map_mode: Option<String>,
+    },
+    SelectVolume {
+        volume_id: usize,
+    },
+    CaptureLiveViewport {
+        output_path: String,
+    },
+    GetLiveUiState,
+}
+
+impl AgentCommand {
+    /// Returns `true` for commands that mutate workspace state or drive the live desktop UI.
+    /// Read-only queries, statistical probes, oracles, and visual captures return `false`.
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::ComputeDipVolumes
+                | Self::ComputeSweetnessDag
+                | Self::SeedAndTrackHorizon { .. }
+                | Self::ExtractGeobodies { .. }
+                | Self::RunDiscoveryScan
+                | Self::ReviewHypothesis { .. }
+                | Self::FocusGrid { .. }
+                | Self::SetCamera { .. }
+                | Self::OpenVizWindow { .. }
+                | Self::SelectVolume { .. }
+        )
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ListWorkspace => "list_workspace",
+            Self::StatsRoi { .. } => "stats_roi",
+            Self::SampleAlongWell { .. } => "sample_along_well",
+            Self::ComputeDipVolumes => "compute_dip_volumes",
+            Self::ComputeSweetnessDag => "compute_sweetness_dag",
+            Self::SeedAndTrackHorizon { .. } => "seed_and_track_horizon",
+            Self::ExtractHorizonAttribute { .. } => "extract_horizon_attribute",
+            Self::ExtractGeobodies { .. } => "extract_geobodies",
+            Self::VerifyHorizonOracle { .. } => "verify_horizon_oracle",
+            Self::VerifyWellTieOracle { .. } => "verify_well_tie_oracle",
+            Self::VerifyRgtOracle => "verify_rgt_oracle",
+            Self::RenderVisualProbe { .. } => "render_visual_probe",
+            Self::RunDiscoveryScan => "run_discovery_scan",
+            Self::ListHypotheses => "list_hypotheses",
+            Self::ReviewHypothesis { .. } => "review_hypothesis",
+            Self::GetProvenanceLog => "get_provenance_log",
+            Self::FocusGrid { .. } => "focus_grid",
+            Self::SetCamera { .. } => "set_camera",
+            Self::OpenVizWindow { .. } => "open_viz_window",
+            Self::SelectVolume { .. } => "select_volume",
+            Self::CaptureLiveViewport { .. } => "capture_live_viewport",
+            Self::GetLiveUiState => "get_live_ui_state",
+        }
+    }
+}
+
+/// Dirty flags emitted after executing a domain command so a live GPUI workstation
+/// knows exactly which GPU buffers / Object Tree caches need refreshing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MutationFlags {
+    pub volumes_changed: bool,
+    pub interp_changed: bool,
+    pub geobodies_changed: bool,
+    pub hypotheses_changed: bool,
+}
+
+/// Borrowed mutable view over the core geophysical workspace state shared by both
+/// headless `WorkspaceKernel` and live desktop `SeisWorkstation`.
+pub struct DomainViewMut<'a> {
+    pub volumes: &'a mut VolumeRegistry,
+    pub engine: &'a mut AttributeEngine,
+    pub horizons: &'a mut Vec<Horizon3D>,
+    pub faults: &'a mut Vec<FaultSurface>,
+    pub point_sets: &'a mut Vec<PointSet3D>,
+    pub wells: &'a mut Vec<WellBore>,
+    pub geobodies: &'a mut Vec<Geobody3D>,
+    pub hypotheses: &'a mut Vec<GeologicalHypothesis>,
+    pub provenance: &'a mut Vec<ProvenanceEntry>,
+    pub next_seq: &'a mut u64,
 }
 
 /// Headless, transactional SeisTect Workspace Kernel that can be operated natively by
@@ -242,9 +339,35 @@ impl WorkspaceKernel {
         Self::new_synthetic(&SyntheticConfig::default())
     }
 
-    fn record_provenance(&mut self, actor: &str, cmd_name: &str, summary: String, elapsed_ms: f32) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+    /// Execute any typed `AgentCommand` in headless mode, recording deterministic provenance.
+    pub fn execute(&mut self, actor: &str, cmd: AgentCommand) -> Result<serde_json::Value, String> {
+        let mut view = DomainViewMut {
+            volumes: &mut self.volumes,
+            engine: &mut self.engine,
+            horizons: &mut self.horizons,
+            faults: &mut self.faults,
+            point_sets: &mut self.point_sets,
+            wells: &mut self.wells,
+            geobodies: &mut self.geobodies,
+            hypotheses: &mut self.hypotheses,
+            provenance: &mut self.provenance,
+            next_seq: &mut self.next_seq,
+        };
+        let (val, _) = view.execute(actor, cmd, "headless")?;
+        Ok(val)
+    }
+}
+
+impl<'a> DomainViewMut<'a> {
+    pub fn record_provenance(
+        &mut self,
+        actor: &str,
+        cmd_name: &str,
+        summary: String,
+        elapsed_ms: f32,
+    ) {
+        let seq = *self.next_seq;
+        *self.next_seq += 1;
         self.provenance.push(ProvenanceEntry {
             seq,
             actor: actor.to_string(),
@@ -254,13 +377,20 @@ impl WorkspaceKernel {
         });
     }
 
-    /// Execute any typed `AgentCommand`, recording deterministic provenance and returning JSON.
-    pub fn execute(&mut self, actor: &str, cmd: AgentCommand) -> Result<serde_json::Value, String> {
+    /// Execute any domain `AgentCommand`, returning `(json_result, mutation_flags)`.
+    pub fn execute(
+        &mut self,
+        actor: &str,
+        cmd: AgentCommand,
+        execution_mode: &str,
+    ) -> Result<(serde_json::Value, MutationFlags), String> {
         let t0 = Instant::now();
-        match cmd {
+        let mut flags = MutationFlags::default();
+        let val = match cmd {
             AgentCommand::ListWorkspace => {
                 let s = self.volumes.active_store().survey();
-                let res = json!({
+                json!({
+                    "execution_mode": execution_mode,
                     "survey": {
                         "name": s.name,
                         "n_il": s.n_il(),
@@ -271,6 +401,7 @@ impl WorkspaceKernel {
                         "z_range": [s.z.start, s.z.stop(), s.z.step],
                         "z_domain": s.z_domain.axis_label(),
                     },
+                    "active_volume_id": self.volumes.active_id().0,
                     "volumes": self.volumes.entries().iter().map(|e| &e.meta).collect::<Vec<_>>(),
                     "horizons": self.horizons.iter().map(|h| json!({
                         "name": h.name,
@@ -290,9 +421,9 @@ impl WorkspaceKernel {
                         "bbox_min": g.bbox_min,
                         "bbox_max": g.bbox_max,
                     })).collect::<Vec<_>>(),
+                    "hypotheses_count": self.hypotheses.len(),
                     "provenance_count": self.provenance.len(),
-                });
-                Ok(res)
+                })
             }
 
             AgentCommand::StatsRoi {
@@ -360,7 +491,7 @@ impl WorkspaceKernel {
                     format!("ROI stats on {} ({} samples)", entry.meta.name, stats.sample_count),
                     t0.elapsed().as_secs_f32() * 1000.0,
                 );
-                serde_json::to_value(&stats).map_err(|e| e.to_string())
+                serde_json::to_value(&stats).map_err(|e| e.to_string())?
             }
 
             AgentCommand::SampleAlongWell {
@@ -390,7 +521,7 @@ impl WorkspaceKernel {
                     / trc.len().max(1) as f64)
                     .sqrt() as f32;
                 let peak = trc.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-                Ok(json!({
+                json!({
                     "well_name": well.name,
                     "volume_name": entry.meta.name,
                     "il_idx": il,
@@ -399,7 +530,7 @@ impl WorkspaceKernel {
                     "seismic_rms": rms,
                     "seismic_peak_abs": peak,
                     "markers": well.markers.iter().map(|m| json!({"name": m.name, "z": m.z_value})).collect::<Vec<_>>(),
-                }))
+                })
             }
 
             AgentCommand::ComputeDipVolumes => {
@@ -435,6 +566,7 @@ impl WorkspaceKernel {
                     "3D Structure Tensor",
                     Arc::new(InMemoryVolume::new(s, dip.coherence)),
                 );
+                flags.volumes_changed = true;
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.record_provenance(
                     actor,
@@ -442,13 +574,13 @@ impl WorkspaceKernel {
                     format!("Computed 4 GST Dip/Coherence volumes in {ms:.1} ms"),
                     ms,
                 );
-                Ok(json!({
+                json!({
                     "dip_il_id": il_id.0,
                     "dip_xl_id": xl_id.0,
                     "dip_mag_id": mag_id.0,
                     "coherence_id": coh_id.0,
                     "elapsed_ms": ms,
-                }))
+                })
             }
 
             AgentCommand::ComputeSweetnessDag => {
@@ -458,7 +590,7 @@ impl WorkspaceKernel {
                 let dag = AttributeDag::preset_sweetness("raw");
                 let mut map = HashMap::new();
                 map.insert("raw".to_string(), &brick);
-                let out = dag.execute(&map, s.z.step, &mut self.engine)?;
+                let out = dag.execute(&map, s.z.step, self.engine)?;
                 let id = self.volumes.upsert(
                     "Sweetness (DAG)",
                     VolumeRole::Attribute,
@@ -466,6 +598,7 @@ impl WorkspaceKernel {
                     "Envelope / sqrt(|InstFreq|)",
                     Arc::new(InMemoryVolume::new(s, out)),
                 );
+                flags.volumes_changed = true;
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.record_provenance(
                     actor,
@@ -473,7 +606,7 @@ impl WorkspaceKernel {
                     format!("Computed Sweetness volume (id={}) in {ms:.1} ms", id.0),
                     ms,
                 );
-                Ok(json!({ "volume_id": id.0, "elapsed_ms": ms }))
+                json!({ "volume_id": id.0, "elapsed_ms": ms })
             }
 
             AgentCommand::SeedAndTrackHorizon {
@@ -500,7 +633,7 @@ impl WorkspaceKernel {
                     z_idx: snapped,
                 });
                 let picks = HorizonTracker::track_from_seeds(&brick, &mut h, &cfg);
-                let oracle = verify_horizon_oracle(&h, &brick, &s, &self.wells, &self.horizons);
+                let oracle = verify_horizon_oracle(&h, &brick, &s, self.wells, self.horizons);
                 if let Some(slot) = self
                     .horizons
                     .iter_mut()
@@ -510,6 +643,7 @@ impl WorkspaceKernel {
                 } else {
                     self.horizons.push(h);
                 }
+                flags.interp_changed = true;
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.record_provenance(
                     actor,
@@ -517,12 +651,12 @@ impl WorkspaceKernel {
                     format!("Tracked '{name}' ({picks} picks, oracle={:.0}%)", oracle.quality_score * 100.0),
                     ms,
                 );
-                Ok(json!({
+                json!({
                     "name": name,
                     "snapped_seed_z": snapped,
                     "pick_count": picks,
                     "oracle": oracle,
-                }))
+                })
             }
 
             AgentCommand::ExtractHorizonAttribute {
@@ -553,13 +687,13 @@ impl WorkspaceKernel {
                     format!("Extracted {} ({} valid pts)", map.name, map.valid_count),
                     ms,
                 );
-                Ok(json!({
+                json!({
                     "name": map.name,
                     "valid_count": map.valid_count,
                     "min": map.min,
                     "max": map.max,
                     "mean": map.mean,
-                }))
+                })
             }
 
             AgentCommand::ExtractGeobodies {
@@ -604,7 +738,8 @@ impl WorkspaceKernel {
                         })
                     })
                     .collect();
-                self.geobodies = bodies;
+                *self.geobodies = bodies;
+                flags.geobodies_changed = true;
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.record_provenance(
                     actor,
@@ -612,7 +747,7 @@ impl WorkspaceKernel {
                     format!("Extracted {} geobodies at thr={thr:.2}", summaries.len()),
                     ms,
                 );
-                Ok(json!({ "threshold": thr, "geobodies": summaries }))
+                json!({ "threshold": thr, "geobodies": summaries })
             }
 
             AgentCommand::VerifyHorizonOracle { horizon_name } => {
@@ -624,8 +759,8 @@ impl WorkspaceKernel {
                 let raw = self.volumes.primary_raw();
                 let s = raw.store.survey();
                 let brick = raw.store.read_brick(TrcKeyZSampling::full(s));
-                let rep = verify_horizon_oracle(h, &brick, s, &self.wells, &self.horizons);
-                serde_json::to_value(&rep).map_err(|e| e.to_string())
+                let rep = verify_horizon_oracle(h, &brick, s, self.wells, self.horizons);
+                serde_json::to_value(&rep).map_err(|e| e.to_string())?
             }
 
             AgentCommand::VerifyWellTieOracle {
@@ -641,7 +776,7 @@ impl WorkspaceKernel {
                 let s = raw.store.survey();
                 let brick = raw.store.read_brick(TrcKeyZSampling::full(s));
                 let rep = compute_well_tie_oracle(w, &brick, s, wavelet_hz);
-                Ok(json!({
+                json!({
                     "well_name": rep.well_name,
                     "wavelet_hz": rep.wavelet_hz,
                     "zero_lag_corr": rep.zero_lag_corr,
@@ -652,7 +787,7 @@ impl WorkspaceKernel {
                     "samples_used": rep.samples_used,
                     "passed": rep.passed,
                     "diagnostics": rep.diagnostics,
-                }))
+                })
             }
 
             AgentCommand::VerifyRgtOracle => {
@@ -662,8 +797,8 @@ impl WorkspaceKernel {
                     .ok_or_else(|| "No RGT volume registered".to_string())?;
                 let s = rgt.store.survey();
                 let brick = rgt.store.read_brick(TrcKeyZSampling::full(s));
-                let rep = verify_rgt_oracle(&brick, &self.horizons, s);
-                serde_json::to_value(&rep).map_err(|e| e.to_string())
+                let rep = verify_rgt_oracle(&brick, self.horizons, s);
+                serde_json::to_value(&rep).map_err(|e| e.to_string())?
             }
 
             AgentCommand::RenderVisualProbe {
@@ -689,8 +824,8 @@ impl WorkspaceKernel {
                         entry.store.as_ref(),
                         SliceAxis::Inline,
                         index,
-                        &self.horizons,
-                        &self.wells,
+                        self.horizons,
+                        self.wells,
                         entry.meta.role.default_colormap(),
                         entry.meta.role.is_symmetric(),
                         out_p,
@@ -699,8 +834,8 @@ impl WorkspaceKernel {
                         entry.store.as_ref(),
                         SliceAxis::Crossline,
                         index,
-                        &self.horizons,
-                        &self.wells,
+                        self.horizons,
+                        self.wells,
                         entry.meta.role.default_colormap(),
                         entry.meta.role.is_symmetric(),
                         out_p,
@@ -709,8 +844,8 @@ impl WorkspaceKernel {
                         entry.store.as_ref(),
                         SliceAxis::ZSlice,
                         index,
-                        &self.horizons,
-                        &self.wells,
+                        self.horizons,
+                        self.wells,
                         entry.meta.role.default_colormap(),
                         entry.meta.role.is_symmetric(),
                         out_p,
@@ -733,13 +868,13 @@ impl WorkspaceKernel {
                             h,
                             HorizonAttrMode::RmsWindow { half_window: 4 },
                         );
-                        render_horizon_map_probe_png(&map, &self.wells, out_p)?
+                        render_horizon_map_probe_png(&map, self.wells, out_p)?
                     }
                     "well_composite" => {
-                        render_well_composite_probe_png(entry.store.as_ref(), &self.wells, out_p)?
+                        render_well_composite_probe_png(entry.store.as_ref(), self.wells, out_p)?
                     }
                     "crossplot" => render_crossplot_probe_png(
-                        &self.wells,
+                        self.wells,
                         x_curve.as_deref().unwrap_or("GR"),
                         y_curve.as_deref().unwrap_or("RHOB"),
                         out_p,
@@ -753,16 +888,18 @@ impl WorkspaceKernel {
                     format!("Rendered {} probe -> {}", meta.kind, meta.path),
                     ms,
                 );
-                serde_json::to_value(&meta).map_err(|e| e.to_string())
+                serde_json::to_value(&meta).map_err(|e| e.to_string())?
             }
 
             AgentCommand::RunDiscoveryScan => {
                 let raw = self.volumes.primary_raw().clone();
                 let s = raw.store.survey().clone();
                 let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
-                let scan = run_autonomous_discovery_scan(&brick, &s, &self.horizons, &self.wells);
-                self.geobodies = scan.geobodies;
-                self.hypotheses = scan.hypotheses;
+                let scan = run_autonomous_discovery_scan(&brick, &s, self.horizons, self.wells);
+                *self.geobodies = scan.geobodies;
+                *self.hypotheses = scan.hypotheses;
+                flags.geobodies_changed = true;
+                flags.hypotheses_changed = true;
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.record_provenance(
                     actor,
@@ -774,15 +911,15 @@ impl WorkspaceKernel {
                     ),
                     ms,
                 );
-                Ok(json!({
-                    "hypotheses": &self.hypotheses,
+                json!({
+                    "hypotheses": &*self.hypotheses,
                     "geobody_count": self.geobodies.len(),
                     "elapsed_ms": ms,
-                }))
+                })
             }
 
             AgentCommand::ListHypotheses => {
-                serde_json::to_value(&self.hypotheses).map_err(|e| e.to_string())
+                serde_json::to_value(&*self.hypotheses).map_err(|e| e.to_string())?
             }
 
             AgentCommand::ReviewHypothesis {
@@ -797,6 +934,7 @@ impl WorkspaceKernel {
                 } else {
                     FindingStatus::Rejected
                 };
+                flags.hypotheses_changed = true;
                 let title = h.title.clone();
                 let status_str = h.status.badge().to_string();
                 self.record_provenance(
@@ -805,16 +943,103 @@ impl WorkspaceKernel {
                     format!("Hypothesis #{hypothesis_id} ('{title}') -> {status_str}"),
                     t0.elapsed().as_secs_f32() * 1000.0,
                 );
-                Ok(json!({
+                json!({
                     "hypothesis_id": hypothesis_id,
                     "title": title,
                     "status": status_str,
-                }))
+                })
             }
 
             AgentCommand::GetProvenanceLog => {
-                serde_json::to_value(&self.provenance).map_err(|e| e.to_string())
+                serde_json::to_value(&*self.provenance).map_err(|e| e.to_string())?
             }
-        }
+
+            AgentCommand::SelectVolume { volume_id } => {
+                if !self.volumes.set_active(VolumeId(volume_id)) {
+                    return Err(format!("VolumeId({volume_id}) not found"));
+                }
+                flags.volumes_changed = true;
+                let meta = self.volumes.active().meta.clone();
+                self.record_provenance(
+                    actor,
+                    "select_volume",
+                    format!("Active volume -> {} [{}]", meta.name, meta.role.short_badge()),
+                    t0.elapsed().as_secs_f32() * 1000.0,
+                );
+                json!({ "active_volume": meta })
+            }
+
+            // Headless graceful handlers for desktop-UI-specific commands
+            AgentCommand::FocusGrid {
+                il_idx,
+                xl_idx,
+                z_idx,
+            } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "il_idx": il_idx,
+                "xl_idx": xl_idx,
+                "z_idx": z_idx,
+                "note": "No live desktop window attached; command recorded in headless mode."
+            }),
+
+            AgentCommand::SetCamera {
+                yaw_deg,
+                pitch_deg,
+                distance,
+                reset,
+            } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "yaw_deg": yaw_deg,
+                "pitch_deg": pitch_deg,
+                "distance": distance,
+                "reset": reset,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::OpenVizWindow {
+                kind,
+                tile_2up,
+                axis,
+                map_mode,
+            } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "kind": kind,
+                "tile_2up": tile_2up,
+                "axis": axis,
+                "map_mode": map_mode,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::CaptureLiveViewport { output_path } => {
+                // In headless mode, fall back to rendering the center inline visual probe PNG!
+                let entry = self.volumes.active().clone();
+                let mid_il = entry.store.survey().n_il() / 2;
+                let meta = render_section_probe_png(
+                    entry.store.as_ref(),
+                    SliceAxis::Inline,
+                    mid_il,
+                    self.horizons,
+                    self.wells,
+                    entry.meta.role.default_colormap(),
+                    entry.meta.role.is_symmetric(),
+                    Path::new(&output_path),
+                )?;
+                json!({
+                    "execution_mode": execution_mode,
+                    "live_gui_capture": false,
+                    "fallback_probe": meta,
+                })
+            }
+
+            AgentCommand::GetLiveUiState => json!({
+                "execution_mode": execution_mode,
+                "gui_attached": false,
+                "active_volume_id": self.volumes.active_id().0,
+            }),
+        };
+        Ok((val, flags))
     }
 }

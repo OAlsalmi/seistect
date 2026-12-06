@@ -17,6 +17,7 @@ image = "0.25"
 log.workspace = true
 rfd.workspace = true
 rustfft.workspace = true
+seis-agent.workspace = true
 seis-attrib.workspace = true
 seis-core.workspace = true
 seis-interp.workspace = true

@@ -6032,6 +6032,7 @@ dependencies = [
  "log",
  "rfd",
  "rustfft",
+ "seis-agent",
  "seis-attrib",
  "seis-core",
  "seis-interp",
