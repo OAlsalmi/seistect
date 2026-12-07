@@ -11,7 +11,7 @@ use seis_io::VolumeRole;
 use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
-use crate::state::{SeisWorkstation, SidebarTab};
+use crate::state::{RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_INLINE, ACCENT_WELL, ACCENT_ZSLICE, BG_CARD, BG_CONTROL,
     BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -353,9 +353,8 @@ impl SeisWorkstation {
                                     "Run 3D Flattener Now",
                                     true,
                                     cx.listener(|this, _, window, cx| {
-                                        this.sidebar_open = true;
-                                        this.sidebar_tab = SidebarTab::Mojo;
-                                        this.mojo_sub_tab = crate::flattener_ui::MojoSubTab::Flattener;
+                                        this.ribbon_tab = RibbonTab::Flattening;
+                                        this.inspector_open = true;
                                         this.run_3d_flattening(window, cx);
                                         cx.notify();
                                     }),
@@ -367,9 +366,8 @@ impl SeisWorkstation {
                                     "Open Flattener Panel",
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        this.sidebar_open = true;
-                                        this.sidebar_tab = SidebarTab::Mojo;
-                                        this.mojo_sub_tab = crate::flattener_ui::MojoSubTab::Flattener;
+                                        this.ribbon_tab = RibbonTab::Flattening;
+                                        this.inspector_open = true;
                                         cx.notify();
                                     }),
                                 )),

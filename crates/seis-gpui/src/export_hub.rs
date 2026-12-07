@@ -13,7 +13,7 @@ use seis_io::{InMemoryVolume, write_segy_file};
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
-use crate::state::{SeisWorkstation, SidebarTab};
+use crate::state::{RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_CARD, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_STRONG,
@@ -1074,8 +1074,8 @@ impl SeisWorkstation {
                             "Open Mojo Studio",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                this.sidebar_open = true;
-                                this.sidebar_tab = SidebarTab::Mojo;
+                                this.ribbon_tab = RibbonTab::MojoKernels;
+                                this.inspector_open = true;
                                 this.guide_modal_open = false;
                                 cx.notify();
                             }),

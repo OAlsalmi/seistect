@@ -10,8 +10,7 @@ use seis_attrib::{AttributeKind, ComputeBackend, MojoBackend};
 use seis_core::TrcKeyZSampling;
 use seis_io::{InMemoryVolume, extract_random_line};
 
-use crate::flattener_ui::MojoSubTab;
-use crate::icons::{Icon, icon};
+use crate::icons::Icon;
 use crate::state::SeisWorkstation;
 use crate::theme::{
     ACCENT_BLUE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL, ACCENT_ZSLICE,
@@ -571,67 +570,8 @@ impl SeisWorkstation {
         self.last_benchmark = Some(res);
     }
 
-    /// Render the dedicated **Mojo Studio** sidebar tab (sub-tabs: Custom Kernels | 3D Flattener RGT).
+    /// Render the dedicated **Mojo Kernel Studio** process inspector (Flattening is its own Ribbon module!).
     pub fn render_tab_mojo(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sub_pill = |id: &'static str, tab: MojoSubTab, ic: Icon, label: &'static str| {
-            let active = self.mojo_sub_tab == tab;
-            div()
-                .id(id)
-                .flex_1()
-                .py(px(5.))
-                .rounded(px(6.))
-                .bg(if active { c(ACCENT_BLUE) } else { rgba(0x00000000) })
-                .hover(move |s| {
-                    if active {
-                        s.bg(c(ACCENT_BLUE))
-                    } else {
-                        s.bg(c(BG_HOVER))
-                    }
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .text_size(px(11.))
-                .font_weight(if active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.mojo_sub_tab = tab;
-                        cx.notify();
-                    }),
-                )
-                .child(icon(ic, 12.5, if active { 0xffffff } else { TEXT_SECONDARY }))
-                .child(label)
-        };
-
-        let sub_bar = div()
-            .flex()
-            .gap(px(3.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(c(0x0b0e14))
-            .border_1()
-            .border_color(c(BORDER_SUBTLE))
-            .child(sub_pill("msub-kern", MojoSubTab::Kernels, Icon::Bolt, "Mojo Kernels"))
-            .child(sub_pill("msub-flat", MojoSubTab::Flattener, Icon::Layers, "3D Flattener"));
-
-        if self.mojo_sub_tab == MojoSubTab::Flattener {
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(sub_bar)
-                .child(self.render_flattener_panel(cx))
-                .into_any_element();
-        }
-
         let (has_rms, has_sim) = self.engine.backend_accel_flags();
         let kernels = self.engine.custom_kernels().to_vec();
         let mojo_installed = self.mojo_cli_path.is_some();
@@ -947,7 +887,6 @@ impl SeisWorkstation {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(sub_bar)
             .child(runtime_card)
             .child(kernels_card);
 

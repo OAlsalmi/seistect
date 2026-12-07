@@ -31,7 +31,7 @@ use smallvec::SmallVec;
 use crate::agent_bridge::LiveBridgeHandle;
 use crate::export_hub::PickUndoEntry;
 use crate::flattener_ui::{
-    FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, MojoSubTab, detect_flattener_python,
+    FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
 };
 use crate::render_worker::{GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker};
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
@@ -57,6 +57,45 @@ pub enum TreeSelection {
     WellLog(usize, usize),
 }
 
+/// Petrel-style top-level functional modules hosted in the Top Module Ribbon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    Home,
+    SeismicInterp,
+    Attributes,
+    Flattening,
+    WellsLogs,
+    MojoKernels,
+    AgentDiscovery,
+}
+
+impl RibbonTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::SeismicInterp => "Seismic Interpretation",
+            Self::Attributes => "Attributes",
+            Self::Flattening => "Flattening & RGT",
+            Self::WellsLogs => "Wells & Logs",
+            Self::MojoKernels => "Mojo & Kernels",
+            Self::AgentDiscovery => "Agent & Discovery",
+        }
+    }
+
+    pub fn inspector_title(self) -> &'static str {
+        match self {
+            Self::Home => "PROJECT & DATA",
+            Self::SeismicInterp => "SEISMIC INTERPRETATION",
+            Self::Attributes => "ATTRIBUTES & COLORMAP",
+            Self::Flattening => "3D FLATTENING & RGT",
+            Self::WellsLogs => "WELLS & LOGS",
+            Self::MojoKernels => "MOJO KERNEL STUDIO",
+            Self::AgentDiscovery => "AGENT & DISCOVERY",
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
     ObjectTree,
@@ -196,8 +235,12 @@ pub struct SeisWorkstation {
     pub random_image: Option<Arc<RenderImage>>,
     pub dirty_random_img: bool,
 
-    // Layout & UI state
+    // Layout & UI state (Petrel Ribbon + Pure Left Input Tree + Contextual Right Process Inspector)
+    pub ribbon_tab: RibbonTab,
+    pub ribbon_collapsed: bool,
     pub sidebar_open: bool,
+    pub inspector_open: bool,
+    #[allow(dead_code)]
     pub sidebar_tab: SidebarTab,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
@@ -248,7 +291,6 @@ pub struct SeisWorkstation {
     pub pick_undo_stack: Vec<PickUndoEntry>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
-    pub mojo_sub_tab: MojoSubTab,
     pub flattener_env: Option<(PathBuf, PathBuf)>,
     pub flattener_params: FlattenerParams,
     pub flattener_running: bool,
@@ -596,7 +638,10 @@ impl SeisWorkstation {
             random_section,
             random_image: None,
             dirty_random_img: true,
+            ribbon_tab: RibbonTab::Home,
+            ribbon_collapsed: false,
             sidebar_open: true,
+            inspector_open: false,
             sidebar_tab: SidebarTab::ObjectTree,
             drawer_open: false,
             drawer_tab: DrawerTab::TraceFft,
@@ -639,7 +684,6 @@ impl SeisWorkstation {
             guide_modal_open: false,
             new_window_menu_open: false,
             pick_undo_stack: Vec::new(),
-            mojo_sub_tab: MojoSubTab::Kernels,
             flattener_env: detect_flattener_python(),
             flattener_params: FlattenerParams::default(),
             flattener_running: false,

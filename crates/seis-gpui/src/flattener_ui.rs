@@ -24,12 +24,6 @@ use crate::theme::{
 use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MojoSubTab {
-    Kernels,
-    Flattener,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlattenMethod {
     HaleSlope,
     Wu2022Iterative,

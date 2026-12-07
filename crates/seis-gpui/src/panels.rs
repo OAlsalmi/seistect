@@ -7,7 +7,7 @@ use seis_core::ColormapPreset;
 use seis_interp::TrackEvent;
 
 use crate::icons::{Icon, icon};
-use crate::state::{DrawerTab, InteractionMode, SeisWorkstation, SidebarTab};
+use crate::state::{DrawerTab, InteractionMode, RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
     ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BG_SIDEBAR, BORDER_SUBTLE,
@@ -18,310 +18,12 @@ use crate::widgets::{
 };
 
 impl SeisWorkstation {
-    /// Clean 40px Zed-style top command bar: Brand + File/Export | Active Survey Pill | Live MCP + Panel Toggles.
-    pub fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = self.volume.survey();
-        let active_vol_badge = self.volumes.active().meta.role.short_badge();
-        let survey_pill = div()
-            .id("hdr-survey-pill")
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(7.))
-            .bg(c(0x0b0e14))
-            .hover(|st| st.bg(c(BG_HOVER)))
-            .border_1()
-            .border_color(c(BORDER_SUBTLE))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.sidebar_open = true;
-                    this.sidebar_tab = SidebarTab::Data;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(c(TEXT_PRIMARY))
-                    .child(s.name.clone()),
-            )
-            .child(
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .bg(c(BG_CONTROL))
-                    .text_size(px(9.5))
-                    .text_color(c(TEXT_SECONDARY))
-                    .child(format!(
-                        "{active_vol_badge} · {}×{}×{}",
-                        s.n_il(),
-                        s.n_xl(),
-                        s.n_z()
-                    )),
-            );
-
+    /// Pure Petrel-style Left **Input Tree** pane — zero module tabs on the tree!
+    /// All modules (`Home`, `Seismic Interpretation`, `Attributes`, `Flattening & RGT`,
+    /// `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) live on the Top Ribbon.
+    pub fn render_input_tree_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w_full()
-            .h(px(40.))
-            .px(px(12.))
-            .bg(c(BG_HEADER))
-            .border_b_1()
-            .border_color(c(BORDER_SUBTLE))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                // Brand + File / Project / Export actions
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon(Icon::Cube3D, 16.0, ACCENT_ZSLICE))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child("SeisTect"),
-                            ),
-                    )
-                    .child(div().w(px(1.)).h(px(16.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
-                    .child(icon_action_button(
-                        "hdr-open-sgy",
-                        Icon::FolderOpen,
-                        ACCENT_ZSLICE,
-                        "Open",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_segy_dialog();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_button(
-                        "hdr-save-proj",
-                        Icon::Save,
-                        ACCENT_WELL,
-                        "Save",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.save_project_dialog();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_button(
-                        "hdr-export-hub",
-                        Icon::Export,
-                        0xffffff,
-                        "Export",
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.export_modal_open = !this.export_modal_open;
-                            this.guide_modal_open = false;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(survey_pill)
-            .child(
-                // Live MCP Co-Presence Pill + Panel visibility & Quick-Start Guide
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child({
-                        let listening = self
-                            .agent_bridge
-                            .as_ref()
-                            .is_some_and(|b| b.is_listening());
-                        let dot_col = if !listening {
-                            0xf43f5e
-                        } else if self.agent_read_only {
-                            0xf59e0b
-                        } else {
-                            0x34d399
-                        };
-                        let label = if !listening {
-                            "MCP Off".to_string()
-                        } else if self.agent_read_only {
-                            format!("MCP RO · {}", self.agent_ops_count)
-                        } else if self.agent_ops_count > 0 {
-                            format!("MCP Live · {}", self.agent_ops_count)
-                        } else {
-                            "MCP Live".to_string()
-                        };
-                        div()
-                            .id("hdr-mcp-live")
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .bg(if self.agent_modal_open {
-                                c(BG_ACTIVE_TINT)
-                            } else {
-                                c(BG_CONTROL)
-                            })
-                            .hover(|s| s.bg(c(BG_HOVER)))
-                            .border_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar_open = true;
-                                    this.sidebar_tab = SidebarTab::Agent;
-                                    this.export_modal_open = false;
-                                    this.guide_modal_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(7.))
-                                    .h(px(7.))
-                                    .rounded(px(4.))
-                                    .bg(c(dot_col)),
-                            )
-                            .child(label)
-                    })
-                    .child(icon_action_button(
-                        "hdr-toggle-sidebar",
-                        Icon::Sidebar,
-                        if self.sidebar_open {
-                            ACCENT_ZSLICE
-                        } else {
-                            TEXT_SECONDARY
-                        },
-                        "Tree",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.sidebar_open = !this.sidebar_open;
-                            this.mark_frame_dirty();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_button(
-                        "hdr-toggle-drawer",
-                        Icon::Drawer,
-                        if self.drawer_open {
-                            0xffffff
-                        } else {
-                            TEXT_SECONDARY
-                        },
-                        "Trace",
-                        self.drawer_open,
-                        cx.listener(|this, _, _, cx| {
-                            this.drawer_open = !this.drawer_open;
-                            this.mark_frame_dirty();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_button(
-                        "hdr-guide",
-                        Icon::Help,
-                        ACCENT_HORIZON,
-                        "Guide",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.guide_modal_open = !this.guide_modal_open;
-                            this.export_modal_open = false;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .into_any_element()
-    }
-
-    /// Clean, modern 304px Zed-style left control panel with 5 icon tabs.
-    pub fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let make_tab_btn = |id: &'static str,
-                            tab: SidebarTab,
-                            ic: Icon,
-                            label: &'static str,
-                            cx: &mut Context<Self>| {
-            let active = self.sidebar_tab == tab;
-            div()
-                .id(id)
-                .flex_1()
-                .py(px(5.))
-                .rounded(px(6.))
-                .bg(if active { c(ACCENT_BLUE) } else { rgba(0x00000000) })
-                .hover(move |s| {
-                    if active {
-                        s.bg(c(ACCENT_BLUE))
-                    } else {
-                        s.bg(c(BG_HOVER))
-                    }
-                })
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(2.))
-                .text_size(px(10.))
-                .font_weight(if active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    rgb(0xffffff)
-                } else {
-                    c(TEXT_SECONDARY)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.sidebar_tab = tab;
-                        cx.notify();
-                    }),
-                )
-                .child(icon(ic, 13.0, if active { 0xffffff } else { TEXT_SECONDARY }))
-                .child(label)
-        };
-
-        let tabs_bar = div()
-            .flex()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(c(0x0b0e14))
-            .border_1()
-            .border_color(c(BORDER_SUBTLE))
-            .child(make_tab_btn("stab-tree", SidebarTab::ObjectTree, Icon::Tree, "Tree", cx))
-            .child(make_tab_btn("stab-attr", SidebarTab::Attributes, Icon::Palette, "Attrib", cx))
-            .child(make_tab_btn("stab-interp", SidebarTab::Interpret, Icon::Horizon, "Interp", cx))
-            .child(make_tab_btn("stab-mojo", SidebarTab::Mojo, Icon::Bolt, "Mojo", cx))
-            .child(make_tab_btn("stab-agent", SidebarTab::Agent, Icon::Gauge, "Agent", cx))
-            .child(make_tab_btn("stab-data", SidebarTab::Data, Icon::Database, "Data", cx));
-
-        let body = match self.sidebar_tab {
-            SidebarTab::ObjectTree => self.render_tab_object_tree(cx),
-            SidebarTab::Attributes => self.render_tab_attributes(cx),
-            SidebarTab::Interpret => self.render_tab_interpret(cx),
-            SidebarTab::Mojo => self.render_tab_mojo(cx),
-            SidebarTab::Agent => self.render_tab_agent(cx),
-            SidebarTab::Data => self.render_tab_data(cx),
-        };
-
-        div()
-            .w(px(304.))
+            .w(px(286.))
             .h_full()
             .bg(c(BG_SIDEBAR))
             .border_r_1()
@@ -330,14 +32,132 @@ impl SeisWorkstation {
             .flex_col()
             .child(
                 div()
-                    .p(px(10.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .bg(c(BG_HEADER))
                     .border_b_1()
                     .border_color(c(BORDER_SUBTLE))
-                    .child(tabs_bar),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(Icon::Tree, 12.5, ACCENT_ZSLICE))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child("INPUT TREE"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("input-tree-hide")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_MUTED))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = false;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
             )
             .child(
                 div()
                     .id("sidebar-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.render_tab_object_tree(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Contextual Right-Docked **Process / Inspector** pane (Petrel-style) reflecting the active Ribbon Module.
+    /// Closed by default for maximum viewport focus; toggled from the ribbon's `Process` or settings buttons.
+    pub fn render_inspector_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = self.ribbon_tab.inspector_title();
+        let body = match self.ribbon_tab {
+            RibbonTab::Home => self.render_tab_data(cx),
+            RibbonTab::SeismicInterp | RibbonTab::WellsLogs => self.render_tab_interpret(cx),
+            RibbonTab::Attributes => self.render_tab_attributes(cx),
+            RibbonTab::Flattening => self.render_flattener_panel(cx),
+            RibbonTab::MojoKernels => self.render_tab_mojo(cx),
+            RibbonTab::AgentDiscovery => self.render_tab_agent(cx),
+        };
+
+        div()
+            .w(px(304.))
+            .h_full()
+            .bg(c(BG_SIDEBAR))
+            .border_l_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .bg(c(BG_HEADER))
+                    .border_b_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(Icon::Sliders, 12.0, ACCENT_BLUE))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-close")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_MUTED))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.inspector_open = false;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("inspector-scroll")
                     .flex_1()
                     .overflow_y_scroll()
                     .p(px(10.))
@@ -1503,7 +1323,8 @@ impl SeisWorkstation {
                 "Open Mojo Kernel Studio",
                 true,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar_tab = SidebarTab::Mojo;
+                    this.ribbon_tab = RibbonTab::MojoKernels;
+                    this.inspector_open = true;
                     cx.notify();
                 }),
             ))

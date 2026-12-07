@@ -9,6 +9,7 @@ mod mojo_studio;
 mod object_tree;
 mod panels;
 mod render_worker;
+mod ribbon;
 mod state;
 mod theme;
 mod view_2d;
@@ -46,9 +47,12 @@ impl Render for SeisWorkstation {
 
         let mut body = div().flex_1().w_full().flex().flex_row().overflow_hidden();
         if self.sidebar_open {
-            body = body.child(self.render_sidebar(cx));
+            body = body.child(self.render_input_tree_pane(cx));
         }
         body = body.child(main_area);
+        if self.inspector_open {
+            body = body.child(self.render_inspector_pane(cx));
+        }
 
         let mut root = div()
             .size_full()
@@ -116,7 +120,7 @@ impl Render for SeisWorkstation {
                     _ => {}
                 }
             }))
-            .child(self.render_header(cx))
+            .child(self.render_ribbon(cx))
             .child(body)
             .child(self.render_status_bar());
 
