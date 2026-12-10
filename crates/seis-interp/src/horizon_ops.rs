@@ -14,6 +14,13 @@ pub enum HorizonAttrMode {
     MaxAbsWindow { half_window: usize },
     /// Mean positive-lobe amplitude (bright-spot indicator) in `[z - half_window, z + half_window]`.
     MeanPositive { half_window: usize },
+    /// Strongest positive peak sample in `[z - half_window, z + half_window]` (polarity-preserving).
+    MaxPositive { half_window: usize },
+    /// Most negative trough sample in `[z - half_window, z + half_window]` (polarity-preserving).
+    MinNegative { half_window: usize },
+    /// Signed average amplitude over `[z - half_window, z + half_window]` scaled by sample interval
+    /// (preserves polarity sign; distinct from RMS energy).
+    ReflectionIntensity { half_window: usize, dt_ms_x10: u16 },
 }
 
 impl HorizonAttrMode {
@@ -23,6 +30,9 @@ impl HorizonAttrMode {
             Self::RmsWindow { .. } => "RMS Window",
             Self::MaxAbsWindow { .. } => "Max |Amp|",
             Self::MeanPositive { .. } => "Mean Pos",
+            Self::MaxPositive { .. } => "Max Positive",
+            Self::MinNegative { .. } => "Min Negative",
+            Self::ReflectionIntensity { .. } => "Reflection Intensity",
         }
     }
 }
@@ -178,6 +188,33 @@ pub fn extract_horizon_attribute(
                     }
                     sum / cnt
                 }
+                HorizonAttrMode::MaxPositive { half_window } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    trc[lo..=hi]
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max)
+                }
+                HorizonAttrMode::MinNegative { half_window } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    trc[lo..=hi].iter().copied().fold(f32::INFINITY, f32::min)
+                }
+                HorizonAttrMode::ReflectionIntensity {
+                    half_window,
+                    dt_ms_x10,
+                } => {
+                    let zc = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let lo = zc.saturating_sub(half_window);
+                    let hi = (zc + half_window).min(n_z - 1);
+                    let sum: f32 = trc[lo..=hi].iter().sum();
+                    let cnt = (hi - lo + 1).max(1) as f32;
+                    let dt = (dt_ms_x10 as f32 * 0.1).max(0.1);
+                    (sum / cnt) * dt
+                }
             };
             vals[il * n_xl + xl] = out;
         }
@@ -189,7 +226,13 @@ pub fn extract_horizon_attribute(
         n_il,
         n_xl,
         vals,
-        matches!(mode, HorizonAttrMode::Amplitude),
+        matches!(
+            mode,
+            HorizonAttrMode::Amplitude
+                | HorizonAttrMode::MaxPositive { .. }
+                | HorizonAttrMode::MinNegative { .. }
+                | HorizonAttrMode::ReflectionIntensity { .. }
+        ),
     )
 }
 
@@ -298,6 +341,74 @@ pub fn extract_proportional_stratal_slice(
         n_xl,
         vals,
         true,
+    )
+}
+
+/// Derived Normalized Amplitude Extraction across multiple formation-relative levels
+/// (`alphas` in `[0.0, 1.0]` between `upper` and `lower` horizons): extracts each level,
+/// normalizes each level to unit RMS magnitude, and averages them to suppress single-slice
+/// noise while reinforcing multi-level channel architecture.
+pub fn compute_derived_normalized_amplitude(
+    seismic: &VolumeBrick,
+    upper: &Horizon3D,
+    lower: &Horizon3D,
+    alphas: &[f32],
+) -> HorizonAttributeMap {
+    let n_il = seismic.layout.n_il.min(upper.n_il).min(lower.n_il);
+    let n_xl = seismic.layout.n_xl.min(upper.n_xl).min(lower.n_xl);
+    let n = n_il * n_xl;
+    if alphas.is_empty() {
+        return HorizonAttributeMap::from_grid(
+            "Derived Normalized Amplitude",
+            "norm",
+            n_il,
+            n_xl,
+            vec![f32::NAN; n],
+            false,
+        );
+    }
+
+    let mut sum_grid = vec![0.0f64; n];
+    let mut cnt_grid = vec![0u32; n];
+
+    for &alpha in alphas {
+        let level = extract_proportional_stratal_slice(seismic, upper, lower, alpha);
+        let mut ss = 0.0f64;
+        let mut valid = 0usize;
+        for &v in &level.values {
+            if v.is_finite() {
+                ss += (v as f64) * (v as f64);
+                valid += 1;
+            }
+        }
+        let rms = if valid > 0 {
+            (ss / valid as f64).sqrt().max(1e-9)
+        } else {
+            1.0
+        };
+        for i in 0..n {
+            let v = level.values[i];
+            if v.is_finite() {
+                sum_grid[i] += (v as f64).abs() / rms;
+                cnt_grid[i] += 1;
+            }
+        }
+    }
+
+    let mut vals = vec![f32::NAN; n];
+    for i in 0..n {
+        if cnt_grid[i] > 0 {
+            vals[i] = (sum_grid[i] / cnt_grid[i] as f64) as f32;
+        }
+    }
+
+    HorizonAttributeMap::from_grid(
+        format!("Derived Normalized Amp ({} levels)", alphas.len()),
+        "norm",
+        n_il,
+        n_xl,
+        vals,
+        false,
     )
 }
 
@@ -441,6 +552,22 @@ mod tests {
 
         let prop = extract_proportional_stratal_slice(&seismic, &h1, &h2, 0.5);
         assert_eq!(prop.valid_count, 64);
+
+        let max_pos = extract_horizon_attribute(&seismic, &h1, HorizonAttrMode::MaxPositive { half_window: 3 });
+        let min_neg = extract_horizon_attribute(&seismic, &h1, HorizonAttrMode::MinNegative { half_window: 3 });
+        let ri = extract_horizon_attribute(
+            &seismic,
+            &h1,
+            HorizonAttrMode::ReflectionIntensity {
+                half_window: 3,
+                dt_ms_x10: 40,
+            },
+        );
+        assert!(max_pos.mean > 0.0 && min_neg.mean < 0.0 && ri.valid_count == 64);
+
+        let dna = compute_derived_normalized_amplitude(&seismic, &h1, &h2, &[0.2, 0.5, 0.8]);
+        assert_eq!(dna.valid_count, 64);
+        assert!(dna.mean > 0.0);
 
         let wheeler = build_wheeler_section(&seismic, &rgt, SliceAxis::Inline, 4, 32);
         assert_eq!(wheeler.width, 8);

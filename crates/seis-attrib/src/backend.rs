@@ -5,6 +5,8 @@ use rayon::prelude::*;
 use rustfft::{FftPlanner, num_complex::Complex};
 use seis_core::{BrickLayout, ColormapPreset, VolumeBrick};
 
+use crate::dip::{DipConfig, compute_structure_tensor_dip};
+use crate::geometry::{compute_curvature_direct, compute_dip_guided_variance_direct};
 use crate::spec::AttributeKind;
 use crate::spectral::compute_gsd_brick;
 
@@ -116,6 +118,15 @@ impl ComputeBackend for RustCpuBackend {
                 compute_hilbert_family(input, dt_ms, HilbertMode::FreqHz)
             }
             AttributeKind::RmsEnergy { half_window } => compute_rms_energy(input, half_window),
+            AttributeKind::Sweetness => compute_sweetness(input, dt_ms),
+            AttributeKind::RelativeAcousticImpedance { low_cut_hz } => {
+                compute_relative_acoustic_impedance(input, dt_ms, low_cut_hz)
+            }
+            AttributeKind::ApparentPolarity => {
+                compute_hilbert_family(input, dt_ms, HilbertMode::ApparentPolarity)
+            }
+            AttributeKind::FirstDerivative => compute_first_derivative(input, dt_ms),
+            AttributeKind::SecondDerivative => compute_second_derivative(input, dt_ms),
             AttributeKind::Bandpass { low_hz, high_hz } => {
                 compute_bandpass(input, dt_ms, low_hz, high_hz)
             }
@@ -131,6 +142,30 @@ impl ComputeBackend for RustCpuBackend {
                 xl_stepout,
                 z_half_window,
             } => compute_similarity(input, il_stepout, xl_stepout, z_half_window),
+            AttributeKind::DipGuidedVariance {
+                radius_xy,
+                z_half_window,
+            } => compute_dip_guided_variance_direct(input, radius_xy, z_half_window),
+            AttributeKind::Chaos {
+                smooth_xy,
+                smooth_z,
+            } => compute_structure_tensor_dip(
+                input,
+                &DipConfig {
+                    smooth_xy,
+                    smooth_z,
+                    max_dip: 3.0,
+                },
+            )
+            .chaos,
+            AttributeKind::CurvatureMostPos {
+                smooth_xy,
+                smooth_z,
+            } => compute_curvature_direct(input, smooth_xy, smooth_z).most_positive,
+            AttributeKind::CurvatureMostNeg {
+                smooth_xy,
+                smooth_z,
+            } => compute_curvature_direct(input, smooth_xy, smooth_z).most_negative,
             AttributeKind::Custom { .. } => input.clone(),
         }
     }
@@ -141,6 +176,7 @@ enum HilbertMode {
     Envelope,
     PhaseDeg,
     FreqHz,
+    ApparentPolarity,
 }
 
 fn compute_hilbert_family(input: &VolumeBrick, dt_ms: f32, mode: HilbertMode) -> VolumeBrick {
@@ -213,6 +249,14 @@ fn compute_hilbert_family(input: &VolumeBrick, dt_ms: f32, mode: HilbertMode) ->
                         dst[i] = freq.clamp(0.0, nyquist);
                     }
                 }
+                HilbertMode::ApparentPolarity => {
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        let a = buf[i] * inv_n;
+                        let env = a.norm();
+                        let sign = if src[i] >= 0.0 { 1.0 } else { -1.0 };
+                        *d = env * sign;
+                    }
+                }
             }
         });
 
@@ -253,6 +297,126 @@ fn compute_rms_energy(input: &VolumeBrick, half_window: usize) -> VolumeBrick {
             }
         });
 
+    VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
+}
+
+fn compute_sweetness(input: &VolumeBrick, dt_ms: f32) -> VolumeBrick {
+    let env = compute_hilbert_family(input, dt_ms, HilbertMode::Envelope);
+    let freq = compute_hilbert_family(input, dt_ms, HilbertMode::FreqHz);
+    let out: Vec<f32> = env
+        .data
+        .iter()
+        .zip(freq.data.iter())
+        .map(|(&e, &f)| e / f.abs().max(2.0).sqrt())
+        .collect();
+    VolumeBrick::from_vec(input.layout.n_il, input.layout.n_xl, input.layout.n_z, out)
+}
+
+/// Band-limited cumulative integration of seismic reflectivity (`1 / (i * omega)` with
+/// cosine low-cut taper below `low_cut_hz` to prevent DC drift).
+fn compute_relative_acoustic_impedance(
+    input: &VolumeBrick,
+    dt_ms: f32,
+    low_cut_hz: f32,
+) -> VolumeBrick {
+    let layout = input.layout;
+    let n_z = layout.n_z;
+    let fft_len = n_z.next_power_of_two().max(8);
+    let dt_s = (dt_ms * 0.001).max(1e-6);
+    let df = 1.0 / (fft_len as f32 * dt_s);
+    let lo = low_cut_hz.clamp(2.0, 25.0);
+    let taper = (lo * 0.6).max(2.0);
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft_fwd = planner.plan_fft_forward(fft_len);
+    let fft_inv = planner.plan_fft_inverse(fft_len);
+    let inv_n = 1.0 / (fft_len as f32);
+
+    // Precompute stabilized `1 / (i * omega) = -i / omega` filter.
+    let mut filter = vec![Complex::new(0.0f32, 0.0f32); fft_len];
+    let half = fft_len / 2;
+    for k in 1..fft_len {
+        let signed_bin = if k <= half {
+            k as f32
+        } else {
+            (k as isize - fft_len as isize) as f32
+        };
+        let abs_freq = signed_bin.abs() * df;
+        let gain = if abs_freq <= lo - taper {
+            0.0
+        } else if abs_freq < lo {
+            0.5 * (1.0 - ((lo - abs_freq) / taper * PI).cos())
+        } else {
+            1.0
+        };
+        let omega = 2.0 * PI * signed_bin * df;
+        // Scale by 2*pi*lo so RAI retains comparable amplitude order to input seismic.
+        let scale = gain * (2.0 * PI * lo) / omega;
+        filter[k] = Complex::new(0.0, -scale);
+    }
+
+    let mut out_data = vec![0.0f32; layout.len()];
+    out_data
+        .par_chunks_mut(n_z)
+        .zip(input.data.par_chunks(n_z))
+        .for_each(|(dst, src)| {
+            let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_len];
+            for (i, &v) in src.iter().enumerate() {
+                buf[i].re = v;
+            }
+            fft_fwd.process(&mut buf);
+            for (c, &h) in buf.iter_mut().zip(filter.iter()) {
+                *c *= h;
+            }
+            fft_inv.process(&mut buf);
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = buf[i].re * inv_n;
+            }
+        });
+
+    VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
+}
+
+fn compute_first_derivative(input: &VolumeBrick, dt_ms: f32) -> VolumeBrick {
+    let layout = input.layout;
+    let n_z = layout.n_z;
+    let inv_2dt = 1.0 / (2.0 * (dt_ms * 0.001).max(1e-6));
+    let mut out_data = vec![0.0f32; layout.len()];
+    out_data
+        .par_chunks_mut(n_z)
+        .zip(input.data.par_chunks(n_z))
+        .for_each(|(dst, src)| {
+            if n_z < 2 {
+                return;
+            }
+            dst[0] = (src[1] - src[0]) * (2.0 * inv_2dt);
+            for z in 1..(n_z - 1) {
+                dst[z] = (src[z + 1] - src[z - 1]) * inv_2dt;
+            }
+            dst[n_z - 1] = (src[n_z - 1] - src[n_z - 2]) * (2.0 * inv_2dt);
+        });
+    VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
+}
+
+fn compute_second_derivative(input: &VolumeBrick, dt_ms: f32) -> VolumeBrick {
+    let layout = input.layout;
+    let n_z = layout.n_z;
+    let dt_s = (dt_ms * 0.001).max(1e-6);
+    let inv_dt2 = 1.0 / (dt_s * dt_s);
+    let mut out_data = vec![0.0f32; layout.len()];
+    out_data
+        .par_chunks_mut(n_z)
+        .zip(input.data.par_chunks(n_z))
+        .for_each(|(dst, src)| {
+            if n_z < 3 {
+                return;
+            }
+            dst[0] = (src[2] - 2.0 * src[1] + src[0]) * inv_dt2;
+            for z in 1..(n_z - 1) {
+                dst[z] = (src[z + 1] - 2.0 * src[z] + src[z - 1]) * inv_dt2;
+            }
+            dst[n_z - 1] = (src[n_z - 1] - 2.0 * src[n_z - 2] + src[n_z - 3]) * inv_dt2;
+        });
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
 

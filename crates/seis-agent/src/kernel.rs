@@ -677,6 +677,12 @@ impl<'a> DomainViewMut<'a> {
                     "amplitude" | "amp" => HorizonAttrMode::Amplitude,
                     "max_abs" => HorizonAttrMode::MaxAbsWindow { half_window },
                     "mean_pos" => HorizonAttrMode::MeanPositive { half_window },
+                    "max_pos" => HorizonAttrMode::MaxPositive { half_window },
+                    "min_neg" => HorizonAttrMode::MinNegative { half_window },
+                    "reflection_intensity" | "ri" => HorizonAttrMode::ReflectionIntensity {
+                        half_window,
+                        dt_ms_x10: (s.z.step * 10.0).round().clamp(1.0, 1000.0) as u16,
+                    },
                     _ => HorizonAttrMode::RmsWindow { half_window },
                 };
                 let map = extract_horizon_attribute(&brick, &h, m);

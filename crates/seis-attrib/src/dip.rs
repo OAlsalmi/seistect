@@ -37,10 +37,13 @@ pub struct DipVolumeSet {
     pub azimuth_deg: VolumeBrick,
     /// Structure-tensor planarity / coherence `(lambda1 - lambda2) / (lambda1 + lambda2 + eps)` in `[0, 1]`.
     pub coherence: VolumeBrick,
+    /// Structure-tensor eigenvalue-dispersion Chaos in `[0, 1]`
+    /// (0 = organized planar strata, 1 = chaotic/disturbed facies or noise).
+    pub chaos: VolumeBrick,
 }
 
 /// Separable 3D box filter smoothing (2 passes approximate a Gaussian cleanly and run in O(N)).
-fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize) -> VolumeBrick {
+pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize) -> VolumeBrick {
     let n_il = src.layout.n_il;
     let n_xl = src.layout.n_xl;
     let n_z = src.layout.n_z;
@@ -131,12 +134,19 @@ fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize) -> VolumeB
 }
 
 /// Power iteration + deflation for symmetric 3x3 matrix `[[a, d, e], [d, b, f], [e, f, c]]`.
-/// Returns `(principal_eigenvector, lambda1, lambda2)`.
+/// Returns `(principal_eigenvector, lambda1, lambda2, lambda3)`.
 #[inline]
-fn principal_eigen_3x3(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> ([f32; 3], f32, f32) {
+fn principal_eigen_3x3(
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+) -> ([f32; 3], f32, f32, f32) {
     let trace = a + b + c;
     if trace <= 1e-18 {
-        return ([0.0, 0.0, 1.0], 0.0, 0.0);
+        return ([0.0, 0.0, 1.0], 0.0, 0.0, 0.0);
     }
 
     // Start along vertical axis (dominant reflector normal direction) with small tilt tie-breaker.
@@ -151,7 +161,7 @@ fn principal_eigen_3x3(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> ([f32;
         let nz = e * vx + f * vy + c * vz;
         let norm = (nx * nx + ny * ny + nz * nz).sqrt();
         if norm <= 1e-18 {
-            return ([0.0, 0.0, 1.0], 0.0, 0.0);
+            return ([0.0, 0.0, 1.0], 0.0, 0.0, 0.0);
         }
         let inv = 1.0 / norm;
         vx = nx * inv;
@@ -192,7 +202,9 @@ fn principal_eigen_3x3(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> ([f32;
         lam2 = norm;
     }
 
-    ([vx, vy, vz], lam1, lam2.min(lam1))
+    let l2 = lam2.min(lam1);
+    let l3 = (trace - lam1 - l2).clamp(0.0, l2);
+    ([vx, vy, vz], lam1, l2, l3)
 }
 
 /// Compute 3D reflector dip (`dip_il`, `dip_xl`, `dip_magnitude`), `azimuth_deg`, and
@@ -309,12 +321,13 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
     let mut dip_magnitude = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut azimuth_deg = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut coherence = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let mut chaos = VolumeBrick::zeros(n_il, n_xl, n_z);
 
     let max_dip = cfg.max_dip.max(0.1);
-    let results: Vec<(f32, f32, f32, f32, f32)> = (0..total)
+    let results: Vec<(f32, f32, f32, f32, f32, f32)> = (0..total)
         .into_par_iter()
         .map(|i| {
-            let ([vi, vx, vz], l1, l2) = principal_eigen_3x3(
+            let ([vi, vx, vz], l1, l2, l3) = principal_eigen_3x3(
                 s_ii.data[i],
                 s_xx.data[i],
                 s_zz.data[i],
@@ -333,16 +346,18 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
             let mag = (dil * dil + dxl * dxl).sqrt();
             let azi = dxl.atan2(dil).to_degrees();
             let coh = ((l1 - l2) / (l1 + l2 + 1e-12)).clamp(0.0, 1.0);
-            (dil, dxl, mag, azi, coh)
+            let ch = (1.0 - (l1 - l2) / (l1 + l3 + 1e-12)).clamp(0.0, 1.0);
+            (dil, dxl, mag, azi, coh, ch)
         })
         .collect();
 
-    for (i, (dil, dxl, mag, azi, coh)) in results.into_iter().enumerate() {
+    for (i, (dil, dxl, mag, azi, coh, ch)) in results.into_iter().enumerate() {
         dip_il.data[i] = dil;
         dip_xl.data[i] = dxl;
         dip_magnitude.data[i] = mag;
         azimuth_deg.data[i] = azi;
         coherence.data[i] = coh;
+        chaos.data[i] = ch;
     }
 
     DipVolumeSet {
@@ -351,6 +366,7 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
         dip_magnitude,
         azimuth_deg,
         coherence,
+        chaos,
     }
 }
 
