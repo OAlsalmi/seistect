@@ -1,63 +1,134 @@
 # SeisTect
 
-A high-performance, clean-room Rust + `wgpu` 3D seismic interpretation workstation inspired by the core architecture of [OpendTect](https://github.com/OpendTect/OpendTect) — capturing its essential seismic engine without 25 years of legacy C++/Qt/OSG boilerplate.
+A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpretation & **agent-native scientific discovery** workstation — inspired by the geological workflows of **Petrel** and **OpendTect**, engineered from the ground up for speed, multi-volume composability, live Mojo SIMD plugins, and autonomous AI agent co-presence via MCP.
+
+## Highlights
+
+- **Petrel-Style Top Module Ribbon & Clean 3-Zone Workspace**
+  - Top Module Ribbon (`Home`, `Seismic Interpretation`, `Attributes`, `Flattening & RGT`, `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) with focused, intentional actions.
+  - Pure Left **Input Tree** with strict **Window ↔ Object compatibility** checkboxes (only objects renderable by the active viewport can be toggled; incompatible items are clearly marked).
+  - Multi-tab Viewport Canvas with unified **`+ New`** popover supporting 6 specialized window types:
+    - **3D Scene** (`Scene3D`) — Depth-tested slices + `R16Float` volume raymarching + lit 3D horizons, faults, wells, point picks, and solid 3D geobody meshes.
+    - **2D Section** (`Section2D`) — Inline, Crossline, Depth/Time Slice, Arbitrary Random Line, and **Well-to-Well Composite Traverse** with wiggles and projected overlays.
+    - **2D Map** (`Map2D`) — Depth/Time Structure, **Horizon Attribute Extraction**, **Isopach Thickness**, **RGT / Proportional Stratal Slice**, and **Spectral RGB Blending**.
+    - **Well Logs** (`WellLogs`) — Explicit multi-well vertical petrophysical display (`GR`, `DT`, `RHOB`, `PHIE`, `AI`, live **Seismic Tie** trace, stratigraphic tops) with opt-in **Pin Well** control and synchronized 3D depth scrubbing.
+    - **Wheeler Diagram** (`Wheeler`) — Chronostratigraphic flattened seismic & unconformity hiatus visualization directly from RGT / horizon models.
+    - **Crossplot** (`Crossplot`) — Interactive rock-physics & attribute crossplotting (`GR`, `DT`, `RHOB`, `PHIE`, `AI`, Seismic Amplitude) with color-coded third axis and regression overlays.
+  - Collapsible **Right Contextual Process Panel** that opens only when a module tool is invoked.
+- **Multi-Volume Registry, Structural Dip & Composable Attribute DAG**
+  - Manage multiple co-registered 3D cubes simultaneously (Raw Amplitude, Dip-Steered Median, Structural Dip, Azimuth, Similarity/Coherence, Spectral Decomposition bands, RGT/Flattened volumes, Mojo-baked volumes).
+  - 3D Gradient Structure Tensor (GST) **Dip/Azimuth/Coherence**, **Dip-Steered Median Filter**, **Dip-Guided 3D MPE Horizon Tracking**, and composable **Attribute DAG** (`AttributeDag`) + **Spectral RGB** blending.
+- **Geoscientific Verification Oracles, 3D Geobodies & Hypothesis Staging**
+  - Quantitative **Oracles**: Horizon Integrity (spike/tear/loop-skip detection), Quantitative **Well-Tie** (synthetic seismogram correlation & `TimeDepthTable`), and **RGT Monotonicity / Flatness**.
+  - 3D Connected-Component **Geobody Extraction** with Gross Rock Volume (GRV), SNR, and exposed-face 3D solid mesh rendering.
+  - **Geological Hypothesis Staging** (`Proposed` → `Accepted` / `Rejected`) and autonomous multi-anomaly discovery scanning.
+- **Live Agent ↔ GPUI Co-Presence (`seistect-mcp`)**
+  - Standalone JSON-RPC 2.0 MCP server exposing **21 geoscientific tools** (inspection, attribute DAGs, MPE tracking, horizon ops, oracles, geobodies, deterministic PNG visual probes, hypothesis proposals, and Mojo kernel verification).
+  - **AutoLive IPC** over a per-user Unix domain socket: when `seistect-gpui` is running, MCP tool calls execute directly against the live workstation state with real-time UI updates, provenance logging, and a **Read-Only Lock** toggle for human review — falling back cleanly to headless mode when the GUI is closed.
+- **Mojo Custom Kernels & Live Hot-Reload (Plugin ABI v1 & v2)**
+  - Compile, hot-reload, verify (`verify_kernel_safety` NaN/Inf/bounds harness), benchmark, and bake custom SIMD kernels written in **Mojo** (or ABI-identical native C) into 3D volumes, including **ABI v2 multi-volume** inputs.
+
+---
 
 ## Workspace Architecture
 
-| Crate / Dir | OpendTect Equivalent | Responsibility |
-| :--- | :--- | :--- |
-| `crates/seis-core` | `Basic` (`SurvInfo`, `TrcKeyZSampling`), `ColTab` | Survey affine coordinate math, C-ABI contiguous `VolumeBrick` layout (`[il][xl][z]`), 2D `SliceData` + histograms, seismic colormaps & transfer functions. |
-| `crates/seis-io` | `Seis` (`CBVS`, SEG-Y) | Pure-Rust SEG-Y Rev 0/1 reader & writer (IBM float32, IEEE float32, Int32/Int16, EBCDIC/ASCII header decoder), out-of-core memory-mapped **$64^3$ `BrickedVolume` (`.sbrk`)**, **2D Random Line** traverse extractor, and a built-in **Synthetic Basin 3D** generator. |
-| `crates/seis-attrib` | `AttributeEngine` + `Attributes` | Demand-driven `AttributeEngine` with stepout halos, LRU slice cache, `RustCpuBackend` (`rayon` + `rustfft`), and dynamic C-ABI `MojoBackend` (`libloading`). Includes Raw Amplitude, Hilbert Envelope, Instantaneous Phase/Frequency, RMS Energy, Bandpass Filter, and Multi-trace Similarity/Coherence. |
-| `crates/seis-interp` | `EarthModel` + `MPEEngine` + `Well` | 3D Horizons with best-first priority-queue **MPE seed-based auto-tracker** (Peak/Trough/Zero-Crossing + parabolic sub-sample refinement + cross-correlation fault stop), OpendTect ASCII horizon & point-set export, Fault Sticks & ribbon surfaces, **3D Point Sets & Picks** (`PickPoint3D` / `PointSet3D`), LAS 2.0 well-log parser, and synthetic wells `EXP-1` & `APP-2`. |
-| `crates/seis-render` | `visBase` + `visSurvey` | Pure `wgpu` 3D engine: Pass 1 depth-tested slices (portable `R32Float` manual bilinear WGSL, live GPU LUT + dual-attribute blending) + lit 3D horizon/fault/well/point-marker meshes; Pass 2 **depth-composited 3D `R16Float` volume raymarching** with amplitude deadband & sub-volume crop box; zero-copy `Bgra8Unorm` headless rendering; analytic ray-slice picking. |
-| `crates/seis-gpui` | Flagship Zed-GPUI Shell | Native GPU-accelerated Zed-style desktop UI (`gpui 0.2.2`) with non-blocking background GPU render worker + 65% interactive scaling / auto-HiDPI refinement, **Hierarchical Object Tree** (Seismic Surveys, Surfaces, Faults, Point Sets, Wells & Logs), **Workspace View Switcher** (`3D Scene`, `3D + 2D`, `2D Section`, `Log View`), interactive **2D Inline/Crossline/Z-Slice Window** (wiggles + projected horizons/faults/wells/points), and vertical **Petrophysical Well Log View** with live **Seismic Tie** track. |
-| `crates/seis-app` | Alternative `egui` Shell | `eframe` + `egui_dock` + `egui_plot` fallback frontend sharing all 5 core engine crates. |
-| `mojo/` | Mojo Kernel Studio & Plugin ABI v1 | `seis_kernels.mojo` (5 custom SIMD geophysical kernels + 2 accelerated built-ins), `custom_kernel_template.mojo`, `seis_kernels_abi.h`, `reference_c_kernels.c` (ABI-identical native C reference), and `build.sh`. Supports live hot-reload, auto-generated UI parameter sliders, and 3D volume baking. |
+| Crate / Dir | Responsibility |
+| :--- | :--- |
+| [`crates/seis-core`](crates/seis-core) | Survey affine coordinate math (`SurvInfo`, `TrcKeyZSampling`), C-ABI contiguous `VolumeBrick` layout (`[il][xl][z]`), 2D `SliceData` + histograms, seismic colormaps & transfer functions. |
+| [`crates/seis-io`](crates/seis-io) | Pure-Rust SEG-Y Rev 0/1 reader & writer (IBM/IEEE float32, Int32/Int16, EBCDIC/ASCII headers), out-of-core memory-mapped **$64^3$ `BrickedVolume` (`.sbrk`)**, multi-volume `VolumeRegistry`, 2D Random Line & Well-Composite extractors, and Synthetic Basin 3D generator. |
+| [`crates/seis-attrib`](crates/seis-attrib) | Demand-driven `AttributeEngine` with LRU slice cache, `RustCpuBackend` (`rayon` + `rustfft`), 3D GST Dip/Azimuth/Coherence & Dip-Steered Median, composable `AttributeDag` + Spectral RGB, and dynamic C-ABI `MojoBackend` (ABI v1 + v2 + safety verifier). |
+| [`crates/seis-interp`](crates/seis-interp) | 3D Horizons with Dip-Guided best-first **MPE Auto-Tracker**, Horizon Ops (attribute extraction, isopach, RGT/stratal/Wheeler flattening), Fault Sticks & ribbons, 3D Point Sets, LAS 2.0 well parser, Geoscientific Oracles, 3D Geobodies + exposed-face meshes, and Hypothesis Staging. |
+| [`crates/seis-render`](crates/seis-render) | Pure `wgpu` 3D engine: Pass 1 depth-tested slices (`R32Float` manual bilinear WGSL + live GPU LUT & dual-attribute blending) + lit 3D horizon/fault/well/point/geobody meshes; Pass 2 depth-composited 3D `R16Float` volume raymarching; headless `Bgra8Unorm` rendering; analytic ray-slice picking. |
+| [`crates/seis-agent`](crates/seis-agent) | `WorkspaceKernel`, `AgentCommand` + provenance audit log, deterministic PNG visual probes, per-user Unix-socket NDJSON IPC bridge, and standalone **`seistect-mcp`** JSON-RPC 2.0 server (21 tools). |
+| [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Petrel-style Top Module Ribbon, Pure Input Tree with Window↔Object compatibility, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), Contextual Process Panel, Flattener bridge, Export Center, and live IPC Agent Bridge. |
+| [`crates/seis-app`](crates/seis-app) | Alternative `eframe` + `egui_dock` + `egui_plot` fallback frontend (`seistect`) sharing the core engine crates. |
+| [`mojo/`](mojo) | Mojo Kernel Studio & Plugin ABI v1/v2 (`seis_kernels_abi.h`, `seis_kernels.mojo`, `custom_kernel_template.mojo`, `reference_c_kernels.c`, `build.sh`). |
 
-## Running
+---
 
-### Flagship GPUI Workstation (Recommended)
+## Quick Start
+
+### Prerequisites
+- **Rust** (Edition 2024; `rustc` / `cargo` 1.85+)
+- A Vulkan / Metal / DX12 capable GPU (for `wgpu` + GPUI)
+- *Optional*: `clang` / `gcc` or Modular **Mojo** SDK for compiling custom live-reloadable plugins
+- *Optional*: Python 3 for external flattening scripts
+
+### Build & Run
+
 ```bash
+# Run the flagship GPUI workstation (automatically loads the bundled F3 North Sea 3D survey + 4 wells)
 cargo run --release --bin seistect-gpui
-```
 
-### Alternative `egui` Frontend
-```bash
+# Run the MCP server (auto-attaches to a running seistect-gpui session, or runs headless)
+cargo run --release --bin seistect-mcp
+
+# Run the alternative egui frontend
 cargo run --release --bin seistect
+
+# Run the full workspace test suite
+cargo test --workspace
 ```
 
-### 3D & 2D Controls
-- **Orbit:** Left-click + drag
+### 3D & 2D Viewport Controls
+- **Orbit (3D):** Left-click + drag
 - **Pan:** Right-click or Middle-click + drag
-- **Zoom:** Mouse wheel (scroll in 2D Window steps the active Inline/Crossline/Z-Slice)
-- **Pick Horizon / Fault / 3D Point:** `Shift + Left-Click` on any visible 3D slice or inside the **2D Section Window** (or switch the Mode pill to **Horizon** / **Fault** / **Point**)
-- **Workspace Views:** Switch between `3D Scene`, `3D + 2D`, `2D Section`, and `Log View` in the top header, or click `2D` / `Logs` directly on items in the **Object Tree**.
+- **Zoom / Step:** Mouse wheel (scroll in `Section2D` steps the active Inline / Crossline / Depth Slice)
+- **Pick Horizon / Fault / 3D Point:** `Shift + Left-Click` on any visible 3D slice or inside `Section2D` (or select a pick tool from the **Seismic Interpretation** ribbon)
+- **Add Windows:** Click **`+ New`** on the viewport tab bar to open any combination of `3D Scene`, `2D Section`, `2D Map`, `Well Logs`, `Wheeler`, or `Crossplot` tabs.
 
-### Quick Tour (Built-in Real Netherlands Offshore F3 Block 3D + 4 Real Wells)
-SeisTect automatically boots with the **real open-source Netherlands Offshore F3 Block 3D seismic survey** (`data/f3/f3_netherlands_3d.sbrk`, memory-mapped $64^3$ bricked cube covering Inlines `100..700`, Crosslines `300..1200`, Depth `1005..1877 m`, CC-BY-SA 3.0 / MIT) and **4 real North Sea exploration wells** (`F02-1`, `F06-1`, `F03-4`, `F03-2` with real `GR`, `DT`, `RHOB`, `PHIE`, `AI` wireline LAS 2.0 logs and formation markers). You can also switch back to Synthetic Basin 3D anytime from **Data → Switch to Synthetic Basin 3D**.
+---
 
-1. **Object Tree (Left Sidebar):** Expand **Seismic Surveys**, **Surfaces & Horizons** (`Mid-Miocene Unc. (MMU)` & `Top Chalk / Base Tertiary`), **Faults**, **Point Sets & Picks** (`F02-1 Gas Sand Tie`, `F06-1 Foreset Clinoform`, `F03-4 Mid-Miocene Unc.`, `NE Zechstein Salt Diapir`), and **Wells & Logs** (`F02-1`, `F06-1`, `F03-4`, `F03-2`).
-2. **2D Section Window (`3D + 2D` or `2D Section`):** Inspect any real F3 Inline, Crossline, or Depth Slice with optional wiggle traces and projected wells, horizons, faults, and landmarks; click to cross-navigate or `Shift + Click` to pick directly in 2D.
-3. **Petrophysical Well Log View (`Log View`):** Compare all 4 real North Sea wells across vertical Depth (m) tracks (`GR`, `DT`, `RHOB`, `PHIE`, `AI`), real stratigraphic tops, and a live **Seismic Tie** trace extracted directly along each 3D wellbore; drag vertically to scrub the synchronized 3D Depth Slice.
-4. **MPE Auto-Tracking & Attributes:** `Shift + Click` on any bright F3 reflector to drop another seed and re-track live; enable **Overlay Attribute** → **Similarity / Coherence** to illuminate polygonal faults, clinoform edges, and the NE Zechstein salt diapir.
-5. **Exports & Project Save (`Export` / `Save` in Header):** Export 3D/2D/Random PNG figures, Computed Attribute SEG-Y, OpendTect Horizons & Fault Sticks, CWLS LAS 2.0 wells, `.stproj.json` project files, or a one-click Deliverable Bundle.
+## Bundled Open-Source Dataset (Netherlands Offshore F3 Block)
 
-## Mojo Custom Kernels & Live Hot-Reload (Plugin ABI v1)
+SeisTect ships ready to explore with a real open-source 3D seismic subvolume from the **Netherlands Offshore F3 Block** ([`data/f3/f3_netherlands_3d.sbrk`](data/f3/f3_netherlands_3d.sbrk), memory-mapped $64^3$ bricked cube covering Inlines `100..700`, Crosslines `300..1200`, Depth `1005..1877 m`, CC-BY-SA 3.0 / MIT) alongside **4 real North Sea exploration wells** (`F02-1`, `F06-1`, `F03-4`, `F03-2`) with CWLS LAS 2.0 wireline logs (`GR`, `DT`, `RHOB`, `PHIE`, `AI`) and stratigraphic formation tops.
 
-Open the **Mojo** tab in SeisTect's left sidebar to compile, hot-reload, tune, benchmark, and bake custom SIMD seismic kernels live into the app:
+You can also switch to the procedural **Synthetic Basin 3D** dataset or import your own SEG-Y volumes and LAS 2.0 wells from the **Home** ribbon.
 
-- **Built-in Mojo Suite (`mojo/seis_kernels.mojo`)**:
-  - 5 custom kernels with auto-generated UI sliders: **Mojo AGC Gain**, **Mojo 3D Sobel Fault**, **Mojo Sweetness (DHI)**, **Mojo Bilateral Denoise**, and **Mojo Spectral Sharpen**.
-  - 2 accelerated built-in overrides: `seis_mojo_rms_energy` and `seis_mojo_similarity`.
-- **Write Your Own Custom Kernel**: Click **`+ New .mojo`** in Mojo Studio (copies `mojo/custom_kernel_template.mojo` → `mojo/my_custom_kernel.mojo`), edit the SIMD math, and enable **`Auto-Watch .mojo on Save`** or click **`Compile & Hot-Reload .mojo`**.
-- **Bake into 3D Volume**: Any custom kernel can be baked across the entire 3D seismic cube (with one-click **`Restore Original Survey Volume`**) to transform the 3D volume cloud, 2D sections, well seismic tie, and MPE horizon auto-tracker.
+---
 
-### CLI Build Commands
+## Mojo Custom Kernels (ABI v1 & v2)
+
+Open the **Mojo & Kernels** ribbon module to compile, verify, hot-reload, benchmark, and bake custom SIMD seismic kernels live:
+
 ```bash
 # With Modular Mojo installed:
 ./mojo/build.sh mojo/seis_kernels.mojo libseis_mojo.so
 
-# Or test the exact same C-ABI v1 dynamic plugin pipeline immediately using clang/gcc:
+# Or build the ABI-identical native C reference plugin immediately using clang/gcc:
 ./mojo/build.sh --native-c libseis_mojo.so
 ```
+
+---
+
+## Connecting an AI Agent (`seistect-mcp`)
+
+Configure your MCP client (Claude Desktop, Cursor, Antigravity, etc.) to launch `target/release/seistect-mcp` over stdio:
+
+```json
+{
+  "mcpServers": {
+    "seistect": {
+      "command": "/path/to/seistect/target/release/seistect-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+When `seistect-gpui` is open on the same machine, `seistect-mcp` automatically connects via the live Unix socket bridge so you can watch agent interpretations, horizon picks, attributes, geobodies, and hypotheses appear in real time — and accept or reject them from the **Agent & Discovery** ribbon.
+
+---
+
+## Contributing
+
+Contributions and pull requests are very welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines, architecture conventions, and good areas to contribute.
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option. The bundled Netherlands Offshore F3 Block seismic & well subset is redistributed under its open-source CC-BY-SA 3.0 / MIT terms (original survey courtesy of dGB Earth Sciences / NLOG).
