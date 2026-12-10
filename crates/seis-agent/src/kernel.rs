@@ -4,15 +4,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use seis_attrib::{
-    AttributeDag, AttributeEngine, DipConfig, compute_structure_tensor_dip,
+    AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode, compute_amplitude_spectrum,
+    compute_gsd_rgb, compute_structure_tensor_dip, tuning_thickness_ms,
 };
 use seis_core::{SliceAxis, TrcKeyZSampling};
 use seis_interp::{
     FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonAttrMode,
     HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore, compute_well_tie_oracle,
-    extract_geobodies, extract_horizon_attribute, generate_synthetic_pointsets,
+    evaluate_attribute_qc_stop_gate, extract_geobodies, extract_horizon_attribute,
+    extract_horizon_rgb_probe, extract_stratal_rgb_probe, generate_synthetic_pointsets,
     generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt, run_autonomous_discovery_scan,
-    verify_horizon_oracle, verify_rgt_oracle,
+    run_frequency_sweep_forward_model, verify_horizon_oracle, verify_rgt_oracle,
+    verify_slice_parameter_stability,
 };
 use seis_io::{
     BrickedVolume, InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole,
@@ -94,6 +97,30 @@ pub enum AgentCommand {
         wavelet_hz: f32,
     },
     VerifyRgtOracle,
+    RunSpectrumQc,
+    RunGsdRgbProbe {
+        freq_r_hz: f32,
+        freq_g_hz: f32,
+        freq_b_hz: f32,
+        cycles: f32,
+        phase_deg: f32,
+        correlation: bool,
+        horizon_name: Option<String>,
+        base_horizon_name: Option<String>,
+        stratal_alpha: f32,
+        half_window: usize,
+    },
+    RunFrequencyForwardModel {
+        well_name: String,
+        freq_min_hz: f32,
+        freq_max_hz: f32,
+        step_hz: f32,
+    },
+    CheckAttributeQcGate {
+        horizon_name: String,
+        corr_threshold: f32,
+        gsd_freq_hz: f32,
+    },
     RenderVisualProbe {
         kind: String,
         index: usize,
@@ -169,6 +196,10 @@ impl AgentCommand {
             Self::VerifyHorizonOracle { .. } => "verify_horizon_oracle",
             Self::VerifyWellTieOracle { .. } => "verify_well_tie_oracle",
             Self::VerifyRgtOracle => "verify_rgt_oracle",
+            Self::RunSpectrumQc => "run_spectrum_qc",
+            Self::RunGsdRgbProbe { .. } => "run_gsd_rgb_probe",
+            Self::RunFrequencyForwardModel { .. } => "run_frequency_forward_model",
+            Self::CheckAttributeQcGate { .. } => "check_attribute_qc_gate",
             Self::RenderVisualProbe { .. } => "render_visual_probe",
             Self::RunDiscoveryScan => "run_discovery_scan",
             Self::ListHypotheses => "list_hypotheses",
@@ -805,6 +836,341 @@ impl<'a> DomainViewMut<'a> {
                 let brick = rgt.store.read_brick(TrcKeyZSampling::full(s));
                 let rep = verify_rgt_oracle(&brick, self.horizons, s);
                 serde_json::to_value(&rep).map_err(|e| e.to_string())?
+            }
+
+            AgentCommand::RunSpectrumQc => {
+                let raw = self.volumes.active().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let spec = compute_amplitude_spectrum(&brick, s.z.step.max(1.0));
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "run_spectrum_qc",
+                    format!(
+                        "Dom {:.1} Hz, BW {:.1}-{:.1} Hz ({:.2} oct), DC {:.1}%",
+                        spec.dominant_freq_hz,
+                        spec.bandwidth_low_hz,
+                        spec.bandwidth_high_hz,
+                        spec.octave_bandwidth,
+                        spec.dc_ratio * 100.0
+                    ),
+                    ms,
+                );
+                json!({
+                    "volume": raw.meta.name,
+                    "dominant_freq_hz": spec.dominant_freq_hz,
+                    "bandwidth_low_hz": spec.bandwidth_low_hz,
+                    "bandwidth_high_hz": spec.bandwidth_high_hz,
+                    "octave_bandwidth": spec.octave_bandwidth,
+                    "dc_ratio": spec.dc_ratio,
+                    "dc_leakage_warning": spec.dc_ratio > 0.15,
+                    "suggested_rgb_spread_hz": spec.suggested_rgb_spread_hz,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::RunGsdRgbProbe {
+                freq_r_hz,
+                freq_g_hz,
+                freq_b_hz,
+                cycles,
+                phase_deg,
+                correlation,
+                horizon_name,
+                base_horizon_name,
+                stratal_alpha,
+                half_window,
+            } => {
+                let raw = self.volumes.active().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let mode = if correlation {
+                    GsdMode::Correlation
+                } else {
+                    GsdMode::Convolution
+                };
+                let freqs = [freq_r_hz, freq_g_hz, freq_b_hz];
+                let rgb = compute_gsd_rgb(
+                    &brick,
+                    s.z.step.max(1.0),
+                    freqs,
+                    cycles,
+                    phase_deg,
+                    mode,
+                    0.5,
+                    self.engine,
+                );
+
+                let mean_of = |vals: &[f32]| -> f32 {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0usize;
+                    for &v in vals {
+                        if v.is_finite() {
+                            sum += v as f64;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 }
+                };
+
+                let probe_json = if let Some(hname) = &horizon_name {
+                    let top = self
+                        .horizons
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(hname))
+                        .ok_or_else(|| format!("Horizon '{hname}' not found"))?;
+                    let probe = if let Some(bname) = &base_horizon_name {
+                        let base = self
+                            .horizons
+                            .iter()
+                            .find(|h| h.name.eq_ignore_ascii_case(bname))
+                            .ok_or_else(|| format!("Base horizon '{bname}' not found"))?;
+                        extract_stratal_rgb_probe(
+                            &rgb.low_band,
+                            &rgb.mid_band,
+                            &rgb.high_band,
+                            top,
+                            base,
+                            stratal_alpha,
+                            half_window,
+                            freqs,
+                        )
+                    } else {
+                        extract_horizon_rgb_probe(
+                            &rgb.low_band,
+                            &rgb.mid_band,
+                            &rgb.high_band,
+                            top,
+                            half_window,
+                            freqs,
+                        )
+                    };
+                    json!({
+                        "label": probe.label,
+                        "is_stratal": probe.is_stratal,
+                        "valid_count": probe.valid_count,
+                        "mean_r": mean_of(&probe.r_grid),
+                        "mean_g": mean_of(&probe.g_grid),
+                        "mean_b": mean_of(&probe.b_grid),
+                    })
+                } else {
+                    json!({
+                        "label": "Full 3D GSD RGB Volumes",
+                        "mean_r": mean_of(&rgb.low_band.data),
+                        "mean_g": mean_of(&rgb.mid_band.data),
+                        "mean_b": mean_of(&rgb.high_band.data),
+                    })
+                };
+
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "run_gsd_rgb_probe",
+                    format!(
+                        "GSD RGB {:.0}/{:.0}/{:.0} Hz ({cycles:.1}c, {phase_deg:+.0}°)",
+                        freqs[0], freqs[1], freqs[2]
+                    ),
+                    ms,
+                );
+                json!({
+                    "freqs_hz": freqs,
+                    "tuning_thickness_ms": [
+                        tuning_thickness_ms(freqs[0]),
+                        tuning_thickness_ms(freqs[1]),
+                        tuning_thickness_ms(freqs[2]),
+                    ],
+                    "cycles": cycles,
+                    "phase_deg": phase_deg,
+                    "mode": if correlation { "correlation" } else { "convolution" },
+                    "probe": probe_json,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::RunFrequencyForwardModel {
+                well_name,
+                freq_min_hz,
+                freq_max_hz,
+                step_hz,
+            } => {
+                let w = self
+                    .wells
+                    .iter()
+                    .find(|w| w.name.eq_ignore_ascii_case(&well_name))
+                    .ok_or_else(|| format!("Well '{well_name}' not found"))?;
+                let raw = self.volumes.active().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let rep = run_frequency_sweep_forward_model(
+                    w,
+                    &brick,
+                    &s,
+                    freq_min_hz,
+                    freq_max_hz,
+                    step_hz,
+                    None,
+                    10,
+                );
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "run_frequency_forward_model",
+                    format!(
+                        "Well '{}' sweep {:.0}-{:.0} Hz: best tie {:.1} Hz (|r|={:.2}), tuning {:.1} Hz",
+                        w.name,
+                        rep.freq_min_hz,
+                        rep.freq_max_hz,
+                        rep.optimal_tie_freq_hz,
+                        rep.optimal_tie_corr,
+                        rep.tuning_peak_freq_hz
+                    ),
+                    ms,
+                );
+                serde_json::to_value(rep).map_err(|e| e.to_string())?
+            }
+
+            AgentCommand::CheckAttributeQcGate {
+                horizon_name,
+                corr_threshold,
+                gsd_freq_hz,
+            } => {
+                let h = self
+                    .horizons
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(&horizon_name))
+                    .ok_or_else(|| format!("Horizon '{horizon_name}' not found"))?
+                    .clone();
+                let raw = self.volumes.active().clone();
+                let s = raw.store.survey().clone();
+                let dt_ms = s.z.step.max(1.0);
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+
+                // Extract multi-family attribute suite on the target horizon
+                let m_rms = extract_horizon_attribute(
+                    &brick,
+                    &h,
+                    HorizonAttrMode::RmsWindow { half_window: 3 },
+                );
+                let m_ri = extract_horizon_attribute(
+                    &brick,
+                    &h,
+                    HorizonAttrMode::ReflectionIntensity {
+                        half_window: 3,
+                        dt_ms_x10: (dt_ms * 10.0).round().clamp(1.0, 1000.0) as u16,
+                    },
+                );
+                let m_maxp = extract_horizon_attribute(
+                    &brick,
+                    &h,
+                    HorizonAttrMode::MaxPositive { half_window: 3 },
+                );
+                let m_minn = extract_horizon_attribute(
+                    &brick,
+                    &h,
+                    HorizonAttrMode::MinNegative { half_window: 3 },
+                );
+
+                let env_brick = self
+                    .engine
+                    .compute_full_brick(&brick, &AttributeKind::Envelope, dt_ms)
+                    .0;
+                let m_env = extract_horizon_attribute(&env_brick, &h, HorizonAttrMode::Amplitude);
+
+                let gsd_c = self
+                    .engine
+                    .compute_full_brick(
+                        &brick,
+                        &AttributeKind::Gsd {
+                            freq_hz: gsd_freq_hz,
+                            cycles: 3.0,
+                            phase_deg: 0.0,
+                            mode: GsdMode::Correlation,
+                            max_filter_len: 0.5,
+                        },
+                        dt_ms,
+                    )
+                    .0;
+                let gsd_lo = self
+                    .engine
+                    .compute_full_brick(
+                        &brick,
+                        &AttributeKind::Gsd {
+                            freq_hz: (gsd_freq_hz - 2.0).max(5.0),
+                            cycles: 3.0,
+                            phase_deg: 0.0,
+                            mode: GsdMode::Correlation,
+                            max_filter_len: 0.5,
+                        },
+                        dt_ms,
+                    )
+                    .0;
+                let gsd_hi = self
+                    .engine
+                    .compute_full_brick(
+                        &brick,
+                        &AttributeKind::Gsd {
+                            freq_hz: (gsd_freq_hz + 2.0).min(120.0),
+                            cycles: 3.0,
+                            phase_deg: 0.0,
+                            mode: GsdMode::Correlation,
+                            max_filter_len: 0.5,
+                        },
+                        dt_ms,
+                    )
+                    .0;
+                let m_gsd = extract_horizon_attribute(&gsd_c, &h, HorizonAttrMode::Amplitude);
+                let m_gsd_lo = extract_horizon_attribute(&gsd_lo, &h, HorizonAttrMode::Amplitude);
+                let m_gsd_hi = extract_horizon_attribute(&gsd_hi, &h, HorizonAttrMode::Amplitude);
+
+                let sim_brick = self
+                    .engine
+                    .compute_full_brick(
+                        &brick,
+                        &AttributeKind::Similarity {
+                            il_stepout: 1,
+                            xl_stepout: 1,
+                            z_half_window: 4,
+                        },
+                        dt_ms,
+                    )
+                    .0;
+                let m_sim = extract_horizon_attribute(&sim_brick, &h, HorizonAttrMode::Amplitude);
+
+                let stability = verify_slice_parameter_stability(
+                    format!("GSD {gsd_freq_hz:.0} Hz ±2 Hz"),
+                    &m_gsd,
+                    &m_gsd_lo,
+                    &m_gsd_hi,
+                    0.70,
+                );
+                let rep = evaluate_attribute_qc_stop_gate(
+                    &[
+                        ("RMS", &m_rms),
+                        ("ReflectionIntensity", &m_ri),
+                        ("MaxPositive", &m_maxp),
+                        ("MinNegative", &m_minn),
+                        ("Envelope", &m_env),
+                        ("GSD", &m_gsd),
+                        ("Similarity", &m_sim),
+                    ],
+                    corr_threshold,
+                    Some(stability),
+                );
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "check_attribute_qc_gate",
+                    format!(
+                        "QC Stop-Gate on '{}': passed={}, retained {}/{} independent attrs",
+                        h.name,
+                        rep.passed,
+                        rep.retained_attributes.len(),
+                        rep.attribute_names.len()
+                    ),
+                    ms,
+                );
+                serde_json::to_value(rep).map_err(|e| e.to_string())?
             }
 
             AgentCommand::RenderVisualProbe {

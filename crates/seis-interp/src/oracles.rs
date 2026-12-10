@@ -2,6 +2,7 @@ use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
 use crate::horizon::Horizon3D;
+use crate::horizon_ops::HorizonAttributeMap;
 use crate::well::WellBore;
 
 /// Explicit Time–Depth calibration table (`MD / TVDSS` <-> `TWT ms`) for a wellbore.
@@ -636,6 +637,340 @@ pub fn verify_rgt_oracle(
     }
 }
 
+/// Seismic channel/thin-bed facies classification from frequency-dependent forward modeling
+/// (calibrated to internal impedance contrast visibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeismicFaciesType {
+    /// Porous thin-bed interval resolves as a full internal peak-trough cycle inside the channel.
+    TypeAPorousResolvable,
+    /// Porous interval is below full tuning resolution, producing a dimmed thin-bed response.
+    TypeBPorousDimmedThin,
+    /// Tight / acoustically transparent interval with minimal internal reflectivity contrast.
+    TypeCTightTransparent,
+}
+
+impl SeismicFaciesType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TypeAPorousResolvable => "Type A (Porous, Resolvable)",
+            Self::TypeBPorousDimmedThin => "Type B (Porous, Dimmed Thin-Bed)",
+            Self::TypeCTightTransparent => "Type C (Tight / Unresolved)",
+        }
+    }
+}
+
+/// One frequency step inside a 1D synthetic forward-modeling sweep at a well.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrequencySweepStep {
+    pub freq_hz: f32,
+    pub best_abs_corr: f32,
+    pub zero_lag_corr: f32,
+    pub window_peak_amp: f32,
+    pub internal_zero_crossings: usize,
+    pub facies_type: SeismicFaciesType,
+}
+
+/// 1D Frequency-Sweep Forward Modeling report (convolves well reflectivity across a sweep of
+/// Ricker wavelets to establish tuning frequency and Type A/B/C resolvability limits).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrequencySweepReport {
+    pub well_name: String,
+    pub freq_min_hz: f32,
+    pub freq_max_hz: f32,
+    pub step_hz: f32,
+    pub optimal_tie_freq_hz: f32,
+    pub optimal_tie_corr: f32,
+    pub tuning_peak_freq_hz: f32,
+    pub min_type_a_freq_hz: Option<f32>,
+    pub steps: Vec<FrequencySweepStep>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Run a 1D frequency-sweep synthetic forward model at `well` over `[freq_min_hz..=freq_max_hz]`
+/// (incrementing by `step_hz`). Identifies the optimal well-tie wavelet frequency, peak thin-bed
+/// tuning frequency, and the minimum frequency required to resolve Type A internal porosity cycles.
+pub fn run_frequency_sweep_forward_model(
+    well: &WellBore,
+    seismic: &VolumeBrick,
+    survey: &SurvInfo,
+    freq_min_hz: f32,
+    freq_max_hz: f32,
+    step_hz: f32,
+    window_center_z: Option<usize>,
+    window_half_samples: usize,
+) -> FrequencySweepReport {
+    let f_lo = freq_min_hz.clamp(5.0, 110.0);
+    let f_hi = freq_max_hz.clamp(f_lo, 125.0);
+    let df = step_hz.clamp(0.5, 20.0);
+    let n_z = seismic.layout.n_z;
+    let hw = window_half_samples.max(2);
+    let center = window_center_z
+        .unwrap_or(n_z / 2)
+        .min(n_z.saturating_sub(1));
+    let w_lo = center.saturating_sub(hw);
+    let w_hi = (center + hw).min(n_z.saturating_sub(1));
+
+    let mut steps = Vec::new();
+    let mut f = f_lo;
+    while f <= f_hi + 1e-3 {
+        let tie = compute_well_tie_oracle(well, seismic, survey, f);
+        let synth = &tie.synthetic_trace;
+        let mut peak_amp = 0.0f32;
+        let mut crossings = 0usize;
+        if w_hi > w_lo && w_hi < synth.len() {
+            for z in w_lo..=w_hi {
+                peak_amp = peak_amp.max(synth[z].abs());
+                if z > w_lo && ((synth[z - 1] >= 0.0 && synth[z] < 0.0)
+                    || (synth[z - 1] < 0.0 && synth[z] >= 0.0))
+                {
+                    crossings += 1;
+                }
+            }
+        }
+        // Global synthetic scale to classify relative internal contrast strength
+        let global_peak = synth
+            .iter()
+            .copied()
+            .fold(0.0f32, |a, v| a.max(v.abs()))
+            .max(1e-6);
+        let rel_amp = peak_amp / global_peak;
+
+        let facies_type = if crossings >= 2 && rel_amp >= 0.45 {
+            SeismicFaciesType::TypeAPorousResolvable
+        } else if crossings >= 1 && rel_amp >= 0.18 {
+            SeismicFaciesType::TypeBPorousDimmedThin
+        } else {
+            SeismicFaciesType::TypeCTightTransparent
+        };
+
+        steps.push(FrequencySweepStep {
+            freq_hz: f,
+            best_abs_corr: tie.best_corr,
+            zero_lag_corr: tie.zero_lag_corr,
+            window_peak_amp: peak_amp,
+            internal_zero_crossings: crossings,
+            facies_type,
+        });
+        f += df;
+    }
+
+    let mut optimal_tie_freq_hz = f_lo;
+    let mut optimal_tie_corr = -1.0f32;
+    let mut tuning_peak_freq_hz = f_lo;
+    let mut tuning_peak_amp = -1.0f32;
+    let mut min_type_a_freq_hz = None;
+
+    for st in &steps {
+        if st.best_abs_corr > optimal_tie_corr {
+            optimal_tie_corr = st.best_abs_corr;
+            optimal_tie_freq_hz = st.freq_hz;
+        }
+        if st.window_peak_amp > tuning_peak_amp {
+            tuning_peak_amp = st.window_peak_amp;
+            tuning_peak_freq_hz = st.freq_hz;
+        }
+        if min_type_a_freq_hz.is_none()
+            && st.facies_type == SeismicFaciesType::TypeAPorousResolvable
+        {
+            min_type_a_freq_hz = Some(st.freq_hz);
+        }
+    }
+
+    let mut diagnostics = vec![
+        format!(
+            "Optimal well-tie wavelet: {optimal_tie_freq_hz:.1} Hz (|r| = {optimal_tie_corr:.3})"
+        ),
+        format!("Peak thin-bed tuning response at {tuning_peak_freq_hz:.1} Hz"),
+    ];
+    if let Some(fa) = min_type_a_freq_hz {
+        diagnostics.push(format!(
+            "Type A internal cycle resolves at >= {fa:.1} Hz (below this, channel dims to Type B/C)"
+        ));
+    } else {
+        diagnostics.push(
+            "Target interval remains Type B/C across sweep — reservoir is below full tuning resolution"
+                .into(),
+        );
+    }
+
+    FrequencySweepReport {
+        well_name: well.name.clone(),
+        freq_min_hz: f_lo,
+        freq_max_hz: f_hi,
+        step_hz: df,
+        optimal_tie_freq_hz,
+        optimal_tie_corr: optimal_tie_corr.max(0.0),
+        tuning_peak_freq_hz,
+        min_type_a_freq_hz,
+        steps,
+        diagnostics,
+    }
+}
+
+/// Flagged collinear pair discovered by the Attribute Redundancy QC Stop-Gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributeRedundancyPair {
+    pub attr_a: String,
+    pub attr_b: String,
+    pub pearson_r: f32,
+    pub sample_count: usize,
+}
+
+/// Parameter / neighboring-slice stability check verifying that an anomaly survives
+/// small stratigraphic or frequency perturbations before ML training or prospect ranking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributeStabilityCheck {
+    pub label: String,
+    pub corr_minus: f32,
+    pub corr_plus: f32,
+    pub min_corr: f32,
+    pub stable: bool,
+    pub diagnostic: String,
+}
+
+/// Pre-ML Attribute Quality Control Stop-Gate report (redundancy pruning + independence check).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributeQcStopGateReport {
+    pub corr_threshold: f32,
+    pub attribute_names: Vec<String>,
+    /// Row-major `N x N` pairwise Pearson correlation matrix.
+    pub correlation_matrix: Vec<f32>,
+    pub redundant_pairs: Vec<AttributeRedundancyPair>,
+    pub retained_attributes: Vec<String>,
+    pub pruned_redundant_attributes: Vec<String>,
+    pub stability: Option<AttributeStabilityCheck>,
+    pub passed: bool,
+    pub diagnostics: Vec<String>,
+}
+
+fn map_pearson_corr(a: &HorizonAttributeMap, b: &HorizonAttributeMap) -> (f32, usize) {
+    let n = a.values.len().min(b.values.len());
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for i in 0..n {
+        let va = a.values[i];
+        let vb = b.values[i];
+        if va.is_finite() && vb.is_finite() {
+            xs.push(va);
+            ys.push(vb);
+        }
+    }
+    (pearson_corr(&xs, &ys), xs.len())
+}
+
+/// Evaluate pairwise attribute collinearity across extracted maps and produce a pruned
+/// independent feature list before machine learning or multi-attribute classification.
+pub fn evaluate_attribute_qc_stop_gate(
+    maps: &[(&str, &HorizonAttributeMap)],
+    corr_threshold: f32,
+    stability: Option<AttributeStabilityCheck>,
+) -> AttributeQcStopGateReport {
+    let thresh = corr_threshold.clamp(0.5, 0.999);
+    let n = maps.len();
+    let attribute_names: Vec<String> = maps.iter().map(|(name, _)| (*name).to_string()).collect();
+    let mut correlation_matrix = vec![0.0f32; n * n];
+    let mut redundant_pairs = Vec::new();
+
+    for i in 0..n {
+        correlation_matrix[i * n + i] = 1.0;
+        for j in (i + 1)..n {
+            let (r, cnt) = map_pearson_corr(maps[i].1, maps[j].1);
+            correlation_matrix[i * n + j] = r;
+            correlation_matrix[j * n + i] = r;
+            if cnt >= 5 && r.abs() >= thresh {
+                redundant_pairs.push(AttributeRedundancyPair {
+                    attr_a: attribute_names[i].clone(),
+                    attr_b: attribute_names[j].clone(),
+                    pearson_r: r,
+                    sample_count: cnt,
+                });
+            }
+        }
+    }
+
+    // Greedy pruning: keep the first attribute of each collinear cluster; prune later duplicates.
+    let mut retained_idx: Vec<usize> = Vec::new();
+    let mut pruned_redundant_attributes = Vec::new();
+    for i in 0..n {
+        let is_dup = retained_idx
+            .iter()
+            .any(|&kept| correlation_matrix[kept * n + i].abs() >= thresh);
+        if is_dup {
+            pruned_redundant_attributes.push(attribute_names[i].clone());
+        } else {
+            retained_idx.push(i);
+        }
+    }
+    let retained_attributes: Vec<String> = retained_idx
+        .iter()
+        .map(|&i| attribute_names[i].clone())
+        .collect();
+
+    let mut diagnostics = Vec::new();
+    if redundant_pairs.is_empty() {
+        diagnostics.push(format!(
+            "All {n} candidate attributes are mutually independent (|r| < {thresh:.2})"
+        ));
+    } else {
+        diagnostics.push(format!(
+            "Flagged {} redundant pair(s) with |r| >= {thresh:.2}; pruned {} duplicate(s) -> retained {} independent attributes",
+            redundant_pairs.len(),
+            pruned_redundant_attributes.len(),
+            retained_attributes.len()
+        ));
+    }
+
+    let stable_ok = stability.as_ref().is_none_or(|s| s.stable);
+    if let Some(st) = &stability {
+        diagnostics.push(st.diagnostic.clone());
+    }
+    let passed = retained_attributes.len() >= 2 && stable_ok;
+
+    AttributeQcStopGateReport {
+        corr_threshold: thresh,
+        attribute_names,
+        correlation_matrix,
+        redundant_pairs,
+        retained_attributes,
+        pruned_redundant_attributes,
+        stability,
+        passed,
+        diagnostics,
+    }
+}
+
+/// Verify that an attribute map stays consistent across neighboring slices or slight
+/// frequency shifts (e.g. `f - 2 Hz` and `f + 2 Hz`), rejecting parameter-unstable artifacts.
+pub fn verify_slice_parameter_stability(
+    label: impl Into<String>,
+    center: &HorizonAttributeMap,
+    minus_neighbor: &HorizonAttributeMap,
+    plus_neighbor: &HorizonAttributeMap,
+    min_corr: f32,
+) -> AttributeStabilityCheck {
+    let label = label.into();
+    let (corr_minus, _) = map_pearson_corr(center, minus_neighbor);
+    let (corr_plus, _) = map_pearson_corr(center, plus_neighbor);
+    let stable = corr_minus >= min_corr && corr_plus >= min_corr;
+    let diagnostic = if stable {
+        format!(
+            "Stability PASS ({label}): r(-)={corr_minus:.2}, r(+)={corr_plus:.2} >= {min_corr:.2}"
+        )
+    } else {
+        format!(
+            "Stability STOP ({label}): r(-)={corr_minus:.2}, r(+)={corr_plus:.2} < {min_corr:.2} — anomaly may be parameter-sensitive noise"
+        )
+    };
+    AttributeStabilityCheck {
+        label,
+        corr_minus,
+        corr_plus,
+        min_corr,
+        stable,
+        diagnostic,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +1022,43 @@ mod tests {
         let tie = compute_well_tie_oracle(&well, &seis, &survey, 28.0);
         assert!(tie.samples_used > 20);
         assert_eq!(tie.synthetic_trace.len(), 64);
+
+        // Verify 1D frequency-sweep forward modeling
+        let sweep = run_frequency_sweep_forward_model(&well, &seis, &survey, 15.0, 45.0, 5.0, Some(24), 8);
+        assert_eq!(sweep.steps.len(), 7);
+        assert!(sweep.optimal_tie_freq_hz >= 15.0 && sweep.optimal_tie_freq_hz <= 45.0);
+
+        // Verify QC Stop-Gate catches collinear attributes (r ~ 1.0) & checks stability
+        let m1 = HorizonAttributeMap::from_grid(
+            "RMS",
+            "amp",
+            4,
+            4,
+            (0..16).map(|i| i as f32 * 0.5 + 1.0).collect(),
+            false,
+        );
+        let m2 = HorizonAttributeMap::from_grid(
+            "RI_dup",
+            "amp",
+            4,
+            4,
+            (0..16).map(|i| i as f32 * 1.0 + 2.0).collect(),
+            false,
+        );
+        let m3 = HorizonAttributeMap::from_grid(
+            "Curv",
+            "k",
+            4,
+            4,
+            (0..16).map(|i| ((i as f32) * 1.3).sin()).collect(),
+            true,
+        );
+        let stab = verify_slice_parameter_stability("GSD ±2 Hz", &m1, &m2, &m1, 0.75);
+        assert!(stab.stable);
+        let gate = evaluate_attribute_qc_stop_gate(&[("RMS", &m1), ("RI_dup", &m2), ("Curv", &m3)], 0.90, Some(stab));
+        assert!(gate.passed);
+        assert_eq!(gate.redundant_pairs.len(), 1);
+        assert_eq!(gate.pruned_redundant_attributes, vec!["RI_dup"]);
+        assert_eq!(gate.retained_attributes, vec!["RMS", "Curv"]);
     }
 }

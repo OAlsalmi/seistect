@@ -22,8 +22,11 @@ pub use hypothesis::{
     run_autonomous_discovery_scan,
 };
 pub use oracles::{
-    HorizonOracleReport, RgtOracleReport, TimeDepthTable, WellMarkerMistie, WellTieReport,
-    compute_well_tie_oracle, verify_horizon_oracle, verify_rgt_oracle,
+    AttributeQcStopGateReport, AttributeRedundancyPair, AttributeStabilityCheck,
+    FrequencySweepReport, FrequencySweepStep, HorizonOracleReport, RgtOracleReport,
+    SeismicFaciesType, TimeDepthTable, WellMarkerMistie, WellTieReport, compute_well_tie_oracle,
+    evaluate_attribute_qc_stop_gate, run_frequency_sweep_forward_model, verify_horizon_oracle,
+    verify_rgt_oracle, verify_slice_parameter_stability,
 };
 pub use mesh::{
     InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry,

@@ -259,6 +259,36 @@ impl McpServer {
                 well_name: args["well_name"].as_str().unwrap_or("").to_string(),
                 wavelet_hz: args["wavelet_hz"].as_f64().unwrap_or(28.0) as f32,
             },
+            "seistect_run_spectrum_qc" => AgentCommand::RunSpectrumQc,
+            "seistect_run_gsd_rgb_probe" => AgentCommand::RunGsdRgbProbe {
+                freq_r_hz: args["freq_r_hz"].as_f64().unwrap_or(18.0) as f32,
+                freq_g_hz: args["freq_g_hz"].as_f64().unwrap_or(32.0) as f32,
+                freq_b_hz: args["freq_b_hz"].as_f64().unwrap_or(48.0) as f32,
+                cycles: args["cycles"].as_f64().unwrap_or(3.0) as f32,
+                phase_deg: args["phase_deg"].as_f64().unwrap_or(0.0) as f32,
+                correlation: args["correlation"].as_bool().unwrap_or(true),
+                horizon_name: args
+                    .get("horizon_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                base_horizon_name: args
+                    .get("base_horizon_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                stratal_alpha: args["stratal_alpha"].as_f64().unwrap_or(0.5) as f32,
+                half_window: args["half_window"].as_u64().unwrap_or(2) as usize,
+            },
+            "seistect_run_frequency_forward_model" => AgentCommand::RunFrequencyForwardModel {
+                well_name: args["well_name"].as_str().unwrap_or("").to_string(),
+                freq_min_hz: args["freq_min_hz"].as_f64().unwrap_or(15.0) as f32,
+                freq_max_hz: args["freq_max_hz"].as_f64().unwrap_or(50.0) as f32,
+                step_hz: args["step_hz"].as_f64().unwrap_or(5.0) as f32,
+            },
+            "seistect_check_attribute_qc_gate" => AgentCommand::CheckAttributeQcGate {
+                horizon_name: args["horizon_name"].as_str().unwrap_or("").to_string(),
+                corr_threshold: args["corr_threshold"].as_f64().unwrap_or(0.90) as f32,
+                gsd_freq_hz: args["gsd_freq_hz"].as_f64().unwrap_or(30.0) as f32,
+            },
             "seistect_render_visual_probe" => AgentCommand::RenderVisualProbe {
                 kind: args["kind"].as_str().unwrap_or("inline").to_string(),
                 index: args["index"].as_u64().unwrap_or(0) as usize,
@@ -454,6 +484,57 @@ impl McpServer {
                         "wavelet_hz": { "type": "number" }
                     },
                     "required": ["well_name"]
+                }
+            }),
+            json!({
+                "name": "seistect_run_spectrum_qc",
+                "description": "Compute active seismic volume amplitude spectrum QC: dominant frequency, half-peak octave bandwidth, DC leakage ratio, and recommended non-harmonic RGB frequencies.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "seistect_run_gsd_rgb_probe",
+                "description": "Run Generalized Spectral Decomposition (GSD) RGB blending on the unstretched active volume with explicit carrier frequencies, cycles, phase, and correlation sharpening; optionally extract a frequency-safe Horizon or Proportional Stratal RGB probe.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "freq_r_hz": { "type": "number" },
+                        "freq_g_hz": { "type": "number" },
+                        "freq_b_hz": { "type": "number" },
+                        "cycles": { "type": "number" },
+                        "phase_deg": { "type": "number" },
+                        "correlation": { "type": "boolean" },
+                        "horizon_name": { "type": "string" },
+                        "base_horizon_name": { "type": "string" },
+                        "stratal_alpha": { "type": "number" },
+                        "half_window": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_run_frequency_forward_model",
+                "description": "Run a 1D frequency-sweep synthetic forward model at a well across [freq_min_hz..freq_max_hz] to determine optimal tie wavelet frequency, peak thin-bed tuning frequency, and Type A/B/C resolvability limits.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "well_name": { "type": "string" },
+                        "freq_min_hz": { "type": "number" },
+                        "freq_max_hz": { "type": "number" },
+                        "step_hz": { "type": "number" }
+                    },
+                    "required": ["well_name"]
+                }
+            }),
+            json!({
+                "name": "seistect_check_attribute_qc_gate",
+                "description": "Run the Pre-ML Attribute Quality Control Stop-Gate on a horizon: computes pairwise Pearson correlation matrix across multi-family attributes, prunes redundant pairs, and verifies GSD ±2 Hz parameter stability.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string" },
+                        "corr_threshold": { "type": "number" },
+                        "gsd_freq_hz": { "type": "number" }
+                    },
+                    "required": ["horizon_name"]
                 }
             }),
             json!({
@@ -658,8 +739,43 @@ mod tests {
             .unwrap();
         assert!(rev_resp.contains("ACCEPTED"));
 
-        // 7. Verify provenance log captured all autonomous steps
-        assert!(srv.headless_kernel().unwrap().provenance.len() >= 5);
+        // 7. Run Spectrum QC, GSD RGB Probe, Frequency Forward Model & Attribute QC Stop-Gate via MCP
+        let spec_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"seistect_run_spectrum_qc","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(spec_resp.contains("octave_bandwidth"));
+
+        let gsd_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"seistect_run_gsd_rgb_probe","arguments":{"freq_r_hz":18,"freq_g_hz":32,"freq_b_hz":48,"horizon_name":"Reservoir Top (MPE)"}}}"#,
+            )
+            .unwrap();
+        assert!(gsd_resp.contains("tuning_thickness_ms"));
+
+        let well_name = srv.headless_kernel().unwrap().wells[0].name.clone();
+        let fwd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_run_frequency_forward_model",
+                "arguments": { "well_name": well_name, "freq_min_hz": 15.0, "freq_max_hz": 40.0, "step_hz": 5.0 }
+            }
+        });
+        let fwd_resp = srv.handle_line(&fwd_req.to_string()).unwrap();
+        assert!(fwd_resp.contains("optimal_tie_freq_hz"));
+
+        let qc_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"seistect_check_attribute_qc_gate","arguments":{"horizon_name":"Reservoir Top (MPE)","corr_threshold":0.90,"gsd_freq_hz":30.0}}}"#,
+            )
+            .unwrap();
+        assert!(qc_resp.contains("retained_attributes"));
+
+        // 8. Verify provenance log captured all autonomous steps
+        assert!(srv.headless_kernel().unwrap().provenance.len() >= 9);
     }
 
     #[test]
