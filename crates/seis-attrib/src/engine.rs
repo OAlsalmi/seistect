@@ -29,7 +29,7 @@ pub struct BackendBenchmark {
 }
 
 /// Demand-driven seismic attribute execution & caching engine
-/// (mirrors OpendTect's `Attrib::EngineMan`).
+/// Demand-driven seismic attribute evaluation manager.
 pub struct AttributeEngine {
     backend: Box<dyn ComputeBackend>,
     cache: HashMap<CacheKey, SliceData>,

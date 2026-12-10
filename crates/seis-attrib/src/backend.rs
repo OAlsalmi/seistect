@@ -307,7 +307,7 @@ fn compute_bandpass(input: &VolumeBrick, dt_ms: f32, low_hz: f32, high_hz: f32) 
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
 
-/// OpendTect-style multi-trace Similarity (`Attrib::Similarity`):
+/// Multi-trace waveform Similarity (`Similarity`):
 /// Treats each trace segment `[z - hw ..= z + hw]` as a vector and computes
 /// `sim(a, b) = 1.0 - ||a - b|| / (||a|| + ||b||)` across neighbor pairs, returning the
 /// minimum pairwise similarity so structural discontinuities (faults, channel edges) drop sharply.

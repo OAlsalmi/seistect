@@ -44,7 +44,7 @@ impl PointSet3D {
         self.points.clear();
     }
 
-    /// Export point set as OpendTect-compatible ASCII columns: `Inline Crossline X Y Z Value Label`.
+    /// Export point set as standard seismic ASCII columns: `Inline Crossline X Y Z Value Label`.
     pub fn export_ascii(&self, survey: &SurvInfo) -> String {
         let mut out = format!(
             "# SeisTect PointSet Export: {}\n# Inline Crossline X Y {} Value Label\n",

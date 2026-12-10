@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Industry-standard seismic & attribute colormaps (mirrors OpendTect's `ColTab`).
+/// Industry-standard seismic & attribute colormaps (`ColTab`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColormapPreset {
     /// Classic Red-White-Blue seismic amplitude colormap.

@@ -7,11 +7,11 @@
 > - Results have **not** been certified for commercial, operational, or drilling decision-making — use for research, experimentation, and learning only.
 > - Bug reports, feedback, and pull requests are warmly welcome!
 
-A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpretation & **agent-native scientific discovery** workstation — inspired by the geological workflows of **Petrel** and **OpendTect**, engineered from the ground up for speed, multi-volume composability, live Mojo SIMD plugins, and autonomous AI agent co-presence via MCP.
+A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpretation & **agent-native scientific discovery** workstation — engineered from the ground up for speed, multi-volume composability, live Mojo SIMD plugins, and autonomous AI agent co-presence via MCP.
 
 ## Highlights
 
-- **Petrel-Style Top Module Ribbon & Clean 3-Zone Workspace**
+- **Top Module Ribbon & Clean 3-Zone Workspace**
   - Top Module Ribbon (`Home`, `Seismic Interpretation`, `Attributes`, `Flattening & RGT`, `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) with focused, intentional actions.
   - Pure Left **Input Tree** with strict **Window ↔ Object compatibility** checkboxes (only objects renderable by the active viewport can be toggled; incompatible items are clearly marked).
   - Multi-tab Viewport Canvas with unified **`+ New`** popover supporting 6 specialized window types:
@@ -39,58 +39,35 @@ A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpret
 
 ## Architecture
 
-SeisTect separates **UI & Agent frontends**, **geophysical domain engines**, and **out-of-core storage / native SIMD plugins** into clean workspace crates so both the desktop workstation and autonomous MCP agents run the exact same engine:
+SeisTect is organized into three simple layers so both the desktop workstation and autonomous AI agents run on the exact same geophysical engine:
 
 ```mermaid
 flowchart TB
-    subgraph Clients["Users & AI Agents"]
-        User["Geoscientist (Desktop)"]
-        Agent["AI Agent / MCP Client"]
+    subgraph Top["1. Interfaces (Human + AI Co-Presence)"]
+        direction LR
+        GPUI["Desktop App — seistect-gpui (Ribbon, Input Tree, 6 Views)"]
+        MCP["MCP Agent Server — seistect-mcp (21 Tools)"]
+        MCP <-->|"Live Sync (Unix Socket)"| GPUI
     end
 
-    subgraph Frontends["Frontends & Live Co-Presence"]
-        GPUI["seistect-gpui (Zed GPUI Workstation)"]
-        MCP["seistect-mcp (JSON-RPC 2.0 MCP Server)"]
-        EGUI["seistect (egui Fallback)"]
+    subgraph Mid["2. Shared Core Engine"]
+        direction LR
+        Interp["Interpretation — seis-interp (Horizons, Wells, RGT, Oracles)"]
+        Attrib["Attributes — seis-attrib + mojo/ (Dip, DAG, Mojo SIMD)"]
+        Render["3D Renderer — seis-render (wgpu Slices, Meshes, Raymarch)"]
     end
 
-    subgraph Engine["Core Geophysical & Rendering Engines"]
-        AgentCore["seis-agent (Kernel, Provenance, Visual Probes)"]
-        Render["seis-render (wgpu 3D Slices, Meshes, Raymarching)"]
-        Interp["seis-interp (Horizons, MPE, RGT, Oracles, Geobodies)"]
-        Attrib["seis-attrib (Attribute DAG, 3D Dip, Spectral RGB)"]
+    subgraph Bot["3. Storage & Survey Math"]
+        direction LR
+        IO["Data I/O — seis-io (SEG-Y, LAS 2.0, .sbrk Bricks)"]
+        Core["Core Math — seis-core (Survey Grids, Bricks, Colormaps)"]
     end
 
-    subgraph Foundation["Data, Core Math & Native Plugins"]
-        IO["seis-io (SEG-Y, .sbrk 64^3 Bricks, VolumeRegistry)"]
-        Core["seis-core (Survey Math, VolumeBrick, Colormaps)"]
-        Mojo["mojo/ (Hot-Reload SIMD Kernels — ABI v1 & v2)"]
-    end
-
-    User --> GPUI
-    User -.-> EGUI
-    Agent --> MCP
-    MCP <-->|"Live Unix Socket IPC (AutoLive)"| GPUI
-
-    GPUI --> Render
-    GPUI --> AgentCore
-    MCP --> AgentCore
-    EGUI --> Render
-    EGUI --> Interp
-
-    AgentCore --> Interp
-    AgentCore --> Attrib
-    AgentCore --> Render
-    Render --> IO
-    Interp --> Attrib
-    Interp --> IO
-    Attrib --> IO
-    Attrib -->|"C-ABI libloading"| Mojo
-    IO --> Core
-    Attrib --> Core
-    Interp --> Core
-    Render --> Core
+    Top --> Mid
+    Mid --> Bot
 ```
+
+> `seis-agent` coordinates commands, provenance, and visual probes between the Interfaces and Core Engine; `seis-app` provides an optional `egui` fallback UI.
 
 ### Workspace Crates
 
@@ -102,7 +79,7 @@ flowchart TB
 | [`crates/seis-interp`](crates/seis-interp) | 3D Horizons with Dip-Guided best-first **MPE Auto-Tracker**, Horizon Ops (attribute extraction, isopach, RGT/stratal/Wheeler flattening), Fault Sticks & ribbons, 3D Point Sets, LAS 2.0 well parser, Geoscientific Oracles, 3D Geobodies + exposed-face meshes, and Hypothesis Staging. |
 | [`crates/seis-render`](crates/seis-render) | Pure `wgpu` 3D engine: Pass 1 depth-tested slices (`R32Float` manual bilinear WGSL + live GPU LUT & dual-attribute blending) + lit 3D horizon/fault/well/point/geobody meshes; Pass 2 depth-composited 3D `R16Float` volume raymarching; headless `Bgra8Unorm` rendering; analytic ray-slice picking. |
 | [`crates/seis-agent`](crates/seis-agent) | `WorkspaceKernel`, `AgentCommand` + provenance audit log, deterministic PNG visual probes, per-user Unix-socket NDJSON IPC bridge, and standalone **`seistect-mcp`** JSON-RPC 2.0 server (21 tools). |
-| [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Petrel-style Top Module Ribbon, Pure Input Tree with Window↔Object compatibility, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), Contextual Process Panel, Flattener bridge, Export Center, and live IPC Agent Bridge. |
+| [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Top Module Ribbon, Pure Input Tree with Window↔Object compatibility, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), Contextual Process Panel, Flattener bridge, Export Center, and live IPC Agent Bridge. |
 | [`crates/seis-app`](crates/seis-app) | Alternative `eframe` + `egui_dock` + `egui_plot` fallback frontend (`seistect`) sharing the core engine crates. |
 | [`mojo/`](mojo) | Mojo Kernel Studio & Plugin ABI v1/v2 (`seis_kernels_abi.h`, `seis_kernels.mojo`, `custom_kernel_template.mojo`, `reference_c_kernels.c`, `build.sh`). |
 

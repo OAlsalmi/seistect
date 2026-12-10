@@ -215,7 +215,7 @@ impl SeisWorkstation {
         }
     }
 
-    /// Export active Fault Surface sticks to OpendTect-compatible ASCII (`.txt`).
+    /// Export active Fault Surface sticks to standard seismic ASCII (`.txt`).
     pub fn export_active_fault_dialog(&mut self) {
         let Some(flt) = self.faults.first() else {
             self.status_msg = "No faults available to export".into();
@@ -224,7 +224,7 @@ impl SeisWorkstation {
         let suggested = format!("{}_sticks.txt", sanitize_filename(&flt.name));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&suggested)
-            .add_filter("OpendTect Fault ASCII", &["txt", "dat"])
+            .add_filter("Seismic Fault ASCII", &["txt", "dat"])
             .save_file()
         {
             let content = flt.export_ascii(self.volume.survey());
@@ -743,7 +743,7 @@ impl SeisWorkstation {
                         section_box(
                             Icon::Horizon,
                             ACCENT_HORIZON,
-                            "Geological Interpretation (OpendTect / CWLS Formats)",
+                            "Geological Interpretation (ASCII / CWLS Formats)",
                             "Export picked horizons, fault sticks, prospect targets, and wireline logs",
                         )
                         .child(
@@ -1086,7 +1086,7 @@ impl SeisWorkstation {
                         Icon::Export,
                         ACCENT_ZSLICE,
                         "Generate Figures & Exports",
-                        "Save 3D/2D PNG snapshots, Attribute SEG-Y, OpendTect Horizons/Faults, LAS wells, or a full bundle.",
+                        "Save 3D/2D PNG snapshots, Attribute SEG-Y, ASCII Horizons/Faults, LAS wells, or a full bundle.",
                         icon_action_button(
                             "gs-export",
                             Icon::Export,

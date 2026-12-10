@@ -8,7 +8,7 @@ use crate::engine::AttributeEngine;
 use crate::spec::AttributeKind;
 
 /// Serializable specification for an Attribute Compute DAG node
-/// (supports OpendTect-style multi-stage attribute pipelines and agent-authored graphs).
+/// (supports multi-stage attribute pipelines and agent-authored graphs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DagOp {
     /// Reference an input volume by name from the Multi-Volume Registry.

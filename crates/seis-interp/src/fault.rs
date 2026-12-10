@@ -66,7 +66,7 @@ impl FaultSurface {
         self.sticks.iter().map(|s| s.points.len()).sum()
     }
 
-    /// Export fault sticks in OpendTect-compatible ASCII format (`X Y Z Inline Crossline StickID`).
+    /// Export fault sticks in standard seismic ASCII format (`X Y Z Inline Crossline StickID`).
     pub fn export_ascii(&self, survey: &SurvInfo) -> String {
         let mut out = String::new();
         out.push_str(&format!("# SeisTect Fault Sticks Export: {}\n", self.name));
@@ -94,7 +94,7 @@ mod tests {
     use seis_core::{RangeStep, ZDomain, ZRange};
 
     #[test]
-    fn fault_surface_exports_opendtect_ascii_and_undoes_picks() {
+    fn fault_surface_exports_ascii_and_undoes_picks() {
         let survey = SurvInfo {
             name: "S".into(),
             inline: RangeStep::new(100, 120, 1),

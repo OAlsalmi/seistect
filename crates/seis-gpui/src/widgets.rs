@@ -33,7 +33,7 @@ pub fn card(title: impl Into<SharedString>) -> Div {
         )
 }
 
-/// Crisp Oil & Gas style square checkbox with vector checkmark (Petrel / OpendTect style).
+/// Crisp workstation square checkbox with vector checkmark.
 pub fn checkbox(
     id: impl Into<ElementId>,
     checked: bool,
@@ -132,7 +132,7 @@ pub fn radio_box(
 }
 
 /// Non-interactive alignment slot (`14×14 px`) shown instead of a checkbox when the active
-/// visualization window cannot display this object type (Petrel-style capability enforcement).
+/// visualization window cannot display this object type (capability enforcement).
 pub fn unsupported_slot() -> AnyElement {
     div()
         .w(px(14.))

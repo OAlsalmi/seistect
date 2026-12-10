@@ -15,7 +15,7 @@ pub struct WellLogCurve {
     pub values: Vec<f32>,
 }
 
-/// 3D wellbore trajectory + wireline log curves + stratigraphic markers (mirrors OpendTect's `Well`).
+/// 3D wellbore trajectory + wireline log curves + stratigraphic markers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WellBore {
     pub name: String,

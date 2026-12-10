@@ -57,7 +57,7 @@ pub enum TreeSelection {
     WellLog(usize, usize),
 }
 
-/// Petrel-style top-level functional modules hosted in the Top Module Ribbon.
+/// Top-level functional modules hosted in the Top Module Ribbon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
     Home,
@@ -235,7 +235,7 @@ pub struct SeisWorkstation {
     pub random_image: Option<Arc<RenderImage>>,
     pub dirty_random_img: bool,
 
-    // Layout & UI state (Petrel Ribbon + Pure Left Input Tree + Contextual Right Process Inspector)
+    // Layout & UI state (Top Module Ribbon + Pure Left Input Tree + Contextual Right Process Inspector)
     pub ribbon_tab: RibbonTab,
     pub ribbon_collapsed: bool,
     pub sidebar_open: bool,
@@ -300,7 +300,7 @@ pub struct SeisWorkstation {
     pub flatten_display_mode: FlattenDisplayMode,
     pub flatten_original_backup: Option<(Box<dyn VolumeStore>, String)>,
 
-    // Petrel / OpendTect style closable multi-window visualization tabs + 2-Up tiling
+    // Closable multi-window visualization tabs + 2-Up tiling
     pub viz_tabs: Vec<VizWindow>,
     pub active_viz_tab: usize,
     pub secondary_viz_tab: Option<usize>,

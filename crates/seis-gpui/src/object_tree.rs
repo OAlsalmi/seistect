@@ -21,7 +21,7 @@ use crate::widgets::{
 const ACCENT_POINT: u32 = 0x2dd4bf;
 
 impl SeisWorkstation {
-    /// Petrel / OpendTect-style Window-Scoped & Capability-Enforced Hierarchical Object Tree:
+    /// Window-Scoped & Capability-Enforced Hierarchical Object Tree:
     /// - Every window kind (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`) explicitly declares which
     ///   `TreeObjectKind`s it can display (`MultiToggle`, `ExclusiveSelect`, or `Unsupported`).
     /// - Supported objects display live square checkboxes (multi-select) or circular radios

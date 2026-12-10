@@ -4,7 +4,7 @@ use std::collections::BinaryHeap;
 use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
-/// Seismic event type to snap and track along (mirrors OpendTect's `MPE::Horizon3DTracker`).
+/// Seismic event type to snap and track along during 3D horizon auto-tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackEvent {
     Peak,
@@ -121,7 +121,7 @@ impl Horizon3D {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Export horizon in OpendTect-compatible ASCII columns: `Inline Crossline X Y Z`.
+    /// Export horizon in standard seismic ASCII columns: `Inline Crossline X Y Z`.
     pub fn export_ascii(&self, survey: &SurvInfo) -> String {
         let mut out = String::with_capacity(self.pick_count() * 48);
         out.push_str(&format!(
@@ -172,7 +172,7 @@ impl Ord for HeapNode {
     }
 }
 
-/// OpendTect MPE-inspired best-first priority-queue 3D horizon auto-tracker.
+/// Best-first priority-queue 3D horizon auto-tracker (MPE).
 pub struct HorizonTracker;
 
 impl HorizonTracker {
@@ -282,7 +282,7 @@ impl HorizonTracker {
         horizon.pick_count()
     }
 
-    /// Dip-Guided 3D Horizon Auto-Tracking (OpendTect Dip-Steering MPE):
+    /// Dip-Guided 3D Horizon Auto-Tracking (Dip-Steered MPE):
     /// uses GST `dip_il` and `dip_xl` slopes to project each candidate step along the local
     /// reflector dip (`z_pred = z + dip_il*di + dip_xl*dx`) before snapping and correlating.
     pub fn track_from_seeds_dip_guided(

@@ -3,7 +3,7 @@ use seis_core::VolumeBrick;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for 3D Gradient Structure Tensor (GST) dip & azimuth estimation
-/// (OpendTect Dip-Steering equivalent).
+/// (structural dip-steering volume attributes).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DipConfig {
     /// Half-width (in samples) of the box-filter smoothing kernel along IL and XL.
@@ -354,7 +354,7 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
     }
 }
 
-/// Structurally-oriented Dip-Steered Median Filter (OpendTect `DipSteeredMedian` equivalent).
+/// Structurally-oriented Dip-Steered Median Filter (`DipSteeredMedian`).
 /// Smooths random seismic noise along local reflector dip while preserving sharp fault breaks.
 pub fn dip_steered_median_filter(
     seismic: &VolumeBrick,

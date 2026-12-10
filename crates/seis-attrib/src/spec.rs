@@ -1,6 +1,6 @@
 use seis_core::ColormapPreset;
 
-/// Core seismic attribute operators (modeled after OpendTect's `src/Attributes/`),
+/// Core seismic attribute operators,
 /// plus dynamically discovered custom Mojo/C-ABI plugin kernels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttributeKind {

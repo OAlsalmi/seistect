@@ -1,7 +1,7 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-/// Vertical domain of a seismic survey (mirrors OpendTect's ZDomain).
+/// Vertical domain of a seismic survey (`ZDomain`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZDomain {
     TimeMs,
@@ -111,7 +111,7 @@ impl ZRange {
     }
 }
 
-/// Global seismic survey definition (mirrors OpendTect's `SurvInfo`).
+/// Global seismic survey definition (`SurvInfo`).
 ///
 /// Maps discrete `(inline_idx, crossline_idx, z_idx)` grid indices to real-world
 /// `(X, Y, Z)` coordinates and to float-precision-safe normalized 3D scene space.
@@ -206,7 +206,7 @@ impl SurvInfo {
     }
 }
 
-/// 3D sub-volume index box (mirrors OpendTect's `TrcKeyZSampling`).
+/// 3D sub-volume index box (`TrcKeyZSampling`).
 /// Ranges are half-open `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TrcKeyZSampling {

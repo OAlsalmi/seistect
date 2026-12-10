@@ -126,7 +126,7 @@ impl VizWindowKind {
         }
     }
 
-    /// Authoritative Window ↔ Object compatibility matrix (Petrel / OpendTect style).
+    /// Authoritative Window ↔ Object compatibility matrix.
     pub fn supports(self, obj: TreeObjectKind) -> DisplaySupport {
         use DisplaySupport::*;
         use TreeObjectKind::*;
@@ -1274,7 +1274,7 @@ impl SeisWorkstation {
         (0..self.viz_tabs.len()).find(|&i| i != self.active_viz_tab)
     }
 
-    /// Render the Petrel/Zed-style closable visualization tab bar (`[Tab ✕]` + `+ 3D` `+ 2D` `+ Log` + `Tile 2-Up`).
+    /// Render the closable visualization tab bar (`[Tab ✕]` + `+ New` + `Tile 2-Up`).
     pub fn render_viz_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs_row = div()
             .flex()
@@ -1634,7 +1634,7 @@ impl SeisWorkstation {
                 .into_any_element();
         }
 
-        // Petrel-style 2-Up Tiled mode: clicking either tile activates it and binds the Object Tree!
+        // 2-Up Tiled mode: clicking either tile activates it and binds the Object Tree!
         let active_idx = self.active_viz_tab;
         let Some(comp_idx) = self.companion_viz_tab_index() else {
             let content = self.render_single_viz_pane(active_idx, window, cx);

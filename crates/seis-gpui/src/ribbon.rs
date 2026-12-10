@@ -17,7 +17,7 @@ use crate::viz_tabs::Map2DMode;
 
 type ClickHandler = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>;
 
-/// Single vertical Petrel-style ribbon tool button (crisp icon above compact label).
+/// Single vertical ribbon tool button (crisp icon above compact label).
 fn ribbon_btn(
     id: &'static str,
     ic: Icon,
@@ -132,7 +132,7 @@ fn ribbon_chip(
         .into_any_element()
 }
 
-/// Labeled Petrel Ribbon Group (controls on top, subtle micro category label underneath, right divider).
+/// Labeled Ribbon Group (controls on top, subtle micro category label underneath, right divider).
 fn ribbon_group(title: &'static str, controls: Vec<AnyElement>, show_divider: bool) -> AnyElement {
     let mut row = div().flex().items_center().gap(px(3.));
     for el in controls {
@@ -168,7 +168,7 @@ fn ribbon_group(title: &'static str, controls: Vec<AnyElement>, show_divider: bo
 }
 
 impl SeisWorkstation {
-    /// Petrel-style 2-row Top Module Ribbon:
+    /// 2-row Top Module Ribbon:
     /// - Row 1: Brand + Module Tabs (`Home` | `Seismic Interpretation` | `Attributes` |
     ///   `Flattening & RGT` | `Wells & Logs` | `Mojo & Kernels` | `Agent & Discovery`) + Live MCP & Inspector toggles.
     /// - Row 2 (collapsible): Contextual Ribbon Groups for the active module.
@@ -1059,7 +1059,7 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    /// Dedicated First-Class **Flattening & RGT** Petrel Module directly on the top Ribbon!
+    /// Dedicated First-Class **Flattening & RGT** Module directly on the top Ribbon!
     fn render_ribbon_flattening(&self, cx: &mut Context<Self>) -> AnyElement {
         let method = self.flattener_params.method;
         let backend = self.flattener_params.backend;

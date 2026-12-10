@@ -190,7 +190,7 @@ fn append_horizon_mesh(
             }
 
             let color = if horizon.color_by_depth {
-                // Shallow = warm/red-yellow, deep = cool/blue (inverted spectrum like Petrel/OpendTect!)
+                // Shallow = warm/red-yellow, deep = cool/blue (standard seismic depth spectrum)
                 let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
                 let c = ColormapPreset::Turbo.sample_rgba(t);
                 [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.96]

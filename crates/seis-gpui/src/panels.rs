@@ -18,7 +18,7 @@ use crate::widgets::{
 };
 
 impl SeisWorkstation {
-    /// Pure Petrel-style Left **Input Tree** pane — zero module tabs on the tree!
+    /// Pure Left **Input Tree** pane — zero module tabs on the tree!
     /// All modules (`Home`, `Seismic Interpretation`, `Attributes`, `Flattening & RGT`,
     /// `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) live on the Top Ribbon.
     pub fn render_input_tree_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -89,7 +89,7 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    /// Contextual Right-Docked **Process / Inspector** pane (Petrel-style) reflecting the active Ribbon Module.
+    /// Contextual Right-Docked **Process / Inspector** pane reflecting the active Ribbon Module.
     /// Closed by default for maximum viewport focus; toggled from the ribbon's `Process` or settings buttons.
     pub fn render_inspector_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let title = self.ribbon_tab.inspector_title();

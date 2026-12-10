@@ -121,7 +121,7 @@ pub struct VolumeEntry {
 }
 
 /// Multi-volume workspace registry holding Raw Seismic, Flattened, RGT, Dip/Azimuth,
-/// Coherence, Attribute, and Custom Mojo volumes simultaneously (Petrel / OpendTect style).
+/// Coherence, Attribute, and Custom Mojo volumes simultaneously.
 pub struct VolumeRegistry {
     entries: Vec<VolumeEntry>,
     active_id: VolumeId,
