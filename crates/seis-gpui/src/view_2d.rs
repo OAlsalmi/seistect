@@ -10,8 +10,8 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::{
-    HorizonAttrMode, compute_isopach, extract_horizon_attribute, extract_proportional_stratal_slice,
-    extract_rgt_stratal_slice,
+    HorizonAttrMode, compute_isopach, extract_horizon_attribute, extract_horizon_rgb_probe,
+    extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
 };
 use seis_io::{VolumeRole, extract_random_line};
 use smallvec::SmallVec;
@@ -168,6 +168,7 @@ impl SeisWorkstation {
             for (mi, m) in [
                 Map2DMode::ZSlice,
                 Map2DMode::SpectralRgb,
+                Map2DMode::HorizonProbeRgb,
                 Map2DMode::HorizonRms,
                 Map2DMode::HorizonAmplitude,
                 Map2DMode::Isopach,
@@ -997,12 +998,22 @@ impl SeisWorkstation {
             Map2DMode::Isopach => 3u8,
             Map2DMode::StratalRgt => 4u8,
             Map2DMode::SpectralRgb => 5u8,
+            Map2DMode::HorizonProbeRgb => 6u8,
+        };
+        let extra_hash = if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
+            self.gsd_mixer.param_hash()
+                ^ ((self.gsd_mixer.log_scale as u64) << 1)
+                ^ ((self.gsd_mixer.probe_half_window as u64) << 8)
+                ^ (self.gsd_mixer.stratal_alpha.to_bits() as u64)
+        } else {
+            0
         };
         let key = (
             self.volumes.active_id().0,
             self.active_horizon,
             self.z_idx,
             mode_tag,
+            extra_hash,
         );
         if self.map_attr_cache_key == Some(key) && self.map_attr_image.is_some() {
             return self.map_attr_image.clone();
@@ -1011,49 +1022,151 @@ impl SeisWorkstation {
             window.drop_image(old).ok();
         }
 
-        // Fast 3-Band Spectral Decomposition RGB Blending (10-22 Hz R · 22-38 Hz G · 38-62 Hz B)
+        // Helper: map 3 channel arrays into an RgbaImage with percentile clip & optional log stretch.
+        let render_rgb_grids = |n_il: usize,
+                                n_xl: usize,
+                                r_vals: &[f32],
+                                g_vals: &[f32],
+                                b_vals: &[f32],
+                                clip_pct: [f32; 3],
+                                log_scale: bool|
+         -> RgbaImage {
+            let transform = |v: f32| -> f32 {
+                let a = v.abs();
+                if log_scale { (1.0 + a * 8.0).ln() } else { a }
+            };
+            let chan_scale = |arr: &[f32], pct: f32| -> f32 {
+                let mut finite: Vec<f32> = arr
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(transform)
+                    .collect();
+                if finite.is_empty() {
+                    return 1.0;
+                }
+                let k = ((finite.len() - 1) as f32 * pct.clamp(0.5, 0.999)) as usize;
+                let (_, nth, _) = finite.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                (*nth).max(1e-5)
+            };
+            let sr = chan_scale(r_vals, clip_pct[0]);
+            let sg = chan_scale(g_vals, clip_pct[1]);
+            let sb = chan_scale(b_vals, clip_pct[2]);
+
+            let mut rgba = RgbaImage::new(n_xl as u32, n_il as u32);
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let idx = il * n_xl + xl;
+                    let (rv, gv, bv) = (r_vals[idx], g_vals[idx], b_vals[idx]);
+                    if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+                        rgba.put_pixel(xl as u32, il as u32, image::Rgba([13, 17, 24, 255]));
+                        continue;
+                    }
+                    let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
+                    let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
+                    let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
+                    rgba.put_pixel(xl as u32, il as u32, image::Rgba([r, g, b, 255]));
+                }
+            }
+            rgba
+        };
+
+        // Live GSD Spectral Decomposition RGB Blending on Z-slice
         if mode == Map2DMode::SpectralRgb {
             let z_idx = self.z_idx;
             let s = self.volume.survey().clone();
             let z_phys = s.z.value_at(z_idx);
             let z_unit = s.z_domain.unit_label();
+            let freqs = self.gsd_mixer.freqs_hz;
+            let cycles = self.gsd_mixer.cycles;
+            let phase = self.gsd_mixer.phase_deg;
+            let clip_pct = self.gsd_mixer.clip_pct;
+            let log_scale = self.gsd_mixer.log_scale;
+            let mode_str = match self.gsd_mixer.mode {
+                seis_attrib::GsdMode::Correlation => "Corr",
+                seis_attrib::GsdMode::Convolution => "Conv",
+            };
             let Some(rgb_res) = self.ensure_spectral_rgb_cache() else {
                 return None;
             };
             let n_il = rgb_res.low_band.layout.n_il;
             let n_xl = rgb_res.low_band.layout.n_xl;
             let zc = z_idx.min(rgb_res.low_band.layout.n_z.saturating_sub(1));
-
-            let band_scale = |brick: &seis_core::VolumeBrick| -> f32 {
-                let mut vals = Vec::with_capacity(n_il * n_xl);
-                for il in 0..n_il {
-                    for xl in 0..n_xl {
-                        vals.push(brick.get(il, xl, zc).abs());
-                    }
-                }
-                if vals.is_empty() {
-                    return 1.0;
-                }
-                let k = ((vals.len() - 1) as f32 * 0.97) as usize;
-                let (_, nth, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-                (*nth).max(1e-5)
-            };
-            let sr = band_scale(&rgb_res.low_band);
-            let sg = band_scale(&rgb_res.mid_band);
-            let sb = band_scale(&rgb_res.high_band);
-
-            let mut rgba = RgbaImage::new(n_xl as u32, n_il as u32);
+            let mut r_grid = vec![0.0f32; n_il * n_xl];
+            let mut g_grid = vec![0.0f32; n_il * n_xl];
+            let mut b_grid = vec![0.0f32; n_il * n_xl];
             for il in 0..n_il {
                 for xl in 0..n_xl {
-                    let r = ((rgb_res.low_band.get(il, xl, zc) / sr).clamp(0.0, 1.0) * 255.0) as u8;
-                    let g = ((rgb_res.mid_band.get(il, xl, zc) / sg).clamp(0.0, 1.0) * 255.0) as u8;
-                    let b =
-                        ((rgb_res.high_band.get(il, xl, zc) / sb).clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba.put_pixel(xl as u32, il as u32, image::Rgba([r, g, b, 255]));
+                    let idx = il * n_xl + xl;
+                    r_grid[idx] = rgb_res.low_band.get(il, xl, zc);
+                    g_grid[idx] = rgb_res.mid_band.get(il, xl, zc);
+                    b_grid[idx] = rgb_res.high_band.get(il, xl, zc);
                 }
             }
+            let rgba = render_rgb_grids(n_il, n_xl, &r_grid, &g_grid, &b_grid, clip_pct, log_scale);
             self.map_attr_summary = format!(
-                "Spectral RGB · Z={z_phys:.0} {z_unit} · R:10-22 G:22-38 B:38-62 Hz"
+                "GSD RGB ({mode_str} {cycles:.0}c {phase:+.0}°) · Z={z_phys:.0} {z_unit} · R:{:.0} G:{:.0} B:{:.0} Hz",
+                freqs[0], freqs[1], freqs[2]
+            );
+            let frame = Frame::new(rgba);
+            let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+            self.map_attr_image = Some(ri.clone());
+            self.map_attr_cache_key = Some(key);
+            return Some(ri);
+        }
+
+        // Frequency-Safe Horizon / Proportional Stratal RGB Probe (samples unstretched GSD cubes!)
+        if mode == Map2DMode::HorizonProbeRgb {
+            let freqs = self.gsd_mixer.freqs_hz;
+            let clip_pct = self.gsd_mixer.clip_pct;
+            let log_scale = self.gsd_mixer.log_scale;
+            let hw = self.gsd_mixer.probe_half_window;
+            let alpha = self.gsd_mixer.stratal_alpha;
+            let h_pair = if self.horizons.len() >= 2 {
+                Some((self.horizons[0].clone(), self.horizons[1].clone()))
+            } else {
+                None
+            };
+            let h_single = self.horizons.get(self.active_horizon).cloned();
+            let Some(rgb_res) = self.ensure_spectral_rgb_cache() else {
+                return None;
+            };
+            let probe = if let Some((h0, h1)) = h_pair {
+                extract_stratal_rgb_probe(
+                    &rgb_res.low_band,
+                    &rgb_res.mid_band,
+                    &rgb_res.high_band,
+                    &h0,
+                    &h1,
+                    alpha,
+                    hw,
+                    freqs,
+                )
+            } else if let Some(h) = h_single {
+                extract_horizon_rgb_probe(
+                    &rgb_res.low_band,
+                    &rgb_res.mid_band,
+                    &rgb_res.high_band,
+                    &h,
+                    hw,
+                    freqs,
+                )
+            } else {
+                self.map_attr_summary = "Pick >= 1 horizon to run a frequency-safe RGB Probe".into();
+                return None;
+            };
+            let rgba = render_rgb_grids(
+                probe.n_il,
+                probe.n_xl,
+                &probe.r_grid,
+                &probe.g_grid,
+                &probe.b_grid,
+                clip_pct,
+                log_scale,
+            );
+            self.map_attr_summary = format!(
+                "{} · R:{:.0} G:{:.0} B:{:.0} Hz ({} pts)",
+                probe.label, freqs[0], freqs[1], freqs[2], probe.valid_count
             );
             let frame = Frame::new(rgba);
             let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
@@ -1102,7 +1215,7 @@ impl SeisWorkstation {
                     return None;
                 }
             }
-            Map2DMode::ZSlice | Map2DMode::SpectralRgb => return None,
+            Map2DMode::ZSlice | Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb => return None,
         };
 
         if mode != Map2DMode::Isopach {

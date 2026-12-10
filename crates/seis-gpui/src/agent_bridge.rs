@@ -254,7 +254,10 @@ impl SeisWorkstation {
                             && let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
                         {
                             tab.map_mode = match mm.to_ascii_lowercase().as_str() {
-                                "spectral_rgb" | "rgb" => Map2DMode::SpectralRgb,
+                                "spectral_rgb" | "rgb" | "gsd_rgb" => Map2DMode::SpectralRgb,
+                                "probe_rgb" | "horizon_probe_rgb" | "stratal_rgb" => {
+                                    Map2DMode::HorizonProbeRgb
+                                }
                                 "horizon_rms" => Map2DMode::HorizonRms,
                                 "horizon_amp" => Map2DMode::HorizonAmplitude,
                                 "isopach" => Map2DMode::Isopach,

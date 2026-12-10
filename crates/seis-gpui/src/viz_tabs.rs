@@ -56,6 +56,7 @@ impl DisplaySupport {
 pub enum Map2DMode {
     ZSlice,
     SpectralRgb,
+    HorizonProbeRgb,
     HorizonRms,
     HorizonAmplitude,
     Isopach,
@@ -66,7 +67,8 @@ impl Map2DMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::ZSlice => "Z-Slice",
-            Self::SpectralRgb => "Spectral RGB",
+            Self::SpectralRgb => "GSD RGB",
+            Self::HorizonProbeRgb => "Probe RGB",
             Self::HorizonRms => "Hor RMS",
             Self::HorizonAmplitude => "Hor Amp",
             Self::Isopach => "Isopach",

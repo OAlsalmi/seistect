@@ -12,9 +12,10 @@ pub use fault::{FaultStick, FaultSurface};
 pub use geobody::{Geobody3D, extract_geobodies};
 pub use horizon::{Horizon3D, HorizonTracker, SeedPoint, TrackEvent, TrackerConfig};
 pub use horizon_ops::{
-    HorizonAttrMode, HorizonAttributeMap, WheelerSection, build_wheeler_section,
+    HorizonAttrMode, HorizonAttributeMap, StratalRgbProbe, WheelerSection, build_wheeler_section,
     compute_derived_normalized_amplitude, compute_isopach, extract_horizon_attribute,
-    extract_proportional_stratal_slice, extract_rgt_stratal_slice,
+    extract_horizon_rgb_probe, extract_proportional_stratal_slice, extract_rgt_stratal_slice,
+    extract_stratal_rgb_probe,
 };
 pub use hypothesis::{
     DiscoveryScanResult, EvidenceItem, FindingStatus, GeologicalHypothesis,

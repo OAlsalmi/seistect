@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Context, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div, px, rgb, rgba,
 };
-use seis_attrib::AttributeKind;
+use seis_attrib::{AttributeFamily, AttributeKind, GsdMode};
 use seis_core::ColormapPreset;
 use seis_interp::TrackEvent;
 
@@ -224,54 +224,74 @@ impl SeisWorkstation {
                     .child(look_tile("lk-3", "Phase", "Thin-bed view", ACCENT_ZSLICE, 3)),
             );
 
-        // Primary attribute selector list (built-in + dynamically discovered Mojo custom kernels)
-        let mut attr_card = card("BASE ATTRIBUTE");
-        for (i, preset) in AttributeKind::presets().into_iter().enumerate() {
-            let selected =
-                std::mem::discriminant(&self.primary_attrib) == std::mem::discriminant(&preset);
-            let name = preset.display_name().to_string();
+        // Primary attribute selector grouped cleanly by the 3 disciplined attribute families
+        let mut attr_card = card("BASE ATTRIBUTE (3 FAMILIES)");
+        let all_presets = AttributeKind::presets();
+        for family in [
+            AttributeFamily::AmplitudeEnergy,
+            AttributeFamily::FrequencyWaveform,
+            AttributeFamily::GeometryContinuity,
+        ] {
             attr_card = attr_card.child(
                 div()
-                    .id(("pattr", i))
-                    .px(px(9.))
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .bg(if selected {
-                        c(BG_ACTIVE_TINT)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(move |s| {
-                        if selected {
-                            s.bg(c(BG_ACTIVE_TINT))
-                        } else {
-                            s.bg(c(BG_HOVER))
-                        }
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.))
-                    .text_color(if selected {
-                        c(TEXT_PRIMARY)
-                    } else {
-                        c(TEXT_SECONDARY)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.primary_attrib = preset.clone();
-                            this.primary_mapper.preset = preset.default_colormap();
-                            this.refresh_all_slices();
-                            this.auto_clip_primary();
-                            this.dirty_luts = true;
-                            cx.notify();
-                        }),
-                    )
-                    .child(name)
-                    .child(if selected { "●" } else { "" }),
+                    .pt(px(4.))
+                    .pb(px(1.))
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_MUTED))
+                    .child(family.label().to_uppercase()),
             );
+            for (i, preset) in all_presets.iter().enumerate() {
+                if preset.family() != family {
+                    continue;
+                }
+                let preset_c = preset.clone();
+                let selected =
+                    std::mem::discriminant(&self.primary_attrib) == std::mem::discriminant(preset);
+                let name = preset.display_name().to_string();
+                attr_card = attr_card.child(
+                    div()
+                        .id(("pattr", i))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(if selected {
+                            c(BG_ACTIVE_TINT)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| {
+                            if selected {
+                                s.bg(c(BG_ACTIVE_TINT))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.5))
+                        .text_color(if selected {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.primary_attrib = preset_c.clone();
+                                this.primary_mapper.preset = preset_c.default_colormap();
+                                this.refresh_all_slices();
+                                this.auto_clip_primary();
+                                this.dirty_luts = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(name)
+                        .child(if selected { "●" } else { "" }),
+                );
+            }
         }
 
         let custom_kernels = self.engine.custom_kernels().to_vec();
@@ -460,11 +480,272 @@ impl SeisWorkstation {
                     )),
             );
 
+        // Interactive GSD Spectral RGB Mixer card (carrier Hz, cycles, phase, mode, log scale)
+        let gm = &self.gsd_mixer;
+        let mode_chip = |id: &'static str, lbl: &'static str, active: bool, target: GsdMode| {
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(4.))
+                .rounded(px(5.))
+                .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                .flex()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.gsd_mixer.mode = target;
+                        this.spectral_rgb_cache = None;
+                        this.map_attr_cache_key = None;
+                        cx.notify();
+                    }),
+                )
+                .child(lbl)
+        };
+        let phase_chip = |id: &'static str, lbl: &'static str, deg: f32, cur: f32| {
+            let active = (cur - deg).abs() < 1.0;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(3.5))
+                .rounded(px(5.))
+                .bg(if active { c(ACCENT_HORIZON) } else { c(BG_CONTROL) })
+                .cursor_pointer()
+                .text_size(px(10.))
+                .text_color(if active { rgb(0x0b0e14) } else { c(TEXT_SECONDARY) })
+                .flex()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.gsd_mixer.phase_deg = deg;
+                        this.spectral_rgb_cache = None;
+                        this.map_attr_cache_key = None;
+                        cx.notify();
+                    }),
+                )
+                .child(lbl)
+        };
+        let cyc_chip = |id: &'static str, cyc: f32, cur: f32| {
+            let active = (cur - cyc).abs() < 0.25;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(3.5))
+                .rounded(px(5.))
+                .bg(if active { c(ACCENT_ZSLICE) } else { c(BG_CONTROL) })
+                .cursor_pointer()
+                .text_size(px(10.))
+                .text_color(if active { rgb(0x0b0e14) } else { c(TEXT_SECONDARY) })
+                .flex()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.gsd_mixer.cycles = cyc;
+                        this.spectral_rgb_cache = None;
+                        this.map_attr_cache_key = None;
+                        cx.notify();
+                    }),
+                )
+                .child(format!("{cyc:.0}c"))
+        };
+        let freq_stepper = |ch: usize, lbl: &'static str, accent: u32, hz: f32| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(accent))
+                        .child(format!("{lbl}: {hz:.0} Hz")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .id(("gsd-f-dn", ch))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.gsd_mixer.freqs_hz[ch] =
+                                            (this.gsd_mixer.freqs_hz[ch] - 2.0).clamp(4.0, 120.0);
+                                        this.spectral_rgb_cache = None;
+                                        this.map_attr_cache_key = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("-2"),
+                        )
+                        .child(
+                            div()
+                                .id(("gsd-f-up", ch))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.gsd_mixer.freqs_hz[ch] =
+                                            (this.gsd_mixer.freqs_hz[ch] + 2.0).clamp(4.0, 120.0);
+                                        this.spectral_rgb_cache = None;
+                                        this.map_attr_cache_key = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("+2"),
+                        ),
+                )
+        };
+
+        let spec_note = if let Some(sp) = &gm.last_spectrum {
+            format!(
+                "Dom {:.1} Hz · BW {:.1}-{:.1} Hz ({:.2} oct) · DC {:.1}%",
+                sp.dominant_freq_hz,
+                sp.bandwidth_low_hz,
+                sp.bandwidth_high_hz,
+                sp.octave_bandwidth,
+                sp.dc_ratio * 100.0
+            )
+        } else {
+            "Tip: run Auto Spectrum to calibrate non-harmonic RGB bands".to_string()
+        };
+
+        let gsd_card = card("GSD SPECTRAL RGB MIXER")
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(mode_chip(
+                        "gsd-m-corr",
+                        "Correlation (2× Res)",
+                        gm.mode == GsdMode::Correlation,
+                        GsdMode::Correlation,
+                    ))
+                    .child(mode_chip(
+                        "gsd-m-conv",
+                        "Convolution",
+                        gm.mode == GsdMode::Convolution,
+                        GsdMode::Convolution,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(phase_chip("gsd-p-0", "0°", 0.0, gm.phase_deg))
+                    .child(phase_chip("gsd-p-90", "+90° Pk-Tr", 90.0, gm.phase_deg))
+                    .child(phase_chip("gsd-p-m90", "-90° Tr-Pk", -90.0, gm.phase_deg)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(cyc_chip("gsd-c-2", 2.0, gm.cycles))
+                    .child(cyc_chip("gsd-c-3", 3.0, gm.cycles))
+                    .child(cyc_chip("gsd-c-5", 5.0, gm.cycles))
+                    .child(cyc_chip("gsd-c-8", 8.0, gm.cycles)),
+            )
+            .child(freq_stepper(0, "R (Low)", 0xf87171, gm.freqs_hz[0]))
+            .child(freq_stepper(1, "G (Mid)", 0x4ade80, gm.freqs_hz[1]))
+            .child(freq_stepper(2, "B (High)", 0x60a5fa, gm.freqs_hz[2]))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "gsd-auto-spec",
+                        Icon::Bolt,
+                        ACCENT_ZSLICE,
+                        "Auto Spectrum",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.auto_tune_gsd_from_spectrum();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "gsd-log-scale",
+                        Icon::Sliders,
+                        ACCENT_HORIZON,
+                        if gm.log_scale { "Log: ON" } else { "Log: OFF" },
+                        gm.log_scale,
+                        cx.listener(|this, _, _, cx| {
+                            this.gsd_mixer.log_scale = !this.gsd_mixer.log_scale;
+                            this.map_attr_cache_key = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_MUTED))
+                    .child(spec_note),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "gsd-open-zrgb",
+                        Icon::Map2D,
+                        ACCENT_HORIZON,
+                        "Open GSD RGB",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.add_map_tab();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.map_mode = crate::viz_tabs::Map2DMode::SpectralRgb;
+                            }
+                            this.map_attr_cache_key = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "gsd-open-probe",
+                        Icon::Horizon,
+                        ACCENT_WELL,
+                        "Stratal Probe RGB",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.add_map_tab();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.map_mode = crate::viz_tabs::Map2DMode::HorizonProbeRgb;
+                            }
+                            this.map_attr_cache_key = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(looks_card)
+            .child(gsd_card)
             .child(attr_card)
             .child(derived_card)
             .child(cmap_card)

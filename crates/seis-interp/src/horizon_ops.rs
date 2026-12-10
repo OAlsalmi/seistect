@@ -412,6 +412,163 @@ pub fn compute_derived_normalized_amplitude(
     )
 }
 
+/// Frequency-safe 3-channel RGB map extracted along a horizon or proportional Top-Base
+/// stratal surface from *unstretched* GSD/spectral volumes (preserves true seismic frequency
+/// content and true X,Y spatial coordinates for well planning).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StratalRgbProbe {
+    pub label: String,
+    pub freqs_hz: [f32; 3],
+    pub n_il: usize,
+    pub n_xl: usize,
+    /// Red (low-frequency) channel values (`f32::NAN` where unpicked).
+    pub r_grid: Vec<f32>,
+    /// Green (mid-frequency) channel values (`f32::NAN` where unpicked).
+    pub g_grid: Vec<f32>,
+    /// Blue (high-frequency) channel values (`f32::NAN` where unpicked).
+    pub b_grid: Vec<f32>,
+    pub valid_count: usize,
+    pub is_stratal: bool,
+}
+
+fn sample_window_rms(trace: &[f32], zf: f32, half_window: usize) -> f32 {
+    if trace.is_empty() {
+        return 0.0;
+    }
+    if half_window == 0 {
+        return sample_trace_linear(trace, zf).abs();
+    }
+    let zc = zf.round().clamp(0.0, (trace.len() - 1) as f32) as usize;
+    let lo = zc.saturating_sub(half_window);
+    let hi = (zc + half_window).min(trace.len() - 1);
+    let mut ss = 0.0f64;
+    let cnt = (hi - lo + 1).max(1) as f64;
+    for &v in &trace[lo..=hi] {
+        ss += (v as f64) * (v as f64);
+    }
+    (ss / cnt).sqrt() as f32
+}
+
+/// Extract a frequency-safe RGB **Horizon Probe** from three unstretched spectral volumes
+/// along an interpreted 3D horizon with a narrow vertical window `[z - half_window, z + half_window]`.
+pub fn extract_horizon_rgb_probe(
+    r_brick: &VolumeBrick,
+    g_brick: &VolumeBrick,
+    b_brick: &VolumeBrick,
+    horizon: &Horizon3D,
+    half_window: usize,
+    freqs_hz: [f32; 3],
+) -> StratalRgbProbe {
+    let n_il = horizon
+        .n_il
+        .min(r_brick.layout.n_il)
+        .min(g_brick.layout.n_il)
+        .min(b_brick.layout.n_il);
+    let n_xl = horizon
+        .n_xl
+        .min(r_brick.layout.n_xl)
+        .min(g_brick.layout.n_xl)
+        .min(b_brick.layout.n_xl);
+    let n = n_il * n_xl;
+    let mut r_grid = vec![f32::NAN; n];
+    let mut g_grid = vec![f32::NAN; n];
+    let mut b_grid = vec![f32::NAN; n];
+    let mut valid_count = 0usize;
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let Some(zf) = horizon.get(il, xl) else {
+                continue;
+            };
+            let idx = il * n_xl + xl;
+            r_grid[idx] = sample_window_rms(r_brick.trace(il, xl), zf, half_window);
+            g_grid[idx] = sample_window_rms(g_brick.trace(il, xl), zf, half_window);
+            b_grid[idx] = sample_window_rms(b_brick.trace(il, xl), zf, half_window);
+            valid_count += 1;
+        }
+    }
+
+    StratalRgbProbe {
+        label: format!(
+            "Horizon Probe RGB ({}, ±{} smp)",
+            horizon.name, half_window
+        ),
+        freqs_hz,
+        n_il,
+        n_xl,
+        r_grid,
+        g_grid,
+        b_grid,
+        valid_count,
+        is_stratal: false,
+    }
+}
+
+/// Extract a frequency-safe **Proportional Stratal RGB Probe** at formation-relative level
+/// `alpha` in `[0.0, 1.0]` between `upper` and `lower` horizons by sampling *unstretched*
+/// spectral volumes—guaranteeing that trace frequency content is never distorted by vertical stretch.
+pub fn extract_stratal_rgb_probe(
+    r_brick: &VolumeBrick,
+    g_brick: &VolumeBrick,
+    b_brick: &VolumeBrick,
+    upper: &Horizon3D,
+    lower: &Horizon3D,
+    alpha: f32,
+    half_window: usize,
+    freqs_hz: [f32; 3],
+) -> StratalRgbProbe {
+    let a = alpha.clamp(0.0, 1.0);
+    let n_il = upper
+        .n_il
+        .min(lower.n_il)
+        .min(r_brick.layout.n_il)
+        .min(g_brick.layout.n_il)
+        .min(b_brick.layout.n_il);
+    let n_xl = upper
+        .n_xl
+        .min(lower.n_xl)
+        .min(r_brick.layout.n_xl)
+        .min(g_brick.layout.n_xl)
+        .min(b_brick.layout.n_xl);
+    let n = n_il * n_xl;
+    let mut r_grid = vec![f32::NAN; n];
+    let mut g_grid = vec![f32::NAN; n];
+    let mut b_grid = vec![f32::NAN; n];
+    let mut valid_count = 0usize;
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let (Some(zu), Some(zl)) = (upper.get(il, xl), lower.get(il, xl)) else {
+                continue;
+            };
+            let zf = zu + a * (zl - zu);
+            let idx = il * n_xl + xl;
+            r_grid[idx] = sample_window_rms(r_brick.trace(il, xl), zf, half_window);
+            g_grid[idx] = sample_window_rms(g_brick.trace(il, xl), zf, half_window);
+            b_grid[idx] = sample_window_rms(b_brick.trace(il, xl), zf, half_window);
+            valid_count += 1;
+        }
+    }
+
+    StratalRgbProbe {
+        label: format!(
+            "Stratal Probe RGB ({:.0}% {}→{}, ±{} smp)",
+            a * 100.0,
+            upper.name,
+            lower.name,
+            half_window
+        ),
+        freqs_hz,
+        n_il,
+        n_xl,
+        r_grid,
+        g_grid,
+        b_grid,
+        valid_count,
+        is_stratal: true,
+    }
+}
+
 /// Build a 2D Chronostratigraphic Wheeler Diagram from a 3D seismic cube + 3D RGT volume.
 /// Maps each vertical trace's seismic samples into uniform geologic time bins `[rgt_min, rgt_max]`
 /// and leaves eroded / non-depositional gaps as `NaN` (hiatus).
@@ -568,6 +725,14 @@ mod tests {
         let dna = compute_derived_normalized_amplitude(&seismic, &h1, &h2, &[0.2, 0.5, 0.8]);
         assert_eq!(dna.valid_count, 64);
         assert!(dna.mean > 0.0);
+
+        let hprobe = extract_horizon_rgb_probe(&seismic, &seismic, &seismic, &h1, 2, [18.0, 32.0, 48.0]);
+        assert_eq!(hprobe.valid_count, 64);
+        assert!(!hprobe.is_stratal);
+        let sprobe =
+            extract_stratal_rgb_probe(&seismic, &seismic, &seismic, &h1, &h2, 0.5, 2, [18.0, 32.0, 48.0]);
+        assert_eq!(sprobe.valid_count, 64);
+        assert!(sprobe.is_stratal);
 
         let wheeler = build_wheeler_section(&seismic, &rgt, SliceAxis::Inline, 4, 32);
         assert_eq!(wheeler.width, 8);
