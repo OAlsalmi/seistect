@@ -1,5 +1,12 @@
 # SeisTect
 
+> [!CAUTION]
+> # ⚠️ EXPERIMENTAL — EARLY RESEARCH PROTOTYPE
+> **SeisTect is heavily experimental software under rapid, active development.**
+> - APIs, project schemas, UI modules, Mojo ABI versions, and geophysical algorithms may change or break without notice.
+> - Results have **not** been certified for commercial, operational, or drilling decision-making — use for research, experimentation, and learning only.
+> - Bug reports, feedback, and pull requests are warmly welcome!
+
 A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpretation & **agent-native scientific discovery** workstation — inspired by the geological workflows of **Petrel** and **OpendTect**, engineered from the ground up for speed, multi-volume composability, live Mojo SIMD plugins, and autonomous AI agent co-presence via MCP.
 
 ## Highlights
@@ -30,7 +37,62 @@ A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpret
 
 ---
 
-## Workspace Architecture
+## Architecture
+
+SeisTect separates **UI & Agent frontends**, **geophysical domain engines**, and **out-of-core storage / native SIMD plugins** into clean workspace crates so both the desktop workstation and autonomous MCP agents run the exact same engine:
+
+```mermaid
+flowchart TB
+    subgraph Clients["Users & AI Agents"]
+        User["Geoscientist (Desktop)"]
+        Agent["AI Agent / MCP Client"]
+    end
+
+    subgraph Frontends["Frontends & Live Co-Presence"]
+        GPUI["seistect-gpui (Zed GPUI Workstation)"]
+        MCP["seistect-mcp (JSON-RPC 2.0 MCP Server)"]
+        EGUI["seistect (egui Fallback)"]
+    end
+
+    subgraph Engine["Core Geophysical & Rendering Engines"]
+        AgentCore["seis-agent (Kernel, Provenance, Visual Probes)"]
+        Render["seis-render (wgpu 3D Slices, Meshes, Raymarching)"]
+        Interp["seis-interp (Horizons, MPE, RGT, Oracles, Geobodies)"]
+        Attrib["seis-attrib (Attribute DAG, 3D Dip, Spectral RGB)"]
+    end
+
+    subgraph Foundation["Data, Core Math & Native Plugins"]
+        IO["seis-io (SEG-Y, .sbrk 64^3 Bricks, VolumeRegistry)"]
+        Core["seis-core (Survey Math, VolumeBrick, Colormaps)"]
+        Mojo["mojo/ (Hot-Reload SIMD Kernels — ABI v1 & v2)"]
+    end
+
+    User --> GPUI
+    User -.-> EGUI
+    Agent --> MCP
+    MCP <-->|"Live Unix Socket IPC (AutoLive)"| GPUI
+
+    GPUI --> Render
+    GPUI --> AgentCore
+    MCP --> AgentCore
+    EGUI --> Render
+    EGUI --> Interp
+
+    AgentCore --> Interp
+    AgentCore --> Attrib
+    AgentCore --> Render
+    Render --> IO
+    Interp --> Attrib
+    Interp --> IO
+    Attrib --> IO
+    Attrib -->|"C-ABI libloading"| Mojo
+    IO --> Core
+    Attrib --> Core
+    Interp --> Core
+    Render --> Core
+```
+
+### Workspace Crates
 
 | Crate / Dir | Responsibility |
 | :--- | :--- |
