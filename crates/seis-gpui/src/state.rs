@@ -7,9 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
-    AmplitudeSpectrum, AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig,
-    GsdMode, MojoBackend, RustCpuBackend, SpectralRgbResult, compute_amplitude_spectrum,
-    compute_gsd_rgb, compute_structure_tensor_dip,
+    AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig, MojoBackend,
+    RustCpuBackend, SpectralRgbResult, compute_gsd_rgb, compute_structure_tensor_dip,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
@@ -31,6 +30,7 @@ use smallvec::SmallVec;
 use crate::agent_bridge::LiveBridgeHandle;
 use crate::attribute_dialog::AttributeComputeDialogState;
 use crate::export_hub::PickUndoEntry;
+use crate::rgb_blend_dialog::RgbBlendDialogState;
 use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
 };
@@ -56,64 +56,6 @@ pub enum TreeSelection {
     PointSet(usize),
     Well(usize),
     WellLog(usize, usize),
-}
-
-/// Interactive Generalized Spectral Decomposition (GSD) RGB mixer settings.
-#[derive(Debug, Clone)]
-pub struct GsdMixerState {
-    pub freqs_hz: [f32; 3],
-    pub cycles: f32,
-    pub phase_deg: f32,
-    pub mode: GsdMode,
-    pub max_filter_len: f32,
-    /// Per-channel upper percentile clip (e.g. `0.97` compresses top 3% for visual pop).
-    pub clip_pct: [f32; 3],
-    pub log_scale: bool,
-    pub probe_half_window: usize,
-    pub stratal_alpha: f32,
-    pub last_spectrum: Option<AmplitudeSpectrum>,
-}
-
-impl Default for GsdMixerState {
-    fn default() -> Self {
-        Self {
-            freqs_hz: [18.0, 32.0, 48.0],
-            cycles: 3.0,
-            phase_deg: 0.0,
-            mode: GsdMode::Correlation,
-            max_filter_len: 0.5,
-            clip_pct: [0.97, 0.97, 0.97],
-            log_scale: false,
-            probe_half_window: 2,
-            stratal_alpha: 0.5,
-            last_spectrum: None,
-        }
-    }
-}
-
-impl GsdMixerState {
-    /// Deterministic parameter hash used to invalidate the 3-band GSD volume cache.
-    pub fn param_hash(&self) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mix = |h: &mut u64, v: u32| {
-            *h ^= v as u64;
-            *h = h.wrapping_mul(0x100000001b3);
-        };
-        for f in self.freqs_hz {
-            mix(&mut h, f.to_bits());
-        }
-        mix(&mut h, self.cycles.to_bits());
-        mix(&mut h, self.phase_deg.to_bits());
-        mix(&mut h, self.max_filter_len.to_bits());
-        mix(
-            &mut h,
-            match self.mode {
-                GsdMode::Convolution => 0,
-                GsdMode::Correlation => 1,
-            },
-        );
-        h
-    }
 }
 
 /// Top-level functional modules hosted in the Top Module Ribbon.
@@ -261,7 +203,7 @@ pub struct SeisWorkstation {
     pub map_attr_image: Option<Arc<RenderImage>>,
     pub map_attr_cache_key: Option<(usize, usize, usize, u8, u64)>,
     pub map_attr_summary: String,
-    pub gsd_mixer: GsdMixerState,
+    pub rgb_dialog: RgbBlendDialogState,
     pub spectral_rgb_cache: Option<(usize, u64, SpectralRgbResult)>,
     pub well_section_image: Option<Arc<RenderImage>>,
     pub well_section_cache_key: Option<(usize, Vec<usize>)>,
@@ -673,7 +615,7 @@ impl SeisWorkstation {
             map_attr_image: None,
             map_attr_cache_key: None,
             map_attr_summary: String::new(),
-            gsd_mixer: GsdMixerState::default(),
+            rgb_dialog: RgbBlendDialogState::default(),
             spectral_rgb_cache: None,
             well_section_image: None,
             well_section_cache_key: None,
@@ -1476,60 +1418,36 @@ impl SeisWorkstation {
         self.dirty_frame = true;
     }
 
-    /// Compute and cache 3-frequency GSD Spectral Decomposition RGB volumes using live `gsd_mixer`
-    /// parameters (carrier frequencies, cycles, phase rotation, and correlation sharpening).
+    /// Compute and cache 3-frequency GSD Spectral Decomposition RGB volumes using the user's
+    /// explicit `rgb_dialog` configuration (input volume, carrier frequencies, cycles, phase, mode).
     pub fn ensure_spectral_rgb_cache(&mut self) -> Option<&SpectralRgbResult> {
-        let vid = self.volumes.active_id().0;
-        let phash = self.gsd_mixer.param_hash();
+        let vid = self.rgb_dialog.input_volume_id;
+        let phash = self.rgb_dialog.gsd_volume_hash();
         let needs = self
             .spectral_rgb_cache
             .as_ref()
-            .is_none_or(|(cached_id, cached_hash, _)| *cached_id != vid || *cached_hash != phash);
+            .is_none_or(|(cached_id, cached_hash, _)| *cached_id != vid.0 || *cached_hash != phash);
         if needs {
-            let entry = self.volumes.active().clone();
+            let entry = self
+                .volumes
+                .get(vid)
+                .cloned()
+                .unwrap_or_else(|| self.volumes.active().clone());
             let s = entry.store.survey().clone();
             let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
             let res = compute_gsd_rgb(
                 &brick,
                 s.z.step.max(1.0),
-                self.gsd_mixer.freqs_hz,
-                self.gsd_mixer.cycles,
-                self.gsd_mixer.phase_deg,
-                self.gsd_mixer.mode,
-                self.gsd_mixer.max_filter_len,
+                self.rgb_dialog.freqs_hz,
+                self.rgb_dialog.cycles,
+                self.rgb_dialog.phase_deg,
+                self.rgb_dialog.gsd_mode,
+                self.rgb_dialog.max_filter_len,
                 &mut self.engine,
             );
-            self.spectral_rgb_cache = Some((vid, phash, res));
+            self.spectral_rgb_cache = Some((vid.0, phash, res));
         }
         self.spectral_rgb_cache.as_ref().map(|(_, _, r)| r)
-    }
-
-    /// Analyze the active seismic volume's amplitude spectrum and set well-spread,
-    /// non-harmonic `(R, G, B)` GSD frequencies spanning the usable half-peak bandwidth.
-    pub fn auto_tune_gsd_from_spectrum(&mut self) {
-        let entry = self.volumes.active().clone();
-        let s = entry.store.survey().clone();
-        let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
-        let spec = compute_amplitude_spectrum(&brick, s.z.step.max(1.0));
-        self.gsd_mixer.freqs_hz = [
-            spec.suggested_rgb_spread_hz[0].round(),
-            spec.suggested_rgb_spread_hz[1].round(),
-            spec.suggested_rgb_spread_hz[2].round(),
-        ];
-        self.status_msg = format!(
-            "Spectrum QC: Dom {:.1} Hz · BW {:.1}-{:.1} Hz ({:.2} oct) · DC {:.1}% → RGB {:.0}/{:.0}/{:.0} Hz",
-            spec.dominant_freq_hz,
-            spec.bandwidth_low_hz,
-            spec.bandwidth_high_hz,
-            spec.octave_bandwidth,
-            spec.dc_ratio * 100.0,
-            self.gsd_mixer.freqs_hz[0],
-            self.gsd_mixer.freqs_hz[1],
-            self.gsd_mixer.freqs_hz[2],
-        );
-        self.gsd_mixer.last_spectrum = Some(spec);
-        self.spectral_rgb_cache = None;
-        self.map_attr_cache_key = None;
     }
 
     pub fn pick_horizon_seed_at_hit(&mut self, hit: SlicePickHit) {

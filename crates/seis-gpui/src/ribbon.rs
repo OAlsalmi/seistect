@@ -1001,31 +1001,11 @@ impl SeisWorkstation {
                     "ra-rgb",
                     Icon::Map2D,
                     ACCENT_HORIZON,
-                    "GSD RGB",
-                    false,
-                    false,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.add_map_tab();
-                        if let Some(tab) = this.active_viz_window_mut() {
-                            tab.map_mode = Map2DMode::SpectralRgb;
-                        }
-                        this.map_attr_cache_key = None;
-                        cx.notify();
-                    })),
-                ),
-                ribbon_btn(
-                    "ra-probe-rgb",
-                    Icon::Horizon,
-                    ACCENT_WELL,
-                    "Probe RGB",
-                    false,
+                    "RGB Blend...",
+                    self.rgb_dialog.open,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.add_map_tab();
-                        if let Some(tab) = this.active_viz_window_mut() {
-                            tab.map_mode = Map2DMode::HorizonProbeRgb;
-                        }
-                        this.map_attr_cache_key = None;
+                        this.open_rgb_blend_dialog(None);
                         cx.notify();
                     })),
                 ),

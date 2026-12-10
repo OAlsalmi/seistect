@@ -121,6 +121,117 @@ impl Horizon3D {
         (lo <= hi).then_some((lo, hi))
     }
 
+    /// Return a copy of this horizon optionally interpolating unpicked gaps (`fill_gaps`)
+    /// and applying `smooth_passes` of 3x3 Gaussian-weighted smoothing to suppress trace-to-trace
+    /// auto-tracking jitter before horizon/stratal attribute extraction.
+    pub fn smoothed_filled(&self, smooth_passes: usize, fill_gaps: bool) -> Self {
+        let mut grid = self.z_grid.clone();
+        let n_il = self.n_il;
+        let n_xl = self.n_xl;
+
+        if fill_gaps && n_il > 0 && n_xl > 0 {
+            // Iterative diffusive neighbor infill (closes fault/salt dropouts smoothly).
+            let max_iters = (n_il.max(n_xl) / 2).clamp(16, 128);
+            let mut next = grid.clone();
+            for _ in 0..max_iters {
+                let mut filled_any = false;
+                for il in 0..n_il {
+                    for xl in 0..n_xl {
+                        let idx = il * n_xl + xl;
+                        if grid[idx].is_finite() {
+                            next[idx] = grid[idx];
+                            continue;
+                        }
+                        let mut sum = 0.0f32;
+                        let mut wsum = 0.0f32;
+                        for di in -1isize..=1 {
+                            let ni = il as isize + di;
+                            if ni < 0 || ni >= n_il as isize {
+                                continue;
+                            }
+                            for dx in -1isize..=1 {
+                                if di == 0 && dx == 0 {
+                                    continue;
+                                }
+                                let nx = xl as isize + dx;
+                                if nx < 0 || nx >= n_xl as isize {
+                                    continue;
+                                }
+                                let v = grid[ni as usize * n_xl + nx as usize];
+                                if v.is_finite() {
+                                    let w = if di == 0 || dx == 0 { 1.0 } else { 0.707 };
+                                    sum += v * w;
+                                    wsum += w;
+                                }
+                            }
+                        }
+                        if wsum > 0.0 {
+                            next[idx] = sum / wsum;
+                            filled_any = true;
+                        } else {
+                            next[idx] = f32::NAN;
+                        }
+                    }
+                }
+                std::mem::swap(&mut grid, &mut next);
+                if !filled_any {
+                    break;
+                }
+            }
+        }
+
+        // Gaussian-weighted 3x3 smoothing over finite cells only.
+        let mut next = grid.clone();
+        for _ in 0..smooth_passes {
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let idx = il * n_xl + xl;
+                    if !grid[idx].is_finite() {
+                        next[idx] = f32::NAN;
+                        continue;
+                    }
+                    let mut sum = 0.0f32;
+                    let mut wsum = 0.0f32;
+                    for di in -1isize..=1 {
+                        let ni = il as isize + di;
+                        if ni < 0 || ni >= n_il as isize {
+                            continue;
+                        }
+                        for dx in -1isize..=1 {
+                            let nx = xl as isize + dx;
+                            if nx < 0 || nx >= n_xl as isize {
+                                continue;
+                            }
+                            let v = grid[ni as usize * n_xl + nx as usize];
+                            if v.is_finite() {
+                                let w = match (di.abs(), dx.abs()) {
+                                    (0, 0) => 4.0,
+                                    (0, 1) | (1, 0) => 2.0,
+                                    _ => 1.0,
+                                };
+                                sum += v * w;
+                                wsum += w;
+                            }
+                        }
+                    }
+                    next[idx] = if wsum > 0.0 { sum / wsum } else { grid[idx] };
+                }
+            }
+            std::mem::swap(&mut grid, &mut next);
+        }
+
+        Self {
+            name: self.name.clone(),
+            color: self.color,
+            visible: self.visible,
+            color_by_depth: self.color_by_depth,
+            n_il,
+            n_xl,
+            z_grid: grid,
+            seeds: self.seeds.clone(),
+        }
+    }
+
     /// Export horizon in standard seismic ASCII columns: `Inline Crossline X Y Z`.
     pub fn export_ascii(&self, survey: &SurvInfo) -> String {
         let mut out = String::with_capacity(self.pick_count() * 48);

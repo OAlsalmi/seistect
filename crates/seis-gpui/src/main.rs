@@ -10,6 +10,7 @@ mod mojo_studio;
 mod object_tree;
 mod panels;
 mod render_worker;
+mod rgb_blend_dialog;
 mod ribbon;
 mod state;
 mod theme;
@@ -63,7 +64,7 @@ impl Render for SeisWorkstation {
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if this.handle_attribute_dialog_key(ev) {
+                if this.handle_attribute_dialog_key(ev) || this.handle_rgb_blend_dialog_key(ev) {
                     cx.notify();
                     return;
                 }
@@ -119,6 +120,7 @@ impl Render for SeisWorkstation {
                         this.guide_modal_open = false;
                         this.agent_modal_open = false;
                         this.attr_dialog.open = false;
+                        this.rgb_dialog.open = false;
                         this.new_window_menu_open = false;
                         this.interaction_mode = InteractionMode::Navigate;
                         cx.notify();
@@ -141,6 +143,9 @@ impl Render for SeisWorkstation {
         }
         if self.attr_dialog.open {
             root = root.child(self.render_attribute_dialog(cx));
+        }
+        if self.rgb_dialog.open {
+            root = root.child(self.render_rgb_blend_dialog(cx));
         }
         if self.new_window_menu_open {
             root = root.child(self.render_new_window_popover(cx));
