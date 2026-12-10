@@ -67,7 +67,7 @@ flowchart TB
     Mid --> Bot
 ```
 
-> `seis-agent` coordinates commands, provenance, and visual probes between the Interfaces and Core Engine; `seis-app` provides an optional `egui` fallback UI.
+> `seis-agent` coordinates commands, provenance, and visual probes between the Interfaces and Core Engine.
 
 ### Workspace Crates
 
@@ -80,7 +80,6 @@ flowchart TB
 | [`crates/seis-render`](crates/seis-render) | Pure `wgpu` 3D engine: Pass 1 depth-tested slices (`R32Float` manual bilinear WGSL + live GPU LUT & dual-attribute blending) + lit 3D horizon/fault/well/point/geobody meshes; Pass 2 depth-composited 3D `R16Float` volume raymarching; headless `Bgra8Unorm` rendering; analytic ray-slice picking. |
 | [`crates/seis-agent`](crates/seis-agent) | `WorkspaceKernel`, `AgentCommand` + provenance audit log, deterministic PNG visual probes, per-user Unix-socket NDJSON IPC bridge, and standalone **`seistect-mcp`** JSON-RPC 2.0 server (21 tools). |
 | [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Top Module Ribbon, Pure Input Tree with Window↔Object compatibility, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), Contextual Process Panel, Flattener bridge, Export Center, and live IPC Agent Bridge. |
-| [`crates/seis-app`](crates/seis-app) | Alternative `eframe` + `egui_dock` + `egui_plot` fallback frontend (`seistect`) sharing the core engine crates. |
 | [`mojo/`](mojo) | Mojo Kernel Studio & Plugin ABI v1/v2 (`seis_kernels_abi.h`, `seis_kernels.mojo`, `custom_kernel_template.mojo`, `reference_c_kernels.c`, `build.sh`). |
 
 ---
@@ -101,9 +100,6 @@ cargo run --release --bin seistect-gpui
 
 # Run the MCP server (auto-attaches to a running seistect-gpui session, or runs headless)
 cargo run --release --bin seistect-mcp
-
-# Run the alternative egui frontend
-cargo run --release --bin seistect
 
 # Run the full workspace test suite
 cargo test --workspace

@@ -128,7 +128,7 @@ fn fs_line(in: LineVertOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 3. Fullscreen Zero-Copy Blit Shader (Offscreen 3D Target -> egui Pass)
+// 3. Fullscreen Zero-Copy Blit Shader (Offscreen 3D Target -> Output Pass)
 // ============================================================================
 
 @group(0) @binding(0) var u_scene_tex: texture_2d<f32>;

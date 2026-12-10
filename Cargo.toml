@@ -7,7 +7,6 @@ members = [
     "crates/seis-interp",
     "crates/seis-render",
     "crates/seis-agent",
-    "crates/seis-app",
     "crates/seis-gpui",
 ]
 
@@ -30,11 +29,6 @@ log = "0.4"
 env_logger = "0.11"
 rfd = "0.15"
 
-egui = { version = "0.38", features = ["default_fonts"] }
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
-egui-wgpu = "0.38"
-egui_plot = "0.39"
-egui_dock = "0.23"
 wgpu = "30.0"
 
 seis-core = { path = "crates/seis-core" }

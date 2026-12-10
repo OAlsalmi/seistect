@@ -25,10 +25,9 @@ Keep geophysical computation decoupled from UI rendering so both `seistect-gpui`
 - **`seis-io`** — SEG-Y / `.sbrk` bricked volume I/O, `VolumeRegistry`, random-line and well-composite slice extractors.
 - **`seis-attrib`** — Demand-driven attribute engine, 3D dip/coherence, `AttributeDag`, Spectral RGB, and Mojo/C ABI v1 & v2 plugin host.
 - **`seis-interp`** — Horizons, MPE auto-tracking, RGT/Wheeler/horizon ops, faults, wells/LAS, geoscientific verification oracles, 3D geobodies, and hypothesis staging.
-- **`seis-render`** — Pure `wgpu` rendering pipeline (headless-capable, no GPUI or egui dependencies).
+- **`seis-render`** — Pure `wgpu` rendering pipeline (headless-capable, no UI framework dependencies).
 - **`seis-agent`** — `WorkspaceKernel`, provenance tracking, visual PNG probes, Unix-socket IPC, and the `seistect-mcp` server.
-- **`seis-gpui`** — Flagship Zed-GPUI desktop workstation.
-- **`seis-app`** — Alternative `egui` frontend.
+- **`seis-gpui`** — Native Zed-GPUI desktop workstation.
 - **`mojo/`** — C-ABI headers (`seis_kernels_abi.h`), Mojo SIMD kernels, and reference C implementations.
 
 ## UI Design Principles (`seis-gpui`)

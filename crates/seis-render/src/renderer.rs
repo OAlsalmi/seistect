@@ -129,7 +129,7 @@ struct SlicePlaneGpu {
 }
 
 /// Hardware-accelerated `wgpu` 3D seismic scene renderer with depth-tested offscreen target
-/// and zero-copy fullscreen blit into `egui`'s render pass.
+/// and zero-copy fullscreen blit into the target render pass.
 pub struct SeismicRenderer {
     backdrop_pipeline: wgpu::RenderPipeline,
     slice_pipeline: wgpu::RenderPipeline,
@@ -180,7 +180,7 @@ impl SeismicRenderer {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        egui_target_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("seistect_shaders"),
@@ -194,8 +194,8 @@ impl SeismicRenderer {
             mapped_at_creation: false,
         });
 
-        let offscreen_format = egui_target_format;
-        let lut_format = if egui_target_format.is_srgb() {
+        let offscreen_format = target_format;
+        let lut_format = if target_format.is_srgb() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
             wgpu::TextureFormat::Rgba8Unorm
@@ -492,7 +492,7 @@ impl SeismicRenderer {
             cache: None,
         });
 
-        // Zero-copy blit pipeline targeting egui's swapchain format.
+        // Zero-copy blit pipeline targeting the output texture format.
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit_bgl"),
             entries: &[
@@ -534,7 +534,7 @@ impl SeismicRenderer {
                 module: &shader,
                 entry_point: Some("fs_blit"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: egui_target_format,
+                    format: target_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
