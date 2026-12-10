@@ -50,4 +50,4 @@ When contributing to the desktop interface, please preserve these core design in
 
 ## License
 
-By contributing to SeisTect, you agree that your contributions will be dual-licensed under the **MIT** and **Apache-2.0** licenses, as specified in `Cargo.toml`.
+By contributing to SeisTect, you agree that your contributions will be licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`), as specified in `Cargo.toml`.

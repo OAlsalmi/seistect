@@ -126,9 +126,11 @@ Contributions and pull requests are very welcome! Please read [CONTRIBUTING.md](
 
 ## License
 
-Dual-licensed under either of:
+SeisTect is licensed for **non-commercial use** under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
 
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- Permitted: personal use, academic study, research, experimentation, and use by non-commercial / educational / public research organizations.
+- Commercial use requires a separate commercial license — please contact the repository owner to request one.
 
-at your option. The bundled Netherlands Offshore F3 Block seismic & well subset is redistributed under its open-source CC-BY-SA 3.0 / MIT terms (original survey courtesy of dGB Earth Sciences / NLOG).
+> Required Notice: Copyright 2026 SeisTect Contributors (https://github.com/OAlsalmi/seistect)
+
+The bundled Netherlands Offshore F3 Block seismic & well subset is redistributed under its open-source CC-BY-SA 3.0 / MIT terms (original survey courtesy of dGB Earth Sciences / NLOG).
