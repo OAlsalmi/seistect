@@ -6,6 +6,7 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use seis_core::{BrickLayout, ColormapPreset, VolumeBrick};
 
 use crate::spec::AttributeKind;
+use crate::spectral::compute_gsd_brick;
 
 /// Parameter descriptor exposed by a custom Mojo/C-ABI kernel so the UI can
 /// automatically render interactive sliders and re-run the kernel live.
@@ -118,6 +119,13 @@ impl ComputeBackend for RustCpuBackend {
             AttributeKind::Bandpass { low_hz, high_hz } => {
                 compute_bandpass(input, dt_ms, low_hz, high_hz)
             }
+            AttributeKind::Gsd {
+                freq_hz,
+                cycles,
+                phase_deg,
+                mode,
+                max_filter_len,
+            } => compute_gsd_brick(input, dt_ms, freq_hz, cycles, phase_deg, mode, max_filter_len),
             AttributeKind::Similarity {
                 il_stepout,
                 xl_stepout,

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::dip::dip_steered_median_filter;
 use crate::engine::AttributeEngine;
 use crate::spec::AttributeKind;
+use crate::spectral::GsdMode;
 
 /// Serializable specification for an Attribute Compute DAG node
 /// (supports multi-stage attribute pipelines and agent-authored graphs).
@@ -22,6 +23,15 @@ pub enum DagOp {
         input: usize,
         low_hz: f32,
         high_hz: f32,
+    },
+    /// Generalized Spectral Decomposition at a single carrier frequency, cycle count, and phase.
+    Gsd {
+        input: usize,
+        freq_hz: f32,
+        cycles: f32,
+        phase_deg: f32,
+        mode: GsdMode,
+        max_filter_len: f32,
     },
     Similarity {
         input: usize,
@@ -148,6 +158,29 @@ impl AttributeDag {
                         )
                         .0
                 }
+                DagOp::Gsd {
+                    input,
+                    freq_hz,
+                    cycles,
+                    phase_deg,
+                    mode,
+                    max_filter_len,
+                } => {
+                    let src = fetch(*input, i, &results)?;
+                    engine
+                        .compute_full_brick(
+                            src,
+                            &AttributeKind::Gsd {
+                                freq_hz: *freq_hz,
+                                cycles: *cycles,
+                                phase_deg: *phase_deg,
+                                mode: *mode,
+                                max_filter_len: *max_filter_len,
+                            },
+                            dt_ms,
+                        )
+                        .0
+                }
                 DagOp::Similarity {
                     input,
                     il_stepout,
@@ -246,6 +279,49 @@ impl AttributeDag {
             ],
             output_node: 3,
         }
+    }
+}
+
+/// Compute 3-frequency Generalized Spectral Decomposition (GSD) volumes for RGB geomorphology
+/// blending with explicit control over carrier cycles, phase rotation, and correlation sharpening.
+pub fn compute_gsd_rgb(
+    input: &VolumeBrick,
+    dt_ms: f32,
+    freqs_hz: [f32; 3],
+    cycles: f32,
+    phase_deg: f32,
+    mode: GsdMode,
+    max_filter_len: f32,
+    engine: &mut AttributeEngine,
+) -> SpectralRgbResult {
+    let mut run_freq = |freq_hz: f32| -> VolumeBrick {
+        engine
+            .compute_full_brick(
+                input,
+                &AttributeKind::Gsd {
+                    freq_hz,
+                    cycles,
+                    phase_deg,
+                    mode,
+                    max_filter_len,
+                },
+                dt_ms,
+            )
+            .0
+    };
+    let low_band = run_freq(freqs_hz[0]);
+    let mid_band = run_freq(freqs_hz[1]);
+    let high_band = run_freq(freqs_hz[2]);
+    let half_w = (freqs_hz[0] * 0.15).max(2.0);
+    SpectralRgbResult {
+        low_band,
+        mid_band,
+        high_band,
+        bands_hz: [
+            (freqs_hz[0] - half_w, freqs_hz[0] + half_w),
+            (freqs_hz[1] - half_w, freqs_hz[1] + half_w),
+            (freqs_hz[2] - half_w, freqs_hz[2] + half_w),
+        ],
     }
 }
 

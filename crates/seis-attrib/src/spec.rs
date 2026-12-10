@@ -1,5 +1,7 @@
 use seis_core::ColormapPreset;
 
+use crate::spectral::GsdMode;
+
 /// Core seismic attribute operators,
 /// plus dynamically discovered custom Mojo/C-ABI plugin kernels.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +18,16 @@ pub enum AttributeKind {
     RmsEnergy { half_window: usize },
     /// Zero-phase frequency-domain bandpass filter (`Attrib::FreqFilter`).
     Bandpass { low_hz: f32, high_hz: f32 },
+    /// Generalized Spectral Decomposition (hybrid STFT/CWT wavelet transform).
+    /// Controls vertical vs. frequency resolution via `cycles`, explicit lithology
+    /// polarity via `phase_deg`, and 2x vertical sharpening via `GsdMode::Correlation`.
+    Gsd {
+        freq_hz: f32,
+        cycles: f32,
+        phase_deg: f32,
+        mode: GsdMode,
+        max_filter_len: f32,
+    },
     /// Multi-trace waveform similarity / coherence (`Attrib::Similarity`).
     /// Returns values in `[0, 1]` where low values highlight faults & channel edges.
     Similarity {
@@ -99,6 +111,23 @@ impl AttributeSpec {
                 param_d: 0,
                 param_e: 0,
             },
+            AttributeKind::Gsd {
+                freq_hz,
+                cycles,
+                phase_deg,
+                mode,
+                max_filter_len,
+            } => Self {
+                kind_tag: 8,
+                param_a: freq_hz.to_bits(),
+                param_b: cycles.to_bits(),
+                param_c: phase_deg.to_bits(),
+                param_d: max_filter_len.to_bits(),
+                param_e: match mode {
+                    GsdMode::Convolution => 0,
+                    GsdMode::Correlation => 1,
+                },
+            },
             AttributeKind::Similarity {
                 il_stepout,
                 xl_stepout,
@@ -136,6 +165,7 @@ impl AttributeKind {
             Self::InstantaneousFrequency => "Instantaneous Freq (Hz)",
             Self::RmsEnergy { .. } => "RMS Energy",
             Self::Bandpass { .. } => "Bandpass Filter",
+            Self::Gsd { .. } => "Spectral Decomp (GSD)",
             Self::Similarity { .. } => "Similarity / Coherence",
             Self::Custom { name, .. } => name.as_str(),
         }
@@ -152,6 +182,13 @@ impl AttributeKind {
                 low_hz: 10.0,
                 high_hz: 45.0,
             },
+            Self::Gsd {
+                freq_hz: 30.0,
+                cycles: 3.0,
+                phase_deg: 0.0,
+                mode: GsdMode::Correlation,
+                max_filter_len: 0.5,
+            },
             Self::Similarity {
                 il_stepout: 1,
                 xl_stepout: 1,
@@ -167,7 +204,7 @@ impl AttributeKind {
             Self::RawAmplitude => (0, 0, 0),
             Self::Envelope | Self::InstantaneousPhase | Self::InstantaneousFrequency => (0, 0, 0),
             Self::RmsEnergy { half_window } => (0, 0, half_window),
-            Self::Bandpass { .. } => (0, 0, 0),
+            Self::Bandpass { .. } | Self::Gsd { .. } => (0, 0, 0),
             Self::Similarity {
                 il_stepout,
                 xl_stepout,
@@ -189,13 +226,14 @@ impl AttributeKind {
                 | Self::InstantaneousPhase
                 | Self::InstantaneousFrequency
                 | Self::Bandpass { .. }
+                | Self::Gsd { .. }
         )
     }
 
     pub fn default_colormap(&self) -> ColormapPreset {
         match self {
             Self::RawAmplitude | Self::Bandpass { .. } => ColormapPreset::SeismicRwb,
-            Self::Envelope | Self::RmsEnergy { .. } => ColormapPreset::Viridis,
+            Self::Envelope | Self::RmsEnergy { .. } | Self::Gsd { .. } => ColormapPreset::Viridis,
             Self::InstantaneousPhase => ColormapPreset::Spectrum,
             Self::InstantaneousFrequency => ColormapPreset::Turbo,
             Self::Similarity { .. } => ColormapPreset::Coherence,
