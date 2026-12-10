@@ -6,6 +6,7 @@ use seis_attrib::{AttributeFamily, AttributeKind, GsdMode};
 use seis_core::ColormapPreset;
 use seis_interp::TrackEvent;
 
+use crate::attribute_dialog::AttributeDialogOp;
 use crate::icons::{Icon, icon};
 use crate::state::{DrawerTab, InteractionMode, RibbonTab, SeisWorkstation};
 use crate::theme::{
@@ -224,8 +225,10 @@ impl SeisWorkstation {
                     .child(look_tile("lk-3", "Phase", "Thin-bed view", ACCENT_ZSLICE, 3)),
             );
 
-        // Primary attribute selector grouped cleanly by the 3 disciplined attribute families
-        let mut attr_card = card("BASE ATTRIBUTE (3 FAMILIES)");
+        // Primary attribute selector grouped cleanly by the 3 disciplined attribute families.
+        // Clicking any attribute opens the Compute Attribute dialog to pick input volume, parameters,
+        // and output volume name (creating a real 3D attribute volume in the Input Tree).
+        let mut attr_card = card("COMPUTE ATTRIBUTE (3 FAMILIES)");
         let all_presets = AttributeKind::presets();
         for family in [
             AttributeFamily::AmplitudeEnergy,
@@ -246,8 +249,8 @@ impl SeisWorkstation {
                     continue;
                 }
                 let preset_c = preset.clone();
-                let selected =
-                    std::mem::discriminant(&self.primary_attrib) == std::mem::discriminant(preset);
+                let is_raw = matches!(preset, AttributeKind::RawAmplitude);
+                let selected = is_raw && matches!(self.primary_attrib, AttributeKind::RawAmplitude);
                 let name = preset.display_name().to_string();
                 attr_card = attr_card.child(
                     div()
@@ -280,26 +283,35 @@ impl SeisWorkstation {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.primary_attrib = preset_c.clone();
-                                this.primary_mapper.preset = preset_c.default_colormap();
-                                this.refresh_all_slices();
-                                this.auto_clip_primary();
-                                this.dirty_luts = true;
+                                if is_raw {
+                                    this.primary_attrib = AttributeKind::RawAmplitude;
+                                    this.primary_mapper.preset = ColormapPreset::SeismicRwb;
+                                    this.refresh_all_slices();
+                                    this.auto_clip_primary();
+                                    this.dirty_luts = true;
+                                } else {
+                                    this.open_attribute_dialog_for_kind(&preset_c);
+                                }
                                 cx.notify();
                             }),
                         )
                         .child(name)
-                        .child(if selected { "●" } else { "" }),
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(if is_raw {
+                                    if selected { "●" } else { "" }
+                                } else {
+                                    "Configure →"
+                                }),
+                        ),
                 );
             }
         }
 
         let custom_kernels = self.engine.custom_kernels().to_vec();
         for (ki, ck) in custom_kernels.iter().enumerate() {
-            let selected = matches!(
-                &self.primary_attrib,
-                AttributeKind::Custom { kernel_index, .. } if *kernel_index == ki
-            );
             let kname = ck.name.clone();
             attr_card = attr_card.child(
                 div()
@@ -307,37 +319,23 @@ impl SeisWorkstation {
                     .px(px(9.))
                     .py(px(5.))
                     .rounded(px(6.))
-                    .bg(if selected {
-                        c(BG_ACTIVE_TINT)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(move |s| {
-                        if selected {
-                            s.bg(c(BG_ACTIVE_TINT))
-                        } else {
-                            s.bg(c(BG_HOVER))
-                        }
-                    })
+                    .bg(rgba(0x00000000))
+                    .hover(|s| s.bg(c(BG_HOVER)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(12.))
-                    .text_color(if selected {
-                        c(TEXT_PRIMARY)
-                    } else {
-                        c(ACCENT_HORIZON)
-                    })
+                    .text_size(px(11.5))
+                    .text_color(c(ACCENT_HORIZON))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.activate_custom_kernel_primary(ki);
+                            this.open_attribute_dialog(AttributeDialogOp::CustomMojo(ki));
                             cx.notify();
                         }),
                     )
                     .child(kname)
-                    .child(if selected { "MOJO ●" } else { "MOJO" }),
+                    .child("MOJO →"),
             );
         }
 
@@ -420,7 +418,7 @@ impl SeisWorkstation {
             ));
         }
 
-        let derived_card = card("DERIVED 3D VOLUMES (GST / DAG)")
+        let derived_card = card("DERIVED 3D VOLUMES (CONFIGURE)")
             .child(
                 div()
                     .flex()
@@ -429,10 +427,10 @@ impl SeisWorkstation {
                         "attr-dip-gst",
                         Icon::Layers,
                         0xa78bfa,
-                        "Dip & Coh",
+                        "Dip & Coh...",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.compute_and_register_dip_volumes();
+                            this.open_attribute_dialog(AttributeDialogOp::GstDipSet);
                             cx.notify();
                         }),
                     ))
@@ -440,10 +438,10 @@ impl SeisWorkstation {
                         "attr-sweetness",
                         Icon::Bolt,
                         0xfbbf24,
-                        "Sweetness",
+                        "Sweetness...",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.compute_and_register_sweetness_dag();
+                            this.open_attribute_dialog(AttributeDialogOp::Sweetness);
                             cx.notify();
                         }),
                     )),
@@ -456,10 +454,10 @@ impl SeisWorkstation {
                         "attr-dip-filter",
                         Icon::Sliders,
                         0x22d3ee,
-                        "Dip-Steered Filter",
+                        "Dip Filter...",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.compute_and_register_dip_steered_median();
+                            this.open_attribute_dialog(AttributeDialogOp::DipSteeredMedian);
                             cx.notify();
                         }),
                     ))
@@ -467,7 +465,7 @@ impl SeisWorkstation {
                         "attr-spec-rgb",
                         Icon::Map2D,
                         ACCENT_HORIZON,
-                        "Spectral RGB Map",
+                        "GSD RGB Map",
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.add_map_tab();

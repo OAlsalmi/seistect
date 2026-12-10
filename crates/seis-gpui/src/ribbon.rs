@@ -5,6 +5,7 @@ use gpui::{
 use seis_core::SliceAxis;
 use seis_interp::TrackEvent;
 
+use crate::attribute_dialog::AttributeDialogOp;
 use crate::flattener_ui::{FlattenBackend, FlattenDisplayMode, FlattenMethod};
 use crate::icons::{Icon, icon};
 use crate::state::{InteractionMode, RibbonTab, SeisWorkstation};
@@ -946,17 +947,29 @@ impl SeisWorkstation {
         );
 
         let derived_grp = ribbon_group(
-            "DERIVED 3D VOLUMES (GST / DAG)",
+            "COMPUTE ATTRIBUTE VOLUMES",
             vec![
+                ribbon_btn(
+                    "ra-compute-attr",
+                    Icon::Sliders,
+                    ACCENT_BLUE,
+                    "Compute Attr...",
+                    self.attr_dialog.open,
+                    true,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.open_attribute_dialog(AttributeDialogOp::Gsd);
+                        cx.notify();
+                    })),
+                ),
                 ribbon_btn(
                     "ra-dip",
                     Icon::Layers,
                     0xa78bfa,
-                    "Dip & Coh",
+                    "Dip & Coh...",
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.compute_and_register_dip_volumes();
+                        this.open_attribute_dialog(AttributeDialogOp::GstDipSet);
                         cx.notify();
                     })),
                 ),
@@ -964,11 +977,11 @@ impl SeisWorkstation {
                     "ra-sweet",
                     Icon::Bolt,
                     0xfbbf24,
-                    "Sweetness",
+                    "Sweetness...",
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.compute_and_register_sweetness_dag();
+                        this.open_attribute_dialog(AttributeDialogOp::Sweetness);
                         cx.notify();
                     })),
                 ),
@@ -976,11 +989,11 @@ impl SeisWorkstation {
                     "ra-dsm",
                     Icon::Sliders,
                     0x22d3ee,
-                    "Dip Filter",
+                    "Dip Filter...",
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.compute_and_register_dip_steered_median();
+                        this.open_attribute_dialog(AttributeDialogOp::DipSteeredMedian);
                         cx.notify();
                     })),
                 ),

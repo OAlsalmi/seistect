@@ -7,10 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
-    AmplitudeSpectrum, AttributeDag, AttributeEngine, AttributeKind, BackendBenchmark,
-    ComputeBackend, DipConfig, GsdMode, MojoBackend, RustCpuBackend, SpectralRgbResult,
-    compute_amplitude_spectrum, compute_gsd_rgb, compute_structure_tensor_dip,
-    dip_steered_median_filter,
+    AmplitudeSpectrum, AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig,
+    GsdMode, MojoBackend, RustCpuBackend, SpectralRgbResult, compute_amplitude_spectrum,
+    compute_gsd_rgb, compute_structure_tensor_dip,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
@@ -30,6 +29,7 @@ use seis_render::{
 use smallvec::SmallVec;
 
 use crate::agent_bridge::LiveBridgeHandle;
+use crate::attribute_dialog::AttributeComputeDialogState;
 use crate::export_hub::PickUndoEntry;
 use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
@@ -347,6 +347,7 @@ pub struct SeisWorkstation {
     // Export Center, Quick-Start Guide & Undo Stack
     pub export_modal_open: bool,
     pub guide_modal_open: bool,
+    pub attr_dialog: AttributeComputeDialogState,
     pub new_window_menu_open: bool,
     pub pick_undo_stack: Vec<PickUndoEntry>,
 
@@ -743,6 +744,7 @@ impl SeisWorkstation {
             baked_kernel_label: None,
             export_modal_open: false,
             guide_modal_open: false,
+            attr_dialog: AttributeComputeDialogState::default(),
             new_window_menu_open: false,
             pick_undo_stack: Vec::new(),
             flattener_env: detect_flattener_python(),
@@ -1981,68 +1983,6 @@ impl SeisWorkstation {
         self.select_volume(mag_id);
         self.status_msg = format!(
             "Computed 4 GST Dip/Coherence volumes in {ms:.0} ms — added to Object Tree"
-        );
-    }
-
-    /// Execute the Sweetness Attribute DAG (`Envelope / sqrt(|InstFreq|)`) and register as a volume.
-    pub fn compute_and_register_sweetness_dag(&mut self) {
-        let t0 = Instant::now();
-        let raw_entry = self.volumes.primary_raw().clone();
-        let survey = raw_entry.store.survey().clone();
-        let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-        let dag = AttributeDag::preset_sweetness("raw");
-        let mut inputs = std::collections::HashMap::new();
-        inputs.insert("raw".to_string(), &brick);
-        match dag.execute(&inputs, survey.z.step, &mut self.engine) {
-            Ok(sweet_brick) => {
-                let id = self.volumes.upsert(
-                    "Sweetness (DAG)",
-                    VolumeRole::Attribute,
-                    "RAM DAG",
-                    "Envelope / sqrt(|InstFreq|)",
-                    Arc::new(InMemoryVolume::new(survey, sweet_brick)),
-                );
-                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                self.select_volume(id);
-                self.status_msg = format!(
-                    "Computed Sweetness DAG volume in {ms:.0} ms — highlights gas/sand anomalies"
-                );
-            }
-            Err(e) => {
-                self.status_msg = format!("Sweetness DAG failed: {e}");
-            }
-        }
-    }
-
-    /// Run structurally-oriented Dip-Steered Median Filter (auto-computing GST dips if needed).
-    pub fn compute_and_register_dip_steered_median(&mut self) {
-        if self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
-            self.compute_and_register_dip_volumes();
-        }
-        let t0 = Instant::now();
-        let raw_entry = self.volumes.primary_raw().clone();
-        let survey = raw_entry.store.survey().clone();
-        let raw_brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-        let Some(dil_entry) = self.volumes.get_by_role(VolumeRole::DipInline).cloned() else {
-            return;
-        };
-        let Some(dxl_entry) = self.volumes.get_by_role(VolumeRole::DipCrossline).cloned() else {
-            return;
-        };
-        let dil = dil_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-        let dxl = dxl_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-        let filtered = dip_steered_median_filter(&raw_brick, &dil, &dxl, 1);
-        let id = self.volumes.upsert(
-            "Dip-Steered Median",
-            VolumeRole::Attribute,
-            "RAM DSM",
-            "Structurally-oriented median filter (r=1)",
-            Arc::new(InMemoryVolume::new(survey, filtered)),
-        );
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.select_volume(id);
-        self.status_msg = format!(
-            "Computed Dip-Steered Median filtered volume in {ms:.0} ms"
         );
     }
 

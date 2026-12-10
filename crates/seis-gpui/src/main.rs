@@ -1,4 +1,5 @@
 mod agent_bridge;
+mod attribute_dialog;
 mod crossplot_view;
 mod export_hub;
 mod f3_dataset;
@@ -62,6 +63,10 @@ impl Render for SeisWorkstation {
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if this.handle_attribute_dialog_key(ev) {
+                    cx.notify();
+                    return;
+                }
                 if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
                     && ev.keystroke.key.eq_ignore_ascii_case("z")
                 {
@@ -113,6 +118,7 @@ impl Render for SeisWorkstation {
                         this.export_modal_open = false;
                         this.guide_modal_open = false;
                         this.agent_modal_open = false;
+                        this.attr_dialog.open = false;
                         this.new_window_menu_open = false;
                         this.interaction_mode = InteractionMode::Navigate;
                         cx.notify();
@@ -132,6 +138,9 @@ impl Render for SeisWorkstation {
         }
         if self.agent_modal_open {
             root = root.child(self.render_agent_modal(cx));
+        }
+        if self.attr_dialog.open {
+            root = root.child(self.render_attribute_dialog(cx));
         }
         if self.new_window_menu_open {
             root = root.child(self.render_new_window_popover(cx));
