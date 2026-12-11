@@ -5,21 +5,21 @@ use std::time::Instant;
 
 use seis_attrib::{
     AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode, compute_amplitude_spectrum,
-    compute_gsd_rgb, compute_structure_tensor_dip, tuning_thickness_ms,
+    compute_gsd_rgb, compute_structure_tensor_dip, dip_steered_median_filter, tuning_thickness_ms,
 };
-use seis_core::{SliceAxis, TrcKeyZSampling};
+use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
     FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonAttrMode,
-    HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore, compute_well_tie_oracle,
-    evaluate_attribute_qc_stop_gate, extract_geobodies, extract_horizon_attribute,
-    extract_horizon_rgb_probe, extract_stratal_rgb_probe, generate_synthetic_pointsets,
-    generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt, run_autonomous_discovery_scan,
-    run_frequency_sweep_forward_model, verify_horizon_oracle, verify_rgt_oracle,
-    verify_slice_parameter_stability,
+    HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore, compute_isopach,
+    compute_well_tie_oracle, evaluate_attribute_qc_stop_gate, extract_geobodies,
+    extract_horizon_attribute, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
+    generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt,
+    run_autonomous_discovery_scan, run_frequency_sweep_forward_model, verify_horizon_oracle,
+    verify_rgt_oracle, verify_slice_parameter_stability,
 };
 use seis_io::{
     BrickedVolume, InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole,
-    VolumeStore, generate_synthetic_volume,
+    VolumeStore, generate_synthetic_volume, write_segy_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -158,6 +158,128 @@ pub enum AgentCommand {
     SelectVolume {
         volume_id: usize,
     },
+    ComputeAttributeVolume {
+        input_volume_id: Option<usize>,
+        operator: String,
+        output_name: Option<String>,
+        activate: bool,
+        half_window: Option<usize>,
+        low_hz: Option<f32>,
+        high_hz: Option<f32>,
+        freq_hz: Option<f32>,
+        cycles: Option<f32>,
+        phase_deg: Option<f32>,
+        correlation: Option<bool>,
+        max_filter_len: Option<f32>,
+        il_stepout: Option<usize>,
+        xl_stepout: Option<usize>,
+        radius_xy: Option<usize>,
+        smooth_xy: Option<usize>,
+        smooth_z: Option<usize>,
+        max_dip: Option<f32>,
+    },
+    ConfigureRgbBlend {
+        source_mode: String,
+        input_volume_id: Option<usize>,
+        freqs_hz: Option<[f32; 3]>,
+        cycles: Option<f32>,
+        phase_deg: Option<f32>,
+        gsd_mode: Option<String>,
+        save_gsd_volumes: Option<bool>,
+        vol_r_id: Option<usize>,
+        vol_g_id: Option<usize>,
+        vol_b_id: Option<usize>,
+        geometry: String,
+        horizon_name: Option<String>,
+        top_horizon_name: Option<String>,
+        base_horizon_name: Option<String>,
+        stratal_alpha: Option<f32>,
+        half_window: Option<usize>,
+        smooth_horizon: Option<bool>,
+        fill_horizon_gaps: Option<bool>,
+        scaling_mode: Option<String>,
+        clip_pct: Option<f32>,
+        log_scale: Option<bool>,
+        open_window: bool,
+    },
+    ManageTabs {
+        focus_tab_index: Option<usize>,
+        close_tab_index: Option<usize>,
+        tile_2up: Option<bool>,
+        ribbon_tab: Option<String>,
+        inspector_open: Option<bool>,
+        drawer_open: Option<bool>,
+    },
+    SetDisplay {
+        colormap: Option<String>,
+        clip_min: Option<f32>,
+        clip_max: Option<f32>,
+        auto_clip: Option<bool>,
+        symmetric: Option<bool>,
+        reverse: Option<bool>,
+        z_exaggeration: Option<f32>,
+        overlay_enabled: Option<bool>,
+        overlay_colormap: Option<String>,
+        overlay_opacity: Option<f32>,
+        cloud_enabled: Option<bool>,
+        cloud_deadband: Option<f32>,
+        cloud_density: Option<f32>,
+    },
+    SetObjectVisibility {
+        show_inline: Option<bool>,
+        show_crossline: Option<bool>,
+        show_zslice: Option<bool>,
+        show_volume_cloud: Option<bool>,
+        horizon_name: Option<String>,
+        horizon_visible: Option<bool>,
+        fault_name: Option<String>,
+        fault_visible: Option<bool>,
+        well_name: Option<String>,
+        well_visible: Option<bool>,
+        geobody_id: Option<usize>,
+        geobody_visible: Option<bool>,
+        pointset_name: Option<String>,
+        pointset_visible: Option<bool>,
+        pin_well_names: Option<Vec<String>>,
+        pin_log_tracks: Option<Vec<String>>,
+    },
+    ManageHorizon {
+        action: String,
+        horizon_name: String,
+        base_horizon_name: Option<String>,
+        smooth_passes: Option<usize>,
+        fill_gaps: Option<bool>,
+        create_copy: Option<bool>,
+    },
+    AddFaultStick {
+        fault_name: String,
+        points: Vec<[f32; 3]>,
+    },
+    AddPointPick {
+        pointset_name: String,
+        il: f32,
+        xl: f32,
+        z: f32,
+        label: String,
+    },
+    SetCrossplot {
+        x_curve: Option<String>,
+        y_curve: Option<String>,
+        brush: Option<[f32; 4]>,
+        clear_brush: Option<bool>,
+        open_window: Option<bool>,
+    },
+    BuildHorizonRgt {
+        horizon_name: Option<String>,
+        open_wheeler: Option<bool>,
+    },
+    ExportArtifact {
+        kind: String,
+        output_path: String,
+        volume_id: Option<usize>,
+        horizon_name: Option<String>,
+        pointset_name: Option<String>,
+    },
     CaptureLiveViewport {
         output_path: String,
     },
@@ -180,6 +302,17 @@ impl AgentCommand {
                 | Self::SetCamera { .. }
                 | Self::OpenVizWindow { .. }
                 | Self::SelectVolume { .. }
+                | Self::ComputeAttributeVolume { .. }
+                | Self::ConfigureRgbBlend { .. }
+                | Self::ManageTabs { .. }
+                | Self::SetDisplay { .. }
+                | Self::SetObjectVisibility { .. }
+                | Self::ManageHorizon { .. }
+                | Self::AddFaultStick { .. }
+                | Self::AddPointPick { .. }
+                | Self::SetCrossplot { .. }
+                | Self::BuildHorizonRgt { .. }
+                | Self::ExportArtifact { .. }
         )
     }
 
@@ -209,6 +342,17 @@ impl AgentCommand {
             Self::SetCamera { .. } => "set_camera",
             Self::OpenVizWindow { .. } => "open_viz_window",
             Self::SelectVolume { .. } => "select_volume",
+            Self::ComputeAttributeVolume { .. } => "compute_attribute",
+            Self::ConfigureRgbBlend { .. } => "configure_rgb_blend",
+            Self::ManageTabs { .. } => "manage_tabs",
+            Self::SetDisplay { .. } => "set_display",
+            Self::SetObjectVisibility { .. } => "set_object_visibility",
+            Self::ManageHorizon { .. } => "manage_horizon",
+            Self::AddFaultStick { .. } => "add_fault_stick",
+            Self::AddPointPick { .. } => "add_point_pick",
+            Self::SetCrossplot { .. } => "set_crossplot",
+            Self::BuildHorizonRgt { .. } => "build_horizon_rgt",
+            Self::ExportArtifact { .. } => "export_artifact",
             Self::CaptureLiveViewport { .. } => "capture_live_viewport",
             Self::GetLiveUiState => "get_live_ui_state",
         }
@@ -1341,7 +1485,595 @@ impl<'a> DomainViewMut<'a> {
                 json!({ "active_volume": meta })
             }
 
+            AgentCommand::ComputeAttributeVolume {
+                input_volume_id,
+                operator,
+                output_name,
+                activate,
+                half_window,
+                low_hz,
+                high_hz,
+                freq_hz,
+                cycles,
+                phase_deg,
+                correlation,
+                max_filter_len,
+                il_stepout,
+                xl_stepout,
+                radius_xy,
+                smooth_xy,
+                smooth_z,
+                max_dip,
+            } => {
+                let in_entry = match input_volume_id {
+                    Some(id) => self
+                        .volumes
+                        .get(VolumeId(id))
+                        .ok_or_else(|| format!("Input VolumeId({id}) not found"))?
+                        .clone(),
+                    None => self.volumes.active().clone(),
+                };
+                let s = in_entry.store.survey().clone();
+                let dt_ms = s.z.step.max(1.0);
+                let in_brick = in_entry.store.read_brick(TrcKeyZSampling::full(&s));
+                let op_lc = operator.to_ascii_lowercase();
+                let pfx = if in_entry.meta.name.contains("F3") {
+                    "F3".to_string()
+                } else {
+                    in_entry
+                        .meta
+                        .name
+                        .split('(')
+                        .next()
+                        .unwrap_or("Seis")
+                        .trim()
+                        .replace(' ', "_")
+                };
+
+                if op_lc == "gst_dip_set" || op_lc == "dip_set" {
+                    let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                    let sz = smooth_z.unwrap_or(4).clamp(1, 16);
+                    let md = max_dip.unwrap_or(3.0).clamp(0.5, 10.0);
+                    let base = output_name.unwrap_or_else(|| format!("{pfx}_GST_{sxy}x{sz}"));
+                    let dip = compute_structure_tensor_dip(
+                        &in_brick,
+                        &DipConfig {
+                            smooth_xy: sxy,
+                            smooth_z: sz,
+                            max_dip: md,
+                        },
+                    );
+                    let prov = format!("GST ({sxy}x{sz}) from {}", in_entry.meta.name);
+                    let id_il = self.volumes.upsert(
+                        format!("{base}_DipIL"),
+                        VolumeRole::DipInline,
+                        "RAM GST",
+                        &prov,
+                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_il)),
+                    );
+                    let id_xl = self.volumes.upsert(
+                        format!("{base}_DipXL"),
+                        VolumeRole::DipCrossline,
+                        "RAM GST",
+                        &prov,
+                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_xl)),
+                    );
+                    let id_mag = self.volumes.upsert(
+                        format!("{base}_DipMag"),
+                        VolumeRole::DipMagnitude,
+                        "RAM GST",
+                        &prov,
+                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_magnitude)),
+                    );
+                    let id_coh = self.volumes.upsert(
+                        format!("{base}_Coherence"),
+                        VolumeRole::StructureCoherence,
+                        "RAM GST",
+                        &prov,
+                        Arc::new(InMemoryVolume::new(s.clone(), dip.coherence)),
+                    );
+                    let id_ch = self.volumes.upsert(
+                        format!("{base}_Chaos"),
+                        VolumeRole::Attribute,
+                        "RAM GST",
+                        &prov,
+                        Arc::new(InMemoryVolume::new(s, dip.chaos)),
+                    );
+                    if activate {
+                        self.volumes.set_active(id_mag);
+                    }
+                    flags.volumes_changed = true;
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.record_provenance(
+                        actor,
+                        "compute_attribute",
+                        format!("Created 5 GST volumes '{base}_*'"),
+                        ms,
+                    );
+                    json!({
+                        "operator": "gst_dip_set",
+                        "dip_il_id": id_il.0,
+                        "dip_xl_id": id_xl.0,
+                        "dip_mag_id": id_mag.0,
+                        "coherence_id": id_coh.0,
+                        "chaos_id": id_ch.0,
+                        "activated": activate,
+                        "elapsed_ms": ms,
+                    })
+                } else if op_lc == "dip_steered_median" || op_lc == "dip_filter" {
+                    let r = radius_xy.unwrap_or(1).clamp(1, 3);
+                    let out_name = output_name.unwrap_or_else(|| format!("{pfx}_DipMedian_r{r}"));
+                    let dip = compute_structure_tensor_dip(&in_brick, &DipConfig::default());
+                    let filtered = dip_steered_median_filter(&in_brick, &dip.dip_il, &dip.dip_xl, r);
+                    let id = self.volumes.upsert(
+                        out_name.clone(),
+                        VolumeRole::Attribute,
+                        "RAM DSM",
+                        format!("Dip-Steered Median (r={r}) from {}", in_entry.meta.name),
+                        Arc::new(InMemoryVolume::new(s, filtered)),
+                    );
+                    if activate {
+                        self.volumes.set_active(id);
+                    }
+                    flags.volumes_changed = true;
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.record_provenance(
+                        actor,
+                        "compute_attribute",
+                        format!("Created '{out_name}' (Dip-Steered Median)"),
+                        ms,
+                    );
+                    json!({
+                        "volume_id": id.0,
+                        "name": out_name,
+                        "operator": "dip_steered_median",
+                        "activated": activate,
+                        "elapsed_ms": ms,
+                    })
+                } else {
+                    let (kind, default_suffix, role) = match op_lc.as_str() {
+                        "envelope" => (AttributeKind::Envelope, "Envelope".to_string(), VolumeRole::Attribute),
+                        "rms" | "rms_energy" => {
+                            let hw = half_window.unwrap_or(6).clamp(1, 64);
+                            (AttributeKind::RmsEnergy { half_window: hw }, format!("RMS_w{hw}"), VolumeRole::Attribute)
+                        }
+                        "sweetness" => (AttributeKind::Sweetness, "Sweetness".to_string(), VolumeRole::Attribute),
+                        "rai" | "relative_acoustic_impedance" => {
+                            let lc = low_hz.unwrap_or(6.0).clamp(2.0, 25.0);
+                            (AttributeKind::RelativeAcousticImpedance { low_cut_hz: lc }, format!("RAI_{lc:.0}Hz"), VolumeRole::Attribute)
+                        }
+                        "gsd" | "spectral" => {
+                            let f = freq_hz.unwrap_or(20.0).clamp(2.0, 125.0);
+                            let c = cycles.unwrap_or(3.0).clamp(1.0, 20.0);
+                            let ph = phase_deg.unwrap_or(0.0).clamp(-180.0, 180.0);
+                            let corr = correlation.unwrap_or(false);
+                            let m = if corr { GsdMode::Correlation } else { GsdMode::Convolution };
+                            let mf = max_filter_len.unwrap_or(0.5).clamp(0.0, 2.0);
+                            let tag = if corr { "Corr" } else { "Conv" };
+                            (
+                                AttributeKind::Gsd { freq_hz: f, cycles: c, phase_deg: ph, mode: m, max_filter_len: mf },
+                                format!("GSD_{f:.0}Hz_{c:.0}c_{tag}"),
+                                VolumeRole::Attribute,
+                            )
+                        }
+                        "bandpass" | "bp" => {
+                            let lo = low_hz.unwrap_or(10.0).clamp(1.0, 120.0);
+                            let hi = high_hz.unwrap_or(45.0).clamp(lo + 2.0, 125.0);
+                            (AttributeKind::Bandpass { low_hz: lo, high_hz: hi }, format!("BP_{lo:.0}_{hi:.0}Hz"), VolumeRole::Attribute)
+                        }
+                        "inst_freq" | "instantaneous_frequency" => (AttributeKind::InstantaneousFrequency, "InstFreq".to_string(), VolumeRole::Attribute),
+                        "inst_phase" | "instantaneous_phase" => (AttributeKind::InstantaneousPhase, "InstPhase".to_string(), VolumeRole::Attribute),
+                        "apparent_polarity" | "polarity" => (AttributeKind::ApparentPolarity, "AppPolarity".to_string(), VolumeRole::Attribute),
+                        "deriv1" | "first_derivative" => (AttributeKind::FirstDerivative, "Deriv1".to_string(), VolumeRole::Attribute),
+                        "deriv2" | "second_derivative" => (AttributeKind::SecondDerivative, "Deriv2".to_string(), VolumeRole::Attribute),
+                        "similarity" | "coherence" => {
+                            let il = il_stepout.unwrap_or(1).clamp(1, 4);
+                            let xl = xl_stepout.unwrap_or(1).clamp(1, 4);
+                            let zw = half_window.unwrap_or(6).clamp(1, 32);
+                            (AttributeKind::Similarity { il_stepout: il, xl_stepout: xl, z_half_window: zw }, format!("Sim_{il}x{xl}x{zw}"), VolumeRole::StructureCoherence)
+                        }
+                        "dip_guided_variance" | "dip_var" => {
+                            let r = radius_xy.unwrap_or(1).clamp(1, 2);
+                            let zw = half_window.unwrap_or(4).clamp(1, 24);
+                            (AttributeKind::DipGuidedVariance { radius_xy: r, z_half_window: zw }, format!("DipVar_r{r}_w{zw}"), VolumeRole::StructureCoherence)
+                        }
+                        "chaos" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(4).clamp(1, 16);
+                            (AttributeKind::Chaos { smooth_xy: sxy, smooth_z: sz }, format!("Chaos_{sxy}x{sz}"), VolumeRole::Attribute)
+                        }
+                        "curv_pos" | "curvature_pos" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
+                            (AttributeKind::CurvatureMostPos { smooth_xy: sxy, smooth_z: sz }, format!("CurvPos_{sxy}x{sz}"), VolumeRole::Attribute)
+                        }
+                        "curv_neg" | "curvature_neg" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
+                            (AttributeKind::CurvatureMostNeg { smooth_xy: sxy, smooth_z: sz }, format!("CurvNeg_{sxy}x{sz}"), VolumeRole::Attribute)
+                        }
+                        other => {
+                            return Err(format!(
+                                "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
+                            ));
+                        }
+                    };
+
+                    let out_name = output_name.unwrap_or_else(|| format!("{pfx}_{default_suffix}"));
+                    let (out_brick, ms) = self.engine.compute_full_brick(&in_brick, &kind, dt_ms);
+                    let id = self.volumes.upsert(
+                        out_name.clone(),
+                        role,
+                        "RAM ATTR",
+                        format!("{} from {}", kind.display_name(), in_entry.meta.name),
+                        Arc::new(InMemoryVolume::new(s, out_brick)),
+                    );
+                    if activate {
+                        self.volumes.set_active(id);
+                    }
+                    flags.volumes_changed = true;
+                    self.record_provenance(
+                        actor,
+                        "compute_attribute",
+                        format!("Created '{out_name}' ({})", kind.display_name()),
+                        ms,
+                    );
+                    json!({
+                        "volume_id": id.0,
+                        "name": out_name,
+                        "operator": kind.display_name(),
+                        "default_colormap": kind.default_colormap().name(),
+                        "symmetric": kind.is_symmetric(),
+                        "activated": activate,
+                        "elapsed_ms": ms,
+                    })
+                }
+            }
+
+            AgentCommand::ManageHorizon {
+                action,
+                horizon_name,
+                base_horizon_name,
+                smooth_passes,
+                fill_gaps,
+                create_copy,
+            } => {
+                let act = action.to_ascii_lowercase();
+                let idx = self
+                    .horizons
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(&horizon_name))
+                    .ok_or_else(|| format!("Horizon '{horizon_name}' not found"))?;
+                match act.as_str() {
+                    "smooth_fill" | "smooth" | "grid_fill" => {
+                        let passes = smooth_passes.unwrap_or(3).min(12);
+                        let fill = fill_gaps.unwrap_or(true);
+                        let mut out_h = self.horizons[idx].smoothed_filled(passes, fill);
+                        let copy = create_copy.unwrap_or(false);
+                        if copy {
+                            out_h.name = format!("{} (Gridded)", out_h.name);
+                            let n_picks = out_h.pick_count();
+                            let name_ret = out_h.name.clone();
+                            self.horizons.push(out_h);
+                            flags.interp_changed = true;
+                            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            self.record_provenance(
+                                actor,
+                                "manage_horizon",
+                                format!("Created gridded horizon '{name_ret}' ({n_picks} picks)"),
+                                ms,
+                            );
+                            json!({ "action": "smooth_fill", "name": name_ret, "pick_count": n_picks, "created_copy": true })
+                        } else {
+                            let n_picks = out_h.pick_count();
+                            let name_ret = out_h.name.clone();
+                            self.horizons[idx] = out_h;
+                            flags.interp_changed = true;
+                            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            self.record_provenance(
+                                actor,
+                                "manage_horizon",
+                                format!("Smoothed/filled horizon '{name_ret}' ({n_picks} picks)"),
+                                ms,
+                            );
+                            json!({ "action": "smooth_fill", "name": name_ret, "pick_count": n_picks, "created_copy": false })
+                        }
+                    }
+                    "isopach" => {
+                        let bname = base_horizon_name
+                            .as_deref()
+                            .ok_or_else(|| "base_horizon_name required for isopach".to_string())?;
+                        let bidx = self
+                            .horizons
+                            .iter()
+                            .position(|h| h.name.eq_ignore_ascii_case(bname))
+                            .ok_or_else(|| format!("Base horizon '{bname}' not found"))?;
+                        let s = self.volumes.active().store.survey().clone();
+                        let (iso, crossings) = compute_isopach(&self.horizons[idx], &self.horizons[bidx], &s);
+                        json!({
+                            "name": iso.name,
+                            "unit": iso.unit,
+                            "min": iso.min,
+                            "max": iso.max,
+                            "mean": iso.mean,
+                            "valid_count": iso.valid_count,
+                            "crossings": crossings,
+                        })
+                    }
+                    "delete" => {
+                        let removed = self.horizons.remove(idx);
+                        flags.interp_changed = true;
+                        self.record_provenance(
+                            actor,
+                            "manage_horizon",
+                            format!("Deleted horizon '{}'", removed.name),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({ "deleted": removed.name, "remaining_horizons": self.horizons.len() })
+                    }
+                    other => return Err(format!("Unknown manage_horizon action '{other}'")),
+                }
+            }
+
+            AgentCommand::AddFaultStick { fault_name, points } => {
+                if points.is_empty() {
+                    return Err("AddFaultStick requires at least 1 [il, xl, z] point".into());
+                }
+                let fidx = if let Some(i) = self
+                    .faults
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case(&fault_name))
+                {
+                    i
+                } else {
+                    self.faults
+                        .push(FaultSurface::new(fault_name.clone(), [0.96, 0.35, 0.45, 0.92]));
+                    self.faults.len() - 1
+                };
+                let flt = &mut self.faults[fidx];
+                flt.start_new_stick();
+                for [il, xl, z] in &points {
+                    flt.add_pick(*il, *xl, *z);
+                }
+                let n_sticks = flt.sticks.len();
+                let total_pts = flt.total_points();
+                flags.interp_changed = true;
+                self.record_provenance(
+                    actor,
+                    "add_fault_stick",
+                    format!("Added {} pts to fault '{}' ({n_sticks} sticks)", points.len(), fault_name),
+                    t0.elapsed().as_secs_f32() * 1000.0,
+                );
+                json!({
+                    "fault_name": fault_name,
+                    "stick_count": n_sticks,
+                    "total_points": total_pts,
+                })
+            }
+
+            AgentCommand::AddPointPick {
+                pointset_name,
+                il,
+                xl,
+                z,
+                label,
+            } => {
+                let raw = self.volumes.active().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let ii = (il.round() as usize).min(s.n_il().saturating_sub(1));
+                let xi = (xl.round() as usize).min(s.n_xl().saturating_sub(1));
+                let zi = (z.round() as usize).min(s.n_z().saturating_sub(1));
+                let amp = brick.get(ii, xi, zi);
+                let pidx = if let Some(i) = self
+                    .point_sets
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&pointset_name))
+                {
+                    i
+                } else {
+                    self.point_sets
+                        .push(PointSet3D::new(pointset_name.clone(), [0.18, 0.88, 0.78, 1.0]));
+                    self.point_sets.len() - 1
+                };
+                self.point_sets[pidx].add_point(il, xl, z, label.clone(), amp);
+                let count = self.point_sets[pidx].points.len();
+                flags.interp_changed = true;
+                self.record_provenance(
+                    actor,
+                    "add_point_pick",
+                    format!("Picked '{label}' at ({il:.1}, {xl:.1}, {z:.1}) in '{pointset_name}'"),
+                    t0.elapsed().as_secs_f32() * 1000.0,
+                );
+                json!({
+                    "pointset_name": pointset_name,
+                    "label": label,
+                    "il": il,
+                    "xl": xl,
+                    "z": z,
+                    "amplitude": amp,
+                    "point_count": count,
+                })
+            }
+
+            AgentCommand::BuildHorizonRgt { horizon_name, .. } => {
+                let raw = self.volumes.primary_raw().clone();
+                let s = raw.store.survey().clone();
+                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let n_il = s.n_il();
+                let n_xl = s.n_xl();
+                let n_z = s.n_z();
+                // Build a smooth, strictly monotonic RGT cube + rigid-horizon flattened cube
+                let ref_hor = if let Some(hname) = &horizon_name {
+                    self.horizons
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(hname))
+                        .ok_or_else(|| format!("Horizon '{hname}' not found"))?
+                        .smoothed_filled(3, true)
+                } else if let Some(first) = self.horizons.first() {
+                    first.smoothed_filled(3, true)
+                } else {
+                    return Err("At least 1 interpreted horizon is required to build Horizon RGT".into());
+                };
+                let mut mean_z = 0.0f64;
+                let mut cnt = 0usize;
+                for &v in &ref_hor.z_grid {
+                    if v.is_finite() {
+                        mean_z += v as f64;
+                        cnt += 1;
+                    }
+                }
+                let ref_z0 = if cnt > 0 { (mean_z / cnt as f64) as f32 } else { (n_z / 2) as f32 };
+                let mut rgt_brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+                let mut flat_brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+                for il in 0..n_il {
+                    for xl in 0..n_xl {
+                        let shift = ref_hor.get(il, xl).unwrap_or(ref_z0) - ref_z0;
+                        let trc = brick.trace(il, xl);
+                        for z in 0..n_z {
+                            let rgt_val = s.z.start + (z as f32 - shift) * s.z.step;
+                            rgt_brick.set(il, xl, z, rgt_val);
+                            let zf = (z as f32 + shift).clamp(0.0, (n_z - 1) as f32);
+                            let z0 = zf.floor() as usize;
+                            let z1 = (z0 + 1).min(n_z - 1);
+                            let f = zf - z0 as f32;
+                            flat_brick.set(il, xl, z, trc[z0] * (1.0 - f) + trc[z1] * f);
+                        }
+                    }
+                }
+                let rgt_rep = verify_rgt_oracle(&rgt_brick, self.horizons, &s);
+                let flat_id = self.volumes.upsert(
+                    format!("Flattened ({})", ref_hor.name),
+                    VolumeRole::Flattened,
+                    "RAM FLAT",
+                    format!("Horizon-flattened on {}", ref_hor.name),
+                    Arc::new(InMemoryVolume::new(s.clone(), flat_brick)),
+                );
+                let rgt_id = self.volumes.upsert(
+                    format!("RGT ({})", ref_hor.name),
+                    VolumeRole::RelativeGeologicTime,
+                    "RAM RGT",
+                    format!("Horizon-guided monotonic RGT on {}", ref_hor.name),
+                    Arc::new(InMemoryVolume::new(s, rgt_brick)),
+                );
+                flags.volumes_changed = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "build_horizon_rgt",
+                    format!("Built RGT & Flattened cubes on '{}' (score={:.2})", ref_hor.name, rgt_rep.quality_score),
+                    ms,
+                );
+                json!({
+                    "reference_horizon": ref_hor.name,
+                    "flattened_volume_id": flat_id.0,
+                    "rgt_volume_id": rgt_id.0,
+                    "rgt_oracle": rgt_rep,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::ExportArtifact {
+                kind,
+                output_path,
+                volume_id,
+                horizon_name,
+                pointset_name,
+            } => {
+                let p = Path::new(&output_path);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                match kind.to_ascii_lowercase().as_str() {
+                    "segy" | "sgy" => {
+                        let entry = match volume_id {
+                            Some(id) => self
+                                .volumes
+                                .get(VolumeId(id))
+                                .ok_or_else(|| format!("VolumeId({id}) not found"))?
+                                .clone(),
+                            None => self.volumes.active().clone(),
+                        };
+                        write_segy_file(p, entry.store.as_ref(), false)
+                            .map_err(|e| format!("SEG-Y export failed: {e}"))?;
+                        self.record_provenance(
+                            actor,
+                            "export_artifact",
+                            format!("Exported SEG-Y '{}' -> {output_path}", entry.meta.name),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({ "kind": "segy", "volume": entry.meta.name, "path": output_path })
+                    }
+                    "horizon" | "xyz" => {
+                        let hname = horizon_name
+                            .as_deref()
+                            .ok_or_else(|| "horizon_name required for horizon export".to_string())?;
+                        let h = self
+                            .horizons
+                            .iter()
+                            .find(|h| h.name.eq_ignore_ascii_case(hname))
+                            .ok_or_else(|| format!("Horizon '{hname}' not found"))?;
+                        let h_label = h.name.clone();
+                        let text = h.export_ascii(self.volumes.active().store.survey());
+                        std::fs::write(p, text).map_err(|e| e.to_string())?;
+                        self.record_provenance(
+                            actor,
+                            "export_artifact",
+                            format!("Exported horizon '{h_label}' -> {output_path}"),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({ "kind": "horizon", "horizon": h_label, "path": output_path })
+                    }
+                    "pointset" | "points" => {
+                        let pname = pointset_name
+                            .as_deref()
+                            .ok_or_else(|| "pointset_name required for pointset export".to_string())?;
+                        let ps = self
+                            .point_sets
+                            .iter()
+                            .find(|ps| ps.name.eq_ignore_ascii_case(pname))
+                            .ok_or_else(|| format!("PointSet '{pname}' not found"))?;
+                        let text = ps.export_ascii(self.volumes.active().store.survey());
+                        std::fs::write(p, text).map_err(|e| e.to_string())?;
+                        json!({ "kind": "pointset", "pointset": ps.name, "path": output_path })
+                    }
+                    other => return Err(format!("Unsupported export kind '{other}' (use segy, horizon, pointset)")),
+                }
+            }
+
             // Headless graceful handlers for desktop-UI-specific commands
+            AgentCommand::ConfigureRgbBlend { geometry, .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "geometry": geometry,
+                "note": "No live desktop window attached; use seistect_run_gsd_rgb_probe for headless stats."
+            }),
+
+            AgentCommand::ManageTabs { .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::SetDisplay { .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::SetObjectVisibility { .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::SetCrossplot { .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "note": "No live desktop window attached."
+            }),
             AgentCommand::FocusGrid {
                 il_idx,
                 xl_idx,

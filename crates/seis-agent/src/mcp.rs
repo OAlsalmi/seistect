@@ -1,4 +1,9 @@
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use serde_json::{Value, json};
 
@@ -203,6 +208,12 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        // Special lifecycle tool: launch the live desktop GUI binary and wait for IPC attachment!
+        if name == "seistect_launch_app" {
+            let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(12).clamp(2, 30);
+            return Ok(self.handle_launch_app(timeout_secs));
+        }
+
         let cmd = match name {
             "seistect_list_workspace" => AgentCommand::ListWorkspace,
             "seistect_stats_roi" => {
@@ -259,6 +270,7 @@ impl McpServer {
                 well_name: args["well_name"].as_str().unwrap_or("").to_string(),
                 wavelet_hz: args["wavelet_hz"].as_f64().unwrap_or(28.0) as f32,
             },
+            "seistect_verify_rgt" => AgentCommand::VerifyRgtOracle,
             "seistect_run_spectrum_qc" => AgentCommand::RunSpectrumQc,
             "seistect_run_gsd_rgb_probe" => AgentCommand::RunGsdRgbProbe {
                 freq_r_hz: args["freq_r_hz"].as_f64().unwrap_or(18.0) as f32,
@@ -353,6 +365,181 @@ impl McpServer {
             "seistect_select_volume" => AgentCommand::SelectVolume {
                 volume_id: args["volume_id"].as_u64().unwrap_or(0) as usize,
             },
+            "seistect_compute_attribute" => AgentCommand::ComputeAttributeVolume {
+                input_volume_id: args.get("input_volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                operator: args["operator"].as_str().unwrap_or("envelope").to_string(),
+                output_name: args.get("output_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                activate: args["activate"].as_bool().unwrap_or(true),
+                half_window: args.get("half_window").and_then(|v| v.as_u64()).map(|v| v as usize),
+                low_hz: args.get("low_hz").and_then(|v| v.as_f64()).map(|v| v as f32),
+                high_hz: args.get("high_hz").and_then(|v| v.as_f64()).map(|v| v as f32),
+                freq_hz: args.get("freq_hz").and_then(|v| v.as_f64()).map(|v| v as f32),
+                cycles: args.get("cycles").and_then(|v| v.as_f64()).map(|v| v as f32),
+                phase_deg: args.get("phase_deg").and_then(|v| v.as_f64()).map(|v| v as f32),
+                correlation: args.get("correlation").and_then(|v| v.as_bool()),
+                max_filter_len: args.get("max_filter_len").and_then(|v| v.as_f64()).map(|v| v as f32),
+                il_stepout: args.get("il_stepout").and_then(|v| v.as_u64()).map(|v| v as usize),
+                xl_stepout: args.get("xl_stepout").and_then(|v| v.as_u64()).map(|v| v as usize),
+                radius_xy: args.get("radius_xy").and_then(|v| v.as_u64()).map(|v| v as usize),
+                smooth_xy: args.get("smooth_xy").and_then(|v| v.as_u64()).map(|v| v as usize),
+                smooth_z: args.get("smooth_z").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_dip: args.get("max_dip").and_then(|v| v.as_f64()).map(|v| v as f32),
+            },
+            "seistect_configure_rgb_blend" => {
+                let freqs_hz = args.get("freqs_hz").and_then(|v| v.as_array()).and_then(|arr| {
+                    if arr.len() == 3 {
+                        Some([
+                            arr[0].as_f64()? as f32,
+                            arr[1].as_f64()? as f32,
+                            arr[2].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+                AgentCommand::ConfigureRgbBlend {
+                    source_mode: args["source_mode"].as_str().unwrap_or("on_the_fly_gsd").to_string(),
+                    input_volume_id: args.get("input_volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    freqs_hz,
+                    cycles: args.get("cycles").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    phase_deg: args.get("phase_deg").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    gsd_mode: args.get("gsd_mode").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    save_gsd_volumes: args.get("save_gsd_volumes").and_then(|v| v.as_bool()),
+                    vol_r_id: args.get("vol_r_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    vol_g_id: args.get("vol_g_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    vol_b_id: args.get("vol_b_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    geometry: args["geometry"].as_str().unwrap_or("zslice").to_string(),
+                    horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    top_horizon_name: args.get("top_horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    base_horizon_name: args.get("base_horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    stratal_alpha: args.get("stratal_alpha").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    half_window: args.get("half_window").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    smooth_horizon: args.get("smooth_horizon").and_then(|v| v.as_bool()),
+                    fill_horizon_gaps: args.get("fill_horizon_gaps").and_then(|v| v.as_bool()),
+                    scaling_mode: args.get("scaling_mode").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    clip_pct: args.get("clip_pct").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    log_scale: args.get("log_scale").and_then(|v| v.as_bool()),
+                    open_window: args["open_window"].as_bool().unwrap_or(true),
+                }
+            }
+            "seistect_manage_tabs" => AgentCommand::ManageTabs {
+                focus_tab_index: args.get("focus_tab_index").and_then(|v| v.as_u64()).map(|v| v as usize),
+                close_tab_index: args.get("close_tab_index").and_then(|v| v.as_u64()).map(|v| v as usize),
+                tile_2up: args.get("tile_2up").and_then(|v| v.as_bool()),
+                ribbon_tab: args.get("ribbon_tab").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                inspector_open: args.get("inspector_open").and_then(|v| v.as_bool()),
+                drawer_open: args.get("drawer_open").and_then(|v| v.as_bool()),
+            },
+            "seistect_set_display" => AgentCommand::SetDisplay {
+                colormap: args.get("colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                clip_min: args.get("clip_min").and_then(|v| v.as_f64()).map(|v| v as f32),
+                clip_max: args.get("clip_max").and_then(|v| v.as_f64()).map(|v| v as f32),
+                auto_clip: args.get("auto_clip").and_then(|v| v.as_bool()),
+                symmetric: args.get("symmetric").and_then(|v| v.as_bool()),
+                reverse: args.get("reverse").and_then(|v| v.as_bool()),
+                z_exaggeration: args.get("z_exaggeration").and_then(|v| v.as_f64()).map(|v| v as f32),
+                overlay_enabled: args.get("overlay_enabled").and_then(|v| v.as_bool()),
+                overlay_colormap: args.get("overlay_colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                overlay_opacity: args.get("overlay_opacity").and_then(|v| v.as_f64()).map(|v| v as f32),
+                cloud_enabled: args.get("cloud_enabled").and_then(|v| v.as_bool()),
+                cloud_deadband: args.get("cloud_deadband").and_then(|v| v.as_f64()).map(|v| v as f32),
+                cloud_density: args.get("cloud_density").and_then(|v| v.as_f64()).map(|v| v as f32),
+            },
+            "seistect_set_object_visibility" => AgentCommand::SetObjectVisibility {
+                show_inline: args.get("show_inline").and_then(|v| v.as_bool()),
+                show_crossline: args.get("show_crossline").and_then(|v| v.as_bool()),
+                show_zslice: args.get("show_zslice").and_then(|v| v.as_bool()),
+                show_volume_cloud: args.get("show_volume_cloud").and_then(|v| v.as_bool()),
+                horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                horizon_visible: args.get("horizon_visible").and_then(|v| v.as_bool()),
+                fault_name: args.get("fault_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                fault_visible: args.get("fault_visible").and_then(|v| v.as_bool()),
+                well_name: args.get("well_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                well_visible: args.get("well_visible").and_then(|v| v.as_bool()),
+                geobody_id: args.get("geobody_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                geobody_visible: args.get("geobody_visible").and_then(|v| v.as_bool()),
+                pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                pointset_visible: args.get("pointset_visible").and_then(|v| v.as_bool()),
+                pin_well_names: args.get("pin_well_names").and_then(|v| v.as_array()).map(|a| {
+                    a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                }),
+                pin_log_tracks: args.get("pin_log_tracks").and_then(|v| v.as_array()).map(|a| {
+                    a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                }),
+            },
+            "seistect_manage_horizon" => AgentCommand::ManageHorizon {
+                action: args["action"].as_str().unwrap_or("smooth_fill").to_string(),
+                horizon_name: args["horizon_name"].as_str().unwrap_or("").to_string(),
+                base_horizon_name: args.get("base_horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                smooth_passes: args.get("smooth_passes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                fill_gaps: args.get("fill_gaps").and_then(|v| v.as_bool()),
+                create_copy: args.get("create_copy").and_then(|v| v.as_bool()),
+            },
+            "seistect_add_fault_stick" => {
+                let pts = args
+                    .get("points")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| {
+                                let pa = p.as_array()?;
+                                if pa.len() >= 3 {
+                                    Some([
+                                        pa[0].as_f64()? as f32,
+                                        pa[1].as_f64()? as f32,
+                                        pa[2].as_f64()? as f32,
+                                    ])
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                AgentCommand::AddFaultStick {
+                    fault_name: args["fault_name"].as_str().unwrap_or("Fault-1").to_string(),
+                    points: pts,
+                }
+            }
+            "seistect_add_point_pick" => AgentCommand::AddPointPick {
+                pointset_name: args["pointset_name"].as_str().unwrap_or("Targets").to_string(),
+                il: args["il"].as_f64().unwrap_or(0.0) as f32,
+                xl: args["xl"].as_f64().unwrap_or(0.0) as f32,
+                z: args["z"].as_f64().unwrap_or(0.0) as f32,
+                label: args["label"].as_str().unwrap_or("Target").to_string(),
+            },
+            "seistect_set_crossplot" => {
+                let brush = args.get("brush").and_then(|v| v.as_array()).and_then(|a| {
+                    if a.len() == 4 {
+                        Some([
+                            a[0].as_f64()? as f32,
+                            a[1].as_f64()? as f32,
+                            a[2].as_f64()? as f32,
+                            a[3].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+                AgentCommand::SetCrossplot {
+                    x_curve: args.get("x_curve").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    y_curve: args.get("y_curve").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    brush,
+                    clear_brush: args.get("clear_brush").and_then(|v| v.as_bool()),
+                    open_window: args.get("open_window").and_then(|v| v.as_bool()),
+                }
+            }
+            "seistect_build_horizon_rgt" => AgentCommand::BuildHorizonRgt {
+                horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                open_wheeler: args.get("open_wheeler").and_then(|v| v.as_bool()),
+            },
+            "seistect_export_artifact" => AgentCommand::ExportArtifact {
+                kind: args["kind"].as_str().unwrap_or("segy").to_string(),
+                output_path: args["output_path"].as_str().unwrap_or("/tmp/seistect_export.sgy").to_string(),
+                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            },
             "seistect_capture_live_viewport" => AgentCommand::CaptureLiveViewport {
                 output_path: args["output_path"]
                     .as_str()
@@ -381,8 +568,123 @@ impl McpServer {
         }
     }
 
+    fn handle_launch_app(&mut self, timeout_secs: u64) -> Value {
+        let (socket_path, workspace_root) = match &self.mode {
+            McpDispatchMode::AutoLive {
+                socket_path,
+                workspace_root,
+                ..
+            } => (socket_path.clone(), workspace_root.clone()),
+            McpDispatchMode::HeadlessOnly(_) => {
+                return json!({
+                    "content": [{ "type": "text", "text": "Server is running in --headless mode; desktop launch is disabled." }],
+                    "isError": true
+                });
+            }
+        };
+
+        let probe_req = LiveBridgeRequest {
+            id: self.next_ipc_id,
+            actor: "MCP-Agent".into(),
+            command: AgentCommand::GetLiveUiState,
+        };
+        self.next_ipc_id += 1;
+        if let Ok(resp) = send_request(&socket_path, &probe_req)
+            && resp.ok
+        {
+            return json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&json!({
+                        "already_running": true,
+                        "launched": false,
+                        "socket_path": socket_path.to_string_lossy(),
+                        "ui_state": resp.data
+                    })).unwrap_or_default()
+                }],
+                "isError": false
+            });
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("seistect-gpui"));
+        }
+        candidates.push(workspace_root.join("target/release/seistect-gpui"));
+        candidates.push(workspace_root.join("target/debug/seistect-gpui"));
+        let Some(bin) = candidates.into_iter().find(|p| p.exists()) else {
+            return json!({
+                "content": [{ "type": "text", "text": "Error: seistect-gpui binary not found. Build it with `cargo build --release -p seis-gpui`." }],
+                "isError": true
+            });
+        };
+
+        let mut launch_cmd = Command::new(&bin);
+        launch_cmd
+            .current_dir(&workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        launch_cmd.process_group(0);
+
+        match launch_cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let ping = LiveBridgeRequest {
+                        id: self.next_ipc_id,
+                        actor: "MCP-Agent".into(),
+                        command: AgentCommand::GetLiveUiState,
+                    };
+                    self.next_ipc_id += 1;
+                    if let Ok(resp) = send_request(&socket_path, &ping)
+                        && resp.ok
+                    {
+                        return json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&json!({
+                                    "launched": true,
+                                    "already_running": false,
+                                    "pid": pid,
+                                    "binary": bin.to_string_lossy(),
+                                    "socket_path": socket_path.to_string_lossy(),
+                                    "ui_state": resp.data
+                                })).unwrap_or_default()
+                            }],
+                            "isError": false
+                        });
+                    }
+                }
+                json!({
+                    "content": [{ "type": "text", "text": format!("Spawned {} (pid={pid}) but IPC socket {} did not become ready within {timeout_secs}s.", bin.display(), socket_path.display()) }],
+                    "isError": true
+                })
+            }
+            Err(e) => json!({
+                "content": [{ "type": "text", "text": format!("Failed to spawn {}: {e}", bin.display()) }],
+                "isError": true
+            }),
+        }
+    }
+
     pub fn tool_definitions() -> Vec<Value> {
         vec![
+            json!({
+                "name": "seistect_launch_app",
+                "description": "Launch the live SeisTect desktop workstation (seistect-gpui) if not already running and wait until its live Co-Presence IPC socket is ready for real-time control.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_secs": { "type": "integer", "description": "Max seconds to wait for live IPC socket (default 12)" }
+                    }
+                }
+            }),
             json!({
                 "name": "seistect_list_workspace",
                 "description": "List survey geometry, execution_mode (live_desktop vs headless), registered 3D volumes, horizons, wells, geobodies, and hypotheses.",
@@ -644,6 +946,219 @@ impl McpServer {
                 "description": "Inspect the live desktop workstation UI state (open tabs, active tab, tile mode, slices, camera, active volume, and read-only lock status).",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
+            json!({
+                "name": "seistect_verify_rgt",
+                "description": "Run the RGT / Flattening Verification Oracle (checks dRGT/dz monotonicity and horizon flatness in RGT space).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "seistect_compute_attribute",
+                "description": "Compute ANY 3-family seismic attribute volume on a chosen input volume with explicit parameters, creating a named 3D seismic attribute volume in the Input Tree (and optionally activating it).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "input_volume_id": { "type": "integer" },
+                        "operator": {
+                            "type": "string",
+                            "enum": ["envelope", "rms", "sweetness", "rai", "gsd", "bandpass", "inst_freq", "inst_phase", "apparent_polarity", "deriv1", "deriv2", "similarity", "dip_guided_variance", "chaos", "curv_pos", "curv_neg", "dip_steered_median", "gst_dip_set"]
+                        },
+                        "output_name": { "type": "string" },
+                        "activate": { "type": "boolean" },
+                        "half_window": { "type": "integer" },
+                        "low_hz": { "type": "number" },
+                        "high_hz": { "type": "number" },
+                        "freq_hz": { "type": "number" },
+                        "cycles": { "type": "number" },
+                        "phase_deg": { "type": "number" },
+                        "correlation": { "type": "boolean" },
+                        "max_filter_len": { "type": "number" },
+                        "il_stepout": { "type": "integer" },
+                        "xl_stepout": { "type": "integer" },
+                        "radius_xy": { "type": "integer" },
+                        "smooth_xy": { "type": "integer" },
+                        "smooth_z": { "type": "integer" },
+                        "max_dip": { "type": "number" }
+                    },
+                    "required": ["operator"]
+                }
+            }),
+            json!({
+                "name": "seistect_configure_rgb_blend",
+                "description": "Explicitly configure the live desktop RGB Blend & Horizon/Stratal Probe (either On-the-Fly GSD Spectral or Blend 3 Existing Volumes, Z-Slice / Single Horizon / Top-Base Stratal geometry, horizon smoothing/gap-fill, and Balanced noise-safe gain) and open/update the 2D Map view.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_mode": { "type": "string", "enum": ["on_the_fly_gsd", "existing_volumes"] },
+                        "input_volume_id": { "type": "integer" },
+                        "freqs_hz": { "type": "array", "items": { "type": "number" } },
+                        "cycles": { "type": "number" },
+                        "phase_deg": { "type": "number" },
+                        "gsd_mode": { "type": "string", "enum": ["convolution", "correlation"] },
+                        "save_gsd_volumes": { "type": "boolean" },
+                        "vol_r_id": { "type": "integer" },
+                        "vol_g_id": { "type": "integer" },
+                        "vol_b_id": { "type": "integer" },
+                        "geometry": { "type": "string", "enum": ["zslice", "single_horizon", "stratal"] },
+                        "horizon_name": { "type": "string" },
+                        "top_horizon_name": { "type": "string" },
+                        "base_horizon_name": { "type": "string" },
+                        "stratal_alpha": { "type": "number" },
+                        "half_window": { "type": "integer" },
+                        "smooth_horizon": { "type": "boolean" },
+                        "fill_horizon_gaps": { "type": "boolean" },
+                        "scaling_mode": { "type": "string", "enum": ["balanced", "independent"] },
+                        "clip_pct": { "type": "number" },
+                        "log_scale": { "type": "boolean" },
+                        "open_window": { "type": "boolean" }
+                    },
+                    "required": ["geometry"]
+                }
+            }),
+            json!({
+                "name": "seistect_manage_tabs",
+                "description": "Control desktop window tabs, 2-Up split tiling, active Top Ribbon module (home, interp, attributes, flattening, wells, mojo, agent), right inspector pane, and bottom Trace FFT drawer.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "focus_tab_index": { "type": "integer" },
+                        "close_tab_index": { "type": "integer" },
+                        "tile_2up": { "type": "boolean" },
+                        "ribbon_tab": { "type": "string", "enum": ["home", "interp", "attributes", "flattening", "wells", "mojo", "agent"] },
+                        "inspector_open": { "type": "boolean" },
+                        "drawer_open": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_set_display",
+                "description": "Control primary colormap, amplitude clipping, Z-exaggeration, secondary attribute overlay, and 3D ray-marched volumetric cloud settings in the live desktop app.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "colormap": { "type": "string", "enum": ["rwb", "bwr", "grayscale", "spectrum", "viridis", "turbo", "coherence"] },
+                        "clip_min": { "type": "number" },
+                        "clip_max": { "type": "number" },
+                        "auto_clip": { "type": "boolean" },
+                        "symmetric": { "type": "boolean" },
+                        "reverse": { "type": "boolean" },
+                        "z_exaggeration": { "type": "number" },
+                        "overlay_enabled": { "type": "boolean" },
+                        "overlay_colormap": { "type": "string" },
+                        "overlay_opacity": { "type": "number" },
+                        "cloud_enabled": { "type": "boolean" },
+                        "cloud_deadband": { "type": "number" },
+                        "cloud_density": { "type": "number" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_set_object_visibility",
+                "description": "Toggle Object Tree visibility checkboxes for the active window (slices, 3D cloud, horizons, faults, wells, geobodies, point sets) and pin/unpin wells & log tracks in Well Log views.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "show_inline": { "type": "boolean" },
+                        "show_crossline": { "type": "boolean" },
+                        "show_zslice": { "type": "boolean" },
+                        "show_volume_cloud": { "type": "boolean" },
+                        "horizon_name": { "type": "string" },
+                        "horizon_visible": { "type": "boolean" },
+                        "fault_name": { "type": "string" },
+                        "fault_visible": { "type": "boolean" },
+                        "well_name": { "type": "string" },
+                        "well_visible": { "type": "boolean" },
+                        "geobody_id": { "type": "integer" },
+                        "geobody_visible": { "type": "boolean" },
+                        "pointset_name": { "type": "string" },
+                        "pointset_visible": { "type": "boolean" },
+                        "pin_well_names": { "type": "array", "items": { "type": "string" } },
+                        "pin_log_tracks": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_manage_horizon",
+                "description": "Smooth & grid-fill an interpreted horizon, compute an isopach between two horizons, select active horizon, or delete a horizon.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["smooth_fill", "isopach", "select", "delete"] },
+                        "horizon_name": { "type": "string" },
+                        "base_horizon_name": { "type": "string" },
+                        "smooth_passes": { "type": "integer" },
+                        "fill_gaps": { "type": "boolean" },
+                        "create_copy": { "type": "boolean" }
+                    },
+                    "required": ["action", "horizon_name"]
+                }
+            }),
+            json!({
+                "name": "seistect_add_fault_stick",
+                "description": "Create or append a 3D fault stick (ordered [il, xl, z] grid coordinates) to a named fault surface and render live.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "fault_name": { "type": "string" },
+                        "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } }
+                    },
+                    "required": ["fault_name", "points"]
+                }
+            }),
+            json!({
+                "name": "seistect_add_point_pick",
+                "description": "Drop a labeled 3D target / prospect point pick into a PointSet at [il, xl, z] grid coordinates.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pointset_name": { "type": "string" },
+                        "il": { "type": "number" },
+                        "xl": { "type": "number" },
+                        "z": { "type": "number" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["il", "xl", "z", "label"]
+                }
+            }),
+            json!({
+                "name": "seistect_set_crossplot",
+                "description": "Configure petrophysical well-log crossplot X/Y curves and optional 2D highlight brush [x_min, x_max, y_min, y_max] (and optionally open the Crossplot window).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x_curve": { "type": "string" },
+                        "y_curve": { "type": "string" },
+                        "brush": { "type": "array", "items": { "type": "number" } },
+                        "clear_brush": { "type": "boolean" },
+                        "open_window": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_build_horizon_rgt",
+                "description": "Build a horizon-guided monotonic 3D Relative Geologic Time (RGT) cube and flattened seismic cube, verify with the RGT Oracle, and optionally open a Wheeler Diagram.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string" },
+                        "open_wheeler": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_export_artifact",
+                "description": "Export a 3D seismic volume to SEG-Y (.sgy), an interpreted horizon to ASCII XYZ (.txt), or a PointSet to ASCII.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["segy", "horizon", "pointset"] },
+                        "output_path": { "type": "string" },
+                        "volume_id": { "type": "integer" },
+                        "horizon_name": { "type": "string" },
+                        "pointset_name": { "type": "string" }
+                    },
+                    "required": ["kind", "output_path"]
+                }
+            }),
         ]
     }
 }
@@ -774,8 +1289,51 @@ mod tests {
             .unwrap();
         assert!(qc_resp.contains("retained_attributes"));
 
-        // 8. Verify provenance log captured all autonomous steps
-        assert!(srv.headless_kernel().unwrap().provenance.len() >= 9);
+        // 8. Exercise new full-control tools: compute_attribute, manage_horizon, add_fault_stick, add_point_pick, build_horizon_rgt, verify_rgt
+        let attr_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"seistect_compute_attribute","arguments":{"operator":"gsd","freq_hz":28.0,"cycles":3.0,"output_name":"Test_GSD_28Hz","activate":false}}}"#,
+            )
+            .unwrap();
+        assert!(attr_resp.contains("Test_GSD_28Hz"));
+
+        let h_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seistect_manage_horizon","arguments":{"action":"smooth_fill","horizon_name":"Reservoir Top (MPE)","smooth_passes":2,"fill_gaps":true}}}"#,
+            )
+            .unwrap();
+        assert!(h_resp.contains("smooth_fill"));
+
+        let flt_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"seistect_add_fault_stick","arguments":{"fault_name":"MCP-Fault","points":[[10,8,10],[10,12,30]]}}}"#,
+            )
+            .unwrap();
+        assert!(flt_resp.contains("MCP-Fault"));
+
+        let pt_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"seistect_add_point_pick","arguments":{"pointset_name":"MCP-Targets","il":12,"xl":12,"z":20,"label":"Drill-1"}}}"#,
+            )
+            .unwrap();
+        assert!(pt_resp.contains("Drill-1"));
+
+        let rgt_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"seistect_build_horizon_rgt","arguments":{"horizon_name":"Reservoir Top (MPE)"}}}"#,
+            )
+            .unwrap();
+        assert!(rgt_resp.contains("rgt_volume_id"));
+
+        let ver_rgt = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"seistect_verify_rgt","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(ver_rgt.contains("monotonicity_violation_pct"));
+
+        // 9. Verify provenance log captured all autonomous steps
+        assert!(srv.headless_kernel().unwrap().provenance.len() >= 14);
     }
 
     #[test]

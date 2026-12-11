@@ -11,13 +11,14 @@ use seis_agent::{
     AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
     MutationFlags, ProvenanceEntry, default_socket_path, render_section_probe_png, serve_connection,
 };
-use seis_core::SliceAxis;
+use seis_core::{ColormapPreset, SliceAxis};
 use seis_io::{SharedVolume, VolumeId};
 use serde_json::json;
 
 use crate::export_hub::render_image_to_rgba;
 use crate::icons::{Icon, icon};
-use crate::state::SeisWorkstation;
+use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
+use crate::state::{RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_HORIZON, ACCENT_ZSLICE, BG_CARD, BG_CONTROL, BG_HEADER, BG_HOVER,
     BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -327,6 +328,521 @@ impl SeisWorkstation {
                 }
             }
 
+            AgentCommand::ConfigureRgbBlend {
+                source_mode,
+                input_volume_id,
+                freqs_hz,
+                cycles,
+                phase_deg,
+                gsd_mode,
+                save_gsd_volumes,
+                vol_r_id,
+                vol_g_id,
+                vol_b_id,
+                geometry,
+                horizon_name,
+                top_horizon_name,
+                base_horizon_name,
+                stratal_alpha,
+                half_window,
+                smooth_horizon,
+                fill_horizon_gaps,
+                scaling_mode,
+                clip_pct,
+                log_scale,
+                open_window,
+            } => {
+                self.rgb_dialog.source_mode = match source_mode.to_ascii_lowercase().as_str() {
+                    "existing_volumes" | "volumes" => RgbSourceMode::ExistingVolumes,
+                    _ => RgbSourceMode::OnTheFlyGsd,
+                };
+                if let Some(vid) = input_volume_id {
+                    self.rgb_dialog.input_volume_id = VolumeId(vid);
+                }
+                if let Some(f) = freqs_hz {
+                    self.rgb_dialog.freqs_hz = f;
+                }
+                if let Some(c) = cycles {
+                    self.rgb_dialog.cycles = c.clamp(1.0, 20.0);
+                }
+                if let Some(p) = phase_deg {
+                    self.rgb_dialog.phase_deg = p.clamp(-180.0, 180.0);
+                }
+                if let Some(gm) = gsd_mode.as_deref() {
+                    self.rgb_dialog.gsd_mode = match gm.to_ascii_lowercase().as_str() {
+                        "correlation" | "corr" => seis_attrib::GsdMode::Correlation,
+                        _ => seis_attrib::GsdMode::Convolution,
+                    };
+                }
+                if let Some(sv) = save_gsd_volumes {
+                    self.rgb_dialog.save_gsd_volumes = sv;
+                }
+                if let Some(vr) = vol_r_id {
+                    self.rgb_dialog.vol_r_id = VolumeId(vr);
+                }
+                if let Some(vg) = vol_g_id {
+                    self.rgb_dialog.vol_g_id = VolumeId(vg);
+                }
+                if let Some(vb) = vol_b_id {
+                    self.rgb_dialog.vol_b_id = VolumeId(vb);
+                }
+                self.rgb_dialog.geometry = match geometry.to_ascii_lowercase().as_str() {
+                    "single_horizon" | "horizon" => RgbProbeGeometry::SingleHorizon,
+                    "stratal" | "proportional_stratal" => RgbProbeGeometry::ProportionalStratal,
+                    _ => RgbProbeGeometry::ZSlice,
+                };
+                if let Some(hn) = horizon_name.as_deref()
+                    && let Some(idx) = self
+                        .horizons
+                        .iter()
+                        .position(|h| h.name.eq_ignore_ascii_case(hn))
+                {
+                    self.rgb_dialog.horizon_idx = idx;
+                }
+                if let Some(tn) = top_horizon_name.as_deref()
+                    && let Some(idx) = self
+                        .horizons
+                        .iter()
+                        .position(|h| h.name.eq_ignore_ascii_case(tn))
+                {
+                    self.rgb_dialog.top_horizon_idx = idx;
+                }
+                if let Some(bn) = base_horizon_name.as_deref()
+                    && let Some(idx) = self
+                        .horizons
+                        .iter()
+                        .position(|h| h.name.eq_ignore_ascii_case(bn))
+                {
+                    self.rgb_dialog.base_horizon_idx = idx;
+                }
+                if let Some(a) = stratal_alpha {
+                    self.rgb_dialog.stratal_alpha = a.clamp(0.0, 1.0);
+                }
+                if let Some(hw) = half_window {
+                    self.rgb_dialog.probe_half_window = hw.min(16);
+                }
+                if let Some(sm) = smooth_horizon {
+                    self.rgb_dialog.smooth_horizon = sm;
+                }
+                if let Some(fg) = fill_horizon_gaps {
+                    self.rgb_dialog.fill_horizon_gaps = fg;
+                }
+                if let Some(sc) = scaling_mode.as_deref() {
+                    self.rgb_dialog.scaling_mode = match sc.to_ascii_lowercase().as_str() {
+                        "independent" => RgbScalingMode::Independent,
+                        _ => RgbScalingMode::Balanced,
+                    };
+                }
+                if let Some(cp) = clip_pct {
+                    self.rgb_dialog.clip_pct = cp.clamp(0.5, 0.999);
+                }
+                if let Some(ls) = log_scale {
+                    self.rgb_dialog.log_scale = ls;
+                }
+                if open_window {
+                    self.apply_rgb_blend_dialog();
+                } else {
+                    self.rgb_dialog.configured = true;
+                    self.map_attr_cache_key = None;
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.push_agent_provenance(
+                    &actor,
+                    "configure_rgb_blend",
+                    format!("Configured RGB Blend ({source_mode}, {geometry})"),
+                    ms,
+                );
+                Ok((
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "applied_to_gui": true,
+                        "source_mode": source_mode,
+                        "geometry": geometry,
+                        "freqs_hz": self.rgb_dialog.freqs_hz,
+                        "smooth_horizon": self.rgb_dialog.smooth_horizon,
+                        "fill_horizon_gaps": self.rgb_dialog.fill_horizon_gaps,
+                        "open_window": open_window,
+                        "elapsed_ms": ms,
+                    }),
+                    MutationFlags::default(),
+                ))
+            }
+
+            AgentCommand::ManageTabs {
+                focus_tab_index,
+                close_tab_index,
+                tile_2up,
+                ribbon_tab,
+                inspector_open,
+                drawer_open,
+            } => {
+                if let Some(idx) = focus_tab_index
+                    && idx < self.viz_tabs.len()
+                {
+                    self.focus_viz_tab(idx);
+                }
+                if let Some(idx) = close_tab_index
+                    && idx < self.viz_tabs.len()
+                {
+                    self.close_viz_tab(idx);
+                }
+                if let Some(t2) = tile_2up {
+                    self.tile_split_mode = t2 && self.viz_tabs.len() >= 2;
+                }
+                if let Some(rt) = ribbon_tab.as_deref() {
+                    self.ribbon_tab = match rt.to_ascii_lowercase().as_str() {
+                        "home" => RibbonTab::Home,
+                        "interp" | "seismic_interp" => RibbonTab::SeismicInterp,
+                        "attributes" | "attr" => RibbonTab::Attributes,
+                        "flattening" | "rgt" => RibbonTab::Flattening,
+                        "wells" | "logs" => RibbonTab::WellsLogs,
+                        "mojo" | "kernels" => RibbonTab::MojoKernels,
+                        "agent" | "discovery" => RibbonTab::AgentDiscovery,
+                        _ => self.ribbon_tab,
+                    };
+                }
+                if let Some(io) = inspector_open {
+                    self.inspector_open = io;
+                }
+                if let Some(dr) = drawer_open {
+                    self.drawer_open = dr;
+                }
+                self.dirty_frame = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.push_agent_provenance(
+                    &actor,
+                    "manage_tabs",
+                    format!(
+                        "Ribbon={}, active_tab={}, tiled={}",
+                        self.ribbon_tab.label(),
+                        self.active_viz_tab,
+                        self.tile_split_mode
+                    ),
+                    ms,
+                );
+                Ok((
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "applied_to_gui": true,
+                        "ribbon_tab": self.ribbon_tab.label(),
+                        "active_tab_index": self.active_viz_tab,
+                        "tab_count": self.viz_tabs.len(),
+                        "tile_split_mode": self.tile_split_mode,
+                        "inspector_open": self.inspector_open,
+                        "drawer_open": self.drawer_open,
+                    }),
+                    MutationFlags::default(),
+                ))
+            }
+
+            AgentCommand::SetDisplay {
+                colormap,
+                clip_min,
+                clip_max,
+                auto_clip,
+                symmetric,
+                reverse,
+                z_exaggeration,
+                overlay_enabled,
+                overlay_colormap,
+                overlay_opacity,
+                cloud_enabled,
+                cloud_deadband,
+                cloud_density,
+            } => {
+                let parse_cmap = |s: &str| -> Option<ColormapPreset> {
+                    match s.to_ascii_lowercase().as_str() {
+                        "rwb" | "seismic_rwb" => Some(ColormapPreset::SeismicRwb),
+                        "bwr" | "seismic_bwr" => Some(ColormapPreset::SeismicBwr),
+                        "gray" | "grayscale" => Some(ColormapPreset::Grayscale),
+                        "spectrum" | "rainbow" => Some(ColormapPreset::Spectrum),
+                        "viridis" => Some(ColormapPreset::Viridis),
+                        "turbo" => Some(ColormapPreset::Turbo),
+                        "coherence" | "coh" => Some(ColormapPreset::Coherence),
+                        _ => None,
+                    }
+                };
+                if let Some(cm) = colormap.as_deref().and_then(parse_cmap) {
+                    self.primary_mapper.preset = cm;
+                }
+                if let Some(sym) = symmetric {
+                    self.primary_mapper.symmetric = sym;
+                }
+                if let Some(rev) = reverse {
+                    self.primary_mapper.reverse = rev;
+                }
+                if let Some(lo) = clip_min {
+                    self.primary_mapper.clip_min = lo;
+                }
+                if let Some(hi) = clip_max {
+                    self.primary_mapper.clip_max = hi;
+                }
+                if auto_clip == Some(true) {
+                    self.auto_clip_primary();
+                }
+                if let Some(zex) = z_exaggeration {
+                    self.z_exaggeration = zex.clamp(0.25, 6.0);
+                }
+                if let Some(oe) = overlay_enabled {
+                    self.overlay_enabled = oe;
+                    self.refresh_all_slices();
+                }
+                if let Some(ocm) = overlay_colormap.as_deref().and_then(parse_cmap) {
+                    self.overlay_mapper.preset = ocm;
+                }
+                if let Some(oop) = overlay_opacity {
+                    self.overlay_mapper.opacity = oop.clamp(0.0, 1.0);
+                }
+                if let Some(ce) = cloud_enabled {
+                    self.vol_render.enabled = ce;
+                    self.sync_runtime_into_active_tab();
+                }
+                if let Some(db) = cloud_deadband {
+                    self.vol_render.deadband = db.clamp(0.0, 0.95);
+                }
+                if let Some(dn) = cloud_density {
+                    self.vol_render.density = dn.clamp(0.1, 10.0);
+                }
+                self.dirty_luts = true;
+                self.dirty_section_2d = true;
+                self.section_2d_dirty_axes = [true, true, true];
+                self.dirty_frame = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.push_agent_provenance(
+                    &actor,
+                    "set_display",
+                    format!(
+                        "Display cmap={}, cloud={}, overlay={}",
+                        self.primary_mapper.preset.name(),
+                        self.vol_render.enabled,
+                        self.overlay_enabled
+                    ),
+                    ms,
+                );
+                Ok((
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "applied_to_gui": true,
+                        "colormap": self.primary_mapper.preset.name(),
+                        "clip_min": self.primary_mapper.clip_min,
+                        "clip_max": self.primary_mapper.clip_max,
+                        "z_exaggeration": self.z_exaggeration,
+                        "overlay_enabled": self.overlay_enabled,
+                        "cloud_enabled": self.vol_render.enabled,
+                    }),
+                    MutationFlags::default(),
+                ))
+            }
+
+            AgentCommand::SetObjectVisibility {
+                show_inline,
+                show_crossline,
+                show_zslice,
+                show_volume_cloud,
+                horizon_name,
+                horizon_visible,
+                fault_name,
+                fault_visible,
+                well_name,
+                well_visible,
+                geobody_id,
+                geobody_visible,
+                pointset_name,
+                pointset_visible,
+                pin_well_names,
+                pin_log_tracks,
+            } => {
+                if let Some(v) = show_inline {
+                    self.show_inline = v;
+                }
+                if let Some(v) = show_crossline {
+                    self.show_crossline = v;
+                }
+                if let Some(v) = show_zslice {
+                    self.show_zslice = v;
+                }
+                if let Some(v) = show_volume_cloud {
+                    self.vol_render.enabled = v;
+                }
+                if let (Some(hn), Some(vis)) = (horizon_name.as_deref(), horizon_visible)
+                    && let Some(h) = self
+                        .horizons
+                        .iter_mut()
+                        .find(|h| h.name.eq_ignore_ascii_case(hn))
+                {
+                    h.visible = vis;
+                }
+                if let (Some(fnm), Some(vis)) = (fault_name.as_deref(), fault_visible)
+                    && let Some(f) = self
+                        .faults
+                        .iter_mut()
+                        .find(|f| f.name.eq_ignore_ascii_case(fnm))
+                {
+                    f.visible = vis;
+                }
+                if let (Some(wn), Some(vis)) = (well_name.as_deref(), well_visible)
+                    && let Some(w) = self
+                        .wells
+                        .iter_mut()
+                        .find(|w| w.name.eq_ignore_ascii_case(wn))
+                {
+                    w.visible = vis;
+                }
+                if let (Some(gid), Some(vis)) = (geobody_id, geobody_visible)
+                    && let Some(g) = self.geobodies.iter_mut().find(|g| g.id == gid)
+                {
+                    g.visible = vis;
+                }
+                if let (Some(pn), Some(vis)) = (pointset_name.as_deref(), pointset_visible)
+                    && let Some(p) = self
+                        .point_sets
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(pn))
+                {
+                    p.visible = vis;
+                }
+                if let Some(pwells) = pin_well_names {
+                    let mut idxs = Vec::new();
+                    for name in &pwells {
+                        if let Some(i) = self
+                            .wells
+                            .iter()
+                            .position(|w| w.name.eq_ignore_ascii_case(name))
+                        {
+                            idxs.push(i);
+                        }
+                    }
+                    self.pinned_log_wells = idxs;
+                }
+                if let Some(ptracks) = pin_log_tracks {
+                    self.pinned_log_tracks = ptracks;
+                }
+                self.sync_runtime_into_active_tab();
+                self.dirty_interp = true;
+                self.dirty_section_2d = true;
+                self.dirty_frame = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.push_agent_provenance(
+                    &actor,
+                    "set_object_visibility",
+                    "Updated Object Tree visibility checkboxes".into(),
+                    ms,
+                );
+                Ok((
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "applied_to_gui": true,
+                        "show_inline": self.show_inline,
+                        "show_crossline": self.show_crossline,
+                        "show_zslice": self.show_zslice,
+                        "show_volume_cloud": self.vol_render.enabled,
+                        "pinned_log_wells": self.pinned_log_wells,
+                        "pinned_log_tracks": self.pinned_log_tracks,
+                    }),
+                    MutationFlags::default(),
+                ))
+            }
+
+            AgentCommand::SetCrossplot {
+                x_curve,
+                y_curve,
+                brush,
+                clear_brush,
+                open_window,
+            } => {
+                if let Some(x) = x_curve {
+                    self.xplot_x_curve = x;
+                }
+                if let Some(y) = y_curve {
+                    self.xplot_y_curve = y;
+                }
+                if clear_brush == Some(true) {
+                    self.xplot_brush = None;
+                }
+                if let Some([x0, x1, y0, y1]) = brush {
+                    self.xplot_brush = Some((x0, x1, y0, y1));
+                }
+                if open_window == Some(true) {
+                    self.add_crossplot_tab();
+                }
+                self.dirty_interp = true;
+                self.dirty_frame = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.push_agent_provenance(
+                    &actor,
+                    "set_crossplot",
+                    format!("Crossplot {} vs {}", self.xplot_x_curve, self.xplot_y_curve),
+                    ms,
+                );
+                Ok((
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "applied_to_gui": true,
+                        "x_curve": self.xplot_x_curve,
+                        "y_curve": self.xplot_y_curve,
+                        "brush": self.xplot_brush,
+                    }),
+                    MutationFlags::default(),
+                ))
+            }
+
+            AgentCommand::ManageHorizon {
+                ref action,
+                ref horizon_name,
+                ..
+            } if action.eq_ignore_ascii_case("select") => {
+                if let Some(idx) = self
+                    .horizons
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(horizon_name))
+                {
+                    self.active_horizon = idx;
+                    self.map_attr_cache_key = None;
+                    let name = self.horizons[idx].name.clone();
+                    Ok((
+                        json!({
+                            "execution_mode": "live_desktop",
+                            "active_horizon_index": idx,
+                            "active_horizon_name": name,
+                        }),
+                        MutationFlags::default(),
+                    ))
+                } else {
+                    Err(format!("Horizon '{horizon_name}' not found"))
+                }
+            }
+
+            AgentCommand::BuildHorizonRgt {
+                horizon_name,
+                open_wheeler,
+            } => {
+                let mut view = DomainViewMut {
+                    volumes: &mut self.volumes,
+                    engine: &mut self.engine,
+                    horizons: &mut self.horizons,
+                    faults: &mut self.faults,
+                    point_sets: &mut self.point_sets,
+                    wells: &mut self.wells,
+                    geobodies: &mut self.geobodies,
+                    hypotheses: &mut self.hypotheses,
+                    provenance: &mut self.agent_provenance,
+                    next_seq: &mut self.agent_next_seq,
+                };
+                let res = view.execute(
+                    &actor,
+                    AgentCommand::BuildHorizonRgt {
+                        horizon_name,
+                        open_wheeler,
+                    },
+                    "live_desktop",
+                );
+                if res.is_ok() && open_wheeler == Some(true) {
+                    self.add_wheeler_tab();
+                    self.wheeler_cache_key = None;
+                }
+                res
+            }
+
             AgentCommand::CaptureLiveViewport { output_path } => {
                 let out_p = Path::new(&output_path);
                 if let Some(parent) = out_p.parent()
@@ -432,6 +948,14 @@ impl SeisWorkstation {
                         "crossline_num": s.crossline.value_at(self.xl_idx),
                         "z_phys": s.z.value_at(self.z_idx),
                         "tile_split_mode": self.tile_split_mode,
+                        "ribbon_tab": self.ribbon_tab.label(),
+                        "inspector_open": self.inspector_open,
+                        "drawer_open": self.drawer_open,
+                        "colormap": self.primary_mapper.preset.name(),
+                        "z_exaggeration": self.z_exaggeration,
+                        "overlay_enabled": self.overlay_enabled,
+                        "cloud_enabled": self.vol_render.enabled,
+                        "rgb_blend_configured": self.rgb_dialog.configured,
                         "active_tab_index": self.active_viz_tab,
                         "tabs": self.viz_tabs.iter().enumerate().map(|(i, t)| json!({
                             "index": i,

@@ -24,8 +24,9 @@ fn main() {
         }
     }
 
-    let workspace_root =
-        root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace_root = root
+        .or_else(|| std::env::var_os("SEISTECT_WORKSPACE").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut server = if headless {
         let kernel = WorkspaceKernel::load_f3_or_synthetic(&workspace_root);
         McpServer::new(kernel)
