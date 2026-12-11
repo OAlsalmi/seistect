@@ -4,7 +4,9 @@ use std::thread;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
-use seis_render::{HeadlessSeismicRenderer, LineVertex, MeshVertex, RenderFrameParams};
+use seis_render::{
+    ExtraSliceUpload, HeadlessSeismicRenderer, LineVertex, MeshVertex, RenderFrameParams,
+};
 use smallvec::SmallVec;
 
 /// Pre-triangulated 3D interpretation meshes & lines for GPU upload on the worker thread.
@@ -23,6 +25,13 @@ pub struct GeometryUpload {
     pub z_exaggeration: f32,
 }
 
+/// Full snapshot of user-added georeferenced 3D slice objects for GPU synchronization.
+pub struct ExtraSlicesUpload {
+    pub survey: SurvInfo,
+    pub z_exaggeration: f32,
+    pub slices: Vec<ExtraSliceUpload>,
+}
+
 /// Pending GPU resource uploads. Merged across coalesced frames so no slice/LUT upload is ever lost.
 #[derive(Default)]
 pub struct GpuSyncDelta {
@@ -30,6 +39,7 @@ pub struct GpuSyncDelta {
     pub inline: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub crossline: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub zslice: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
+    pub extra_slices: Option<ExtraSlicesUpload>,
     pub volume_3d: Option<Arc<VolumeBrick>>,
     pub interp: Option<InterpUpload>,
     pub geometry: Option<GeometryUpload>,
@@ -48,6 +58,9 @@ impl GpuSyncDelta {
         }
         if newer.zslice.is_some() {
             self.zslice = newer.zslice;
+        }
+        if newer.extra_slices.is_some() {
+            self.extra_slices = newer.extra_slices;
         }
         if newer.volume_3d.is_some() {
             self.volume_3d = newer.volume_3d;
@@ -146,6 +159,9 @@ impl RenderWorker {
                     }
                     if let Some((prim, ovl)) = sync.zslice {
                         renderer.upload_slice(SliceAxis::ZSlice, &prim, ovl.as_deref());
+                    }
+                    if let Some(es) = sync.extra_slices {
+                        renderer.sync_extra_slices(&es.survey, es.z_exaggeration, &es.slices);
                     }
                     if let Some(brick) = sync.volume_3d {
                         renderer.upload_volume_3d(&brick);

@@ -143,17 +143,29 @@ impl SeisWorkstation {
             || cloud_sup.is_supported();
 
         if any_seismic_sup || !filter_compat {
-            let vol_count_str = self.volumes.len().to_string();
+            let vol_count_str = format!(
+                "{} vol · {} slices",
+                self.volumes.len(),
+                3 + self.extra_slices.len()
+            );
             let mut surveys_sec = tree_section_header(
                 "tree-sec-surveys",
                 Icon::Cube3D,
-                "SEISMIC VOLUMES",
+                "SEISMIC VOLUMES & SLICES",
                 &vol_count_str,
                 self.tree_open_surveys,
                 ACCENT_ZSLICE,
                 any_seismic_sup,
                 active_kind.map(|k| k.badge()),
-                None,
+                Some((
+                    "tree-add-slice-hdr",
+                    "+ Slice",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_add_slice_dialog(SliceAxis::Inline, None);
+                        cx.notify();
+                    })),
+                )),
                 cx.listener(|this, _, _, cx| {
                     this.tree_open_surveys = !this.tree_open_surveys;
                     cx.notify();
@@ -321,6 +333,249 @@ impl SeisWorkstation {
                         ACCENT_ZSLICE,
                         cx,
                     ));
+                }
+
+                // User-added Georeferenced Slices (Inlines / Crosslines / Z-Slices of any volume, attribute, or geobody)
+                for (ei, sl) in self.extra_slices.iter().enumerate() {
+                    let obj_kind = match sl.axis {
+                        SliceAxis::Inline => TreeObjectKind::SeismicInline,
+                        SliceAxis::Crossline => TreeObjectKind::SeismicCrossline,
+                        SliceAxis::ZSlice => TreeObjectKind::SeismicZSlice,
+                    };
+                    let sup = active_kind
+                        .map(|k| k.supports(obj_kind))
+                        .unwrap_or(DisplaySupport::MultiToggle);
+                    let is_3d = active_kind == Some(VizWindowKind::Scene3D);
+                    if !is_3d && filter_compat && !sup.is_supported() {
+                        continue;
+                    }
+                    let sl_id = sl.id;
+                    let sl_axis = sl.axis;
+                    let accent = match sl.axis {
+                        SliceAxis::Inline => ACCENT_INLINE,
+                        SliceAxis::Crossline => ACCENT_CROSSLINE,
+                        SliceAxis::ZSlice => ACCENT_ZSLICE,
+                    };
+                    let axis_tag = match sl.axis {
+                        SliceAxis::Inline => "IL",
+                        SliceAxis::Crossline => "XL",
+                        SliceAxis::ZSlice => "Z",
+                    };
+                    let max_ax = self.slice_max_index(sl.axis).max(1) as f32;
+                    let frac = sl.index as f32 / max_ax;
+                    let checked = is_3d
+                        && active_tab
+                            .as_ref()
+                            .and_then(|t| t.vis.extra_slices.get(ei).copied())
+                            .unwrap_or(sl.visible);
+                    let selected = self.selected_node == TreeSelection::ExtraSlice(sl_id);
+                    let src_badge = self.slice_source_badge(&sl.source);
+                    let sl_name = sl.name.clone();
+                    let cmap_short = match sl.mapper.preset {
+                        seis_core::ColormapPreset::SeismicRwb => "RWB",
+                        seis_core::ColormapPreset::SeismicBwr => "BWR",
+                        seis_core::ColormapPreset::Grayscale => "GRY",
+                        seis_core::ColormapPreset::Coherence => "COH",
+                        seis_core::ColormapPreset::Viridis => "VIR",
+                        seis_core::ColormapPreset::Spectrum => "SPC",
+                        seis_core::ColormapPreset::Turbo => "TRB",
+                    };
+
+                    let cb_el: AnyElement = if is_3d {
+                        checkbox(
+                            ("tcb-esl", sl_id),
+                            checked,
+                            accent,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(tab) = this.active_viz_window_mut() {
+                                    if ei >= tab.vis.extra_slices.len() {
+                                        tab.vis.extra_slices.resize(ei + 1, true);
+                                    }
+                                    tab.vis.extra_slices[ei] = !tab.vis.extra_slices[ei];
+                                }
+                                let idx = this.active_viz_tab;
+                                this.apply_tab_to_runtime(idx);
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        unsupported_slot()
+                    };
+
+                    let mut row_card = div()
+                        .id(("tree-esl", sl_id))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(if selected {
+                            c(BG_ACTIVE_TINT)
+                        } else {
+                            c(0x101622)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            c(accent)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(|st| st.bg(c(BG_HOVER)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.selected_node = TreeSelection::ExtraSlice(sl_id);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .overflow_hidden()
+                                        .child(cb_el)
+                                        .child(
+                                            div()
+                                                .px(px(3.5))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(c(accent))
+                                                .text_size(px(8.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(0x0b0e14))
+                                                .child(axis_tag),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(if selected {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if checked || !is_3d {
+                                                    c(TEXT_PRIMARY)
+                                                } else {
+                                                    c(TEXT_MUTED)
+                                                })
+                                                .child(sl_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .id(("esl-cm", sl_id))
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(c(BG_CONTROL))
+                                                .hover(|st| st.bg(c(ACCENT_BLUE)))
+                                                .cursor_pointer()
+                                                .text_size(px(8.5))
+                                                .text_color(c(TEXT_SECONDARY))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cycle_extra_slice_colormap(sl_id);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(cmap_short),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("esl-rm", sl_id))
+                                                .px(px(4.))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .hover(|st| st.bg(c(0x4a1d24)))
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(c(TEXT_MUTED))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.remove_extra_slice(sl_id);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(20.))
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(src_badge),
+                        );
+
+                    if is_3d {
+                        row_card = row_card.child(sleek_slider(
+                            ("esl-sl", sl_id),
+                            frac,
+                            accent,
+                            cx.listener(move |this, t: &f32, _, cx| {
+                                let max = this.slice_max_index(sl_axis) as f32;
+                                this.set_extra_slice_index(sl_id, (*t * max).round() as usize);
+                                this.note_interactive_motion();
+                                cx.notify();
+                            }),
+                        ));
+                    }
+
+                    survey_body = survey_body.child(row_card);
+                }
+
+                // Intentional "+ Add Georeferenced Slice..." action button right inside the Slices tree
+                if any_seismic_sup {
+                    survey_body = survey_body.child(
+                        div()
+                            .id("tree-add-slice-btn")
+                            .px(px(8.))
+                            .py(px(4.5))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(ACCENT_ZSLICE))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_add_slice_dialog(SliceAxis::Inline, None);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(Icon::Plus, 11.0, ACCENT_ZSLICE))
+                            .child("Add Inline / Crossline / Attribute Slice..."),
+                    );
                 }
 
                 // 3D Volume Cloud (ONLY displayable in Scene3D!)

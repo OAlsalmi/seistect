@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use half::f16;
@@ -100,6 +102,18 @@ pub struct MeshVertex {
     pub color: [f32; 4],
 }
 
+/// Upload payload for a user-added georeferenced 3D slice object with its own colormap & position.
+#[derive(Debug, Clone)]
+pub struct ExtraSliceUpload {
+    pub id: u64,
+    pub axis: SliceAxis,
+    pub index: usize,
+    pub data: Arc<SliceData>,
+    pub mapper: ColorMapper,
+    pub border_color: [f32; 4],
+    pub visible: bool,
+}
+
 /// Live frame parameters passed from the UI to the GPU renderer.
 #[derive(Debug, Clone)]
 pub struct RenderFrameParams {
@@ -110,11 +124,22 @@ pub struct RenderFrameParams {
     pub show_bbox: bool,
     pub smooth_interp: bool,
     pub highlighted_slice: Option<SliceAxis>,
+    pub highlighted_extra_slice: Option<u64>,
     pub primary_mapper: ColorMapper,
     pub overlay_mapper: ColorMapper,
     pub overlay_enabled: bool,
     pub volume: VolumeRenderParams,
     pub background: [f64; 3],
+}
+
+struct ExtraSliceGpu {
+    id: u64,
+    axis: SliceAxis,
+    index: usize,
+    visible: bool,
+    mapper: ColorMapper,
+    plane: SlicePlaneGpu,
+    lut_tex: wgpu::Texture,
 }
 
 struct SlicePlaneGpu {
@@ -145,6 +170,7 @@ pub struct SeismicRenderer {
     vol_sampler: wgpu::Sampler,
 
     camera_buffer: wgpu::Buffer,
+    lut_format: wgpu::TextureFormat,
     prim_lut_tex: wgpu::Texture,
     ovl_lut_tex: wgpu::Texture,
     global_bg: wgpu::BindGroup,
@@ -152,6 +178,7 @@ pub struct SeismicRenderer {
     inline_plane: SlicePlaneGpu,
     crossline_plane: SlicePlaneGpu,
     zslice_plane: SlicePlaneGpu,
+    extra_slices: Vec<ExtraSliceGpu>,
 
     vol_cube_vb: wgpu::Buffer,
     vol_uniform_buf: wgpu::Buffer,
@@ -311,6 +338,16 @@ impl SeismicRenderer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -666,9 +703,12 @@ impl SeismicRenderer {
 
         let vol_tex = create_r16_volume_texture(device, 2, 2, 2);
 
-        let inline_plane = create_slice_plane(device, &slice_bgl, [0.95, 0.35, 0.30, 1.0]);
-        let crossline_plane = create_slice_plane(device, &slice_bgl, [0.25, 0.85, 0.45, 1.0]);
-        let zslice_plane = create_slice_plane(device, &slice_bgl, [0.25, 0.65, 0.98, 1.0]);
+        let inline_plane =
+            create_slice_plane(device, &slice_bgl, &prim_lut_tex, [0.95, 0.35, 0.30, 1.0]);
+        let crossline_plane =
+            create_slice_plane(device, &slice_bgl, &prim_lut_tex, [0.25, 0.85, 0.45, 1.0]);
+        let zslice_plane =
+            create_slice_plane(device, &slice_bgl, &prim_lut_tex, [0.25, 0.65, 0.98, 1.0]);
 
         let bbox_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bbox_verts"),
@@ -702,12 +742,14 @@ impl SeismicRenderer {
             scene_sampler,
             vol_sampler,
             camera_buffer,
+            lut_format,
             prim_lut_tex,
             ovl_lut_tex,
             global_bg,
             inline_plane,
             crossline_plane,
             zslice_plane,
+            extra_slices: Vec::new(),
             vol_cube_vb,
             vol_uniform_buf,
             vol_tex,
@@ -786,8 +828,79 @@ impl SeismicRenderer {
                 &plane.prim_tex,
                 &plane.ovl_tex,
                 &plane.uniform_buffer,
+                &self.prim_lut_tex,
             );
         }
+    }
+
+    /// Synchronize arbitrary user-added georeferenced 3D slice objects (each with its own
+    /// axis, index, float data, colormap LUT, and visibility). Reuses GPU resources by `id`.
+    pub fn sync_extra_slices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        survey: &SurvInfo,
+        z_exaggeration: f32,
+        uploads: &[ExtraSliceUpload],
+    ) {
+        let mut old = std::mem::take(&mut self.extra_slices);
+        let mut next = Vec::with_capacity(uploads.len());
+
+        for up in uploads {
+            let mut gpu = if let Some(pos) = old.iter().position(|e| e.id == up.id) {
+                old.swap_remove(pos)
+            } else {
+                let lut_tex = create_lut_texture(device, "extra_slice_lut", self.lut_format);
+                let plane =
+                    create_slice_plane(device, &self.slice_bgl, &lut_tex, up.border_color);
+                ExtraSliceGpu {
+                    id: up.id,
+                    axis: up.axis,
+                    index: up.index,
+                    visible: up.visible,
+                    mapper: up.mapper.clone(),
+                    plane,
+                    lut_tex,
+                }
+            };
+
+            gpu.axis = up.axis;
+            gpu.index = up.index;
+            gpu.visible = up.visible;
+            gpu.mapper = up.mapper.clone();
+            gpu.plane.border_color = up.border_color;
+
+            let pw = (up.data.width as u32).max(1);
+            let ph = (up.data.height as u32).max(1);
+            if gpu.plane.prim_dims != (pw, ph) {
+                gpu.plane.prim_tex = create_r32_texture(device, pw, ph, "extra_slice_prim");
+                gpu.plane.prim_dims = (pw, ph);
+                gpu.plane.bind_group = build_slice_bind_group(
+                    device,
+                    &self.slice_bgl,
+                    &gpu.plane.prim_tex,
+                    &gpu.plane.ovl_tex,
+                    &gpu.plane.uniform_buffer,
+                    &gpu.lut_tex,
+                );
+            }
+            upload_r32(queue, &gpu.plane.prim_tex, pw, ph, &up.data.values);
+
+            let lut = up.mapper.build_lut_256();
+            upload_lut(queue, &gpu.lut_tex, &lut);
+
+            write_slice_quad(
+                queue,
+                &gpu.plane.vertex_buffer,
+                survey,
+                up.axis,
+                up.index,
+                z_exaggeration,
+            );
+            next.push(gpu);
+        }
+
+        self.extra_slices = next;
     }
 
     pub fn upload_volume_3d(
@@ -914,54 +1027,40 @@ impl SeismicRenderer {
         z_idx: usize,
         z_exaggeration: f32,
     ) {
-        let u_il = if survey.n_il() > 1 {
-            il_idx as f32 / (survey.n_il() - 1) as f32
-        } else {
-            0.5
-        };
-        let u_xl = if survey.n_xl() > 1 {
-            xl_idx as f32 / (survey.n_xl() - 1) as f32
-        } else {
-            0.5
-        };
-        let u_z = if survey.n_z() > 1 {
-            z_idx as f32 / (survey.n_z() - 1) as f32
-        } else {
-            0.5
-        };
-
-        // Inline slice: constant u_il, u = xl [0..1], v = z [0..1]
-        let p00 = survey.norm_to_scene(u_il, 0.0, 0.0, z_exaggeration);
-        let p10 = survey.norm_to_scene(u_il, 1.0, 0.0, z_exaggeration);
-        let p01 = survey.norm_to_scene(u_il, 0.0, 1.0, z_exaggeration);
-        let p11 = survey.norm_to_scene(u_il, 1.0, 1.0, z_exaggeration);
-        queue.write_buffer(
+        write_slice_quad(
+            queue,
             &self.inline_plane.vertex_buffer,
-            0,
-            bytemuck::cast_slice(&make_quad(p00, p10, p01, p11)),
+            survey,
+            SliceAxis::Inline,
+            il_idx,
+            z_exaggeration,
         );
-
-        // Crossline slice: constant u_xl, u = il [0..1], v = z [0..1]
-        let c00 = survey.norm_to_scene(0.0, u_xl, 0.0, z_exaggeration);
-        let c10 = survey.norm_to_scene(1.0, u_xl, 0.0, z_exaggeration);
-        let c01 = survey.norm_to_scene(0.0, u_xl, 1.0, z_exaggeration);
-        let c11 = survey.norm_to_scene(1.0, u_xl, 1.0, z_exaggeration);
-        queue.write_buffer(
+        write_slice_quad(
+            queue,
             &self.crossline_plane.vertex_buffer,
-            0,
-            bytemuck::cast_slice(&make_quad(c00, c10, c01, c11)),
+            survey,
+            SliceAxis::Crossline,
+            xl_idx,
+            z_exaggeration,
         );
-
-        // Z-slice: constant u_z, u = xl [0..1], v = il [0..1]
-        let z00 = survey.norm_to_scene(0.0, 0.0, u_z, z_exaggeration);
-        let z10 = survey.norm_to_scene(0.0, 1.0, u_z, z_exaggeration);
-        let z01 = survey.norm_to_scene(1.0, 0.0, u_z, z_exaggeration);
-        let z11 = survey.norm_to_scene(1.0, 1.0, u_z, z_exaggeration);
-        queue.write_buffer(
+        write_slice_quad(
+            queue,
             &self.zslice_plane.vertex_buffer,
-            0,
-            bytemuck::cast_slice(&make_quad(z00, z10, z01, z11)),
+            survey,
+            SliceAxis::ZSlice,
+            z_idx,
+            z_exaggeration,
         );
+        for extra in &self.extra_slices {
+            write_slice_quad(
+                queue,
+                &extra.plane.vertex_buffer,
+                survey,
+                extra.axis,
+                extra.index,
+                z_exaggeration,
+            );
+        }
 
         // Survey wireframe bounding box + RGB axis triad at origin corner.
         let h = survey.scene_half_extents(z_exaggeration);
@@ -1043,6 +1142,31 @@ impl SeismicRenderer {
             queue.write_buffer(&plane.uniform_buffer, 0, bytemuck::bytes_of(&su));
         }
 
+        for extra in &self.extra_slices {
+            if !extra.visible {
+                continue;
+            }
+            let (e_min, e_max) = extra.mapper.effective_range();
+            let is_hl = params.highlighted_extra_slice == Some(extra.id);
+            let border_color = if is_hl {
+                [1.0, 0.94, 0.45, 2.4]
+            } else {
+                extra.plane.border_color
+            };
+            let su = SliceUniform {
+                prim_clip_min: e_min,
+                prim_clip_max: e_max,
+                prim_opacity: extra.mapper.opacity,
+                smooth_interp: u32::from(params.smooth_interp),
+                ovl_clip_min: 0.0,
+                ovl_clip_max: 1.0,
+                ovl_opacity: 0.0,
+                ovl_enabled: 0,
+                border_color,
+            };
+            queue.write_buffer(&extra.plane.uniform_buffer, 0, bytemuck::bytes_of(&su));
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("seismic_3d_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1094,6 +1218,13 @@ impl SeismicRenderer {
             pass.set_bind_group(1, &self.zslice_plane.bind_group, &[]);
             pass.set_vertex_buffer(0, self.zslice_plane.vertex_buffer.slice(..));
             pass.draw(0..6, 0..1);
+        }
+        for extra in &self.extra_slices {
+            if extra.visible {
+                pass.set_bind_group(1, &extra.plane.bind_group, &[]);
+                pass.set_vertex_buffer(0, extra.plane.vertex_buffer.slice(..));
+                pass.draw(0..6, 0..1);
+            }
         }
 
         // 2. Draw lit 3D interpretation meshes (Horizons, Fault Surfaces, Well Tubes).
@@ -1199,6 +1330,55 @@ impl SeismicRenderer {
     pub fn offscreen_size(&self) -> (u32, u32) {
         self.offscreen_size
     }
+}
+
+fn write_slice_quad(
+    queue: &wgpu::Queue,
+    vertex_buffer: &wgpu::Buffer,
+    survey: &SurvInfo,
+    axis: SliceAxis,
+    index: usize,
+    z_exaggeration: f32,
+) {
+    let quad = match axis {
+        SliceAxis::Inline => {
+            let u_il = if survey.n_il() > 1 {
+                (index as f32 / (survey.n_il() - 1) as f32).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let p00 = survey.norm_to_scene(u_il, 0.0, 0.0, z_exaggeration);
+            let p10 = survey.norm_to_scene(u_il, 1.0, 0.0, z_exaggeration);
+            let p01 = survey.norm_to_scene(u_il, 0.0, 1.0, z_exaggeration);
+            let p11 = survey.norm_to_scene(u_il, 1.0, 1.0, z_exaggeration);
+            make_quad(p00, p10, p01, p11)
+        }
+        SliceAxis::Crossline => {
+            let u_xl = if survey.n_xl() > 1 {
+                (index as f32 / (survey.n_xl() - 1) as f32).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let c00 = survey.norm_to_scene(0.0, u_xl, 0.0, z_exaggeration);
+            let c10 = survey.norm_to_scene(1.0, u_xl, 0.0, z_exaggeration);
+            let c01 = survey.norm_to_scene(0.0, u_xl, 1.0, z_exaggeration);
+            let c11 = survey.norm_to_scene(1.0, u_xl, 1.0, z_exaggeration);
+            make_quad(c00, c10, c01, c11)
+        }
+        SliceAxis::ZSlice => {
+            let u_z = if survey.n_z() > 1 {
+                (index as f32 / (survey.n_z() - 1) as f32).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let z00 = survey.norm_to_scene(0.0, 0.0, u_z, z_exaggeration);
+            let z10 = survey.norm_to_scene(0.0, 1.0, u_z, z_exaggeration);
+            let z01 = survey.norm_to_scene(1.0, 0.0, u_z, z_exaggeration);
+            let z11 = survey.norm_to_scene(1.0, 1.0, u_z, z_exaggeration);
+            make_quad(z00, z10, z01, z11)
+        }
+    };
+    queue.write_buffer(vertex_buffer, 0, bytemuck::cast_slice(&quad));
 }
 
 fn make_quad(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3) -> [SliceVertex; 6] {
@@ -1315,6 +1495,7 @@ fn build_bbox_lines(h: Vec3) -> Vec<LineVertex> {
 fn create_slice_plane(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
+    lut_tex: &wgpu::Texture,
     border_color: [f32; 4],
 ) -> SlicePlaneGpu {
     let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1331,7 +1512,8 @@ fn create_slice_plane(
     });
     let prim_tex = create_r32_texture(device, 2, 2, "slice_prim_init");
     let ovl_tex = create_r32_texture(device, 2, 2, "slice_ovl_init");
-    let bind_group = build_slice_bind_group(device, bgl, &prim_tex, &ovl_tex, &uniform_buffer);
+    let bind_group =
+        build_slice_bind_group(device, bgl, &prim_tex, &ovl_tex, &uniform_buffer, lut_tex);
 
     SlicePlaneGpu {
         vertex_buffer,
@@ -1351,6 +1533,7 @@ fn build_slice_bind_group(
     prim_tex: &wgpu::Texture,
     ovl_tex: &wgpu::Texture,
     uniform_buffer: &wgpu::Buffer,
+    lut_tex: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("slice_bg"),
@@ -1371,6 +1554,12 @@ fn build_slice_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(
+                    &lut_tex.create_view(&Default::default()),
+                ),
             },
         ],
     })

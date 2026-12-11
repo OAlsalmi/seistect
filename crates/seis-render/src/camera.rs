@@ -11,6 +11,20 @@ pub struct SlicePickHit {
     pub t: f32,
 }
 
+/// Identifies either one of the 3 primary orthogonal slices or a user-added georeferenced slice object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SliceRef {
+    Primary(SliceAxis),
+    Extra(u64),
+}
+
+/// Raycast hit identifying the exact slice object (primary or extra) and its 3D survey coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct MultiSlicePickHit {
+    pub slice: SliceRef,
+    pub hit: SlicePickHit,
+}
+
 /// Interactive 3D orbit/pan/zoom camera for seismic survey navigation.
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -149,6 +163,129 @@ impl OrbitCamera {
     }
 
     /// Intersect a screen ray with all visible orthogonal slices and return the closest hit in grid indices.
+    /// Intersect a ray from normalized device coordinates `[-1, 1]` against an arbitrary list
+    /// of visible slices `(SliceRef, SliceAxis, index)`, returning the closest front hit (`t > 0`).
+    pub fn pick_slices(
+        &self,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        survey: &SurvInfo,
+        z_exaggeration: f32,
+        candidates: &[(SliceRef, SliceAxis, usize)],
+    ) -> Option<MultiSlicePickHit> {
+        let (ro, rd) = self.screen_ray(ndc_x, ndc_y, aspect);
+        let h = survey.scene_half_extents(z_exaggeration);
+        let max_il = survey.n_il().saturating_sub(1) as f32;
+        let max_xl = survey.n_xl().saturating_sub(1) as f32;
+        let max_z = survey.n_z().saturating_sub(1) as f32;
+
+        let mut best: Option<MultiSlicePickHit> = None;
+
+        for &(slice_ref, axis, idx) in candidates {
+            let hit_opt = match axis {
+                SliceAxis::Inline => {
+                    if rd.z.abs() > 1e-6 {
+                        let u_il = if max_il > 0.0 {
+                            (idx as f32 / max_il).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let plane_z = (u_il * 2.0 - 1.0) * h.z;
+                        let t = (plane_z - ro.z) / rd.z;
+                        if t > 0.0 {
+                            let p = ro + rd * t;
+                            if p.x.abs() <= h.x && p.y.abs() <= h.y {
+                                Some(SlicePickHit {
+                                    axis: SliceAxis::Inline,
+                                    il_f: idx as f32,
+                                    xl_f: ((p.x / h.x) * 0.5 + 0.5).clamp(0.0, 1.0) * max_xl,
+                                    z_f: (0.5 - (p.y / h.y) * 0.5).clamp(0.0, 1.0) * max_z,
+                                    t,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                SliceAxis::Crossline => {
+                    if rd.x.abs() > 1e-6 {
+                        let u_xl = if max_xl > 0.0 {
+                            (idx as f32 / max_xl).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let plane_x = (u_xl * 2.0 - 1.0) * h.x;
+                        let t = (plane_x - ro.x) / rd.x;
+                        if t > 0.0 {
+                            let p = ro + rd * t;
+                            if p.z.abs() <= h.z && p.y.abs() <= h.y {
+                                Some(SlicePickHit {
+                                    axis: SliceAxis::Crossline,
+                                    il_f: ((p.z / h.z) * 0.5 + 0.5).clamp(0.0, 1.0) * max_il,
+                                    xl_f: idx as f32,
+                                    z_f: (0.5 - (p.y / h.y) * 0.5).clamp(0.0, 1.0) * max_z,
+                                    t,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                SliceAxis::ZSlice => {
+                    if rd.y.abs() > 1e-6 {
+                        let u_z = if max_z > 0.0 {
+                            (idx as f32 / max_z).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let plane_y = (1.0 - u_z * 2.0) * h.y;
+                        let t = (plane_y - ro.y) / rd.y;
+                        if t > 0.0 {
+                            let p = ro + rd * t;
+                            if p.x.abs() <= h.x && p.z.abs() <= h.z {
+                                Some(SlicePickHit {
+                                    axis: SliceAxis::ZSlice,
+                                    il_f: ((p.z / h.z) * 0.5 + 0.5).clamp(0.0, 1.0) * max_il,
+                                    xl_f: ((p.x / h.x) * 0.5 + 0.5).clamp(0.0, 1.0) * max_xl,
+                                    z_f: idx as f32,
+                                    t,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(hit) = hit_opt
+                && best.is_none_or(|b| hit.t < b.hit.t)
+            {
+                best = Some(MultiSlicePickHit {
+                    slice: slice_ref,
+                    hit,
+                });
+            }
+        }
+
+        best
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn pick_active_slice(
         &self,
@@ -164,82 +301,30 @@ impl OrbitCamera {
         show_crossline: bool,
         show_zslice: bool,
     ) -> Option<SlicePickHit> {
-        let (ro, rd) = self.screen_ray(ndc_x, ndc_y, aspect);
-        let h = survey.scene_half_extents(z_exaggeration);
-        let max_il = survey.n_il().saturating_sub(1) as f32;
-        let max_xl = survey.n_xl().saturating_sub(1) as f32;
-        let max_z = survey.n_z().saturating_sub(1) as f32;
-
-        let u_il = if max_il > 0.0 { il_idx as f32 / max_il } else { 0.5 };
-        let u_xl = if max_xl > 0.0 { xl_idx as f32 / max_xl } else { 0.5 };
-        let u_z = if max_z > 0.0 { z_idx as f32 / max_z } else { 0.5 };
-
-        let mut best: Option<SlicePickHit> = None;
-
-        // 1. Inline plane: constant scene Z = (u_il * 2 - 1) * h.z
-        if show_inline && rd.z.abs() > 1e-6 {
-            let plane_z = (u_il * 2.0 - 1.0) * h.z;
-            let t = (plane_z - ro.z) / rd.z;
-            if t > 0.0 {
-                let p = ro + rd * t;
-                if p.x.abs() <= h.x && p.y.abs() <= h.y {
-                    let hit = SlicePickHit {
-                        axis: SliceAxis::Inline,
-                        il_f: il_idx as f32,
-                        xl_f: ((p.x / h.x) * 0.5 + 0.5).clamp(0.0, 1.0) * max_xl,
-                        z_f: (0.5 - (p.y / h.y) * 0.5).clamp(0.0, 1.0) * max_z,
-                        t,
-                    };
-                    if best.is_none_or(|b| hit.t < b.t) {
-                        best = Some(hit);
-                    }
-                }
-            }
+        let mut candidates = Vec::with_capacity(3);
+        if show_inline {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::Inline),
+                SliceAxis::Inline,
+                il_idx,
+            ));
         }
-
-        // 2. Crossline plane: constant scene X = (u_xl * 2 - 1) * h.x
-        if show_crossline && rd.x.abs() > 1e-6 {
-            let plane_x = (u_xl * 2.0 - 1.0) * h.x;
-            let t = (plane_x - ro.x) / rd.x;
-            if t > 0.0 {
-                let p = ro + rd * t;
-                if p.z.abs() <= h.z && p.y.abs() <= h.y {
-                    let hit = SlicePickHit {
-                        axis: SliceAxis::Crossline,
-                        il_f: ((p.z / h.z) * 0.5 + 0.5).clamp(0.0, 1.0) * max_il,
-                        xl_f: xl_idx as f32,
-                        z_f: (0.5 - (p.y / h.y) * 0.5).clamp(0.0, 1.0) * max_z,
-                        t,
-                    };
-                    if best.is_none_or(|b| hit.t < b.t) {
-                        best = Some(hit);
-                    }
-                }
-            }
+        if show_crossline {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::Crossline),
+                SliceAxis::Crossline,
+                xl_idx,
+            ));
         }
-
-        // 3. Z-slice plane: constant scene Y = (1 - u_z * 2) * h.y
-        if show_zslice && rd.y.abs() > 1e-6 {
-            let plane_y = (1.0 - u_z * 2.0) * h.y;
-            let t = (plane_y - ro.y) / rd.y;
-            if t > 0.0 {
-                let p = ro + rd * t;
-                if p.x.abs() <= h.x && p.z.abs() <= h.z {
-                    let hit = SlicePickHit {
-                        axis: SliceAxis::ZSlice,
-                        il_f: ((p.z / h.z) * 0.5 + 0.5).clamp(0.0, 1.0) * max_il,
-                        xl_f: ((p.x / h.x) * 0.5 + 0.5).clamp(0.0, 1.0) * max_xl,
-                        z_f: z_idx as f32,
-                        t,
-                    };
-                    if best.is_none_or(|b| hit.t < b.t) {
-                        best = Some(hit);
-                    }
-                }
-            }
+        if show_zslice {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::ZSlice),
+                SliceAxis::ZSlice,
+                z_idx,
+            ));
         }
-
-        best
+        self.pick_slices(ndc_x, ndc_y, aspect, survey, z_exaggeration, &candidates)
+            .map(|m| m.hit)
     }
 }
 
@@ -268,6 +353,31 @@ mod tests {
         assert!((hit.il_f - 50.0).abs() < 0.5);
         assert!((hit.xl_f - 50.0).abs() < 0.5);
         assert!((hit.z_f - 50.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn multi_slice_pick_selects_closest_front_slice() {
+        let cam = OrbitCamera::default();
+        let si = SurvInfo {
+            name: "T".into(),
+            inline: RangeStep::new(1, 101, 1),
+            crossline: RangeStep::new(1, 101, 1),
+            z: ZRange::new(0.0, 4.0, 101),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let candidates = vec![
+            (SliceRef::Primary(SliceAxis::Inline), SliceAxis::Inline, 20),
+            (SliceRef::Extra(42), SliceAxis::Inline, 80),
+        ];
+        let hit = cam
+            .pick_slices(0.0, 0.0, 1.5, &si, 1.0, &candidates)
+            .expect("should hit nearer inline slice");
+        assert_eq!(hit.slice, SliceRef::Extra(42));
+        assert!((hit.hit.il_f - 80.0).abs() < 0.1);
     }
 
     #[test]

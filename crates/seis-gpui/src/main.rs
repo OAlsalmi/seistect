@@ -12,6 +12,7 @@ mod panels;
 mod render_worker;
 mod rgb_blend_dialog;
 mod ribbon;
+mod slice_dialog;
 mod state;
 mod theme;
 mod view_2d;
@@ -64,7 +65,10 @@ impl Render for SeisWorkstation {
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if this.handle_attribute_dialog_key(ev) || this.handle_rgb_blend_dialog_key(ev) {
+                if this.handle_attribute_dialog_key(ev)
+                    || this.handle_rgb_blend_dialog_key(ev)
+                    || this.handle_slice_dialog_key(ev)
+                {
                     cx.notify();
                     return;
                 }
@@ -121,6 +125,7 @@ impl Render for SeisWorkstation {
                         this.agent_modal_open = false;
                         this.attr_dialog.open = false;
                         this.rgb_dialog.open = false;
+                        this.slice_dialog.open = false;
                         this.new_window_menu_open = false;
                         this.interaction_mode = InteractionMode::Navigate;
                         cx.notify();
@@ -146,6 +151,9 @@ impl Render for SeisWorkstation {
         }
         if self.rgb_dialog.open {
             root = root.child(self.render_rgb_blend_dialog(cx));
+        }
+        if self.slice_dialog.open {
+            root = root.child(self.render_slice_dialog(cx));
         }
         if self.new_window_menu_open {
             root = root.child(self.render_new_window_popover(cx));

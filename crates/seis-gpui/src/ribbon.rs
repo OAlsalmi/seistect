@@ -494,6 +494,18 @@ impl SeisWorkstation {
                     })),
                 ),
                 ribbon_btn(
+                    "rh-add-slice",
+                    Icon::Layers,
+                    ACCENT_INLINE,
+                    "Add Slice...",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.open_add_slice_dialog(SliceAxis::Inline, None);
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
                     "rh-save",
                     Icon::Save,
                     ACCENT_WELL,
@@ -663,9 +675,9 @@ impl SeisWorkstation {
             vec![
                 ribbon_btn(
                     "ri-nav",
-                    Icon::Orbit,
+                    Icon::MoveSlice,
                     ACCENT_ZSLICE,
-                    "Navigate",
+                    "Pick & Drag",
                     mode == InteractionMode::Navigate,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
@@ -675,9 +687,9 @@ impl SeisWorkstation {
                 ),
                 ribbon_btn(
                     "ri-slide",
-                    Icon::MoveSlice,
+                    Icon::Orbit,
                     ACCENT_INLINE,
-                    "Slide Slice",
+                    "Orbit Only",
                     mode == InteractionMode::SlideSlice,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {

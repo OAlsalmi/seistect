@@ -280,6 +280,17 @@ pub enum AgentCommand {
         horizon_name: Option<String>,
         pointset_name: Option<String>,
     },
+    ManageSlices {
+        action: String,
+        axis: Option<String>,
+        index: Option<usize>,
+        slice_id: Option<u64>,
+        volume_id: Option<usize>,
+        attribute: Option<String>,
+        colormap: Option<String>,
+        name: Option<String>,
+        visible: Option<bool>,
+    },
     CaptureLiveViewport {
         output_path: String,
     },
@@ -313,6 +324,7 @@ impl AgentCommand {
                 | Self::SetCrossplot { .. }
                 | Self::BuildHorizonRgt { .. }
                 | Self::ExportArtifact { .. }
+                | Self::ManageSlices { .. }
         )
     }
 
@@ -353,6 +365,7 @@ impl AgentCommand {
             Self::SetCrossplot { .. } => "set_crossplot",
             Self::BuildHorizonRgt { .. } => "build_horizon_rgt",
             Self::ExportArtifact { .. } => "export_artifact",
+            Self::ManageSlices { .. } => "manage_slices",
             Self::CaptureLiveViewport { .. } => "capture_live_viewport",
             Self::GetLiveUiState => "get_live_ui_state",
         }
@@ -2114,6 +2127,13 @@ impl<'a> DomainViewMut<'a> {
                 "tile_2up": tile_2up,
                 "axis": axis,
                 "map_mode": map_mode,
+                "note": "No live desktop window attached."
+            }),
+
+            AgentCommand::ManageSlices { action, .. } => json!({
+                "execution_mode": execution_mode,
+                "applied_to_gui": false,
+                "action": action,
                 "note": "No live desktop window attached."
             }),
 

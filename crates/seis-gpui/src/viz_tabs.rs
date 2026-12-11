@@ -271,6 +271,7 @@ pub struct WindowVisibility {
     pub show_crossline: bool,
     pub show_zslice: bool,
     pub show_cloud: bool,
+    pub extra_slices: Vec<bool>,
     pub horizons: Vec<bool>,
     pub faults: Vec<bool>,
     pub point_sets: Vec<bool>,
@@ -303,6 +304,7 @@ impl WindowVisibility {
             show_crossline: true,
             show_zslice: true,
             show_cloud: false,
+            extra_slices: Vec::new(),
             horizons,
             faults: vec![true; n_flt],
             point_sets: vec![true; n_pts],
@@ -328,6 +330,7 @@ impl WindowVisibility {
             show_crossline: false,
             show_zslice: false,
             show_cloud: false,
+            extra_slices: Vec::new(),
             horizons: vec![false; n_hor],
             faults: vec![false; n_flt],
             point_sets: vec![false; n_pts],
@@ -534,6 +537,7 @@ impl SeisWorkstation {
                 default_new_wells_on,
             );
             tab.vis.geobodies.resize(self.geobodies.len(), tab.kind != VizWindowKind::WellLogs);
+            tab.vis.extra_slices.resize(self.extra_slices.len(), tab.kind == VizWindowKind::Scene3D);
             if n_wells > 0 && tab.active_well >= n_wells {
                 tab.active_well = 0;
             }
@@ -562,6 +566,7 @@ impl SeisWorkstation {
         for (i, w) in self.wells.iter().enumerate() {
             vis.wells[i] = w.visible;
         }
+        vis.extra_slices = self.extra_slices.iter().map(|s| s.visible).collect();
         vis
     }
 
@@ -604,6 +609,18 @@ impl SeisWorkstation {
                 }
                 if self.vol_render.enabled != tab.vis.show_cloud {
                     self.vol_render.enabled = tab.vis.show_cloud;
+                    frame_changed = true;
+                }
+                let mut extra_changed = false;
+                for (i, sl) in self.extra_slices.iter_mut().enumerate() {
+                    let v = tab.vis.extra_slices.get(i).copied().unwrap_or(sl.visible);
+                    if sl.visible != v {
+                        sl.visible = v;
+                        extra_changed = true;
+                    }
+                }
+                if extra_changed {
+                    self.dirty_extra_slices = true;
                     frame_changed = true;
                 }
                 for (i, h) in self.horizons.iter_mut().enumerate() {
@@ -677,6 +694,7 @@ impl SeisWorkstation {
         let xl = self.show_crossline;
         let z = self.show_zslice;
         let cloud = self.vol_render.enabled;
+        let extra_vis: Vec<bool> = self.extra_slices.iter().map(|s| s.visible).collect();
         let hor_vis: Vec<bool> = self.horizons.iter().map(|h| h.visible).collect();
         let flt_vis: Vec<bool> = self.faults.iter().map(|f| f.visible).collect();
         let pts_vis: Vec<bool> = self.point_sets.iter().map(|p| p.visible).collect();
@@ -695,6 +713,7 @@ impl SeisWorkstation {
                     tab.vis.show_crossline = xl;
                     tab.vis.show_zslice = z;
                     tab.vis.show_cloud = cloud;
+                    tab.vis.extra_slices = extra_vis;
                     tab.vis.horizons = hor_vis;
                     tab.vis.faults = flt_vis;
                     tab.vis.point_sets = pts_vis;

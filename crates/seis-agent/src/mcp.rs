@@ -540,6 +540,17 @@ impl McpServer {
                 horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
             },
+            "seistect_manage_slices" => AgentCommand::ManageSlices {
+                action: args["action"].as_str().unwrap_or("list").to_string(),
+                axis: args.get("axis").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                index: args.get("index").and_then(|v| v.as_u64()).map(|v| v as usize),
+                slice_id: args.get("slice_id").and_then(|v| v.as_u64()),
+                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                attribute: args.get("attribute").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                colormap: args.get("colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                name: args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                visible: args.get("visible").and_then(|v| v.as_bool()),
+            },
             "seistect_capture_live_viewport" => AgentCommand::CaptureLiveViewport {
                 output_path: args["output_path"]
                     .as_str()
@@ -1157,6 +1168,25 @@ impl McpServer {
                         "pointset_name": { "type": "string" }
                     },
                     "required": ["kind", "output_path"]
+                }
+            }),
+            json!({
+                "name": "seistect_manage_slices",
+                "description": "List, add, move, toggle visibility, or remove independent georeferenced 3D Inline/Crossline/Z-Slice objects (displaying any volume, seismic attribute, or geobody) in the live 3D scene and Object Tree.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "add", "move", "set_visible", "remove"] },
+                        "axis": { "type": "string", "enum": ["inline", "crossline", "zslice"] },
+                        "index": { "type": "integer" },
+                        "slice_id": { "type": "integer" },
+                        "volume_id": { "type": "integer" },
+                        "attribute": { "type": "string", "description": "Optional on-the-fly attribute: raw, envelope, rms, sweetness, similarity, dip_variance, chaos, gsd, inst_freq, inst_phase, curv_pos" },
+                        "colormap": { "type": "string", "enum": ["rwb", "bwr", "grayscale", "coherence", "viridis", "spectrum", "turbo"] },
+                        "name": { "type": "string" },
+                        "visible": { "type": "boolean" }
+                    },
+                    "required": ["action"]
                 }
             }),
         ]

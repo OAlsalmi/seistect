@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 
-use crate::renderer::{LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer};
+use crate::renderer::{
+    ExtraSliceUpload, LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer,
+};
 
 /// Standalone headless `wgpu` 3D seismic renderer that renders directly to `Bgra8Unorm`
 /// (native pixel layout for GPUI's `RenderImage` with zero CPU channel-swapping!).
@@ -61,6 +63,21 @@ impl HeadlessSeismicRenderer {
     ) {
         self.renderer
             .upload_slice(&self.device, &self.queue, axis, primary, overlay);
+    }
+
+    pub fn sync_extra_slices(
+        &mut self,
+        survey: &SurvInfo,
+        z_exaggeration: f32,
+        uploads: &[ExtraSliceUpload],
+    ) {
+        self.renderer.sync_extra_slices(
+            &self.device,
+            &self.queue,
+            survey,
+            z_exaggeration,
+            uploads,
+        );
     }
 
     pub fn upload_volume_3d(&mut self, brick: &VolumeBrick) {

@@ -758,9 +758,7 @@ impl SeisWorkstation {
                             else {
                                 return;
                             };
-                            if ev.modifiers.shift
-                                || this.interaction_mode == InteractionMode::PickHorizonSeed
-                            {
+                            if this.interaction_mode == InteractionMode::PickHorizonSeed {
                                 let hit = seis_render::SlicePickHit {
                                     axis,
                                     il_f,

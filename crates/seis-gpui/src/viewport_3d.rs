@@ -4,10 +4,10 @@ use gpui::{
     ScrollWheelEvent, SharedString, Styled, Window, canvas, div, point, px, rgb, rgba,
 };
 use seis_core::{ColormapPreset, SliceAxis};
-use seis_render::SlicePickHit;
+use seis_render::{MultiSlicePickHit, SliceRef};
 
 use crate::icons::{Icon, icon};
-use crate::state::{DragAction, InteractionMode, SeisWorkstation};
+use crate::state::{DragAction, InteractionMode, SeisWorkstation, TreeSelection};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_CONTROL, BG_HOVER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
@@ -34,18 +34,20 @@ impl SeisWorkstation {
             .relative()
             .overflow_hidden()
             .bg(c(0x0a0d13))
-            // 3D Mouse Down: Orbit, Pan, Slide Slice, Pick Horizon Seed / Fault, Double-Click Focus
+            // 3D Mouse Down: Pick & Drag Slice directly, Orbit on empty space / Alt+Drag, or Explicit Pick Mode
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
                     this.context_menu_pos = None;
                     this.last_mouse_pos = Some(ev.position);
-                    let hit = this.raycast_viewport_pos(ev.position);
-                    this.hovered_hit = hit;
+                    let mhit = this.raycast_viewport_pos(ev.position);
+                    this.hovered_slice = mhit.map(|m| m.slice);
+                    this.hovered_hit = mhit.map(|m| m.hit);
 
                     // Double-click focuses camera target on clicked 3D geological feature!
                     if ev.click_count >= 2 {
-                        if let Some(h) = hit {
+                        if let Some(m) = mhit {
+                            let h = m.hit;
                             this.camera.target = seis_interp::grid_to_scene(
                                 this.volume.survey(),
                                 h.il_f,
@@ -61,19 +63,16 @@ impl SeisWorkstation {
                         return;
                     }
 
-                    // Shift+Click or Pick modes drop seeds/faults/points directly on 3D slices!
-                    if ev.modifiers.shift
-                        || matches!(
-                            this.interaction_mode,
-                            InteractionMode::PickHorizonSeed
-                                | InteractionMode::PickFaultStick
-                                | InteractionMode::PickPoint
-                        )
-                    {
-                        if let Some(h) = hit {
-                            if ev.modifiers.shift
-                                || this.interaction_mode == InteractionMode::PickHorizonSeed
-                            {
+                    // Explicit interpretation pick modes ONLY (never spawn a surface on normal clicks!)
+                    if matches!(
+                        this.interaction_mode,
+                        InteractionMode::PickHorizonSeed
+                            | InteractionMode::PickFaultStick
+                            | InteractionMode::PickPoint
+                    ) {
+                        if let Some(m) = mhit {
+                            let h = m.hit;
+                            if this.interaction_mode == InteractionMode::PickHorizonSeed {
                                 this.pick_horizon_seed_at_hit(h);
                             } else if this.interaction_mode == InteractionMode::PickFaultStick {
                                 this.pick_fault_at_hit(h);
@@ -85,16 +84,28 @@ impl SeisWorkstation {
                         return;
                     }
 
-                    // Ctrl+Left-Drag or SlideSlice mode grabs and slides the clicked slice in 3D!
-                    let want_slide = this.interaction_mode == InteractionMode::SlideSlice
-                        || ev.modifiers.control
-                        || ev.modifiers.platform;
-                    if want_slide && let Some(h) = hit {
-                        let start = this.slice_index(h.axis);
-                        this.drag_accum_f = start as f32;
+                    // Orbit-only mode or Alt+Left-Drag always orbits the 3D camera
+                    let force_orbit =
+                        this.interaction_mode == InteractionMode::SlideSlice || ev.modifiers.alt;
+                    if !force_orbit && let Some(m) = mhit {
+                        let start_idx = match m.slice {
+                            SliceRef::Primary(ax) => {
+                                this.selected_node = TreeSelection::Slice(ax);
+                                this.slice_index(ax)
+                            }
+                            SliceRef::Extra(id) => {
+                                this.selected_node = TreeSelection::ExtraSlice(id);
+                                this.extra_slices
+                                    .iter()
+                                    .find(|s| s.id == id)
+                                    .map(|s| s.index)
+                                    .unwrap_or(0)
+                            }
+                        };
+                        this.drag_accum_f = start_idx as f32;
                         this.drag_action = Some(DragAction::SlideSlice {
-                            axis: h.axis,
-                            accum_idx: start as u32,
+                            target: m.slice,
+                            axis: m.hit.axis,
                         });
                         this.mark_frame_dirty();
                         cx.notify();
@@ -152,7 +163,9 @@ impl SeisWorkstation {
                                 ev.position.x - b.origin.x,
                                 ev.position.y - b.origin.y,
                             ));
-                            this.context_menu_hit = this.raycast_viewport_pos(ev.position);
+                            let mhit = this.raycast_viewport_pos(ev.position);
+                            this.context_menu_slice = mhit.map(|m| m.slice);
+                            this.context_menu_hit = mhit.map(|m| m.hit);
                             cx.notify();
                         }
                     }
@@ -225,7 +238,7 @@ impl SeisWorkstation {
                                 this.note_interactive_motion();
                                 cx.notify();
                             }
-                            DragAction::SlideSlice { axis, .. } => {
+                            DragAction::SlideSlice { target, axis } => {
                                 let b = this.viewport_bounds.get();
                                 let frac_delta = this.camera.project_slice_drag(
                                     axis,
@@ -239,7 +252,11 @@ impl SeisWorkstation {
                                 let max_idx = this.slice_max_index(axis) as f32;
                                 this.drag_accum_f =
                                     (this.drag_accum_f + frac_delta * max_idx).clamp(0.0, max_idx);
-                                this.set_slice_index(axis, this.drag_accum_f.round() as usize);
+                                let next_idx = this.drag_accum_f.round() as usize;
+                                match target {
+                                    SliceRef::Primary(ax) => this.set_slice_index(ax, next_idx),
+                                    SliceRef::Extra(id) => this.set_extra_slice_index(id, next_idx),
+                                }
                                 this.note_interactive_motion();
                                 cx.notify();
                             }
@@ -248,25 +265,26 @@ impl SeisWorkstation {
                     }
                 }
 
-                // Throttled hover raycast: only repaint when rounded voxel changes; only re-render 3D when slice axis changes!
+                // Throttled hover raycast: only repaint when rounded voxel changes; only re-render 3D when hovered slice changes!
                 if this.context_menu_pos.is_none() {
-                    let prev_axis = this.hovered_hit.map(|h| h.axis);
+                    let prev_slice = this.hovered_slice;
                     let prev_voxel = this.hovered_voxel;
-                    let hit = this.raycast_viewport_pos(ev.position);
-                    let new_axis = hit.map(|h| h.axis);
-                    let new_voxel = hit.map(|h| {
+                    let mhit = this.raycast_viewport_pos(ev.position);
+                    let new_slice = mhit.map(|m| m.slice);
+                    let new_voxel = mhit.map(|m| {
                         (
-                            h.axis,
-                            h.il_f.round() as usize,
-                            h.xl_f.round() as usize,
-                            h.z_f.round() as usize,
+                            m.slice,
+                            m.hit.il_f.round() as usize,
+                            m.hit.xl_f.round() as usize,
+                            m.hit.z_f.round() as usize,
                         )
                     });
-                    this.hovered_hit = hit;
-                    if new_voxel != prev_voxel {
+                    this.hovered_slice = new_slice;
+                    this.hovered_hit = mhit.map(|m| m.hit);
+                    if new_voxel != prev_voxel || prev_slice != new_slice {
                         this.hovered_voxel = new_voxel;
-                        this.hovered_amp = hit.map(|h| this.sample_volume_at_hit(&h));
-                        if prev_axis != new_axis {
+                        this.hovered_amp = mhit.map(|m| this.sample_volume_at_hit(&m.hit));
+                        if prev_slice != new_slice {
                             this.mark_frame_dirty();
                         }
                         cx.notify();
@@ -282,9 +300,13 @@ impl SeisWorkstation {
                     return;
                 }
                 if (ev.modifiers.shift || ev.modifiers.alt)
-                    && let Some(h) = this.hovered_hit
+                    && let Some(sl_ref) = this.hovered_slice
                 {
-                    this.nudge_slice(h.axis, if dy > 0.0 { 1 } else { -1 });
+                    let step = if dy > 0.0 { 1 } else { -1 };
+                    match sl_ref {
+                        SliceRef::Primary(ax) => this.nudge_slice(ax, step),
+                        SliceRef::Extra(id) => this.nudge_extra_slice(id, step),
+                    }
                     this.note_interactive_motion();
                 } else {
                     this.camera.zoom(dy);
@@ -351,7 +373,7 @@ impl SeisWorkstation {
         container.into_any_element()
     }
 
-    fn raycast_viewport_pos(&self, pos: gpui::Point<Pixels>) -> Option<SlicePickHit> {
+    fn raycast_viewport_pos(&self, pos: gpui::Point<Pixels>) -> Option<MultiSlicePickHit> {
         let b = self.viewport_bounds.get();
         let w = f32::from(b.size.width);
         let h = f32::from(b.size.height);
@@ -365,18 +387,40 @@ impl SeisWorkstation {
         }
         let ndc_x = (lx / w) * 2.0 - 1.0;
         let ndc_y = 1.0 - (ly / h) * 2.0;
-        self.camera.pick_active_slice(
+        let mut candidates = Vec::with_capacity(3 + self.extra_slices.len());
+        if self.show_inline {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::Inline),
+                SliceAxis::Inline,
+                self.il_idx,
+            ));
+        }
+        if self.show_crossline {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::Crossline),
+                SliceAxis::Crossline,
+                self.xl_idx,
+            ));
+        }
+        if self.show_zslice {
+            candidates.push((
+                SliceRef::Primary(SliceAxis::ZSlice),
+                SliceAxis::ZSlice,
+                self.z_idx,
+            ));
+        }
+        for sl in &self.extra_slices {
+            if sl.visible {
+                candidates.push((SliceRef::Extra(sl.id), sl.axis, sl.index));
+            }
+        }
+        self.camera.pick_slices(
             ndc_x,
             ndc_y,
             w / h,
             self.volume.survey(),
-            self.il_idx,
-            self.xl_idx,
-            self.z_idx,
             self.z_exaggeration,
-            self.show_inline,
-            self.show_crossline,
-            self.show_zslice,
+            &candidates,
         )
     }
 
@@ -430,6 +474,33 @@ impl SeisWorkstation {
                 Some(SliceAxis::ZSlice),
                 cx,
             ))
+            .child(
+                div()
+                    .id("chip-add-slice")
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(c(BG_CONTROL))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .hover(|st| st.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .text_size(px(11.))
+                    .text_color(c(ACCENT_ZSLICE))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_add_slice_dialog(SliceAxis::Inline, None);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Icon::Plus, 10.5, ACCENT_ZSLICE))
+                    .child("Slice"),
+            )
             .child(div().w(px(1.)).h(px(14.)).bg(rgba(0xffffff22)).mx(px(2.)))
             .child(
                 div()
@@ -629,8 +700,8 @@ impl SeisWorkstation {
             .border_1()
             .border_color(hud_border())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.mode_chip("mode-orbit", InteractionMode::Navigate, Icon::Orbit, "Orbit", cx))
-            .child(self.mode_chip("mode-slide", InteractionMode::SlideSlice, Icon::MoveSlice, "Slide", cx))
+            .child(self.mode_chip("mode-orbit", InteractionMode::Navigate, Icon::MoveSlice, "Drag Slice", cx))
+            .child(self.mode_chip("mode-slide", InteractionMode::SlideSlice, Icon::Orbit, "Orbit", cx))
             .child(self.mode_chip("mode-seed", InteractionMode::PickHorizonSeed, Icon::Horizon, "Seed", cx))
             .child(self.mode_chip("mode-fault", InteractionMode::PickFaultStick, Icon::Fault, "Fault", cx))
             .child(self.mode_chip("mode-point", InteractionMode::PickPoint, Icon::TargetPin, "Point", cx))
@@ -869,21 +940,26 @@ impl SeisWorkstation {
             let il_v = s.inline.start as f32 + h.il_f * s.inline.step as f32;
             let xl_v = s.crossline.start as f32 + h.xl_f * s.crossline.step as f32;
             let z_v = s.z.start + h.z_f * s.z.step;
+            let slice_lbl = match self.hovered_slice {
+                Some(SliceRef::Extra(id)) => self
+                    .extra_slices
+                    .iter()
+                    .find(|sl| sl.id == id)
+                    .map(|sl| sl.name.clone())
+                    .unwrap_or_else(|| h.axis.label().to_string()),
+                _ => h.axis.label().to_string(),
+            };
             let amp = self
                 .hovered_amp
                 .map(|a| format!("  ·  Amp {a:+.3}"))
                 .unwrap_or_default();
             format!(
-                "{}  ·  IL {:.0}  XL {:.0}  Z {:.1} {}{amp}",
-                h.axis.label(),
-                il_v,
-                xl_v,
-                z_v,
+                "{slice_lbl}  ·  IL {il_v:.0}  XL {xl_v:.0}  Z {z_v:.1} {}{amp}  ·  Drag to Move Slice",
                 s.z_domain.unit_label()
             )
         } else {
             format!(
-                "{}  ·  Ctrl+Drag: Slide Slice  ·  Shift+Click: Horizon Seed  ·  Right-Click: Menu  ·  Dbl-Click: Focus",
+                "{}  ·  Drag Slice: Move in 3D  ·  Drag Empty / Alt+Drag: Orbit  ·  Right-Click: Menu  ·  Dbl-Click: Focus",
                 self.primary_attrib.display_name()
             )
         };
@@ -977,6 +1053,19 @@ impl SeisWorkstation {
 
         if let Some(h) = hit {
             let s = self.volume.survey();
+            let clicked_extra_id = match self.context_menu_slice {
+                Some(SliceRef::Extra(id)) => Some(id),
+                _ => None,
+            };
+            let clicked_title = clicked_extra_id
+                .and_then(|id| self.extra_slices.iter().find(|sl| sl.id == id))
+                .map(|sl| sl.name.clone())
+                .unwrap_or_else(|| h.axis.label().to_string());
+            let click_idx = match h.axis {
+                SliceAxis::Inline => h.il_f.round() as usize,
+                SliceAxis::Crossline => h.xl_f.round() as usize,
+                SliceAxis::ZSlice => h.z_f.round() as usize,
+            };
             menu = menu
                 .child(
                     div()
@@ -987,7 +1076,7 @@ impl SeisWorkstation {
                         .text_color(c(ACCENT_ZSLICE))
                         .child(format!(
                             "{} · IL {:.0} XL {:.0} Z {:.0}{}",
-                            h.axis.label(),
+                            clicked_title,
                             s.inline.start as f32 + h.il_f * s.inline.step as f32,
                             s.crossline.start as f32 + h.xl_f * s.crossline.step as f32,
                             s.z.start + h.z_f * s.z.step,
@@ -996,6 +1085,14 @@ impl SeisWorkstation {
                 )
                 .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
                 .child(ctx_item(
+                    "ctx-add-slice-here",
+                    "Add New Slice Here...",
+                    cx,
+                    move |this| {
+                        this.open_add_slice_dialog(h.axis, Some(click_idx));
+                    },
+                ))
+                .child(ctx_item(
                     "ctx-open-2d",
                     format!("Open 2D {} Window", h.axis.label()),
                     cx,
@@ -1003,7 +1100,7 @@ impl SeisWorkstation {
                         this.open_2d_window_for(h.axis);
                     },
                 ))
-                .child(ctx_item("ctx-move-here", "Move All Slices Here", cx, move |this| {
+                .child(ctx_item("ctx-move-here", "Move Primary Slices Here", cx, move |this| {
                     this.set_slice_index(SliceAxis::Inline, h.il_f.round() as usize);
                     this.set_slice_index(SliceAxis::Crossline, h.xl_f.round() as usize);
                     this.set_slice_index(SliceAxis::ZSlice, h.z_f.round() as usize);
@@ -1027,31 +1124,53 @@ impl SeisWorkstation {
                     );
                     this.mark_frame_dirty();
                 }))
-                .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
-                .child(ctx_item(
-                    "ctx-solo",
-                    format!("Solo {}", h.axis.label()),
-                    cx,
-                    move |this| {
-                        this.show_inline = h.axis == SliceAxis::Inline;
-                        this.show_crossline = h.axis == SliceAxis::Crossline;
-                        this.show_zslice = h.axis == SliceAxis::ZSlice;
-                        this.mark_frame_dirty();
-                    },
-                ))
-                .child(ctx_item(
-                    "ctx-hide",
-                    format!("Hide {}", h.axis.label()),
-                    cx,
-                    move |this| {
-                        match h.axis {
-                            SliceAxis::Inline => this.show_inline = false,
-                            SliceAxis::Crossline => this.show_crossline = false,
-                            SliceAxis::ZSlice => this.show_zslice = false,
+                .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)));
+
+            if let Some(eid) = clicked_extra_id {
+                menu = menu
+                    .child(ctx_item("ctx-extra-cmap", "Cycle Slice Colormap", cx, move |this| {
+                        this.cycle_extra_slice_colormap(eid);
+                    }))
+                    .child(ctx_item("ctx-extra-hide", "Hide This Slice", cx, move |this| {
+                        if let Some(sl) = this.extra_slices.iter_mut().find(|s| s.id == eid) {
+                            sl.visible = false;
                         }
+                        this.sync_runtime_into_active_tab();
+                        this.dirty_extra_slices = true;
                         this.mark_frame_dirty();
-                    },
-                ));
+                    }))
+                    .child(ctx_item("ctx-extra-rm", "Remove This Slice", cx, move |this| {
+                        this.remove_extra_slice(eid);
+                    }));
+            } else {
+                menu = menu
+                    .child(ctx_item(
+                        "ctx-solo",
+                        format!("Solo {}", h.axis.label()),
+                        cx,
+                        move |this| {
+                            this.show_inline = h.axis == SliceAxis::Inline;
+                            this.show_crossline = h.axis == SliceAxis::Crossline;
+                            this.show_zslice = h.axis == SliceAxis::ZSlice;
+                            this.sync_runtime_into_active_tab();
+                            this.mark_frame_dirty();
+                        },
+                    ))
+                    .child(ctx_item(
+                        "ctx-hide",
+                        format!("Hide {}", h.axis.label()),
+                        cx,
+                        move |this| {
+                            match h.axis {
+                                SliceAxis::Inline => this.show_inline = false,
+                                SliceAxis::Crossline => this.show_crossline = false,
+                                SliceAxis::ZSlice => this.show_zslice = false,
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.mark_frame_dirty();
+                        },
+                    ));
+            }
         }
 
         menu = menu

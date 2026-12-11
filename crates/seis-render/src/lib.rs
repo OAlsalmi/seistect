@@ -2,9 +2,12 @@ pub mod camera;
 pub mod headless;
 pub mod renderer;
 
-pub use camera::{OrbitCamera, SlicePickHit};
+pub use camera::{MultiSlicePickHit, OrbitCamera, SlicePickHit, SliceRef};
 pub use headless::HeadlessSeismicRenderer;
-pub use renderer::{LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer, VolumeRenderParams};
+pub use renderer::{
+    ExtraSliceUpload, LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer,
+    VolumeRenderParams,
+};
 
 #[cfg(test)]
 mod tests {

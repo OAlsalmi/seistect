@@ -23,7 +23,8 @@ use seis_io::{
     extract_random_line, generate_synthetic_volume, load_segy_file, write_segy_file,
 };
 use seis_render::{
-    LineVertex, MeshVertex, OrbitCamera, RenderFrameParams, SlicePickHit, VolumeRenderParams,
+    ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera, RenderFrameParams, SlicePickHit,
+    SliceRef, VolumeRenderParams,
 };
 use smallvec::SmallVec;
 
@@ -34,12 +35,18 @@ use crate::rgb_blend_dialog::RgbBlendDialogState;
 use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
 };
-use crate::render_worker::{GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker};
+use crate::render_worker::{
+    ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker,
+};
+use crate::slice_dialog::{AddSliceDialogState, SceneSliceObject};
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionMode {
+    /// Default mode: Left-drag directly on any 3D slice picks & slides it in 3D space;
+    /// Left-drag on empty space (or Alt+Left-drag anywhere) orbits the camera.
     Navigate,
+    /// Camera-only orbit mode: Left-drag anywhere orbits the 3D camera without grabbing slices.
     SlideSlice,
     PickHorizonSeed,
     PickFaultStick,
@@ -50,6 +57,7 @@ pub enum InteractionMode {
 pub enum TreeSelection {
     Survey,
     Slice(SliceAxis),
+    ExtraSlice(u64),
     VolumeCloud,
     Horizon(usize),
     Fault(usize),
@@ -119,7 +127,10 @@ pub enum DrawerTab {
 pub enum DragAction {
     Orbit,
     Pan,
-    SlideSlice { axis: SliceAxis, accum_idx: u32 },
+    SlideSlice {
+        target: SliceRef,
+        axis: SliceAxis,
+    },
 }
 
 pub struct SeisWorkstation {
@@ -160,6 +171,12 @@ pub struct SeisWorkstation {
     pub inline_ovl: Option<Arc<SliceData>>,
     pub crossline_ovl: Option<Arc<SliceData>>,
     pub zslice_ovl: Option<Arc<SliceData>>,
+
+    // User-added georeferenced 3D slice objects (multi-IL / multi-XL / multi-Z / attributes / geobodies)
+    pub extra_slices: Vec<SceneSliceObject>,
+    pub next_extra_slice_id: u64,
+    pub dirty_extra_slices: bool,
+    pub slice_dialog: AddSliceDialogState,
 
     // GPU sync dirty flags
     pub dirty_luts: bool,
@@ -260,7 +277,8 @@ pub struct SeisWorkstation {
     pub last_interact_at: Option<Instant>,
     pub refine_task: Option<Task<()>>,
     pub hovered_hit: Option<SlicePickHit>,
-    pub hovered_voxel: Option<(SliceAxis, usize, usize, usize)>,
+    pub hovered_slice: Option<SliceRef>,
+    pub hovered_voxel: Option<(SliceRef, usize, usize, usize)>,
     pub hovered_amp: Option<f32>,
     pub drag_action: Option<DragAction>,
     pub drag_accum_f: f32,
@@ -268,6 +286,7 @@ pub struct SeisWorkstation {
     pub rmb_down_pos: Option<Point<Pixels>>,
     pub context_menu_pos: Option<Point<Pixels>>,
     pub context_menu_hit: Option<SlicePickHit>,
+    pub context_menu_slice: Option<SliceRef>,
     pub colorbar_dragging: bool,
     pub colorbar_last_y: f32,
 
@@ -578,6 +597,10 @@ impl SeisWorkstation {
             inline_ovl: None,
             crossline_ovl: None,
             zslice_ovl: None,
+            extra_slices: Vec::new(),
+            next_extra_slice_id: 1,
+            dirty_extra_slices: false,
+            slice_dialog: AddSliceDialogState::default(),
             dirty_luts: true,
             dirty_geom: true,
             dirty_inline: true,
@@ -661,6 +684,7 @@ impl SeisWorkstation {
             last_interact_at: None,
             refine_task: None,
             hovered_hit: None,
+            hovered_slice: None,
             hovered_voxel: None,
             hovered_amp: None,
             drag_action: None,
@@ -669,6 +693,7 @@ impl SeisWorkstation {
             rmb_down_pos: None,
             context_menu_pos: None,
             context_menu_hit: None,
+            context_menu_slice: None,
             colorbar_dragging: false,
             colorbar_last_y: 0.0,
             mojo_source_path: crate::mojo_studio::resolve_mojo_asset("mojo/seis_kernels.mojo"),
@@ -783,6 +808,27 @@ impl SeisWorkstation {
             delta.zslice = Some((self.zslice_prim.clone(), self.zslice_ovl.clone()));
             self.dirty_zslice = false;
         }
+        if self.dirty_extra_slices {
+            let uploads = self
+                .extra_slices
+                .iter()
+                .map(|sl| ExtraSliceUpload {
+                    id: sl.id,
+                    axis: sl.axis,
+                    index: sl.index,
+                    data: sl.data.clone(),
+                    mapper: sl.mapper.clone(),
+                    border_color: sl.border_color,
+                    visible: sl.visible,
+                })
+                .collect();
+            delta.extra_slices = Some(ExtraSlicesUpload {
+                survey: self.volume.survey().clone(),
+                z_exaggeration: self.z_exaggeration,
+                slices: uploads,
+            });
+            self.dirty_extra_slices = false;
+        }
         if self.dirty_volume_3d && self.vol_render.enabled {
             let brick = Arc::new(self.volume.read_brick(self.volume.survey().full_sampling()));
             delta.volume_3d = Some(brick);
@@ -834,9 +880,17 @@ impl SeisWorkstation {
             self.dirty_geom = false;
         }
 
-        let highlighted_slice = match self.drag_action {
-            Some(DragAction::SlideSlice { axis, .. }) => Some(axis),
-            _ => self.hovered_hit.map(|h| h.axis),
+        let active_slice_ref = match self.drag_action {
+            Some(DragAction::SlideSlice { target, .. }) => Some(target),
+            _ => self.hovered_slice,
+        };
+        let highlighted_slice = match active_slice_ref {
+            Some(SliceRef::Primary(axis)) => Some(axis),
+            _ => None,
+        };
+        let highlighted_extra_slice = match active_slice_ref {
+            Some(SliceRef::Extra(id)) => Some(id),
+            _ => None,
         };
 
         let is_preview = self.is_actively_interacting();
@@ -863,6 +917,7 @@ impl SeisWorkstation {
             show_bbox: self.show_bbox,
             smooth_interp: self.smooth_interp,
             highlighted_slice,
+            highlighted_extra_slice,
             primary_mapper: self.primary_mapper.clone(),
             overlay_mapper: self.overlay_mapper.clone(),
             overlay_enabled: self.overlay_enabled,
@@ -1043,8 +1098,9 @@ impl SeisWorkstation {
         self.active_horizon = self.horizons.len() - 1;
         self.normalize_all_window_vis();
         self.selected_node = TreeSelection::Horizon(self.active_horizon);
-        self.interaction_mode = InteractionMode::PickHorizonSeed;
-        self.status_msg = format!("Created Horizon-{n} — click any 3D or 2D slice to drop a seed");
+        self.status_msg = format!(
+            "Created Horizon-{n} — enable 'Seed' mode in toolbar when ready to pick seeds"
+        );
         self.dirty_interp = true;
         self.dirty_frame = true;
     }
@@ -1269,6 +1325,9 @@ impl SeisWorkstation {
         self.refresh_slice(SliceAxis::Inline);
         self.refresh_slice(SliceAxis::Crossline);
         self.refresh_slice(SliceAxis::ZSlice);
+        if !self.extra_slices.is_empty() {
+            self.refresh_all_extra_slices();
+        }
     }
 
     pub fn auto_clip_primary(&mut self) {
@@ -1349,6 +1408,8 @@ impl SeisWorkstation {
         self.faults = vec![FaultSurface::new("Fault-1", [0.95, 0.28, 0.72, 0.85])];
         self.point_sets = vec![PointSet3D::new("Picked Points", [0.22, 0.95, 0.88, 1.0])];
         self.active_pointset = 0;
+        self.extra_slices.clear();
+        self.dirty_extra_slices = true;
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);

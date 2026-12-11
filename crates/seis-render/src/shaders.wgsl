@@ -27,6 +27,7 @@ struct SliceUniform {
 @group(1) @binding(0) var u_prim_tex: texture_2d<f32>;
 @group(1) @binding(1) var u_ovl_tex: texture_2d<f32>;
 @group(1) @binding(2) var<uniform> u_slice: SliceUniform;
+@group(1) @binding(3) var u_slice_lut: texture_2d<f32>;
 
 struct SliceVertIn {
     @location(0) pos: vec3<f32>,
@@ -84,7 +85,7 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
     let val = sample_r32_bilinear(u_prim_tex, in.uv, u_slice.smooth_interp);
     let span = max(u_slice.prim_clip_max - u_slice.prim_clip_min, 1e-6);
     let t = clamp((val - u_slice.prim_clip_min) / span, 0.0, 1.0);
-    var col = textureSample(u_prim_lut, u_lut_sampler, vec2<f32>(t, 0.5));
+    var col = textureSample(u_slice_lut, u_lut_sampler, vec2<f32>(t, 0.5));
     col.a = col.a * u_slice.prim_opacity;
 
     if (u_slice.ovl_enabled != 0u && u_slice.ovl_opacity > 0.001) {

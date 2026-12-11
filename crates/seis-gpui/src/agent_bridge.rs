@@ -843,6 +843,175 @@ impl SeisWorkstation {
                 res
             }
 
+            AgentCommand::ManageSlices {
+                action,
+                axis,
+                index,
+                slice_id,
+                volume_id,
+                attribute,
+                colormap,
+                name,
+                visible,
+            } => {
+                let parse_axis = |s: Option<&str>| match s.unwrap_or("inline").to_ascii_lowercase().as_str() {
+                    "crossline" | "xl" => SliceAxis::Crossline,
+                    "zslice" | "z" | "z_slice" => SliceAxis::ZSlice,
+                    _ => SliceAxis::Inline,
+                };
+                let parse_cmap = |s: &str| match s.to_ascii_lowercase().as_str() {
+                    "rwb" | "seismic_rwb" => Some(seis_core::ColormapPreset::SeismicRwb),
+                    "bwr" | "seismic_bwr" => Some(seis_core::ColormapPreset::SeismicBwr),
+                    "gray" | "grayscale" => Some(seis_core::ColormapPreset::Grayscale),
+                    "coherence" | "coh" => Some(seis_core::ColormapPreset::Coherence),
+                    "viridis" => Some(seis_core::ColormapPreset::Viridis),
+                    "spectrum" | "rainbow" => Some(seis_core::ColormapPreset::Spectrum),
+                    "turbo" => Some(seis_core::ColormapPreset::Turbo),
+                    _ => None,
+                };
+                let parse_attr = |s: Option<&str>| match s.unwrap_or("raw").to_ascii_lowercase().as_str() {
+                    "envelope" => seis_attrib::AttributeKind::Envelope,
+                    "rms" | "rms_energy" => seis_attrib::AttributeKind::RmsEnergy { half_window: 9 },
+                    "sweetness" => seis_attrib::AttributeKind::Sweetness,
+                    "similarity" => seis_attrib::AttributeKind::Similarity {
+                        il_stepout: 1,
+                        xl_stepout: 1,
+                        z_half_window: 4,
+                    },
+                    "dip_variance" | "dip_guided_variance" => {
+                        seis_attrib::AttributeKind::DipGuidedVariance {
+                            radius_xy: 1,
+                            z_half_window: 4,
+                        }
+                    }
+                    "chaos" => seis_attrib::AttributeKind::Chaos {
+                        smooth_xy: 1,
+                        smooth_z: 3,
+                    },
+                    "gsd" => seis_attrib::AttributeKind::Gsd {
+                        freq_hz: 20.0,
+                        cycles: 3.0,
+                        phase_deg: 0.0,
+                        mode: seis_attrib::GsdMode::Convolution,
+                        max_filter_len: 129.0,
+                    },
+                    "inst_freq" => seis_attrib::AttributeKind::InstantaneousFrequency,
+                    "inst_phase" => seis_attrib::AttributeKind::InstantaneousPhase,
+                    "curv_pos" => seis_attrib::AttributeKind::CurvatureMostPos {
+                        smooth_xy: 2,
+                        smooth_z: 3,
+                    },
+                    _ => seis_attrib::AttributeKind::RawAmplitude,
+                };
+
+                let res_val: Result<serde_json::Value, String> = (|| {
+                    let v = match action.to_ascii_lowercase().as_str() {
+                        "add" => {
+                            let ax = parse_axis(axis.as_deref());
+                            let idx = index.unwrap_or_else(|| self.slice_index(ax));
+                            let vid = volume_id
+                                .map(seis_io::VolumeId)
+                                .unwrap_or_else(|| self.volumes.active_id());
+                            let attr = parse_attr(attribute.as_deref());
+                            let cm = colormap.as_deref().and_then(parse_cmap);
+                            let src = crate::slice_dialog::SliceSource::Volume {
+                                volume_id: vid,
+                                attribute: attr,
+                            };
+                            let id = self.add_extra_slice_object(ax, idx, src, cm, name);
+                            let sl = self.extra_slices.iter().find(|s| s.id == id);
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "action": "add",
+                                "slice_id": id,
+                                "name": sl.map(|s| s.name.clone()).unwrap_or_default(),
+                                "axis": ax.label(),
+                                "index": sl.map(|s| s.index).unwrap_or(idx),
+                            })
+                        }
+                        "move" => {
+                            let id = slice_id.ok_or_else(|| "slice_id required for move".to_string())?;
+                            let idx = index.ok_or_else(|| "index required for move".to_string())?;
+                            self.set_extra_slice_index(id, idx);
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "action": "move",
+                                "slice_id": id,
+                                "index": idx,
+                            })
+                        }
+                        "set_visible" => {
+                            let id = slice_id
+                                .ok_or_else(|| "slice_id required for set_visible".to_string())?;
+                            let vis = visible.unwrap_or(true);
+                            if let Some(sl) = self.extra_slices.iter_mut().find(|s| s.id == id) {
+                                sl.visible = vis;
+                            }
+                            self.sync_runtime_into_active_tab();
+                            self.dirty_extra_slices = true;
+                            self.dirty_frame = true;
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "action": "set_visible",
+                                "slice_id": id,
+                                "visible": vis,
+                            })
+                        }
+                        "remove" => {
+                            let id =
+                                slice_id.ok_or_else(|| "slice_id required for remove".to_string())?;
+                            self.remove_extra_slice(id);
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "action": "remove",
+                                "slice_id": id,
+                            })
+                        }
+                        _ => {
+                            let extras: Vec<_> = self
+                                .extra_slices
+                                .iter()
+                                .map(|s| {
+                                    json!({
+                                        "id": s.id,
+                                        "name": s.name,
+                                        "axis": s.axis.label(),
+                                        "index": s.index,
+                                        "visible": s.visible,
+                                        "source": self.slice_source_badge(&s.source),
+                                        "colormap": format!("{:?}", s.mapper.preset),
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "action": "list",
+                                "primary": {
+                                    "inline": { "index": self.il_idx, "visible": self.show_inline },
+                                    "crossline": { "index": self.xl_idx, "visible": self.show_crossline },
+                                    "zslice": { "index": self.z_idx, "visible": self.show_zslice },
+                                },
+                                "extra_slices": extras,
+                            })
+                        }
+                    };
+                    Ok(v)
+                })();
+                match res_val {
+                    Ok(val) => {
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.push_agent_provenance(
+                            &actor,
+                            "manage_slices",
+                            format!("Managed 3D slices (action={action})"),
+                            ms,
+                        );
+                        Ok((val, MutationFlags::default()))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
             AgentCommand::CaptureLiveViewport { output_path } => {
                 let out_p = Path::new(&output_path);
                 if let Some(parent) = out_p.parent()
