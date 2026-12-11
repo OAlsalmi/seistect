@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
+use rayon::prelude::*;
 use seis_attrib::{
     AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig, MojoBackend,
     RustCpuBackend, SpectralRgbResult, compute_gsd_rgb, compute_structure_tensor_dip,
@@ -995,45 +996,25 @@ impl SeisWorkstation {
             SliceAxis::ZSlice => (&self.zslice_prim, self.zslice_ovl.as_ref()),
         };
 
-        let w = (prim.width as u32).max(1);
-        let h = (prim.height as u32).max(1);
-        let p_lut = self.primary_mapper.build_lut_256();
-        let (p_lo, p_hi) = self.primary_mapper.effective_range();
-        let p_span = (p_hi - p_lo).max(1e-6);
-
-        let o_lut = self.overlay_mapper.build_lut_256();
-        let (o_lo, o_hi) = self.overlay_mapper.effective_range();
-        let o_span = (o_hi - o_lo).max(1e-6);
-        let o_op = self.overlay_mapper.opacity;
-
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for (idx, &v) in prim.values.iter().enumerate() {
-            let t = ((v - p_lo) / p_span).clamp(0.0, 1.0);
-            let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
-
-            if self.overlay_enabled
-                && let Some(ov) = ovl
-                && let Some(&ov_val) = ov.values.get(idx)
-            {
-                let ot = ((ov_val - o_lo) / o_span).clamp(0.0, 1.0);
-                let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
-                let a = (ocol[3] as f32 / 255.0) * o_op;
-                for ch in 0..3 {
-                    rgb[ch] = ((rgb[ch] as f32) * (1.0 - a) + (ocol[ch] as f32) * a)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
-            }
-            bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+        let ovl_spec = if self.overlay_enabled {
+            ovl.map(|ov| (ov.values.as_slice(), ov.width, ov.height, &self.overlay_mapper))
+        } else {
+            None
+        };
+        let buf = render_scalar_2d_bgra(
+            &prim.values,
+            prim.width,
+            prim.height,
+            ovl_spec,
+            &self.primary_mapper,
+            self.smooth_interp,
+            None,
+        );
+        let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
+        if let Some(old) = self.section_2d_images[slot].replace(new_img) {
+            cx.drop_image(old, Some(window));
         }
-
-        if let Some(buf) = RgbaImage::from_raw(w, h, bgra) {
-            let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
-            if let Some(old) = self.section_2d_images[slot].replace(new_img) {
-                cx.drop_image(old, Some(window));
-            }
-            self.section_2d_dirty_axes[slot] = false;
-        }
+        self.section_2d_dirty_axes[slot] = false;
         self.section_2d_images[slot].clone()
     }
 
@@ -1205,27 +1186,20 @@ impl SeisWorkstation {
             return;
         }
         let s = &self.random_section.slice;
-        let w = (s.width as u32).max(1);
-        let h = (s.height as u32).max(1);
-        let lut = self.primary_mapper.build_lut_256();
-        let (lo, hi) = self.primary_mapper.effective_range();
-        let span = (hi - lo).max(1e-6);
-
-        // Build BGRA bytes directly for GPUI RenderImage
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for &v in &s.values {
-            let t = ((v - lo) / span).clamp(0.0, 1.0);
-            let idx = (t * 255.0).round() as usize;
-            let c = lut[idx.min(255)];
-            bgra.extend_from_slice(&[c[2], c[1], c[0], 255]);
+        let buf = render_scalar_2d_bgra(
+            &s.values,
+            s.width,
+            s.height,
+            None,
+            &self.primary_mapper,
+            self.smooth_interp,
+            None,
+        );
+        let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
+        if let Some(old) = self.random_image.replace(new_img) {
+            cx.drop_image(old, Some(window));
         }
-        if let Some(buf) = RgbaImage::from_raw(w, h, bgra) {
-            let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
-            if let Some(old) = self.random_image.replace(new_img) {
-                cx.drop_image(old, Some(window));
-            }
-            self.dirty_random_img = false;
-        }
+        self.dirty_random_img = false;
     }
 
     pub fn slice_index(&self, axis: SliceAxis) -> usize {
@@ -2056,9 +2030,291 @@ pub fn default_synthetic_notes() -> &'static str {
      - Meandering fluvial channel visible on Z-slice ~540 ms (idx 135)\n\
      - Deviated exploration well EXP-1 with GR / DT / RHOB logs\n\n\
      3D CONTROLS:\n\
-     - Left-Drag: Orbit  |  Right/Middle-Drag: Pan  |  Scroll: Zoom\n\
-     - Ctrl + Left-Drag (or Slide mode): Drag any slice directly in 3D\n\
-     - Shift/Alt + Scroll: Step hovered slice 1 bin\n\
-     - Shift + Click (or Seed mode): Drop horizon seed & MPE auto-track\n\
+     - Left-Drag on Slice: Pick & drag slice in 3D space\n\
+     - Left-Drag Empty / Alt+Left-Drag: Orbit  |  Right/Middle-Drag: Pan  |  Scroll: Zoom\n\
      - Right-Click on slice: Context menu  |  Double-Click: Focus camera"
+}
+
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Sample a 2D `f32` seismic grid at continuous pixel coordinates `(fx, fy)` in amplitude space.
+/// Uses Catmull-Rom bicubic interpolation when `smooth == true` (with automatic NaN-safe
+/// bilinear/nearest fallback near gaps), or crisp nearest-neighbor when `smooth == false`.
+pub fn sample_grid_2d(
+    values: &[f32],
+    src_w: usize,
+    src_h: usize,
+    fx: f32,
+    fy: f32,
+    smooth: bool,
+) -> f32 {
+    if src_w == 0 || src_h == 0 || values.is_empty() {
+        return 0.0;
+    }
+    let max_x = (src_w - 1) as isize;
+    let max_y = (src_h - 1) as isize;
+    if !smooth || src_w < 2 || src_h < 2 {
+        let ix = (fx.round() as isize).clamp(0, max_x) as usize;
+        let iy = (fy.round() as isize).clamp(0, max_y) as usize;
+        return values.get(iy * src_w + ix).copied().unwrap_or(f32::NAN);
+    }
+
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+
+    let at = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
+        values[cy * src_w + cx]
+    };
+
+    // Check center 2x2 neighborhood first for NaN gaps
+    let c00 = at(x0, y0);
+    let c10 = at(x0 + 1, y0);
+    let c01 = at(x0, y0 + 1);
+    let c11 = at(x0 + 1, y0 + 1);
+    if !c00.is_finite() || !c10.is_finite() || !c01.is_finite() || !c11.is_finite() {
+        let ix = (fx.round() as isize).clamp(0, max_x) as usize;
+        let iy = (fy.round() as isize).clamp(0, max_y) as usize;
+        return values[iy * src_w + ix];
+    }
+
+    // Separable 4x4 Catmull-Rom bicubic in f32 amplitude space
+    let mut rows = [0.0f32; 4];
+    for (rj, dy) in (-1isize..=2).enumerate() {
+        let y = y0 + dy;
+        let v0 = at(x0 - 1, y);
+        let v1 = at(x0, y);
+        let v2 = at(x0 + 1, y);
+        let v3 = at(x0 + 2, y);
+        if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !v3.is_finite() {
+            // Clean bilinear fallback near horizon/hiatus gap boundaries
+            let top = c00 + (c10 - c00) * tx;
+            let bot = c01 + (c11 - c01) * tx;
+            return top + (bot - top) * ty;
+        }
+        rows[rj] = catmull_rom(v0, v1, v2, v3, tx);
+    }
+    catmull_rom(rows[0], rows[1], rows[2], rows[3], ty)
+}
+
+fn target_2d_dims(src_w: usize, src_h: usize) -> (usize, usize) {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    // Upsample small seismic grids cleanly to crisp ~1100–1440px display resolution so
+    // amplitude interpolation happens BEFORE colormap LUT lookup (sharp white zero-crossings!).
+    let scale_x = (1280.0 / sw as f32).clamp(1.0, 6.0);
+    let scale_y = (1080.0 / sh as f32).clamp(1.0, 5.0);
+    let dst_w = ((sw as f32 * scale_x).round() as usize).clamp(sw, 1600);
+    let dst_h = ((sh as f32 * scale_y).round() as usize).clamp(sh, 1280);
+    (dst_w, dst_h)
+}
+
+/// High-resolution parallel 2D seismic rasterizer: resamples `f32` amplitudes via Catmull-Rom
+/// bicubic interpolation BEFORE applying the 256-entry colormap LUT, outputting GPUI-native BGRA.
+pub fn render_scalar_2d_bgra(
+    values: &[f32],
+    src_w: usize,
+    src_h: usize,
+    overlay: Option<(&[f32], usize, usize, &ColorMapper)>,
+    primary: &ColorMapper,
+    smooth: bool,
+    nan_bgra: Option<[u8; 4]>,
+) -> RgbaImage {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let (dst_w, dst_h) = target_2d_dims(sw, sh);
+
+    let p_lut = primary.build_lut_256();
+    let (p_lo, p_hi) = primary.effective_range();
+    let p_span = (p_hi - p_lo).max(1e-6);
+
+    let ovl_prep = overlay.map(|(ov, ow, oh, om)| {
+        let (o_lo, o_hi) = om.effective_range();
+        (
+            ov,
+            ow.max(1),
+            oh.max(1),
+            om.build_lut_256(),
+            o_lo,
+            (o_hi - o_lo).max(1e-6),
+            om.opacity,
+        )
+    });
+
+    let sx_ratio = if dst_w > 1 {
+        (sw - 1) as f32 / (dst_w - 1) as f32
+    } else {
+        0.0
+    };
+    let sy_ratio = if dst_h > 1 {
+        (sh - 1) as f32 / (dst_h - 1) as f32
+    } else {
+        0.0
+    };
+
+    let mut bgra = vec![0u8; dst_w * dst_h * 4];
+    bgra.par_chunks_mut(dst_w * 4)
+        .enumerate()
+        .for_each(|(dy, row)| {
+            let fy = dy as f32 * sy_ratio;
+            for dx in 0..dst_w {
+                let fx = dx as f32 * sx_ratio;
+                let v = sample_grid_2d(values, sw, sh, fx, fy, smooth);
+                let out_px = if !v.is_finite() {
+                    if let Some(bg) = nan_bgra {
+                        bg
+                    } else {
+                        [24, 17, 13, 255]
+                    }
+                } else {
+                    let t = ((v - p_lo) / p_span).clamp(0.0, 1.0);
+                    let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
+
+                    if let Some((ov, ow, oh, ref o_lut, o_lo, o_span, o_op)) = ovl_prep {
+                        let ofx = if dst_w > 1 {
+                            (dx as f32 / (dst_w - 1) as f32) * (ow - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        let ofy = if dst_h > 1 {
+                            (dy as f32 / (dst_h - 1) as f32) * (oh - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        let ov_val = sample_grid_2d(ov, ow, oh, ofx, ofy, smooth);
+                        if ov_val.is_finite() {
+                            let ot = ((ov_val - o_lo) / o_span).clamp(0.0, 1.0);
+                            let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
+                            let a = (ocol[3] as f32 / 255.0) * o_op;
+                            for ch in 0..3 {
+                                rgb[ch] = ((rgb[ch] as f32) * (1.0 - a) + (ocol[ch] as f32) * a)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                    [rgb[2], rgb[1], rgb[0], 255]
+                };
+                let off = dx * 4;
+                row[off..off + 4].copy_from_slice(&out_px);
+            }
+        });
+
+    RgbaImage::from_raw(dst_w as u32, dst_h as u32, bgra)
+        .unwrap_or_else(|| RgbaImage::new(1, 1))
+}
+
+/// High-resolution parallel 2D Spectral / Horizon Probe RGB rasterizer: resamples `R, G, B`
+/// float channels in amplitude space BEFORE scaling/clamping and outputs GPUI-native BGRA.
+#[allow(clippy::too_many_arguments)]
+pub fn render_rgb_2d_bgra(
+    src_w: usize,
+    src_h: usize,
+    r_vals: &[f32],
+    g_vals: &[f32],
+    b_vals: &[f32],
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    log_scale: bool,
+    smooth: bool,
+) -> RgbaImage {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let (dst_w, dst_h) = target_2d_dims(sw, sh);
+    let sx_ratio = if dst_w > 1 {
+        (sw - 1) as f32 / (dst_w - 1) as f32
+    } else {
+        0.0
+    };
+    let sy_ratio = if dst_h > 1 {
+        (sh - 1) as f32 / (dst_h - 1) as f32
+    } else {
+        0.0
+    };
+    let transform = |v: f32| -> f32 {
+        let a = v.abs();
+        if log_scale { (1.0 + a * 8.0).ln() } else { a }
+    };
+
+    let mut bgra = vec![0u8; dst_w * dst_h * 4];
+    bgra.par_chunks_mut(dst_w * 4)
+        .enumerate()
+        .for_each(|(dy, row)| {
+            let fy = dy as f32 * sy_ratio;
+            for dx in 0..dst_w {
+                let fx = dx as f32 * sx_ratio;
+                let rv = sample_grid_2d(r_vals, sw, sh, fx, fy, smooth);
+                let gv = sample_grid_2d(g_vals, sw, sh, fx, fy, smooth);
+                let bv = sample_grid_2d(b_vals, sw, sh, fx, fy, smooth);
+                let px_bgra = if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+                    [24, 17, 13, 255]
+                } else {
+                    let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
+                    let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
+                    let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
+                    [b, g, r, 255]
+                };
+                let off = dx * 4;
+                row[off..off + 4].copy_from_slice(&px_bgra);
+            }
+        });
+
+    RgbaImage::from_raw(dst_w as u32, dst_h as u32, bgra)
+        .unwrap_or_else(|| RgbaImage::new(1, 1))
+}
+
+#[cfg(test)]
+mod render_2d_tests {
+    use super::*;
+
+    #[test]
+    fn high_res_float_resampling_preserves_crisp_white_zero_crossing() {
+        // Vertical step from -1.0 (blue) to +1.0 (red) across 4 rows.
+        // Float-space interpolation passes through 0.0 -> crisp white (R,G,B > 235),
+        // NOT muddy RGB-blended purple!
+        let src_w = 4;
+        let src_h = 4;
+        let mut vals = vec![0.0f32; src_w * src_h];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                vals[y * src_w + x] = if y < 2 { -1.0 } else { 1.0 };
+            }
+        }
+        let mapper = ColorMapper {
+            preset: ColormapPreset::SeismicRwb,
+            clip_min: -1.0,
+            clip_max: 1.0,
+            symmetric: true,
+            reverse: false,
+            opacity: 1.0,
+        };
+        let img = render_scalar_2d_bgra(&vals, src_w, src_h, None, &mapper, true, None);
+        assert!(img.width() >= src_w as u32 && img.height() >= src_h as u32);
+        // Exact midpoint in float space must evaluate to 0.0
+        let mid_amp = sample_grid_2d(&vals, src_w, src_h, 1.5, 1.5, true);
+        assert!(mid_amp.abs() < 1e-4, "expected 0.0 at midpoint, got {mid_amp}");
+        // And the rendered column must pass cleanly through near-white (high green channel > 180),
+        // never muddy RGB-blended purple (where green stays low ~30)!
+        let x = img.width() / 2;
+        let has_white_crossing = (0..img.height()).any(|y| {
+            let p = img.get_pixel(x, y).0;
+            p[0] > 160 && p[1] > 185 && p[2] > 160
+        });
+        assert!(
+            has_white_crossing,
+            "expected crisp white zero crossing in float-space upsampling"
+        );
+    }
 }

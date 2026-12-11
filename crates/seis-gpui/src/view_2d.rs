@@ -18,7 +18,9 @@ use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
 use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
-use crate::state::{InteractionMode, SeisWorkstation};
+use crate::state::{
+    InteractionMode, SeisWorkstation, render_rgb_2d_bgra, render_scalar_2d_bgra,
+};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
     ACCENT_ZSLICE, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
@@ -1056,8 +1058,9 @@ impl SeisWorkstation {
             window.drop_image(old).ok();
         }
 
-        // Helper: map 3 channel arrays into an RgbaImage with percentile clip, optional log stretch,
+        // Helper: map 3 channel arrays into a high-res BGRA image with percentile clip, optional log stretch,
         // and Balanced noise-safe gain floor (prevents dead noise bands from stretching to 255).
+        let smooth_interp = self.smooth_interp;
         let render_rgb_grids = |n_il: usize,
                                 n_xl: usize,
                                 r_vals: &[f32],
@@ -1097,22 +1100,18 @@ impl SeisWorkstation {
                 sb = sb.max(floor);
             }
 
-            let mut rgba = RgbaImage::new(n_xl as u32, n_il as u32);
-            for il in 0..n_il {
-                for xl in 0..n_xl {
-                    let idx = il * n_xl + xl;
-                    let (rv, gv, bv) = (r_vals[idx], g_vals[idx], b_vals[idx]);
-                    if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
-                        rgba.put_pixel(xl as u32, il as u32, image::Rgba([13, 17, 24, 255]));
-                        continue;
-                    }
-                    let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
-                    let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
-                    let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba.put_pixel(xl as u32, il as u32, image::Rgba([r, g, b, 255]));
-                }
-            }
-            rgba
+            render_rgb_2d_bgra(
+                n_xl,
+                n_il,
+                r_vals,
+                g_vals,
+                b_vals,
+                sr,
+                sg,
+                sb,
+                log_scale,
+                smooth_interp,
+            )
         };
 
         // Resolve the 3 unstretched source bricks according to explicit RgbSourceMode
@@ -1338,18 +1337,15 @@ impl SeisWorkstation {
             reverse: false,
             opacity: 1.0,
         };
-        let mut rgba = RgbaImage::new(map.n_xl as u32, map.n_il as u32);
-        for il in 0..map.n_il {
-            for xl in 0..map.n_xl {
-                let v = map.values[il * map.n_xl + xl];
-                let px_rgba = if v.is_finite() {
-                    mapper.map_rgba(v)
-                } else {
-                    [13, 17, 24, 255]
-                };
-                rgba.put_pixel(xl as u32, il as u32, image::Rgba(px_rgba));
-            }
-        }
+        let rgba = render_scalar_2d_bgra(
+            &map.values,
+            map.n_xl,
+            map.n_il,
+            None,
+            &mapper,
+            self.smooth_interp,
+            Some([24, 17, 13, 255]), // BGRA deep slate for NaN gaps
+        );
         let frame = Frame::new(rgba);
         let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
         self.map_attr_image = Some(ri.clone());
@@ -1387,18 +1383,18 @@ impl SeisWorkstation {
         let sec = extract_random_line(self.volume.as_ref(), &waypoints);
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
-        let mut rgba = RgbaImage::new(width as u32, height as u32);
-        for z in 0..height {
-            for x in 0..width {
-                let v = sec.slice.values[z * width + x];
-                rgba.put_pixel(
-                    x as u32,
-                    z as u32,
-                    image::Rgba(self.primary_mapper.map_rgba(v)),
-                );
-            }
-        }
-        // Compute normalized u position of each well along the composite line + draw vertical well sticks
+        let mut rgba = render_scalar_2d_bgra(
+            &sec.slice.values,
+            width,
+            height,
+            None,
+            &self.primary_mapper,
+            self.smooth_interp,
+            None,
+        );
+        let dst_w = rgba.width() as usize;
+        let dst_h = rgba.height() as usize;
+        // Compute normalized u position of each well along the composite line + draw crisp well sticks
         self.well_section_markers.clear();
         let z_span = (survey.z.stop() - survey.z.start).max(1e-5);
         for &wi in &well_indices {
@@ -1416,27 +1412,34 @@ impl SeisWorkstation {
                 }
             }
             let u = best_x as f32 / (width.saturating_sub(1).max(1) as f32);
+            let dst_x = ((u * (dst_w.saturating_sub(1)) as f32).round() as usize).min(dst_w - 1);
             let mlist: Vec<(String, f32)> = w
                 .markers
                 .iter()
                 .map(|m| (m.name.clone(), ((m.z_value - survey.z.start) / z_span).clamp(0.0, 1.0)))
                 .collect();
-            // Paint crisp bright vertical well stick directly onto the composite section raster
-            let col_px = [
-                (w.color[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (w.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+            // Paint crisp bright vertical well stick directly onto the composite section raster (BGRA!)
+            let col_bgra = [
                 (w.color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                (w.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (w.color[0].clamp(0.0, 1.0) * 255.0) as u8,
                 255u8,
             ];
-            for z in 0..height {
-                rgba.put_pixel(best_x as u32, z as u32, image::Rgba(col_px));
+            for z in 0..dst_h {
+                for dx in 0..=1 {
+                    let px_x = (dst_x + dx).min(dst_w - 1) as u32;
+                    rgba.put_pixel(px_x, z as u32, image::Rgba(col_bgra));
+                }
             }
             for (_, mv) in &mlist {
-                let mz = (mv * (height - 1) as f32).round() as usize;
-                let lo = best_x.saturating_sub(3);
-                let hi = (best_x + 3).min(width - 1);
+                let mz = ((mv * (dst_h - 1) as f32).round() as usize).min(dst_h - 1);
+                let lo = dst_x.saturating_sub(7);
+                let hi = (dst_x + 7).min(dst_w - 1);
                 for x in lo..=hi {
                     rgba.put_pixel(x as u32, mz as u32, image::Rgba([255, 255, 255, 255]));
+                    if mz + 1 < dst_h {
+                        rgba.put_pixel(x as u32, (mz + 1) as u32, image::Rgba([255, 255, 255, 255]));
+                    }
                 }
             }
             self.well_section_markers

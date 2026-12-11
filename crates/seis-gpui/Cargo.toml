@@ -15,6 +15,7 @@ glam.workspace = true
 gpui = "0.2.2"
 image = "0.25"
 log.workspace = true
+rayon.workspace = true
 rfd.workspace = true
 rustfft.workspace = true
 seis-agent.workspace = true
