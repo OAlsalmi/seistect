@@ -174,21 +174,73 @@ impl SeisWorkstation {
 
             if self.tree_open_surveys {
                 let active_vol_id = self.volumes.active_id();
+                let is_3d_tab = active_kind == Some(VizWindowKind::Scene3D);
+                let any_primary_shown = active_tab.as_ref().is_some_and(|t| {
+                    t.vis.show_inline || t.vis.show_crossline || t.vis.show_zslice || t.vis.show_cloud
+                });
                 let mut vol_list = div().flex().flex_col().gap(px(3.));
                 for entry in self.volumes.entries() {
                     let vid = entry.meta.id;
                     let is_active = vid == active_vol_id;
+                    let is_vol_shown = if is_3d_tab {
+                        is_active && any_primary_shown
+                    } else {
+                        is_active
+                    };
                     let role = entry.meta.role;
                     let accent = role.accent_hex();
                     let name = entry.meta.name.clone();
                     let badge = role.short_badge();
+                    let toggle_ctrl: AnyElement = if is_3d_tab {
+                        checkbox(
+                            ("tvol-cb", vid.0),
+                            is_vol_shown,
+                            accent,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let cur_active = this.volumes.active_id() == vid;
+                                let cur_shown = this.show_inline
+                                    || this.show_crossline
+                                    || this.show_zslice
+                                    || this.vol_render.enabled;
+                                if cur_active && cur_shown {
+                                    this.show_inline = false;
+                                    this.show_crossline = false;
+                                    this.show_zslice = false;
+                                    this.vol_render.enabled = false;
+                                } else {
+                                    if !cur_active {
+                                        this.select_volume(vid);
+                                    }
+                                    this.show_inline = true;
+                                    this.show_crossline = true;
+                                    this.show_zslice = true;
+                                }
+                                this.sync_runtime_into_active_tab();
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        radio_box(
+                            ("tvol-rad", vid.0),
+                            is_active,
+                            accent,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_volume(vid);
+                                cx.notify();
+                            }),
+                        )
+                    };
                     vol_list = vol_list.child(
                         div()
                             .id(("tree-vol-entry", vid.0))
                             .px(px(6.))
                             .py(px(3.5))
                             .rounded(px(5.))
-                            .bg(if is_active {
+                            .bg(if is_vol_shown {
                                 c(BG_ACTIVE_TINT)
                             } else {
                                 c(0x111722)
@@ -202,7 +254,30 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.select_volume(vid);
+                                    if is_3d_tab {
+                                        let cur_active = this.volumes.active_id() == vid;
+                                        let cur_shown = this.show_inline
+                                            || this.show_crossline
+                                            || this.show_zslice
+                                            || this.vol_render.enabled;
+                                        if cur_active && cur_shown {
+                                            this.show_inline = false;
+                                            this.show_crossline = false;
+                                            this.show_zslice = false;
+                                            this.vol_render.enabled = false;
+                                        } else {
+                                            if !cur_active {
+                                                this.select_volume(vid);
+                                            }
+                                            this.show_inline = true;
+                                            this.show_crossline = true;
+                                            this.show_zslice = true;
+                                        }
+                                        this.sync_runtime_into_active_tab();
+                                        this.mark_frame_dirty();
+                                    } else {
+                                        this.select_volume(vid);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -211,25 +286,16 @@ impl SeisWorkstation {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .child(radio_box(
-                                        ("tvol-rad", vid.0),
-                                        is_active,
-                                        accent,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.select_volume(vid);
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    .child(toggle_ctrl)
                                     .child(
                                         div()
                                             .text_size(px(10.5))
-                                            .font_weight(if is_active {
+                                            .font_weight(if is_vol_shown {
                                                 gpui::FontWeight::SEMIBOLD
                                             } else {
                                                 gpui::FontWeight::NORMAL
                                             })
-                                            .text_color(if is_active {
+                                            .text_color(if is_vol_shown {
                                                 c(TEXT_PRIMARY)
                                             } else {
                                                 c(TEXT_SECONDARY)

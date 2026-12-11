@@ -316,6 +316,32 @@ impl WindowVisibility {
         }
     }
 
+    /// Clean blank-canvas visibility for 3D windows on application launch:
+    /// ZERO surfaces, slices, clouds, faults, points, or wells ticked until explicitly toggled ON.
+    pub fn new_empty_3d(
+        n_hor: usize,
+        n_flt: usize,
+        n_pts: usize,
+        well_curve_counts: &[usize],
+    ) -> Self {
+        let n_wells = well_curve_counts.len();
+        Self {
+            show_inline: false,
+            show_crossline: false,
+            show_zslice: false,
+            show_cloud: false,
+            extra_slices: Vec::new(),
+            horizons: vec![false; n_hor],
+            faults: vec![false; n_flt],
+            point_sets: vec![false; n_pts],
+            geobodies: Vec::new(),
+            wells: vec![false; n_wells],
+            well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
+            well_seismic_tie: vec![false; n_wells],
+            well_synthetic: vec![false; n_wells],
+        }
+    }
+
     /// Explicit-by-default visibility for Well Log windows: ZERO presets or auto-enabled tracks!
     /// Nothing appears until the user explicitly checks a well/curve or has pinned it.
     pub fn new_explicit_logs(
@@ -769,7 +795,13 @@ impl SeisWorkstation {
             .filter(|t| t.kind == VizWindowKind::Scene3D)
             .count()
             + 1;
-        let vis = self.make_default_window_vis();
+        let curve_counts: Vec<usize> = self.wells.iter().map(|w| w.logs.len()).collect();
+        let vis = WindowVisibility::new_empty_3d(
+            self.horizons.len(),
+            self.faults.len(),
+            self.point_sets.len(),
+            &curve_counts,
+        );
         let tab = VizWindow::new_3d(id, seq, vis);
         let name = tab.title.clone();
         if !self.viz_tabs.is_empty() {
@@ -2042,6 +2074,21 @@ mod tests {
         assert!(tab_log.vis.is_curve_checked(2, 1));
         assert!(tab_log.vis.is_tie_checked(0));
         assert!(!tab_log.vis.is_tie_checked(2));
+    }
+
+    #[test]
+    fn empty_3d_launch_visibility_starts_with_nothing_checked() {
+        let vis = WindowVisibility::new_empty_3d(2, 1, 1, &[4, 4]);
+        assert!(!vis.show_inline);
+        assert!(!vis.show_crossline);
+        assert!(!vis.show_zslice);
+        assert!(!vis.show_cloud);
+        assert!(vis.horizons.iter().all(|&v| !v));
+        assert!(vis.faults.iter().all(|&v| !v));
+        assert!(vis.point_sets.iter().all(|&v| !v));
+        assert!(vis.wells.iter().all(|&v| !v));
+        assert!(vis.geobodies.iter().all(|&v| !v));
+        assert!(vis.extra_slices.is_empty());
     }
 
     #[test]

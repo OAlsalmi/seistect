@@ -534,27 +534,36 @@ impl SeisWorkstation {
         let random_waypoints = default_random_waypoints(&survey);
         let random_section = extract_random_line(volume.as_ref(), &random_waypoints);
 
-        // Seed 3 default closable visualization tabs (3D Window 1, 2D Inline #1, explicit Well Logs)
+        // Start with an empty 3D canvas on application launch (zero surfaces, slices, or overlays ticked
+        // until the user explicitly toggles a seismic volume or object ON in the Object Tree).
+        let mut horizons = horizons;
+        let mut faults = faults;
+        let mut point_sets = point_sets;
+        let mut wells = wells;
+        for h in &mut horizons {
+            h.visible = false;
+        }
+        for f in &mut faults {
+            f.visible = false;
+        }
+        for p in &mut point_sets {
+            p.visible = false;
+        }
+        for w in &mut wells {
+            w.visible = false;
+        }
+
+        // Seed 3 default closable visualization tabs (blank 3D Window 1, 2D Inline #1, explicit Well Logs)
         // each with independent Object Tree checkbox visibility!
         let well_curve_counts: Vec<usize> = wells.iter().map(|w| w.logs.len()).collect();
-        let mut init_vis = WindowVisibility::new(
+        let empty_3d_vis = WindowVisibility::new_empty_3d(
             horizons.len(),
             faults.len(),
             point_sets.len(),
             &well_curve_counts,
         );
-        for (i, h) in horizons.iter().enumerate() {
-            init_vis.horizons[i] = h.visible;
-        }
-        for (i, f) in faults.iter().enumerate() {
-            init_vis.faults[i] = f.visible;
-        }
-        for (i, p) in point_sets.iter().enumerate() {
-            init_vis.point_sets[i] = p.visible;
-        }
-        for (i, w) in wells.iter().enumerate() {
-            init_vis.wells[i] = w.visible;
-        }
+        let mut init_2d_vis = empty_3d_vis.clone();
+        init_2d_vis.show_inline = true;
         let log_vis = WindowVisibility::new_explicit_logs(
             horizons.len(),
             faults.len(),
@@ -562,8 +571,8 @@ impl SeisWorkstation {
             &well_curve_counts,
         );
         let viz_tabs = vec![
-            VizWindow::new_3d(1, 1, init_vis.clone()),
-            VizWindow::new_2d(2, 1, SliceAxis::Inline, init_vis),
+            VizWindow::new_3d(1, 1, empty_3d_vis),
+            VizWindow::new_2d(2, 1, SliceAxis::Inline, init_2d_vis),
             VizWindow::new_logs(3, 1, "Well Logs", log_vis),
         ];
 
@@ -580,9 +589,9 @@ impl SeisWorkstation {
             xl_idx,
             z_idx,
             z_exaggeration: 1.0,
-            show_inline: true,
-            show_crossline: true,
-            show_zslice: true,
+            show_inline: false,
+            show_crossline: false,
+            show_zslice: false,
             show_bbox: true,
             smooth_interp: true,
             vol_render: VolumeRenderParams::default(),
