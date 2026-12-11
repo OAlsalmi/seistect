@@ -340,8 +340,13 @@ impl SeisWorkstation {
                     xl_sup.is_supported()
                         && active_tab.as_ref().is_some_and(|t| t.vis.show_crossline)
                 };
-                let z_checked =
-                    z_sup.is_supported() && active_tab.as_ref().is_some_and(|t| t.vis.show_zslice);
+                let z_checked = if is_2d_sec {
+                    active_tab
+                        .as_ref()
+                        .is_some_and(|t| t.section_axis == SliceAxis::ZSlice)
+                } else {
+                    z_sup.is_supported() && active_tab.as_ref().is_some_and(|t| t.vis.show_zslice)
+                };
                 let cloud_checked = cloud_sup.is_supported()
                     && active_tab.as_ref().is_some_and(|t| t.vis.show_cloud);
 
@@ -1906,6 +1911,7 @@ impl SeisWorkstation {
                         && tab.kind.can_display(obj_kind)
                     {
                         tab.section_axis = axis;
+                        tab.section_well_composite = false;
                         tab.title = format!("2D {}", axis.label());
                     }
                     let idx = this.active_viz_tab;

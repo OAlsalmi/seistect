@@ -47,8 +47,6 @@ impl SeisWorkstation {
             .map(|t| {
                 let ax = if is_map {
                     SliceAxis::ZSlice
-                } else if t.section_axis == SliceAxis::ZSlice {
-                    SliceAxis::Inline
                 } else {
                     t.section_axis
                 };
@@ -262,6 +260,11 @@ impl SeisWorkstation {
                 );
             }
         } else {
+            let z_btn_lbl = if survey.z_domain == seis_core::ZDomain::TimeMs {
+                "Time Slice"
+            } else {
+                "Z-Slice"
+            };
             left_controls = left_controls
                 .child(axis_btn("v2d-il", SliceAxis::Inline, "Inline", ACCENT_INLINE))
                 .child(axis_btn(
@@ -269,6 +272,12 @@ impl SeisWorkstation {
                     SliceAxis::Crossline,
                     "Crossline",
                     ACCENT_CROSSLINE,
+                ))
+                .child(axis_btn(
+                    "v2d-z",
+                    SliceAxis::ZSlice,
+                    z_btn_lbl,
+                    ACCENT_ZSLICE,
                 ))
                 .child(
                     div()
@@ -530,7 +539,7 @@ impl SeisWorkstation {
         let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let bounds_move = bounds_cell.clone();
         let bounds_down = bounds_cell.clone();
-        let show_wiggles = !is_map && show_wiggles_raw;
+        let show_wiggles = !is_map && axis != SliceAxis::ZSlice && show_wiggles_raw;
 
         let active_slice = match axis {
             SliceAxis::Inline => self.inline_prim.clone(),
@@ -722,7 +731,7 @@ impl SeisWorkstation {
         // Footer probe readout
         let probe = if let Some((il_f, xl_f, z_f, amp)) = self.section_2d_hover {
             format!(
-                "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  Amp {:+.3}   |   Click: Move Crosshair · Shift+Click: Horizon Seed · Scroll: Step Slice",
+                "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  Amp {:+.3}   |   Click: Move Crosshair · Scroll: Step Slice",
                 survey.inline.start as f32 + il_f * survey.inline.step as f32,
                 survey.crossline.start as f32 + xl_f * survey.crossline.step as f32,
                 survey.z.start + z_f * survey.z.step,
@@ -731,7 +740,7 @@ impl SeisWorkstation {
             )
         } else {
             format!(
-                "2D {} View  ·  {}   |   Click: Jump Intersection · Shift+Click: Horizon Seed · Scroll: Step Slice",
+                "2D {} View  ·  {}   |   Click: Jump Intersection · Scroll: Step Slice",
                 axis.label(),
                 self.primary_attrib.display_name()
             )

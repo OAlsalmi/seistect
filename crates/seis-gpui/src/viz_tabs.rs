@@ -148,15 +148,18 @@ impl VizWindowKind {
             ) => MultiToggle,
             (Self::Scene3D, WellLogCurve | SeismicWellTie) => Unsupported,
 
-            // 2D Seismic Section (vertical Inline / Crossline): exclusive IL/XL + projected overlays
-            (Self::Section2D, SeismicInline | SeismicCrossline) => ExclusiveSelect,
+            // 2D Seismic Section: exclusive Inline / Crossline / Time-Z Slice + projected overlays
+            (
+                Self::Section2D,
+                SeismicInline | SeismicCrossline | SeismicZSlice,
+            ) => ExclusiveSelect,
             (
                 Self::Section2D,
                 HorizonSurface | FaultSurface | PointSet | WellTrajectory | Geobody,
             ) => MultiToggle,
             (
                 Self::Section2D,
-                SeismicZSlice | SeismicVolumeCloud | WellLogCurve | SeismicWellTie,
+                SeismicVolumeCloud | WellLogCurve | SeismicWellTie,
             ) => Unsupported,
 
             // 2D Map / Z-Slice (plan view): Z-Slice + horizon Z-contours + fault traces + pierce pts
@@ -226,7 +229,9 @@ impl VizWindowKind {
     pub fn supported_summary(self) -> &'static str {
         match self {
             Self::Scene3D => "Slices · 3D Cloud · Horizons · Faults · Points · Wells · Geobodies",
-            Self::Section2D => "Inline / Crossline / Well-Line · Horizons · Faults · Wells · Geobodies",
+            Self::Section2D => {
+                "Inline / Crossline / Time-Z Slice / Well-Line · Horizons · Faults · Wells · Geobodies"
+            }
             Self::Map2D => "Z-Slice / Horizon Attr / Isopach / Stratal · Contours · Geobodies",
             Self::WellLogs => "Wells (multi) · Log Curves · Seismic Tie / Synthetic",
             Self::Wheeler => "Chronostrat Inline/Crossline (RGT) · Horizons · Wells",
@@ -254,7 +259,7 @@ impl TreeObjectKind {
     pub fn compatible_hint(self) -> &'static str {
         match self {
             Self::SeismicInline | Self::SeismicCrossline => "3D / 2D Sec",
-            Self::SeismicZSlice => "3D / 2D Map",
+            Self::SeismicZSlice => "3D / 2D / Map",
             Self::SeismicVolumeCloud => "3D only",
             Self::HorizonSurface | Self::FaultSurface | Self::PointSet => "3D / 2D",
             Self::WellTrajectory => "3D / 2D / Log",
@@ -2156,11 +2161,11 @@ mod tests {
         assert_eq!(Scene3D.supports(WellLogCurve), Unsupported);
         assert_eq!(Scene3D.supports(SeismicWellTie), Unsupported);
 
-        // 2D Seismic Section supports vertical Inline/Crossline (exclusive) + projected overlays, NOT Z-Slice or 3D Cloud
+        // 2D Seismic Section supports Inline/Crossline/Time-Z Slice (exclusive) + projected overlays, NOT 3D Cloud
         assert_eq!(Section2D.supports(SeismicInline), ExclusiveSelect);
         assert_eq!(Section2D.supports(SeismicCrossline), ExclusiveSelect);
+        assert_eq!(Section2D.supports(SeismicZSlice), ExclusiveSelect);
         assert_eq!(Section2D.supports(HorizonSurface), MultiToggle);
-        assert_eq!(Section2D.supports(SeismicZSlice), Unsupported);
         assert_eq!(Section2D.supports(SeismicVolumeCloud), Unsupported);
         assert_eq!(Section2D.supports(WellLogCurve), Unsupported);
 
