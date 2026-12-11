@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage,
     Styled, StyledImage, Window, div, img, px, rgb,
 };
-use image::Frame;
+use image::{Frame, RgbaImage};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::build_wheeler_section;
 use seis_io::VolumeRole;
@@ -81,15 +81,23 @@ impl SeisWorkstation {
                     reverse: false,
                     opacity: 1.0,
                 };
-                let rgba = crate::state::render_scalar_2d_bgra(
-                    &ws.values,
-                    ws.width,
-                    ws.n_geo_time,
-                    None,
-                    &mapper,
-                    self.smooth_interp,
-                    Some([26, 18, 14, 255]), // BGRA deep slate hiatus gap
-                );
+                let mut rgba = RgbaImage::new(ws.width as u32, ws.n_geo_time as u32);
+                for gt in 0..ws.n_geo_time {
+                    for x in 0..ws.width {
+                        let v = ws.values[gt * ws.width + x];
+                        let px_rgba = if v.is_finite() {
+                            mapper.map_rgba(v)
+                        } else {
+                            // Unconformity / Hiatus / Erosion gap indicator (deep slate hatch)
+                            if (x + gt) % 6 == 0 {
+                                [28, 36, 48, 255]
+                            } else {
+                                [14, 18, 26, 255]
+                            }
+                        };
+                        rgba.put_pixel(x as u32, gt as u32, image::Rgba(px_rgba));
+                    }
+                }
                 let frame = Frame::new(rgba);
                 let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
                 self.wheeler_image = Some(ri);

@@ -127,6 +127,7 @@ impl Render for SeisWorkstation {
                         this.rgb_dialog.open = false;
                         this.slice_dialog.open = false;
                         this.new_window_menu_open = false;
+                        this.palette_menu_open = false;
                         this.interaction_mode = InteractionMode::Navigate;
                         cx.notify();
                     }
@@ -157,6 +158,9 @@ impl Render for SeisWorkstation {
         }
         if self.new_window_menu_open {
             root = root.child(self.render_new_window_popover(cx));
+        }
+        if self.palette_menu_open {
+            root = root.child(self.render_palette_popover(cx));
         }
         root
     }

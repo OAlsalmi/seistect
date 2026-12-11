@@ -930,9 +930,13 @@ impl SeisWorkstation {
                 div()
                     .id("hud-cycle-cmap")
                     .px(px(6.))
-                    .py(px(2.))
+                    .py(px(2.5))
                     .rounded(px(4.))
-                    .bg(c(BG_CONTROL))
+                    .bg(if self.palette_menu_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
                     .hover(|s| s.bg(c(BG_HOVER)))
                     .cursor_pointer()
                     .text_size(px(10.))
@@ -941,11 +945,11 @@ impl SeisWorkstation {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.cycle_primary_colormap();
+                            this.palette_menu_open = !this.palette_menu_open;
                             cx.notify();
                         }),
                     )
-                    .child(preset_short),
+                    .child(format!("{preset_short} ▾")),
             )
             .into_any_element()
     }
@@ -1206,6 +1210,302 @@ impl SeisWorkstation {
             }));
 
         Some(menu.into_any_element())
+    }
+
+    /// Intentional Color Palette selector popover (with live color-ramp swatches, Reverse, and Auto-Clip).
+    pub fn render_palette_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_extra = match self.selected_node {
+            TreeSelection::ExtraSlice(id) => self.extra_slices.iter().find(|s| s.id == id),
+            _ => None,
+        };
+        let active_preset = selected_extra
+            .map(|s| s.mapper.preset)
+            .unwrap_or(self.primary_mapper.preset);
+        let active_reverse = selected_extra
+            .map(|s| s.mapper.reverse)
+            .unwrap_or(self.primary_mapper.reverse);
+        let extra_id_opt = selected_extra.map(|s| s.id);
+        let target_label = selected_extra
+            .map(|s| format!("Slice: {}", s.name))
+            .unwrap_or_else(|| "Primary Seismic (3D & 2D)".to_string());
+
+        let mut list = div().flex().flex_col().gap(px(5.));
+        let all_presets = [
+            ColormapPreset::SeismicRwb,
+            ColormapPreset::SeismicBwr,
+            ColormapPreset::Grayscale,
+            ColormapPreset::Spectrum,
+            ColormapPreset::Viridis,
+            ColormapPreset::Turbo,
+            ColormapPreset::Coherence,
+        ];
+        for (i, &preset) in all_presets.iter().enumerate() {
+            let selected = active_preset == preset;
+            let preview_mapper = seis_core::ColorMapper {
+                preset,
+                reverse: active_reverse,
+                ..seis_core::ColorMapper::default()
+            };
+            let lut = preview_mapper.build_lut_256();
+            list = list.child(
+                div()
+                    .id(("pal-opt", i))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(if selected {
+                        c(0x1b2b44)
+                    } else {
+                        c(0x111722)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(0x232d3f)
+                    })
+                    .hover(|st| st.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(eid) = extra_id_opt {
+                                if let Some(sl) = this.extra_slices.iter_mut().find(|s| s.id == eid) {
+                                    sl.mapper.preset = preset;
+                                }
+                                this.dirty_extra_slices = true;
+                                this.dirty_frame = true;
+                                this.status_msg = format!("Slice palette -> {}", preset.name());
+                            } else {
+                                this.set_primary_colormap(preset);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .font_weight(if selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                c(TEXT_PRIMARY)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .child(preset.name())
+                            .child(if selected { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(10.))
+                            .rounded(px(3.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0xffffff22))
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let steps = 48usize;
+                                        let sw = f32::from(bounds.size.width) / steps as f32;
+                                        for s in 0..steps {
+                                            let idx = (s * 255) / (steps - 1);
+                                            let col = lut[idx];
+                                            let hex = ((col[0] as u32) << 16)
+                                                | ((col[1] as u32) << 8)
+                                                | (col[2] as u32);
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(
+                                                        bounds.origin.x + px(s as f32 * sw),
+                                                        bounds.origin.y,
+                                                    ),
+                                                    gpui::size(px(sw + 0.6), bounds.size.height),
+                                                ),
+                                                rgb(hex),
+                                            ));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    ),
+            );
+        }
+
+        let card = div()
+            .id("palette-popover-card")
+            .w(px(270.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(c(0x141a26))
+            .border_1()
+            .border_color(c(BORDER_STRONG))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(c(0x232d3f))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(Icon::Palette, 14.0, ACCENT_ZSLICE))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child("Color Palette"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(target_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pal-close-x")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.palette_menu_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(c(0x232d3f))
+                    .child(
+                        div()
+                            .id("pal-reverse-btn")
+                            .flex_1()
+                            .py(px(4.5))
+                            .rounded(px(5.))
+                            .bg(if active_reverse {
+                                c(ACCENT_BLUE)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(eid) = extra_id_opt {
+                                        if let Some(sl) =
+                                            this.extra_slices.iter_mut().find(|s| s.id == eid)
+                                        {
+                                            sl.mapper.reverse = !sl.mapper.reverse;
+                                        }
+                                        this.dirty_extra_slices = true;
+                                        this.dirty_frame = true;
+                                    } else {
+                                        this.primary_mapper.reverse = !this.primary_mapper.reverse;
+                                        this.dirty_luts = true;
+                                        this.dirty_section_2d = true;
+                                        this.dirty_random_img = true;
+                                        this.dirty_frame = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Reverse"),
+                    )
+                    .child(
+                        div()
+                            .id("pal-autoclip-btn")
+                            .flex_1()
+                            .py(px(4.5))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.auto_clip_primary();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Auto Clip"),
+                    ),
+            );
+
+        div()
+            .id("palette-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x04070d66))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.palette_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
     }
 }
 

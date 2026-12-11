@@ -506,6 +506,18 @@ impl SeisWorkstation {
                     })),
                 ),
                 ribbon_btn(
+                    "rh-palette",
+                    Icon::Palette,
+                    ACCENT_ZSLICE,
+                    "Palette...",
+                    self.palette_menu_open,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.palette_menu_open = !this.palette_menu_open;
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
                     "rh-save",
                     Icon::Save,
                     ACCENT_WELL,
@@ -1028,6 +1040,18 @@ impl SeisWorkstation {
         let display_grp = ribbon_group(
             "COLOR & OVERLAY",
             vec![
+                ribbon_btn(
+                    "ra-palette",
+                    Icon::Palette,
+                    ACCENT_ZSLICE,
+                    "Palette...",
+                    self.palette_menu_open,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.palette_menu_open = !this.palette_menu_open;
+                        cx.notify();
+                    })),
+                ),
                 ribbon_btn(
                     "ra-autoclip",
                     Icon::Refresh,
