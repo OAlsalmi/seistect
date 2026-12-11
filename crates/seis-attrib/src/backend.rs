@@ -6,7 +6,9 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use seis_core::{BrickLayout, ColormapPreset, VolumeBrick};
 
 use crate::dip::{DipConfig, compute_structure_tensor_dip};
-use crate::geometry::{compute_curvature_direct, compute_dip_guided_variance_direct};
+use crate::geometry::{
+    compute_curvature_direct, compute_dip_guided_variance_direct, compute_sobel_3d,
+};
 use crate::spec::AttributeKind;
 use crate::spectral::compute_gsd_brick;
 
@@ -146,6 +148,7 @@ impl ComputeBackend for RustCpuBackend {
                 radius_xy,
                 z_half_window,
             } => compute_dip_guided_variance_direct(input, radius_xy, z_half_window),
+            AttributeKind::Sobel { z_half_window } => compute_sobel_3d(input, z_half_window),
             AttributeKind::Chaos {
                 smooth_xy,
                 smooth_z,

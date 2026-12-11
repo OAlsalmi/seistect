@@ -971,7 +971,7 @@ impl McpServer {
                         "input_volume_id": { "type": "integer" },
                         "operator": {
                             "type": "string",
-                            "enum": ["envelope", "rms", "sweetness", "rai", "gsd", "bandpass", "inst_freq", "inst_phase", "apparent_polarity", "deriv1", "deriv2", "similarity", "dip_guided_variance", "chaos", "curv_pos", "curv_neg", "dip_steered_median", "gst_dip_set"]
+                            "enum": ["envelope", "rms", "sweetness", "rai", "gsd", "bandpass", "inst_freq", "inst_phase", "apparent_polarity", "deriv1", "deriv2", "similarity", "dip_guided_variance", "sobel", "chaos", "curv_pos", "curv_neg", "dip_steered_median", "gst_dip_set"]
                         },
                         "output_name": { "type": "string" },
                         "activate": { "type": "boolean" },
@@ -1181,7 +1181,7 @@ impl McpServer {
                         "index": { "type": "integer" },
                         "slice_id": { "type": "integer" },
                         "volume_id": { "type": "integer" },
-                        "attribute": { "type": "string", "description": "Optional on-the-fly attribute: raw, envelope, rms, sweetness, similarity, dip_variance, chaos, gsd, inst_freq, inst_phase, curv_pos" },
+                        "attribute": { "type": "string", "description": "Optional on-the-fly attribute: raw, envelope, rms, sweetness, similarity, dip_variance, sobel, chaos, gsd, inst_freq, inst_phase, curv_pos" },
                         "colormap": { "type": "string", "enum": ["rwb", "bwr", "grayscale", "coherence", "viridis", "spectrum", "turbo"] },
                         "name": { "type": "string" },
                         "visible": { "type": "boolean" }

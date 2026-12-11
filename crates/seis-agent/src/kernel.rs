@@ -1690,6 +1690,10 @@ impl<'a> DomainViewMut<'a> {
                             let zw = half_window.unwrap_or(4).clamp(1, 24);
                             (AttributeKind::DipGuidedVariance { radius_xy: r, z_half_window: zw }, format!("DipVar_r{r}_w{zw}"), VolumeRole::StructureCoherence)
                         }
+                        "sobel" | "sobel_3d" => {
+                            let zw = half_window.unwrap_or(2).clamp(0, 16);
+                            (AttributeKind::Sobel { z_half_window: zw }, format!("Sobel_w{zw}"), VolumeRole::StructureCoherence)
+                        }
                         "chaos" => {
                             let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
                             let sz = smooth_z.unwrap_or(4).clamp(1, 16);
@@ -1707,7 +1711,7 @@ impl<'a> DomainViewMut<'a> {
                         }
                         other => {
                             return Err(format!(
-                                "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
+                                "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, sobel, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
                             ));
                         }
                     };

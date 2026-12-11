@@ -60,6 +60,7 @@ pub enum AttributeDialogOp {
     // Geometry / Continuity
     Similarity,
     DipGuidedVariance,
+    Sobel,
     Chaos,
     CurvatureMostPos,
     CurvatureMostNeg,
@@ -86,6 +87,7 @@ impl AttributeDialogOp {
             | Self::SecondDerivative => AttributeDialogFamily::FrequencyWaveform,
             Self::Similarity
             | Self::DipGuidedVariance
+            | Self::Sobel
             | Self::Chaos
             | Self::CurvatureMostPos
             | Self::CurvatureMostNeg
@@ -110,6 +112,7 @@ impl AttributeDialogOp {
             Self::SecondDerivative => "Second Derivative",
             Self::Similarity => "Similarity / Coherence",
             Self::DipGuidedVariance => "Dip-Guided Variance",
+            Self::Sobel => "Sobel Filter (3D Edge)",
             Self::Chaos => "Chaos (Disorder)",
             Self::CurvatureMostPos => "Curvature (Most Pos)",
             Self::CurvatureMostNeg => "Curvature (Most Neg)",
@@ -134,6 +137,7 @@ impl AttributeDialogOp {
             Self::SecondDerivative => "Second temporal derivative d²x/dt² emphasizing waveform curvature (sensitive to noise).",
             Self::Similarity => "Multi-trace waveform similarity [0..1] highlighting faults and channel margins.",
             Self::DipGuidedVariance => "1 - semblance computed along local 3D structure-tensor dip (suppresses dipping-bed false edges).",
+            Self::Sobel => "Fast 3D seismic Sobel edge-detection gradient magnitude highlighting faults, fractures & channel margins.",
             Self::Chaos => "Structure-tensor eigenvalue dispersion [0..1] quantifying reflector disorder & chaotic channel fills.",
             Self::CurvatureMostPos => "Multispectral 3D most-positive reflector curvature k+ (mounds, anticlines, levee crests).",
             Self::CurvatureMostNeg => "Multispectral 3D most-negative reflector curvature k- (channel thalwegs, synclines, flexures).",
@@ -163,6 +167,7 @@ impl AttributeDialogOp {
             AttributeDialogFamily::GeometryContinuity => &[
                 Self::Similarity,
                 Self::DipGuidedVariance,
+                Self::Sobel,
                 Self::Chaos,
                 Self::CurvatureMostPos,
                 Self::CurvatureMostNeg,
@@ -326,6 +331,7 @@ impl AttributeComputeDialogState {
                 "{pfx}_DipVar_r{}_w{}",
                 self.dip_var_radius_xy, self.dip_var_z_half_window
             ),
+            AttributeDialogOp::Sobel => format!("{pfx}_Sobel_w{}", self.dip_var_z_half_window),
             AttributeDialogOp::Chaos => {
                 format!("{pfx}_Chaos_{}x{}", self.smooth_xy, self.smooth_z)
             }
@@ -388,6 +394,9 @@ impl AttributeComputeDialogState {
             }
             (AttributeDialogOp::DipGuidedVariance, 1) => {
                 self.dip_var_z_half_window = (val.round() as isize).clamp(1, 24) as usize;
+            }
+            (AttributeDialogOp::Sobel, 0) => {
+                self.dip_var_z_half_window = (val.round() as isize).clamp(0, 16) as usize;
             }
             (
                 AttributeDialogOp::Chaos
@@ -517,6 +526,10 @@ impl SeisWorkstation {
                 self.attr_dialog.dip_var_radius_xy = *radius_xy;
                 self.attr_dialog.dip_var_z_half_window = *z_half_window;
                 AttributeDialogOp::DipGuidedVariance
+            }
+            AttributeKind::Sobel { z_half_window } => {
+                self.attr_dialog.dip_var_z_half_window = *z_half_window;
+                AttributeDialogOp::Sobel
             }
             AttributeKind::Chaos {
                 smooth_xy,
@@ -821,6 +834,9 @@ impl SeisWorkstation {
                 radius_xy: d.dip_var_radius_xy,
                 z_half_window: d.dip_var_z_half_window,
             },
+            AttributeDialogOp::Sobel => AttributeKind::Sobel {
+                z_half_window: d.dip_var_z_half_window,
+            },
             AttributeDialogOp::Chaos => AttributeKind::Chaos {
                 smooth_xy: d.smooth_xy,
                 smooth_z: d.smooth_z,
@@ -846,7 +862,9 @@ impl SeisWorkstation {
 
         let (out_brick, ms) = self.engine.compute_full_brick(&input_brick, &kind, dt_ms);
         let role = match d.op {
-            AttributeDialogOp::Similarity | AttributeDialogOp::DipGuidedVariance => {
+            AttributeDialogOp::Similarity
+            | AttributeDialogOp::DipGuidedVariance
+            | AttributeDialogOp::Sobel => {
                 VolumeRole::StructureCoherence
             }
             AttributeDialogOp::CustomMojo(_) => VolumeRole::Custom,
@@ -874,8 +892,9 @@ impl SeisWorkstation {
             self.auto_clip_primary();
             self.dirty_luts = true;
         }
+        self.record_compute_duration(kind.display_name(), ms);
         self.status_msg = format!(
-            "Created seismic attribute volume '{out_name}' ({}) in {ms:.0} ms — added to Input Tree",
+            "Created seismic attribute volume '{out_name}' ({}) in {ms:.1} ms — added to Input Tree",
             kind.display_name()
         );
     }
@@ -1444,6 +1463,16 @@ impl SeisWorkstation {
                         1.0,
                         0,
                     ));
+            }
+            AttributeDialogOp::Sobel => {
+                params_box = params_box.child(num_param_row(
+                    0,
+                    "Vertical Half-Window",
+                    "samples",
+                    d.dip_var_z_half_window as f32,
+                    1.0,
+                    0,
+                ));
             }
             AttributeDialogOp::Chaos
             | AttributeDialogOp::CurvatureMostPos

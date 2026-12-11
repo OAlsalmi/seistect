@@ -272,6 +272,8 @@ pub struct SeisWorkstation {
     pub last_logical_px: (u32, u32),
     pub last_render_px: (u32, u32),
     pub last_render_ms: f32,
+    pub last_compute_info: Option<(String, f32)>,
+    pub viewport_cursor_xy: Option<(f32, f32)>,
     pub last_scale_pct: u8,
     pub last_was_preview: bool,
     pub last_interact_at: Option<Instant>,
@@ -688,6 +690,8 @@ impl SeisWorkstation {
             last_logical_px: (0, 0),
             last_render_px: (0, 0),
             last_render_ms: 0.0,
+            last_compute_info: None,
+            viewport_cursor_xy: None,
             last_scale_pct: 100,
             last_was_preview: false,
             last_interact_at: None,
@@ -748,6 +752,10 @@ impl SeisWorkstation {
 
     pub fn mark_frame_dirty(&mut self) {
         self.dirty_frame = true;
+    }
+
+    pub fn record_compute_duration(&mut self, label: impl Into<String>, elapsed_ms: f32) {
+        self.last_compute_info = Some((label.into(), elapsed_ms.max(0.0)));
     }
 
     pub fn note_interactive_motion(&mut self) {
@@ -1467,23 +1475,26 @@ impl SeisWorkstation {
             None
         };
 
+        let t0 = Instant::now();
         let hor = &mut self.horizons[self.active_horizon];
         let count = if let Some((dil, dxl)) = &dip_pair {
             HorizonTracker::track_from_seeds_dip_guided(&brick, dil, dxl, hor, &self.tracker_cfg)
         } else {
             HorizonTracker::track_from_seeds(&brick, hor, &self.tracker_cfg)
         };
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mode_lbl = if dip_pair.is_some() {
             "Dip-Guided MPE"
         } else {
             "MPE"
         };
         self.status_msg = format!(
-            "{mode_lbl} Horizon '{}' tracked {} traces from {} seed(s)",
+            "{mode_lbl} Horizon '{}' tracked {} traces from {} seed(s) in {elapsed_ms:.1} ms",
             hor.name,
             count,
             hor.seeds.len()
         );
+        self.record_compute_duration(format!("{mode_lbl} Track"), elapsed_ms);
         self.dirty_interp = true;
         self.dirty_frame = true;
     }
@@ -1505,6 +1516,7 @@ impl SeisWorkstation {
                 .unwrap_or_else(|| self.volumes.active().clone());
             let s = entry.store.survey().clone();
             let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+            let t0 = Instant::now();
             let res = compute_gsd_rgb(
                 &brick,
                 s.z.step.max(1.0),
@@ -1515,6 +1527,8 @@ impl SeisWorkstation {
                 self.rgb_dialog.max_filter_len,
                 &mut self.engine,
             );
+            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.record_compute_duration("GSD 3-Freq RGB", elapsed_ms);
             self.spectral_rgb_cache = Some((vid.0, phash, res));
         }
         self.spectral_rgb_cache.as_ref().map(|(_, _, r)| r)

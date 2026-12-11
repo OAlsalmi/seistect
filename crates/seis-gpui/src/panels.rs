@@ -1610,9 +1610,108 @@ impl SeisWorkstation {
             "GPU ready".into()
         };
 
+        // Live 3D cursor world X / Y (m) readout when cursor is inside the 3D viewport!
+        let cursor_xy_text: Option<String> = if let Some(h) = self.hovered_hit {
+            let s = self.volume.survey();
+            let w = s.grid_to_world(h.il_f, h.xl_f, h.z_f);
+            Some(format!(
+                "X {:.1} m  Y {:.1} m  Z {:.0} {}",
+                w[0],
+                w[1],
+                w[2],
+                s.z_domain.unit_label()
+            ))
+        } else if let Some((lx, ly)) = self.viewport_cursor_xy {
+            let b = self.viewport_bounds.get();
+            let bw = f32::from(b.size.width).max(1.0);
+            let bh = f32::from(b.size.height).max(1.0);
+            let ndc_x = (lx / bw) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (ly / bh) * 2.0;
+            let (ro, rd) = self.camera.screen_ray(ndc_x, ndc_y, bw / bh);
+            let s = self.volume.survey();
+            let he = s.scene_half_extents(self.z_exaggeration);
+            if rd.y.abs() > 1e-5 {
+                let t = -ro.y / rd.y;
+                if t > 0.0 {
+                    let p = ro + rd * t;
+                    let il_f = ((p.z / he.z.max(1e-4)) * 0.5 + 0.5)
+                        * s.n_il().saturating_sub(1) as f32;
+                    let xl_f = ((p.x / he.x.max(1e-4)) * 0.5 + 0.5)
+                        * s.n_xl().saturating_sub(1) as f32;
+                    let z_f = (s.n_z() / 2) as f32;
+                    let w = s.grid_to_world(il_f, xl_f, z_f);
+                    Some(format!("X {:.1} m  Y {:.1} m", w[0], w[1]))
+                } else {
+                    Some(format!("Cursor X {:.0}  Y {:.0}", lx, ly))
+                }
+            } else {
+                Some(format!("Cursor X {:.0}  Y {:.0}", lx, ly))
+            }
+        } else {
+            None
+        };
+
+        let compute_pill: Option<AnyElement> = self.last_compute_info.as_ref().map(|(op, ms)| {
+            let dur = if *ms >= 1000.0 {
+                format!("{:.2} s", *ms / 1000.0)
+            } else if *ms < 0.1 {
+                "<0.1 ms".into()
+            } else {
+                format!("{ms:.1} ms")
+            };
+            div()
+                .px(px(7.))
+                .py(px(1.5))
+                .rounded(px(4.))
+                .bg(c(0x102b23))
+                .border_1()
+                .border_color(c(0x226652))
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c(0x34d399))
+                .child(format!("⚡ {op}: {dur}"))
+                .into_any_element()
+        });
+
+        let mut right_bar = div().flex().items_center().gap(px(8.));
+        if let Some(xy) = cursor_xy_text {
+            right_bar = right_bar.child(
+                div()
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded(px(4.))
+                    .bg(c(0x132033))
+                    .border_1()
+                    .border_color(c(0x284366))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(0x7dd3fc))
+                    .child(xy),
+            );
+        }
+        if let Some(pill) = compute_pill {
+            right_bar = right_bar.child(pill);
+        }
+        right_bar = right_bar.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(c(TEXT_MUTED))
+                .child(format!(
+                    "MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
+                    if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
+                        if self.agent_read_only { "RO" } else { "Live" }
+                    } else {
+                        "Off"
+                    },
+                    self.agent_ops_count,
+                    self.storage_label,
+                    self.engine.backend_name()
+                )),
+        );
+
         div()
             .w_full()
-            .h(px(24.))
+            .h(px(26.))
             .px(px(12.))
             .bg(c(BG_HEADER))
             .border_t_1()
@@ -1620,20 +1719,16 @@ impl SeisWorkstation {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(10.))
             .text_size(px(11.))
             .text_color(c(TEXT_MUTED))
-            .child(self.status_msg.clone())
-            .child(format!(
-                "MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
-                if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
-                    if self.agent_read_only { "RO" } else { "Live" }
-                } else {
-                    "Off"
-                },
-                self.agent_ops_count,
-                self.storage_label,
-                self.engine.backend_name()
-            ))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(self.status_msg.clone()),
+            )
+            .child(right_bar)
             .into_any_element()
     }
 }

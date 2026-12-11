@@ -15,6 +15,7 @@ pub use engine::{AttributeEngine, BackendBenchmark};
 pub use geometry::{
     CurvatureVolumeSet, GlcmTextureSet, compute_curvature_3d, compute_curvature_direct,
     compute_dip_guided_variance, compute_dip_guided_variance_direct, compute_glcm_slice,
+    compute_sobel_3d,
 };
 pub use graph::{AttributeDag, DagOp, SpectralRgbResult, compute_gsd_rgb, compute_spectral_rgb};
 pub use mojo::{

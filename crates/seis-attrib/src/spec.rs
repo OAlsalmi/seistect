@@ -72,6 +72,9 @@ pub enum AttributeKind {
         radius_xy: usize,
         z_half_window: usize,
     },
+    /// Fast 3D seismic Sobel edge-detection gradient magnitude normalized by local RMS energy
+    /// (highlights faults, fractures, salt flanks, and channel edges in milliseconds).
+    Sobel { z_half_window: usize },
     /// Structure-tensor eigenvalue-dispersion Chaos in `[0, 1]`.
     Chaos { smooth_xy: usize, smooth_z: usize },
     /// Multispectral 3D most-positive reflector curvature (`k_pos`).
@@ -234,6 +237,14 @@ impl AttributeSpec {
                 param_d: 0,
                 param_e: 0,
             },
+            AttributeKind::Sobel { z_half_window } => Self {
+                kind_tag: 18,
+                param_a: *z_half_window as u32,
+                param_b: 0,
+                param_c: 0,
+                param_d: 0,
+                param_e: 0,
+            },
             AttributeKind::Chaos {
                 smooth_xy,
                 smooth_z,
@@ -300,6 +311,7 @@ impl AttributeKind {
             | Self::Gsd { .. } => AttributeFamily::FrequencyWaveform,
             Self::Similarity { .. }
             | Self::DipGuidedVariance { .. }
+            | Self::Sobel { .. }
             | Self::Chaos { .. }
             | Self::CurvatureMostPos { .. }
             | Self::CurvatureMostNeg { .. } => AttributeFamily::GeometryContinuity,
@@ -323,6 +335,7 @@ impl AttributeKind {
             Self::Gsd { .. } => "Spectral Decomp (GSD)",
             Self::Similarity { .. } => "Similarity / Coherence",
             Self::DipGuidedVariance { .. } => "Dip-Guided Variance",
+            Self::Sobel { .. } => "Sobel Filter (3D Edge)",
             Self::Chaos { .. } => "Chaos (Disorder)",
             Self::CurvatureMostPos { .. } => "Curvature (Most Pos)",
             Self::CurvatureMostNeg { .. } => "Curvature (Most Neg)",
@@ -362,6 +375,7 @@ impl AttributeKind {
                 radius_xy: 1,
                 z_half_window: 4,
             },
+            Self::Sobel { z_half_window: 2 },
             Self::Chaos {
                 smooth_xy: 2,
                 smooth_z: 4,
@@ -400,6 +414,7 @@ impl AttributeKind {
                 radius_xy,
                 z_half_window,
             } => (radius_xy + 3, radius_xy + 3, z_half_window + 5),
+            Self::Sobel { z_half_window } => (1, 1, z_half_window),
             Self::Chaos {
                 smooth_xy,
                 smooth_z,
@@ -450,7 +465,10 @@ impl AttributeKind {
             }
             Self::InstantaneousPhase => ColormapPreset::Spectrum,
             Self::InstantaneousFrequency => ColormapPreset::Turbo,
-            Self::Similarity { .. } | Self::DipGuidedVariance { .. } | Self::Chaos { .. } => {
+            Self::Similarity { .. }
+            | Self::DipGuidedVariance { .. }
+            | Self::Sobel { .. }
+            | Self::Chaos { .. } => {
                 ColormapPreset::Coherence
             }
             Self::Custom { colormap, .. } => *colormap,

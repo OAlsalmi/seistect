@@ -884,6 +884,7 @@ impl SeisWorkstation {
                             z_half_window: 4,
                         }
                     }
+                    "sobel" | "sobel_3d" => seis_attrib::AttributeKind::Sobel { z_half_window: 2 },
                     "chaos" => seis_attrib::AttributeKind::Chaos {
                         smooth_xy: 1,
                         smooth_z: 3,
@@ -1136,7 +1137,12 @@ impl SeisWorkstation {
                             "yaw_deg": self.camera.yaw.to_degrees(),
                             "pitch_deg": self.camera.pitch.to_degrees(),
                             "distance": self.camera.distance,
-                        }
+                        },
+                        "last_compute": self.last_compute_info.as_ref().map(|(op, ms)| json!({
+                            "operation": op,
+                            "elapsed_ms": ms,
+                        })),
+                        "extra_slice_count": self.extra_slices.len(),
                     }),
                     MutationFlags::default(),
                 ))
@@ -1163,6 +1169,32 @@ impl SeisWorkstation {
         match result {
             Ok((data, flags)) => {
                 self.agent_ops_count += 1;
+                let total_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                if matches!(
+                    cmd_name,
+                    "compute_attribute"
+                        | "compute_dip_volumes"
+                        | "compute_sweetness_dag"
+                        | "seed_and_track_horizon"
+                        | "extract_geobodies"
+                        | "run_gsd_rgb_probe"
+                        | "run_spectrum_qc"
+                        | "run_discovery_scan"
+                        | "build_horizon_rgt"
+                        | "manage_slices"
+                ) {
+                    let reported_ms = data
+                        .get("elapsed_ms")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(total_ms);
+                    let op_lbl = data
+                        .get("operator")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| data.get("name").and_then(|v| v.as_str()))
+                        .unwrap_or(cmd_name);
+                    self.record_compute_duration(op_lbl, reported_ms);
+                }
                 self.sync_after_agent_mutation(flags, cmd_name);
                 let _ = call.reply_tx.send(LiveBridgeResponse::ok(req_id, data));
             }

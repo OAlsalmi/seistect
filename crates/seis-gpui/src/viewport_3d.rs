@@ -265,6 +265,20 @@ impl SeisWorkstation {
                     }
                 }
 
+                // Track cursor position inside the 3D viewport for live footer X/Y readout
+                let b = this.viewport_bounds.get();
+                let lx = f32::from(ev.position.x - b.origin.x);
+                let ly = f32::from(ev.position.y - b.origin.y);
+                let bw = f32::from(b.size.width);
+                let bh = f32::from(b.size.height);
+                let new_cursor = if bw > 16.0 && bh > 16.0 && lx >= 0.0 && ly >= 0.0 && lx <= bw && ly <= bh {
+                    Some((lx, ly))
+                } else {
+                    None
+                };
+                let cursor_moved = this.viewport_cursor_xy != new_cursor;
+                this.viewport_cursor_xy = new_cursor;
+
                 // Throttled hover raycast: only repaint when rounded voxel changes; only re-render 3D when hovered slice changes!
                 if this.context_menu_pos.is_none() {
                     let prev_slice = this.hovered_slice;
@@ -287,6 +301,8 @@ impl SeisWorkstation {
                         if prev_slice != new_slice {
                             this.mark_frame_dirty();
                         }
+                        cx.notify();
+                    } else if cursor_moved {
                         cx.notify();
                     }
                 }

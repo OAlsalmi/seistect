@@ -112,7 +112,7 @@ pub fn slice_coord_label(survey: &SurvInfo, axis: SliceAxis, index: usize) -> St
     }
 }
 
-fn quick_attribute_presets() -> [(&'static str, AttributeKind); 11] {
+fn quick_attribute_presets() -> [(&'static str, AttributeKind); 12] {
     [
         ("Direct (Volume)", AttributeKind::RawAmplitude),
         ("Envelope", AttributeKind::Envelope),
@@ -133,6 +133,7 @@ fn quick_attribute_presets() -> [(&'static str, AttributeKind); 11] {
                 z_half_window: 4,
             },
         ),
+        ("Sobel (3D Edge)", AttributeKind::Sobel { z_half_window: 2 }),
         (
             "Chaos",
             AttributeKind::Chaos {
@@ -355,8 +356,10 @@ impl SeisWorkstation {
         colormap: Option<ColormapPreset>,
         name: Option<String>,
     ) -> u64 {
+        let t0 = std::time::Instant::now();
         let clamped = index.min(self.slice_max_index(axis));
         let data = Arc::new(self.compute_slice_data_for_source(&source, axis, clamped));
+        let slice_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let preset = colormap.unwrap_or_else(|| match &source {
             SliceSource::Geobody { .. } => recommended_colormap_for_source(None, &AttributeKind::RawAmplitude, true),
@@ -422,8 +425,9 @@ impl SeisWorkstation {
         self.selected_node = TreeSelection::ExtraSlice(id);
         self.dirty_extra_slices = true;
         self.dirty_frame = true;
+        self.record_compute_duration(format!("Slice {}", axis.label()), slice_ms);
         self.status_msg = format!(
-            "Added slice '{}' — click & drag it directly in 3D space to move",
+            "Added slice '{}' ({slice_ms:.1} ms) — click & drag it directly in 3D space to move",
             final_name
         );
         id

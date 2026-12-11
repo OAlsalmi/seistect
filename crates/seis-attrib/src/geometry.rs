@@ -32,6 +32,82 @@ pub struct GlcmTextureSet {
     pub entropy: Vec<f32>,
 }
 
+/// Fast 3D seismic Sobel edge-detection gradient magnitude normalized by local window energy.
+/// Uses the classic 3×3 lateral Sobel kernels along Inline & Crossline averaged over a
+/// vertical window `[-z_half_window, +z_half_window]` to highlight faults & channel boundaries.
+pub fn compute_sobel_3d(seismic: &VolumeBrick, z_half_window: usize) -> VolumeBrick {
+    let n_il = seismic.layout.n_il;
+    let n_xl = seismic.layout.n_xl;
+    let n_z = seismic.layout.n_z;
+    let hw = z_half_window.clamp(0, 16);
+    let stride_il = n_xl * n_z;
+
+    let mut out = VolumeBrick::zeros(n_il, n_xl, n_z);
+    if n_il == 0 || n_xl == 0 || n_z == 0 {
+        return out;
+    }
+
+    out.data
+        .par_chunks_mut(stride_il)
+        .enumerate()
+        .for_each(|(il, dst_il)| {
+            let im = il.saturating_sub(1);
+            let ip = (il + 1).min(n_il - 1);
+
+            for xl in 0..n_xl {
+                let xm = xl.saturating_sub(1);
+                let xp = (xl + 1).min(n_xl - 1);
+
+                let t_mm = seismic.trace(im, xm);
+                let t_m0 = seismic.trace(im, xl);
+                let t_mp = seismic.trace(im, xp);
+                let t_0m = seismic.trace(il, xm);
+                let t_00 = seismic.trace(il, xl);
+                let t_0p = seismic.trace(il, xp);
+                let t_pm = seismic.trace(ip, xm);
+                let t_p0 = seismic.trace(ip, xl);
+                let t_pp = seismic.trace(ip, xp);
+
+                // Precompute per-sample Sobel squared gradient & energy for O(n_z) sliding sum!
+                let mut g_sq = vec![0.0f32; n_z];
+                let mut e_sq = vec![0.0f32; n_z];
+                for z in 0..n_z {
+                    let g_il = (t_pm[z] + 2.0 * t_p0[z] + t_pp[z])
+                        - (t_mm[z] + 2.0 * t_m0[z] + t_mp[z]);
+                    let g_xl = (t_mp[z] + 2.0 * t_0p[z] + t_pp[z])
+                        - (t_mm[z] + 2.0 * t_0m[z] + t_pm[z]);
+                    g_sq[z] = g_il * g_il + g_xl * g_xl;
+                    e_sq[z] = t_mm[z] * t_mm[z]
+                        + t_m0[z] * t_m0[z]
+                        + t_mp[z] * t_mp[z]
+                        + t_0m[z] * t_0m[z]
+                        + t_00[z] * t_00[z]
+                        + t_0p[z] * t_0p[z]
+                        + t_pm[z] * t_pm[z]
+                        + t_p0[z] * t_p0[z]
+                        + t_pp[z] * t_pp[z];
+                }
+
+                let dst_trc = &mut dst_il[xl * n_z..(xl + 1) * n_z];
+                for z in 0..n_z {
+                    let z0 = z.saturating_sub(hw);
+                    let z1 = (z + hw + 1).min(n_z);
+                    let mut sum_g = 0.0f32;
+                    let mut sum_e = 0.0f32;
+                    for k in z0..z1 {
+                        sum_g += g_sq[k];
+                        sum_e += e_sq[k];
+                    }
+                    // Normalized Sobel discontinuity in [0, 1]
+                    let norm = (sum_g / (16.0 * sum_e + 1e-10)).sqrt();
+                    dst_trc[z] = norm.clamp(0.0, 1.0);
+                }
+            }
+        });
+
+    out
+}
+
 /// Dip-Guided Variance (`1.0 - semblance`) calculated after aligning neighboring traces along
 /// the local reflector dip `(dip_il, dip_xl)`. Suppresses false edge artifacts on dipping strata.
 pub fn compute_dip_guided_variance(
@@ -422,6 +498,28 @@ mod tests {
             cc.mean_curvature.get(8, 8, 38) < -0.02,
             "expected negative curvature at channel base, got {}",
             cc.mean_curvature.get(8, 8, 38)
+        );
+    }
+
+    #[test]
+    fn sobel_3d_peaks_sharply_at_fault_discontinuity() {
+        let (n_il, n_xl, n_z) = (12, 16, 48);
+        let mut brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let throw = if xl >= 8 { 5.0 } else { 0.0 };
+                for z in 0..n_z {
+                    let dz = z as f32 - (20.0 + throw);
+                    brick.set(il, xl, z, (dz * 0.5).cos() * (-(dz * dz) / 14.0).exp());
+                }
+            }
+        }
+        let sob = compute_sobel_3d(&brick, 2);
+        let smooth_val = sob.get(6, 3, 20);
+        let fault_val = sob.get(6, 8, 22);
+        assert!(
+            smooth_val < 0.05 && fault_val > 0.35,
+            "expected Sobel smooth ({smooth_val}) << fault ({fault_val})"
         );
     }
 
