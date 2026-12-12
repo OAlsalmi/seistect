@@ -68,6 +68,7 @@ impl Render for SeisWorkstation {
                 if this.handle_attribute_dialog_key(ev)
                     || this.handle_rgb_blend_dialog_key(ev)
                     || this.handle_slice_dialog_key(ev)
+                    || this.handle_tree_key(ev)
                 {
                     cx.notify();
                     return;
@@ -120,6 +121,9 @@ impl Render for SeisWorkstation {
                     }
                     "escape" => {
                         this.context_menu_pos = None;
+                        this.tree_context_menu = None;
+                        this.tree_rename_target = None;
+                        this.tree_search_focused = false;
                         this.export_modal_open = false;
                         this.guide_modal_open = false;
                         this.agent_modal_open = false;
@@ -161,6 +165,9 @@ impl Render for SeisWorkstation {
         }
         if self.palette_menu_open {
             root = root.child(self.render_palette_popover(cx));
+        }
+        if self.tree_context_menu.is_some() {
+            root = root.child(self.render_tree_context_menu(cx));
         }
         root
     }

@@ -1,11 +1,11 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, div, px, rgb, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, Styled, div, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
 
 use crate::icons::{Icon, icon};
-use crate::state::{DrawerTab, InteractionMode, SeisWorkstation, TreeSelection};
+use crate::state::{DrawerTab, InteractionMode, SeisWorkstation, TreeContextTarget, TreeSelection};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CARD, BG_CONTROL, BG_HOVER, BORDER_SUBTLE,
@@ -47,7 +47,11 @@ impl SeisWorkstation {
 
         let is_3d = active_kind == Some(VizWindowKind::Scene3D);
         let is_2d_sec = active_kind == Some(VizWindowKind::Section2D);
+        let is_wheeler = active_kind == Some(VizWindowKind::Wheeler);
         let is_log = active_kind == Some(VizWindowKind::WellLogs);
+        let is_xplot = active_kind == Some(VizWindowKind::Crossplot);
+        let q = self.tree_search_query.trim().to_ascii_lowercase();
+        let matches_query = |s: &str| q.is_empty() || s.to_ascii_lowercase().contains(&q);
 
         // ---------------------------------------------------------------------
         // 0. COMPACT ACTIVE WINDOW CONTEXT BAR (1 clean row)
@@ -127,7 +131,140 @@ impl SeisWorkstation {
                 .child("No active window — click + New in the tab bar")
         };
 
-        let mut root = div().flex().flex_col().gap(px(8.)).child(context_banner);
+        let mut search_bar = div()
+            .id("tree-search-box")
+            .px(px(7.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(c(0x0d121b))
+            .border_1()
+            .border_color(if self.tree_search_focused {
+                c(ACCENT_BLUE)
+            } else {
+                c(BORDER_SUBTLE)
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(5.))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.tree_search_focused = true;
+                    this.tree_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(10.5))
+                    .text_color(if self.tree_search_query.is_empty() {
+                        c(TEXT_MUTED)
+                    } else {
+                        c(TEXT_PRIMARY)
+                    })
+                    .child(if self.tree_search_query.is_empty() {
+                        if self.tree_search_focused {
+                            "Type to filter objects...|".to_string()
+                        } else {
+                            "Filter objects...".to_string()
+                        }
+                    } else if self.tree_search_focused {
+                        format!("{}|", self.tree_search_query)
+                    } else {
+                        self.tree_search_query.clone()
+                    }),
+            );
+        if !self.tree_search_query.is_empty() {
+            search_bar = search_bar.child(
+                div()
+                    .id("tree-search-clear")
+                    .px(px(4.))
+                    .rounded(px(3.))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tree_search_query.clear();
+                            this.tree_search_focused = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child("×"),
+            );
+        }
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(context_banner)
+            .child(search_bar);
+
+        if let Some((_, ref buf)) = self.tree_rename_target {
+            root = root.child(
+                div()
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(c(0x162236))
+                    .border_1()
+                    .border_color(c(ACCENT_BLUE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(ACCENT_BLUE))
+                                    .child("RENAME OBJECT (Enter / Esc)"),
+                            )
+                            .child(
+                                div()
+                                    .id("tree-rename-ok")
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(c(ACCENT_BLUE))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(0xffffff))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.commit_tree_rename();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Save"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(c(0x0b0e14))
+                            .border_1()
+                            .border_color(c(ACCENT_BLUE))
+                            .text_size(px(11.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(format!("{buf}|")),
+                    ),
+            );
+        }
 
         // ---------------------------------------------------------------------
         // 1. SEISMIC SURVEYS & VOLUMES
@@ -180,18 +317,23 @@ impl SeisWorkstation {
                 });
                 let mut vol_list = div().flex().flex_col().gap(px(3.));
                 for entry in self.volumes.entries() {
+                    if !matches_query(&entry.meta.name) && !matches_query(entry.meta.role.short_badge()) {
+                        continue;
+                    }
                     let vid = entry.meta.id;
                     let is_active = vid == active_vol_id;
                     let is_vol_shown = if is_3d_tab {
                         is_active && any_primary_shown
                     } else {
-                        is_active
+                        is_active && any_seismic_sup
                     };
                     let role = entry.meta.role;
                     let accent = role.accent_hex();
                     let name = entry.meta.name.clone();
                     let badge = role.short_badge();
-                    let toggle_ctrl: AnyElement = if is_3d_tab {
+                    let toggle_ctrl: AnyElement = if !any_seismic_sup {
+                        unsupported_slot()
+                    } else if is_3d_tab {
                         checkbox(
                             ("tvol-cb", vid.0),
                             is_vol_shown,
@@ -254,7 +396,14 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    if is_3d_tab {
+                                    this.tree_search_focused = false;
+                                    this.tree_context_menu = None;
+                                    if !any_seismic_sup {
+                                        this.open_compatible_window_for(
+                                            TreeObjectKind::SeismicInline,
+                                        );
+                                        this.select_volume(vid);
+                                    } else if is_3d_tab {
                                         let cur_active = this.volumes.active_id() == vid;
                                         let cur_shown = this.show_inline
                                             || this.show_crossline
@@ -278,6 +427,18 @@ impl SeisWorkstation {
                                     } else {
                                         this.select_volume(vid);
                                     }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::Volume(vid),
+                                    ));
                                     cx.notify();
                                 }),
                             )
@@ -325,14 +486,14 @@ impl SeisWorkstation {
                     s.n_z()
                 );
 
-                let il_checked = if is_2d_sec {
+                let il_checked = if is_2d_sec || is_wheeler {
                     active_tab
                         .as_ref()
                         .is_some_and(|t| t.section_axis == SliceAxis::Inline)
                 } else {
                     il_sup.is_supported() && active_tab.as_ref().is_some_and(|t| t.vis.show_inline)
                 };
-                let xl_checked = if is_2d_sec {
+                let xl_checked = if is_2d_sec || is_wheeler {
                     active_tab
                         .as_ref()
                         .is_some_and(|t| t.section_axis == SliceAxis::Crossline)
@@ -408,16 +569,11 @@ impl SeisWorkstation {
 
                 // User-added Georeferenced Slices (Inlines / Crosslines / Z-Slices of any volume, attribute, or geobody)
                 for (ei, sl) in self.extra_slices.iter().enumerate() {
-                    let obj_kind = match sl.axis {
-                        SliceAxis::Inline => TreeObjectKind::SeismicInline,
-                        SliceAxis::Crossline => TreeObjectKind::SeismicCrossline,
-                        SliceAxis::ZSlice => TreeObjectKind::SeismicZSlice,
-                    };
-                    let sup = active_kind
-                        .map(|k| k.supports(obj_kind))
-                        .unwrap_or(DisplaySupport::MultiToggle);
+                    if !matches_query(&sl.name) {
+                        continue;
+                    }
                     let is_3d = active_kind == Some(VizWindowKind::Scene3D);
-                    if !is_3d && filter_compat && !sup.is_supported() {
+                    if !is_3d && filter_compat {
                         continue;
                     }
                     let sl_id = sl.id;
@@ -500,6 +656,20 @@ impl SeisWorkstation {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.selected_node = TreeSelection::ExtraSlice(sl_id);
+                                this.tree_context_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.selected_node = TreeSelection::ExtraSlice(sl_id);
+                                this.tree_context_menu = Some((
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    TreeContextTarget::ExtraSlice(sl_id),
+                                ));
                                 cx.notify();
                             }),
                         )
@@ -846,7 +1016,35 @@ impl SeisWorkstation {
 
             if self.tree_open_surfaces {
                 let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+                if hor_sup.is_supported() && self.horizons.len() > 1 {
+                    list = list.child(bulk_vis_bar(
+                        1,
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.vis.horizons.fill(true);
+                            }
+                            let idx = this.active_viz_tab;
+                            this.apply_tab_to_runtime(idx);
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.vis.horizons.fill(false);
+                            }
+                            let idx = this.active_viz_tab;
+                            this.apply_tab_to_runtime(idx);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let mut rendered_hor = 0usize;
                 for (idx, h) in self.horizons.iter().enumerate() {
+                    if !matches_query(&h.name) {
+                        continue;
+                    }
+                    rendered_hor += 1;
                     let active = self.active_horizon == idx
                         && self.selected_node == TreeSelection::Horizon(idx);
                     let checked = active_tab
@@ -919,6 +1117,21 @@ impl SeisWorkstation {
                                 cx.listener(move |this, _, _, cx| {
                                     this.active_horizon = idx;
                                     this.selected_node = TreeSelection::Horizon(idx);
+                                    this.tree_context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.active_horizon = idx;
+                                    this.selected_node = TreeSelection::Horizon(idx);
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::Horizon(idx),
+                                    ));
                                     cx.notify();
                                 }),
                             )
@@ -941,6 +1154,13 @@ impl SeisWorkstation {
                             )
                             .child(right_el),
                     );
+                }
+                if rendered_hor == 0 {
+                    list = list.child(empty_tree_hint(if self.horizons.is_empty() {
+                        "No horizons yet — click + New"
+                    } else {
+                        "No matching horizons"
+                    }));
                 }
                 surfaces_sec = surfaces_sec.child(list);
             }
@@ -983,7 +1203,12 @@ impl SeisWorkstation {
 
             if self.tree_open_faults {
                 let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+                let mut rendered_flt = 0usize;
                 for (idx, flt) in self.faults.iter().enumerate() {
+                    if !matches_query(&flt.name) {
+                        continue;
+                    }
+                    rendered_flt += 1;
                     let checked = active_tab
                         .as_ref()
                         .and_then(|t| t.vis.faults.get(idx).copied())
@@ -1053,6 +1278,20 @@ impl SeisWorkstation {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     this.selected_node = TreeSelection::Fault(idx);
+                                    this.tree_context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_node = TreeSelection::Fault(idx);
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::Fault(idx),
+                                    ));
                                     cx.notify();
                                 }),
                             )
@@ -1075,6 +1314,13 @@ impl SeisWorkstation {
                             )
                             .child(right_el),
                     );
+                }
+                if rendered_flt == 0 {
+                    list = list.child(empty_tree_hint(if self.faults.is_empty() {
+                        "No faults yet — click + Stick"
+                    } else {
+                        "No matching faults"
+                    }));
                 }
                 faults_sec = faults_sec.child(list);
             }
@@ -1120,7 +1366,13 @@ impl SeisWorkstation {
 
             if self.tree_open_points {
                 let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+                let mut rendered_ps = 0usize;
                 for (p_idx, ps) in self.point_sets.iter().enumerate() {
+                    let any_pt_match = ps.points.iter().any(|pt| matches_query(&pt.label));
+                    if !matches_query(&ps.name) && !any_pt_match {
+                        continue;
+                    }
+                    rendered_ps += 1;
                     let checked = active_tab
                         .as_ref()
                         .and_then(|t| t.vis.point_sets.get(p_idx).copied())
@@ -1191,6 +1443,21 @@ impl SeisWorkstation {
                                 cx.listener(move |this, _, _, cx| {
                                     this.active_pointset = p_idx;
                                     this.selected_node = TreeSelection::PointSet(p_idx);
+                                    this.tree_context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.active_pointset = p_idx;
+                                    this.selected_node = TreeSelection::PointSet(p_idx);
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::PointSet(p_idx),
+                                    ));
                                     cx.notify();
                                 }),
                             )
@@ -1215,14 +1482,27 @@ impl SeisWorkstation {
                     );
 
                     if pt_sup.is_supported() {
-                        for (i, pt) in ps.points.iter().take(6).enumerate() {
+                        let show_all_pts = self
+                            .tree_expanded_pointsets
+                            .get(p_idx)
+                            .copied()
+                            .unwrap_or(false)
+                            || !q.is_empty();
+                        let matching_pts: Vec<_> = ps
+                            .points
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, pt)| matches_query(&ps.name) || matches_query(&pt.label))
+                            .collect();
+                        let limit = if show_all_pts { matching_pts.len() } else { 6 };
+                        for &(i, pt) in matching_pts.iter().take(limit) {
                             let il_f = pt.il_f;
                             let xl_f = pt.xl_f;
                             let z_f = pt.z_f;
                             let z_val = s.z.start + z_f * s.z.step;
                             list = list.child(
                                 div()
-                                    .id(("tree-pt-item", p_idx * 100 + i))
+                                    .id(("tree-pt-item", (p_idx << 16) | i))
                                     .pl(px(22.))
                                     .pr(px(6.))
                                     .py(px(2.5))
@@ -1285,7 +1565,44 @@ impl SeisWorkstation {
                                     ),
                             );
                         }
+                        if matching_pts.len() > 6 && q.is_empty() {
+                            let remaining = matching_pts.len() - 6;
+                            list = list.child(
+                                div()
+                                    .id(("tree-pt-more", p_idx))
+                                    .pl(px(22.))
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(c(ACCENT_BLUE))
+                                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if p_idx >= this.tree_expanded_pointsets.len() {
+                                                this.tree_expanded_pointsets
+                                                    .resize(p_idx + 1, false);
+                                            }
+                                            this.tree_expanded_pointsets[p_idx] =
+                                                !this.tree_expanded_pointsets[p_idx];
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if show_all_pts {
+                                        "Show fewer points".to_string()
+                                    } else {
+                                        format!("+{remaining} more points...")
+                                    }),
+                            );
+                        }
                     }
+                }
+                if rendered_ps == 0 {
+                    list = list.child(empty_tree_hint(if self.point_sets.is_empty() {
+                        "No point sets yet"
+                    } else {
+                        "No matching point sets"
+                    }));
                 }
                 points_sec = points_sec.child(list);
             }
@@ -1302,33 +1619,79 @@ impl SeisWorkstation {
         let curve_sup = support_of(TreeObjectKind::WellLogCurve);
         let tie_sup = support_of(TreeObjectKind::SeismicWellTie);
 
-        let mut wells_sec = tree_section_header(
-            "tree-sec-wells",
-            Icon::Well,
-            "WELLS & LOGS",
-            format!("{}", self.wells.len()),
-            self.tree_open_wells,
-            ACCENT_WELL,
-            well_sup.is_supported(),
-            active_kind.map(|k| k.badge()),
-            Some((
-                "tree-add-las",
-                "+ LAS",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.import_las_well_dialog();
+        if well_sup.is_supported() || curve_sup.is_supported() || !filter_compat {
+            let mut wells_sec = tree_section_header(
+                "tree-sec-wells",
+                Icon::Well,
+                "WELLS & LOGS",
+                format!("{}", self.wells.len()),
+                self.tree_open_wells,
+                ACCENT_WELL,
+                well_sup.is_supported() || curve_sup.is_supported(),
+                active_kind.map(|k| k.badge()),
+                Some((
+                    "tree-add-las",
+                    "+ LAS",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.import_las_well_dialog();
+                        cx.notify();
+                    })),
+                )),
+                cx.listener(|this, _, _, cx| {
+                    this.tree_open_wells = !this.tree_open_wells;
                     cx.notify();
-                })),
-            )),
-            cx.listener(|this, _, _, cx| {
-                this.tree_open_wells = !this.tree_open_wells;
-                cx.notify();
-            }),
-        );
+                }),
+            );
 
-        if self.tree_open_wells {
-            let mut list = div().flex().flex_col().gap(px(4.)).pl(px(4.));
-            for (w_idx, w) in self.wells.iter().enumerate() {
+            if self.tree_open_wells {
+                let mut list = div().flex().flex_col().gap(px(4.)).pl(px(4.));
+                if well_sup.is_supported() && self.wells.len() > 1 {
+                    list = list.child(bulk_vis_bar(
+                        2,
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if this.active_viz_kind() == Some(VizWindowKind::WellLogs) {
+                                let idx = this.active_viz_tab;
+                                let n = this.wells.len();
+                                for wi in 0..n {
+                                    this.set_well_in_log_tab(idx, wi, true);
+                                }
+                            } else {
+                                if let Some(tab) = this.active_viz_window_mut() {
+                                    tab.vis.wells.fill(true);
+                                }
+                                let idx = this.active_viz_tab;
+                                this.apply_tab_to_runtime(idx);
+                            }
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if this.active_viz_kind() == Some(VizWindowKind::WellLogs) {
+                                let idx = this.active_viz_tab;
+                                let n = this.wells.len();
+                                for wi in 0..n {
+                                    this.set_well_in_log_tab(idx, wi, false);
+                                }
+                            } else {
+                                if let Some(tab) = this.active_viz_window_mut() {
+                                    tab.vis.wells.fill(false);
+                                }
+                                let idx = this.active_viz_tab;
+                                this.apply_tab_to_runtime(idx);
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let mut rendered_wells = 0usize;
+                for (w_idx, w) in self.wells.iter().enumerate() {
+                    let any_curve_match = w.logs.iter().any(|l| matches_query(&l.name));
+                    if !matches_query(&w.name) && !any_curve_match {
+                        continue;
+                    }
+                    rendered_wells += 1;
                 let checked = active_tab
                     .as_ref()
                     .and_then(|t| t.vis.wells.get(w_idx).copied())
@@ -1423,6 +1786,21 @@ impl SeisWorkstation {
                                 }
                                 this.active_well = w_idx;
                                 this.selected_node = TreeSelection::Well(w_idx);
+                                this.tree_context_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.active_well = w_idx;
+                                this.selected_node = TreeSelection::Well(w_idx);
+                                this.tree_context_menu = Some((
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    TreeContextTarget::Well(w_idx),
+                                ));
                                 cx.notify();
                             }),
                         )
@@ -1565,24 +1943,40 @@ impl SeisWorkstation {
                     }
 
                     for (c_idx, log) in w.logs.iter().enumerate() {
+                        if !matches_query(&w.name) && !matches_query(&log.name) {
+                            continue;
+                        }
                         let sel = self.selected_node == TreeSelection::WellLog(w_idx, c_idx);
-                        let curve_checked = active_tab
-                            .as_ref()
-                            .is_some_and(|t| t.vis.is_curve_checked(w_idx, c_idx));
+                        let curve_checked = if is_xplot {
+                            log.name.eq_ignore_ascii_case(&self.xplot_x_curve)
+                                || log.name.eq_ignore_ascii_case(&self.xplot_y_curve)
+                        } else {
+                            active_tab
+                                .as_ref()
+                                .is_some_and(|t| t.vis.is_curve_checked(w_idx, c_idx))
+                        };
                         let label = format!("{} ({})", log.name, log.unit);
                         let curve_key = log.name.to_ascii_uppercase();
+                        let curve_name_for_xplot = log.name.clone();
+                        let curve_name_for_row = log.name.clone();
                         let curve_pinned = self.is_track_pinned(&curve_key);
+                        let packed_id = (w_idx << 16) | c_idx;
 
                         let curve_ctrl: AnyElement = if curve_sup.is_supported() {
                             checkbox(
-                                ("tcb-wlog", w_idx * 100 + c_idx),
+                                ("tcb-wlog", packed_id),
                                 curve_checked,
                                 ACCENT_CROSSLINE,
                                 true,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let active_idx = this.active_viz_tab;
-                                    this.toggle_curve_in_log_tab(active_idx, w_idx, c_idx);
+                                    this.selected_node = TreeSelection::WellLog(w_idx, c_idx);
+                                    if this.active_viz_kind() == Some(VizWindowKind::Crossplot) {
+                                        this.assign_crossplot_curve(&curve_name_for_xplot);
+                                    } else {
+                                        let active_idx = this.active_viz_tab;
+                                        this.toggle_curve_in_log_tab(active_idx, w_idx, c_idx);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -1590,10 +1984,32 @@ impl SeisWorkstation {
                             unsupported_slot()
                         };
 
-                        let right_el: AnyElement = if curve_sup.is_supported() {
+                        let right_el: AnyElement = if is_xplot {
+                            let axis_lbl = if log.name.eq_ignore_ascii_case(&self.xplot_x_curve) {
+                                Some(("X", ACCENT_INLINE))
+                            } else if log.name.eq_ignore_ascii_case(&self.xplot_y_curve) {
+                                Some(("Y", ACCENT_ZSLICE))
+                            } else {
+                                None
+                            };
+                            if let Some((lbl, col)) = axis_lbl {
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(c(col))
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x0b0e14))
+                                    .child(lbl)
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        } else if curve_sup.is_supported() {
                             let pin_key = curve_key.clone();
                             pin_btn(
-                                ("tpin-wlog", w_idx * 100 + c_idx),
+                                ("tpin-wlog", packed_id),
                                 curve_pinned,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1603,7 +2019,7 @@ impl SeisWorkstation {
                             )
                         } else {
                             compat_open_badge(
-                                ("open-compat-wlog", w_idx * 100 + c_idx),
+                                ("open-compat-wlog", packed_id),
                                 TreeObjectKind::WellLogCurve.compatible_hint(),
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1615,7 +2031,7 @@ impl SeisWorkstation {
 
                         list = list.child(
                             div()
-                                .id(("tree-wlog", w_idx * 100 + c_idx))
+                                .id(("tree-wlog", packed_id))
                                 .pl(px(22.))
                                 .pr(px(6.))
                                 .py(px(2.5))
@@ -1633,10 +2049,15 @@ impl SeisWorkstation {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.selected_node = TreeSelection::WellLog(w_idx, c_idx);
                                         if this.active_viz_kind() == Some(VizWindowKind::WellLogs)
                                         {
                                             let active_idx = this.active_viz_tab;
                                             this.toggle_curve_in_log_tab(active_idx, w_idx, c_idx);
+                                        } else if this.active_viz_kind()
+                                            == Some(VizWindowKind::Crossplot)
+                                        {
+                                            this.assign_crossplot_curve(&curve_name_for_row);
                                         } else {
                                             this.open_log_view_for(w_idx, Some(c_idx));
                                         }
@@ -1667,9 +2088,17 @@ impl SeisWorkstation {
                     }
                 }
             }
-            wells_sec = wells_sec.child(list);
+                if rendered_wells == 0 {
+                    list = list.child(empty_tree_hint(if self.wells.is_empty() {
+                        "No wells imported — click + LAS"
+                    } else {
+                        "No matching wells or curves"
+                    }));
+                }
+                wells_sec = wells_sec.child(list);
+            }
+            root = root.child(wells_sec);
         }
-        root = root.child(wells_sec);
 
         // ---------------------------------------------------------------------
         // 5b. 3D GEOBODIES (shown cleanly once extracted — with live 3D mesh checkboxes!)
@@ -1694,7 +2123,33 @@ impl SeisWorkstation {
             );
             if self.tree_open_geobodies {
                 let mut g_list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+                if gb_sup.is_supported() && self.geobodies.len() > 1 {
+                    g_list = g_list.child(bulk_vis_bar(
+                        3,
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.vis.geobodies.fill(true);
+                            }
+                            let idx = this.active_viz_tab;
+                            this.apply_tab_to_runtime(idx);
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.normalize_all_window_vis();
+                            if let Some(tab) = this.active_viz_window_mut() {
+                                tab.vis.geobodies.fill(false);
+                            }
+                            let idx = this.active_viz_tab;
+                            this.apply_tab_to_runtime(idx);
+                            cx.notify();
+                        }),
+                    ));
+                }
                 for (gi, gb) in self.geobodies.iter().enumerate() {
+                    if !matches_query(&gb.name) {
+                        continue;
+                    }
                     let focus = [
                         gb.centroid_grid[0].round() as usize,
                         gb.centroid_grid[1].round() as usize,
@@ -1735,7 +2190,11 @@ impl SeisWorkstation {
                             .px(px(6.))
                             .py(px(3.5))
                             .rounded(px(5.))
-                            .bg(c(0x111722))
+                            .bg(if self.selected_node == TreeSelection::Geobody(gi) {
+                                c(BG_ACTIVE_TINT)
+                            } else {
+                                c(0x111722)
+                            })
                             .hover(|st| st.bg(c(BG_HOVER)))
                             .cursor_pointer()
                             .flex()
@@ -1745,7 +2204,22 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.selected_node = TreeSelection::Geobody(gi);
+                                    this.tree_context_menu = None;
                                     this.focus_grid_point(focus);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_node = TreeSelection::Geobody(gi);
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::Geobody(gi),
+                                    ));
                                     cx.notify();
                                 }),
                             )
@@ -1907,12 +2381,17 @@ impl SeisWorkstation {
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if let Some(tab) = this.active_viz_window_mut()
-                        && tab.kind == VizWindowKind::Section2D
                         && tab.kind.can_display(obj_kind)
                     {
-                        tab.section_axis = axis;
-                        tab.section_well_composite = false;
-                        tab.title = format!("2D {}", axis.label());
+                        if tab.kind == VizWindowKind::Section2D {
+                            tab.section_axis = axis;
+                            tab.section_well_composite = false;
+                            tab.title = format!("2D {}", axis.label());
+                        } else if tab.kind == VizWindowKind::Wheeler {
+                            tab.section_axis = axis;
+                            tab.title = format!("Wheeler {}", axis.label());
+                            this.wheeler_cache_key = None;
+                        }
                     }
                     let idx = this.active_viz_tab;
                     this.apply_tab_to_runtime(idx);
@@ -1958,6 +2437,7 @@ impl SeisWorkstation {
                     ("tdec-sl", aid),
                     "−",
                     cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.nudge_slice(axis, -1);
                         cx.notify();
                     }),
@@ -1966,6 +2446,7 @@ impl SeisWorkstation {
                     ("tinc-sl", aid),
                     "+",
                     cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.nudge_slice(axis, 1);
                         cx.notify();
                     }),
@@ -1984,6 +2465,7 @@ impl SeisWorkstation {
         };
 
         let mut container = div()
+            .id(("tree-sl-row", aid))
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -1995,6 +2477,16 @@ impl SeisWorkstation {
             } else {
                 rgba(0x00000000)
             })
+            .hover(|st| st.bg(c(BG_HOVER)))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.selected_node = TreeSelection::Slice(axis);
+                    this.tree_context_menu = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -2038,6 +2530,501 @@ impl SeisWorkstation {
 
         container.into_any_element()
     }
+
+    pub fn assign_crossplot_curve(&mut self, curve_name: &str) {
+        if self.xplot_x_curve.eq_ignore_ascii_case(curve_name) {
+            std::mem::swap(&mut self.xplot_x_curve, &mut self.xplot_y_curve);
+        } else if self.xplot_y_curve.eq_ignore_ascii_case(curve_name) {
+            std::mem::swap(&mut self.xplot_x_curve, &mut self.xplot_y_curve);
+        } else {
+            self.xplot_x_curve = self.xplot_y_curve.clone();
+            self.xplot_y_curve = curve_name.to_string();
+        }
+        self.xplot_brush = None;
+        self.status_msg = format!(
+            "Crossplot axes: X = {}, Y = {}",
+            self.xplot_x_curve, self.xplot_y_curve
+        );
+    }
+
+    /// Handle keyboard input for the Input Tree search bar or inline rename input.
+    pub fn handle_tree_key(&mut self, ev: &KeyDownEvent) -> bool {
+        if let Some((_, ref mut buf)) = self.tree_rename_target {
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.tree_rename_target = None;
+                    return true;
+                }
+                "enter" | "return" => {
+                    self.commit_tree_rename();
+                    return true;
+                }
+                "backspace" => {
+                    buf.pop();
+                    return true;
+                }
+                _ => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.platform
+                        && !ev.keystroke.modifiers.alt
+                    {
+                        for c in ch.chars() {
+                            if !c.is_control() && buf.len() < 48 {
+                                buf.push(c);
+                            }
+                        }
+                        return true;
+                    }
+                    return true;
+                }
+            }
+        }
+        if self.tree_search_focused {
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.tree_search_focused = false;
+                    return true;
+                }
+                "enter" | "return" => {
+                    self.tree_search_focused = false;
+                    return true;
+                }
+                "backspace" => {
+                    self.tree_search_query.pop();
+                    return true;
+                }
+                _ => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.platform
+                        && !ev.keystroke.modifiers.alt
+                    {
+                        for c in ch.chars() {
+                            if !c.is_control() && self.tree_search_query.len() < 48 {
+                                self.tree_search_query.push(c);
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn start_tree_rename(&mut self, target: TreeContextTarget) {
+        let current_name = match target {
+            TreeContextTarget::Volume(vid) => self
+                .volumes
+                .get(vid)
+                .map(|e| e.meta.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::ExtraSlice(id) => self
+                .extra_slices
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::Horizon(i) => self
+                .horizons
+                .get(i)
+                .map(|h| h.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::Fault(i) => self
+                .faults
+                .get(i)
+                .map(|f| f.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::PointSet(i) => self
+                .point_sets
+                .get(i)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::Well(i) => self
+                .wells
+                .get(i)
+                .map(|w| w.name.clone())
+                .unwrap_or_default(),
+            TreeContextTarget::Geobody(i) => self
+                .geobodies
+                .get(i)
+                .map(|g| g.name.clone())
+                .unwrap_or_default(),
+        };
+        if !current_name.is_empty() {
+            self.tree_rename_target = Some((target, current_name));
+            self.tree_search_focused = false;
+        }
+    }
+
+    pub fn commit_tree_rename(&mut self) {
+        let Some((target, new_name)) = self.tree_rename_target.take() else {
+            return;
+        };
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        match target {
+            TreeContextTarget::Volume(vid) => {
+                self.volumes.rename(vid, trimmed.clone());
+            }
+            TreeContextTarget::ExtraSlice(id) => {
+                if let Some(sl) = self.extra_slices.iter_mut().find(|s| s.id == id) {
+                    sl.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Horizon(i) => {
+                if let Some(h) = self.horizons.get_mut(i) {
+                    h.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Fault(i) => {
+                if let Some(f) = self.faults.get_mut(i) {
+                    f.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::PointSet(i) => {
+                if let Some(p) = self.point_sets.get_mut(i) {
+                    p.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Well(i) => {
+                if let Some(w) = self.wells.get_mut(i) {
+                    w.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Geobody(i) => {
+                if let Some(g) = self.geobodies.get_mut(i) {
+                    g.name = trimmed.clone();
+                }
+            }
+        }
+        self.status_msg = format!("Renamed object to '{trimmed}'");
+    }
+
+    pub fn delete_tree_target(&mut self, target: TreeContextTarget) {
+        match target {
+            TreeContextTarget::Volume(vid) => {
+                if self.volumes.remove(vid) {
+                    let active_id = self.volumes.active_id();
+                    self.select_volume(active_id);
+                    self.status_msg = "Removed derived volume".into();
+                } else {
+                    self.status_msg = "Cannot remove primary survey volume".into();
+                }
+            }
+            TreeContextTarget::ExtraSlice(id) => {
+                self.remove_extra_slice(id);
+            }
+            TreeContextTarget::Horizon(i) => {
+                if self.horizons.len() > 1 && i < self.horizons.len() {
+                    let name = self.horizons.remove(i).name;
+                    self.active_horizon = self.active_horizon.min(self.horizons.len() - 1);
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Deleted horizon '{name}'");
+                } else {
+                    self.status_msg = "Cannot delete the last remaining horizon".into();
+                }
+            }
+            TreeContextTarget::Fault(i) => {
+                if self.faults.len() > 1 && i < self.faults.len() {
+                    let name = self.faults.remove(i).name;
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Deleted fault '{name}'");
+                } else {
+                    self.status_msg = "Cannot delete the last remaining fault".into();
+                }
+            }
+            TreeContextTarget::PointSet(i) => {
+                if self.point_sets.len() > 1 && i < self.point_sets.len() {
+                    let name = self.point_sets.remove(i).name;
+                    self.active_pointset = self.active_pointset.min(self.point_sets.len() - 1);
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Deleted point set '{name}'");
+                } else {
+                    self.status_msg = "Cannot delete the last remaining point set".into();
+                }
+            }
+            TreeContextTarget::Well(i) => {
+                if i < self.wells.len() {
+                    let name = self.wells.remove(i).name;
+                    if i < self.expanded_wells.len() {
+                        self.expanded_wells.remove(i);
+                    }
+                    self.active_well = self.active_well.min(self.wells.len().saturating_sub(1));
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Removed well '{name}'");
+                }
+            }
+            TreeContextTarget::Geobody(i) => {
+                if i < self.geobodies.len() {
+                    let name = self.geobodies.remove(i).name;
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Removed geobody '{name}'");
+                }
+            }
+        }
+    }
+
+    pub fn render_tree_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y, target)) = self.tree_context_menu else {
+            return div().into_any_element();
+        };
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        let make_item = |id: &'static str,
+                         label: &'static str,
+                         col: u32,
+                         cb: Box<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App)>|
+         -> AnyElement {
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(4.))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(c(col))
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    cb(ev, w, cx);
+                })
+                .child(label)
+                .into_any_element()
+        };
+
+        match target {
+            TreeContextTarget::Volume(vid) => {
+                items.push(make_item(
+                    "tctx-vol-sel",
+                    "Activate Volume",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.select_volume(vid);
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-vol-2d",
+                    "Open in 2D Section",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.select_volume(vid);
+                        this.open_2d_window_for(SliceAxis::Inline);
+                        cx.notify();
+                    })),
+                ));
+            }
+            TreeContextTarget::Well(wi) => {
+                items.push(make_item(
+                    "tctx-well-log",
+                    "Open in Well Logs",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.open_log_view_for(wi, None);
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-well-focus",
+                    "Focus Well in 3D",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(w) = this.wells.get(wi)
+                            && let Some(pt) = w.trajectory.first()
+                        {
+                            this.focus_grid_point([
+                                pt[0].round() as usize,
+                                pt[1].round() as usize,
+                                pt[2].round() as usize,
+                            ]);
+                        }
+                        cx.notify();
+                    })),
+                ));
+            }
+            TreeContextTarget::Geobody(gi) => {
+                items.push(make_item(
+                    "tctx-gb-focus",
+                    "Focus Centroid in 3D",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(gb) = this.geobodies.get(gi) {
+                            this.focus_grid_point([
+                                gb.centroid_grid[0].round() as usize,
+                                gb.centroid_grid[1].round() as usize,
+                                gb.centroid_grid[2].round() as usize,
+                            ]);
+                        }
+                        cx.notify();
+                    })),
+                ));
+            }
+            TreeContextTarget::Horizon(hi) => {
+                items.push(make_item(
+                    "tctx-hor-map",
+                    "Extract Horizon RMS Map",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.active_horizon = hi;
+                        this.add_map_tab();
+                        if let Some(tab) = this.active_viz_window_mut() {
+                            tab.map_mode = crate::viz_tabs::Map2DMode::HorizonRms;
+                        }
+                        this.map_attr_cache_key = None;
+                        cx.notify();
+                    })),
+                ));
+            }
+            _ => {}
+        }
+
+        items.push(make_item(
+            "tctx-rename",
+            "Rename...",
+            TEXT_PRIMARY,
+            Box::new(cx.listener(move |this, _, _, cx| {
+                this.tree_context_menu = None;
+                this.start_tree_rename(target);
+                cx.notify();
+            })),
+        ));
+
+        let can_delete = match target {
+            TreeContextTarget::Volume(vid) => vid.0 != 0 && self.volumes.len() > 1,
+            TreeContextTarget::Horizon(_) => self.horizons.len() > 1,
+            TreeContextTarget::Fault(_) => self.faults.len() > 1,
+            TreeContextTarget::PointSet(_) => self.point_sets.len() > 1,
+            _ => true,
+        };
+        if can_delete {
+            items.push(make_item(
+                "tctx-delete",
+                "Delete",
+                0xf87171,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.tree_context_menu = None;
+                    this.delete_tree_target(target);
+                    cx.notify();
+                })),
+            ));
+        }
+
+        let mut card = div()
+            .id("tree-ctx-card")
+            .absolute()
+            .left(px(x.max(8.0)))
+            .top(px(y.max(8.0)))
+            .w(px(176.))
+            .p(px(4.))
+            .rounded(px(7.))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(c(crate::theme::BORDER_STRONG))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for it in items {
+            card = card.child(it);
+        }
+
+        div()
+            .id("tree-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.tree_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.tree_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+}
+
+fn bulk_vis_bar(
+    tag: usize,
+    on_all: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_none: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(4.))
+        .pb(px(1.))
+        .child(
+            div()
+                .id(("tbulk-all", tag))
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(3.))
+                .bg(c(BG_CONTROL))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(9.))
+                .text_color(c(TEXT_SECONDARY))
+                .on_mouse_down(MouseButton::Left, on_all)
+                .child("Show All"),
+        )
+        .child(
+            div()
+                .id(("tbulk-none", tag))
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(3.))
+                .bg(c(BG_CONTROL))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(9.))
+                .text_color(c(TEXT_SECONDARY))
+                .on_mouse_down(MouseButton::Left, on_none)
+                .child("Hide All"),
+        )
+        .into_any_element()
+}
+
+fn empty_tree_hint(msg: &'static str) -> AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(5.))
+        .text_size(px(10.))
+        .text_color(c(TEXT_MUTED))
+        .child(msg)
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

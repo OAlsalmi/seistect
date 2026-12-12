@@ -64,6 +64,18 @@ pub enum TreeSelection {
     PointSet(usize),
     Well(usize),
     WellLog(usize, usize),
+    Geobody(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeContextTarget {
+    Volume(VolumeId),
+    ExtraSlice(u64),
+    Horizon(usize),
+    Fault(usize),
+    PointSet(usize),
+    Well(usize),
+    Geobody(usize),
 }
 
 /// Top-level functional modules hosted in the Top Module Ribbon.
@@ -245,6 +257,11 @@ pub struct SeisWorkstation {
     pub tree_open_geobodies: bool,
     pub tree_open_hypotheses: bool,
     pub tree_filter_compatible: bool,
+    pub tree_search_query: String,
+    pub tree_search_focused: bool,
+    pub tree_expanded_pointsets: Vec<bool>,
+    pub tree_context_menu: Option<(f32, f32, TreeContextTarget)>,
+    pub tree_rename_target: Option<(TreeContextTarget, String)>,
     pub expanded_wells: Vec<bool>,
     pub selected_node: TreeSelection,
 
@@ -671,6 +688,11 @@ impl SeisWorkstation {
             tree_open_geobodies: true,
             tree_open_hypotheses: true,
             tree_filter_compatible: false,
+            tree_search_query: String::new(),
+            tree_search_focused: false,
+            tree_expanded_pointsets: Vec::new(),
+            tree_context_menu: None,
+            tree_rename_target: None,
             expanded_wells,
             selected_node: TreeSelection::Survey,
             random_waypoints,
