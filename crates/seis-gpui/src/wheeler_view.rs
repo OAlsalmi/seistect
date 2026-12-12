@@ -1,127 +1,199 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage,
-    Styled, StyledImage, Window, div, img, px, rgb,
+    AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, RenderImage, ScrollDelta,
+    ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb,
 };
 use image::{Frame, RgbaImage};
-use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
-use seis_interp::build_wheeler_section;
+use seis_core::{ColorMapper, ColormapPreset, SliceAxis};
 use seis_io::VolumeRole;
 use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
 use crate::state::{RibbonTab, SeisWorkstation};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_INLINE, ACCENT_WELL, ACCENT_ZSLICE, BG_CARD, BG_CONTROL,
-    BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_INLINE, ACCENT_ZSLICE, BG_CARD, BG_CONTROL, BG_HEADER,
+    BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 use crate::widgets::{icon_action_button, step_btn};
 
+/// Fast single-slice Chronostratigraphic Wheeler binning directly from two 2D slices
+/// (Raw + RGT) — avoids reading two full 3D bricks on the UI thread!
+fn build_wheeler_from_slices(
+    raw_slice: &seis_core::SliceData,
+    rgt_slice: &seis_core::SliceData,
+    n_geo_time: usize,
+) -> (usize, usize, Vec<f32>, f32, f32, f32) {
+    let width = raw_slice.width.min(rgt_slice.width).max(1);
+    let height = raw_slice.height.min(rgt_slice.height).max(1);
+    let n_gt = n_geo_time.max(8);
+
+    let (mut rgt_min, mut rgt_max) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &v in &rgt_slice.values {
+        if v.is_finite() {
+            rgt_min = rgt_min.min(v);
+            rgt_max = rgt_max.max(v);
+        }
+    }
+    if !rgt_min.is_finite() || (rgt_max - rgt_min).abs() < 1e-6 {
+        rgt_min = 0.0;
+        rgt_max = 1.0;
+    }
+    let span = (rgt_max - rgt_min).max(1e-6);
+
+    let mut sums = vec![0.0f32; n_gt * width];
+    let mut counts = vec![0u32; n_gt * width];
+
+    for z in 0..height {
+        for x in 0..width {
+            let amp = raw_slice.values[z * raw_slice.width + x];
+            let rgt = rgt_slice.values[z * rgt_slice.width + x];
+            if !amp.is_finite() || !rgt.is_finite() {
+                continue;
+            }
+            let frac = ((rgt - rgt_min) / span).clamp(0.0, 1.0);
+            let gt = ((frac * (n_gt - 1) as f32).round() as usize).min(n_gt - 1);
+            let dst = gt * width + x;
+            sums[dst] += amp;
+            counts[dst] += 1;
+        }
+    }
+
+    let mut values = vec![f32::NAN; n_gt * width];
+    let mut empty = 0usize;
+    for i in 0..values.len() {
+        if counts[i] > 0 {
+            values[i] = sums[i] / counts[i] as f32;
+        } else {
+            empty += 1;
+        }
+    }
+    let hiatus_pct = (empty as f32 / values.len().max(1) as f32) * 100.0;
+    (width, n_gt, values, rgt_min, rgt_max, hiatus_pct)
+}
+
 impl SeisWorkstation {
     /// Interactive Chronostratigraphic Wheeler Diagram Window (Geologic Time vs. Space).
-    /// Maps seismic traces using the 3D Relative Geologic Time (RGT) cube into uniform
-    /// chronostratigraphic bins, explicitly exposing depositional hiatuses / unconformities
-    /// (dark masked gaps) and flattening dipping clinoforms into paleodepositional time.
+    /// Reads only the active 2D slice of Raw + RGT (instantaneous scrubbing), renders vertical
+    /// RGT chronostratigraphic axes, horizontal IL/XL ticks, hover readout, and zoom/slice controls.
     pub fn render_wheeler_view(
         &mut self,
         tab_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let axis = self
+        let (tab_id, axis, zoom_2d, pan_2d) = self
             .viz_tabs
             .get(tab_idx)
             .map(|t| {
-                if t.section_axis == SliceAxis::Crossline {
+                let ax = if t.section_axis == SliceAxis::Crossline {
                     SliceAxis::Crossline
                 } else {
                     SliceAxis::Inline
-                }
+                };
+                (t.id as usize, ax, t.zoom_2d.clamp(1.0, 8.0), t.pan_2d)
             })
-            .unwrap_or(SliceAxis::Inline);
+            .unwrap_or((tab_idx, SliceAxis::Inline, 1.0, [0.0, 0.0]));
 
         let survey = self.volume.survey().clone();
         let slice_idx = self.slice_index(axis);
 
-        // Locate RGT volume in the Multi-Volume Registry (or fall back to FlattenerArtifacts)
         let rgt_entry = self
             .volumes
             .get_by_role(VolumeRole::RelativeGeologicTime)
             .cloned();
         let has_rgt = rgt_entry.is_some();
 
-        let (wheeler_img, hiatus_pct, rgt_span_label) = if let Some(rgt_e) = rgt_entry {
-            let raw_e = self.volumes.primary_raw().clone();
-            let key = (
-                axis,
-                slice_idx,
-                raw_e.meta.id.0,
-                rgt_e.meta.id.0,
-            );
-            if self.wheeler_cache_key != Some(key) || self.wheeler_image.is_none() {
-                if let Some(old) = self.wheeler_image.take() {
-                    window.drop_image(old).ok();
-                }
-                let raw_brick = raw_e.store.read_brick(TrcKeyZSampling::full(&survey));
-                let rgt_brick = rgt_e.store.read_brick(TrcKeyZSampling::full(&survey));
-                let ws = build_wheeler_section(
-                    &raw_brick,
-                    &rgt_brick,
-                    axis,
-                    slice_idx,
-                    survey.n_z(),
-                );
-                let p98 = raw_e.meta.stats.p98_abs.max(1e-4);
-                let mapper = ColorMapper {
-                    preset: ColormapPreset::SeismicRwb,
-                    clip_min: -p98,
-                    clip_max: p98,
-                    symmetric: true,
-                    reverse: false,
-                    opacity: 1.0,
-                };
-                let mut rgba = RgbaImage::new(ws.width as u32, ws.n_geo_time as u32);
-                for gt in 0..ws.n_geo_time {
-                    for x in 0..ws.width {
-                        let v = ws.values[gt * ws.width + x];
-                        let px_rgba = if v.is_finite() {
-                            mapper.map_rgba(v)
-                        } else {
-                            // Unconformity / Hiatus / Erosion gap indicator (deep slate hatch)
-                            if (x + gt) % 6 == 0 {
+        let cmap_tag = match self.wheeler_cmap {
+            ColormapPreset::SeismicRwb => 0u8,
+            ColormapPreset::SeismicBwr => 1u8,
+            ColormapPreset::Grayscale => 2u8,
+            ColormapPreset::Turbo => 3u8,
+            _ => 4u8,
+        };
+
+        let (wheeler_img, hiatus_pct, rgt_span_label, rgt_min, rgt_max) =
+            if let Some(rgt_e) = rgt_entry {
+                let raw_e = self.volumes.primary_raw().clone();
+                let key = (axis, slice_idx, raw_e.meta.id.0, rgt_e.meta.id.0, cmap_tag);
+                if self.wheeler_cache_key != Some(key) || self.wheeler_image.is_none() {
+                    if let Some(old) = self.wheeler_image.take() {
+                        window.drop_image(old).ok();
+                    }
+                    let raw_sl = raw_e.store.read_slice(axis, slice_idx);
+                    let rgt_sl = rgt_e.store.read_slice(axis, slice_idx);
+                    let (w, n_gt, vals, rmin, rmax, hpct) =
+                        build_wheeler_from_slices(&raw_sl, &rgt_sl, survey.n_z());
+                    let p98 = raw_e.meta.stats.p98_abs.max(1e-4);
+                    let mapper = ColorMapper {
+                        preset: self.wheeler_cmap,
+                        clip_min: -p98,
+                        clip_max: p98,
+                        symmetric: true,
+                        reverse: false,
+                        opacity: 1.0,
+                    };
+                    let mut rgba = RgbaImage::new(w as u32, n_gt as u32);
+                    for gt in 0..n_gt {
+                        for x in 0..w {
+                            let v = vals[gt * w + x];
+                            let px_rgba = if v.is_finite() {
+                                mapper.map_rgba(v)
+                            } else if (x + gt) % 6 == 0 {
                                 [28, 36, 48, 255]
                             } else {
                                 [14, 18, 26, 255]
-                            }
-                        };
-                        rgba.put_pixel(x as u32, gt as u32, image::Rgba(px_rgba));
+                            };
+                            rgba.put_pixel(x as u32, gt as u32, image::Rgba(px_rgba));
+                        }
                     }
+                    let frame = Frame::new(rgba);
+                    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+                    self.wheeler_image = Some(ri);
+                    self.wheeler_cache_key = Some(key);
+                    self.wheeler_values = Some((w, n_gt, vals, rmin, rmax));
+                    self.wheeler_last_hiatus = hpct;
+                    self.wheeler_last_rgt_span = format!(
+                        "RGT {:.0}..{:.0} {}",
+                        rmin,
+                        rmax,
+                        survey.z_domain.unit_label()
+                    );
                 }
-                let frame = Frame::new(rgba);
-                let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-                self.wheeler_image = Some(ri);
-                self.wheeler_cache_key = Some(key);
-                self.wheeler_last_hiatus = ws.hiatus_fraction * 100.0;
-                self.wheeler_last_rgt_span = format!(
-                    "RGT {:.0}..{:.0} {}",
-                    ws.rgt_min,
-                    ws.rgt_max,
-                    survey.z_domain.unit_label()
-                );
-            }
-            (
-                self.wheeler_image.clone(),
-                self.wheeler_last_hiatus,
-                self.wheeler_last_rgt_span.clone(),
-            )
-        } else {
-            (None, 0.0, "No RGT volume computed yet".to_string())
-        };
+                let (rmin, rmax) = self
+                    .wheeler_values
+                    .as_ref()
+                    .map(|(_, _, _, a, b)| (*a, *b))
+                    .unwrap_or((survey.z.start, survey.z.stop()));
+                (
+                    self.wheeler_image.clone(),
+                    self.wheeler_last_hiatus,
+                    self.wheeler_last_rgt_span.clone(),
+                    rmin,
+                    rmax,
+                )
+            } else {
+                (
+                    None,
+                    0.0,
+                    "No RGT volume computed yet".to_string(),
+                    survey.z.start,
+                    survey.z.stop(),
+                )
+            };
 
         let axis_label = match axis {
             SliceAxis::Crossline => format!("Crossline {}", survey.crossline.value_at(slice_idx)),
             _ => format!("Inline {}", survey.inline.value_at(slice_idx)),
+        };
+        let next_cmap = match self.wheeler_cmap {
+            ColormapPreset::SeismicRwb => ColormapPreset::Grayscale,
+            ColormapPreset::Grayscale => ColormapPreset::SeismicBwr,
+            ColormapPreset::SeismicBwr => ColormapPreset::Turbo,
+            _ => ColormapPreset::SeismicRwb,
         };
 
         let header = div()
@@ -149,7 +221,7 @@ impl SeisWorkstation {
                     .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(2.)))
                     .child(
                         div()
-                            .id("wh-il")
+                            .id(("wh-il", tab_id))
                             .px(px(7.))
                             .py(px(2.5))
                             .rounded(px(4.))
@@ -168,6 +240,7 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
                                     if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
                                         tab.section_axis = SliceAxis::Inline;
                                     }
@@ -179,7 +252,7 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
-                            .id("wh-xl")
+                            .id(("wh-xl", tab_id))
                             .px(px(7.))
                             .py(px(2.5))
                             .rounded(px(4.))
@@ -198,6 +271,7 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
                                     if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
                                         tab.section_axis = SliceAxis::Crossline;
                                     }
@@ -208,9 +282,10 @@ impl SeisWorkstation {
                             .child("Crossline"),
                     )
                     .child(step_btn(
-                        "wh-prev",
+                        ("wh-prev", tab_id),
                         "−",
                         cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
                             this.nudge_slice(axis, -1);
                             this.wheeler_cache_key = None;
                             cx.notify();
@@ -224,9 +299,10 @@ impl SeisWorkstation {
                             .child(axis_label),
                     )
                     .child(step_btn(
-                        "wh-next",
+                        ("wh-next", tab_id),
                         "+",
                         cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
                             this.nudge_slice(axis, 1);
                             this.wheeler_cache_key = None;
                             cx.notify();
@@ -237,7 +313,7 @@ impl SeisWorkstation {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -250,7 +326,59 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
-                            .id("wh-close")
+                            .id(("wh-cmap", tab_id))
+                            .px(px(6.))
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.wheeler_cmap = next_cmap;
+                                    this.wheeler_cache_key = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.wheeler_cmap.name()),
+                    )
+                    .child(
+                        div()
+                            .id(("wh-zoom", tab_id))
+                            .px(px(6.))
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(if zoom_2d > 1.01 {
+                                c(ACCENT_BLUE)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(if zoom_2d > 1.01 {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        tab.zoom_2d = 1.0;
+                                        tab.pan_2d = [0.0, 0.0];
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{zoom_2d:.1}×")),
+                    )
+                    .child(
+                        div()
+                            .id(("wh-close", tab_id))
                             .px(px(7.))
                             .py(px(3.))
                             .rounded(px(5.))
@@ -272,23 +400,265 @@ impl SeisWorkstation {
             );
 
         let body: AnyElement = if let Some(ri) = wheeler_img {
+            let inv_z = 1.0 / zoom_2d;
+            let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
+            let u1 = (u0 + inv_z).min(1.0);
+            let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
+            let v1 = (v0 + inv_z).min(1.0);
+
+            let (x_lbl, x_min, x_max) = match axis {
+                SliceAxis::Crossline => {
+                    ("IL", survey.inline.start as f32, survey.inline.stop as f32)
+                }
+                _ => (
+                    "XL",
+                    survey.crossline.start as f32,
+                    survey.crossline.stop as f32,
+                ),
+            };
+            let z_unit = survey.z_domain.unit_label();
+
+            let mut top_axis = div()
+                .h(px(18.))
+                .w_full()
+                .pl(px(54.))
+                .pr(px(10.))
+                .bg(c(0x0d1119))
+                .border_b_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(9.5))
+                .text_color(c(TEXT_MUTED));
+            for i in 0..5 {
+                let u = u0 + (i as f32 / 4.0) * (u1 - u0);
+                let val = x_min + u * (x_max - x_min);
+                top_axis = top_axis.child(div().child(if i == 0 {
+                    format!("{x_lbl} {val:.0}")
+                } else {
+                    format!("{val:.0}")
+                }));
+            }
+
+            let mut left_rgt_axis = div()
+                .w(px(54.))
+                .h_full()
+                .py(px(4.))
+                .px(px(4.))
+                .bg(c(0x0d1119))
+                .border_r_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .items_end()
+                .text_size(px(9.))
+                .text_color(c(TEXT_MUTED));
+            for i in 0..5 {
+                let v = v0 + (i as f32 / 4.0) * (v1 - v0);
+                let rgt_val = rgt_min + v * (rgt_max - rgt_min);
+                left_rgt_axis = left_rgt_axis.child(div().child(if i == 0 {
+                    format!("{rgt_val:.0} {z_unit}")
+                } else {
+                    format!("{rgt_val:.0}")
+                }));
+            }
+
+            let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+            let b_move = bounds_cell.clone();
+            let b_down = bounds_cell.clone();
+            let b_scroll = bounds_cell.clone();
+
+            let hover_footer = if let Some((tr_idx, rgt_v, amp_v)) = self.wheeler_hover {
+                let coord_val = match axis {
+                    SliceAxis::Crossline => survey.inline.value_at(tr_idx),
+                    _ => survey.crossline.value_at(tr_idx),
+                };
+                if amp_v.is_finite() {
+                    format!(
+                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · Amp {amp_v:+.3}   |   Scroll: Step Slice · Ctrl+Scroll: Zoom · Click: Sync Cross-Slice"
+                    )
+                } else {
+                    format!(
+                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · HIATUS / UNCONFORMITY GAP   |   Scroll: Step Slice · Ctrl+Scroll: Zoom"
+                    )
+                }
+            } else {
+                "Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion · Scroll: Step · Ctrl+Scroll: Zoom".to_string()
+            };
+
             div()
                 .flex_1()
                 .w_full()
                 .bg(c(0x0b0f17))
-                .relative()
                 .flex()
                 .flex_col()
+                .overflow_hidden()
+                .child(top_axis)
                 .child(
                     div()
                         .flex_1()
                         .w_full()
-                        .p(px(12.))
                         .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        .child(left_rgt_axis)
                         .child(
-                            img(ri)
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Fill),
+                            div()
+                                .id(("wh-canvas", tab_id))
+                                .flex_1()
+                                .h_full()
+                                .relative()
+                                .overflow_hidden()
+                                .cursor_crosshair()
+                                .on_scroll_wheel(cx.listener(
+                                    move |this, ev: &ScrollWheelEvent, _, cx| {
+                                        let (dy_lines, dy_px) = match ev.delta {
+                                            ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
+                                            ScrollDelta::Pixels(p) => {
+                                                (f32::from(p.y) / 28.0, f32::from(p.y))
+                                            }
+                                        };
+                                        if ev.modifiers.control
+                                            || ev.modifiers.platform
+                                            || ev.modifiers.shift
+                                        {
+                                            let b = b_scroll.get();
+                                            let bw = f32::from(b.size.width).max(1.0);
+                                            let bh = f32::from(b.size.height).max(1.0);
+                                            let rel_u = ((f32::from(ev.position.x - b.origin.x))
+                                                / bw)
+                                                .clamp(0.0, 1.0);
+                                            let rel_v = ((f32::from(ev.position.y - b.origin.y))
+                                                / bh)
+                                                .clamp(0.0, 1.0);
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                let old_span = 1.0 / tab.zoom_2d.max(1.0);
+                                                let u = tab.pan_2d[0] + rel_u * old_span;
+                                                let v = tab.pan_2d[1] + rel_v * old_span;
+                                                let fac =
+                                                    if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                                                let nz = (tab.zoom_2d * fac).clamp(1.0, 8.0);
+                                                let nspan = 1.0 / nz;
+                                                tab.zoom_2d = nz;
+                                                tab.pan_2d[0] = (u - rel_u * nspan)
+                                                    .clamp(0.0, (1.0 - nspan).max(0.0));
+                                                tab.pan_2d[1] = (v - rel_v * nspan)
+                                                    .clamp(0.0, (1.0 - nspan).max(0.0));
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let step = if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                                            if dy_lines.abs() > 0.01 {
+                                                if dy_lines > 0.0 { 1 } else { -1 }
+                                            } else {
+                                                0
+                                            }
+                                        } else {
+                                            this.scroll_2d_accum += dy_px;
+                                            if this.scroll_2d_accum.abs() >= 24.0 {
+                                                let s =
+                                                    (this.scroll_2d_accum / 24.0).trunc() as isize;
+                                                this.scroll_2d_accum -= s as f32 * 24.0;
+                                                s
+                                            } else {
+                                                0
+                                            }
+                                        };
+                                        if step != 0 {
+                                            this.nudge_slice(axis, step);
+                                            this.wheeler_cache_key = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .on_mouse_move(cx.listener(
+                                    move |this, ev: &MouseMoveEvent, _, cx| {
+                                        let b = b_move.get();
+                                        let bw = f32::from(b.size.width);
+                                        let bh = f32::from(b.size.height);
+                                        if bw < 8.0 || bh < 8.0 {
+                                            return;
+                                        }
+                                        let ru = ((f32::from(ev.position.x - b.origin.x)) / bw)
+                                            .clamp(0.0, 1.0);
+                                        let rv = ((f32::from(ev.position.y - b.origin.y)) / bh)
+                                            .clamp(0.0, 1.0);
+                                        let u = (u0 + ru * (u1 - u0)).clamp(0.0, 1.0);
+                                        let v = (v0 + rv * (v1 - v0)).clamp(0.0, 1.0);
+                                        if let Some((w, n_gt, ref vals, rmin, rmax)) =
+                                            this.wheeler_values
+                                        {
+                                            let xi = ((u * w.saturating_sub(1) as f32).round()
+                                                as usize)
+                                                .min(w.saturating_sub(1));
+                                            let gi = ((v * n_gt.saturating_sub(1) as f32).round()
+                                                as usize)
+                                                .min(n_gt.saturating_sub(1));
+                                            let amp = vals
+                                                .get(gi * w + xi)
+                                                .copied()
+                                                .unwrap_or(f32::NAN);
+                                            let rgt_v = rmin + v * (rmax - rmin);
+                                            let changed = this
+                                                .wheeler_hover
+                                                .is_none_or(|(px, pr, _)| {
+                                                    px != xi || (pr - rgt_v).abs() > 0.5
+                                                });
+                                            if changed {
+                                                this.wheeler_hover = Some((xi, rgt_v, amp));
+                                                cx.notify();
+                                            }
+                                        }
+                                    },
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.focus_viz_tab(tab_idx);
+                                        let b = b_down.get();
+                                        let bw = f32::from(b.size.width).max(1.0);
+                                        let ru = ((f32::from(ev.position.x - b.origin.x)) / bw)
+                                            .clamp(0.0, 1.0);
+                                        let u = (u0 + ru * (u1 - u0)).clamp(0.0, 1.0);
+                                        let orth = match axis {
+                                            SliceAxis::Crossline => SliceAxis::Inline,
+                                            _ => SliceAxis::Crossline,
+                                        };
+                                        let max_o = this.slice_max_index(orth) as f32;
+                                        this.set_slice_index(orth, (u * max_o).round() as usize);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            bounds_cell.set(bounds);
+                                        },
+                                        move |bounds, _, window, _| {
+                                            let bw = f32::from(bounds.size.width).max(1.0);
+                                            let bh = f32::from(bounds.size.height).max(1.0);
+                                            let full_w = bw * zoom_2d;
+                                            let full_h = bh * zoom_2d;
+                                            let rx = f32::from(bounds.origin.x) - u0 * full_w;
+                                            let ry = f32::from(bounds.origin.y) - v0 * full_h;
+                                            let dst = Bounds::new(
+                                                point(px(rx), px(ry)),
+                                                gpui::size(px(full_w), px(full_h)),
+                                            );
+                                            let _ = window.paint_image(
+                                                dst,
+                                                Corners::all(px(0.)),
+                                                ri.clone(),
+                                                0,
+                                                false,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
                         ),
                 )
                 .child(
@@ -300,11 +670,45 @@ impl SeisWorkstation {
                         .border_color(c(BORDER_SUBTLE))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .text_size(px(10.))
                         .text_color(c(TEXT_MUTED))
-                        .child("Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion")
-                        .child(format!("{} wells in survey", self.wells.len())),
+                        .child(hover_footer),
+                )
+                .into_any_element()
+        } else if self.flattener_running {
+            div()
+                .flex_1()
+                .w_full()
+                .bg(c(0x0a0d13))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .p(px(22.))
+                        .rounded(px(12.))
+                        .bg(c(BG_CARD))
+                        .border_1()
+                        .border_color(c(0x34d399))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(Icon::Layers, 28.0, 0x34d399))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child("Computing 3D Relative Geologic Time (RGT)..."),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("Flattening is running in the background. The Wheeler diagram will populate automatically as soon as RGT finishes."),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -347,7 +751,7 @@ impl SeisWorkstation {
                                 .gap(px(8.))
                                 .pt(px(4.))
                                 .child(icon_action_button(
-                                    "wh-run-flatten",
+                                    ("wh-run-flatten", tab_id),
                                     Icon::Layers,
                                     0xffffff,
                                     "Run 3D Flattener Now",
@@ -360,7 +764,7 @@ impl SeisWorkstation {
                                     }),
                                 ))
                                 .child(icon_action_button(
-                                    "wh-open-settings",
+                                    ("wh-open-settings", tab_id),
                                     Icon::Sliders,
                                     ACCENT_ZSLICE,
                                     "Open Flattener Panel",
@@ -376,7 +780,6 @@ impl SeisWorkstation {
                 .into_any_element()
         };
 
-        let _ = (ACCENT_BLUE, ACCENT_WELL);
         div()
             .flex_1()
             .h_full()

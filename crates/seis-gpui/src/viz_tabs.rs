@@ -427,7 +427,15 @@ pub struct VizWindow {
     pub zoom_2d: f32,
     pub pan_2d: [f32; 2],
     pub fit_aspect_2d: bool,
+    #[serde(default = "default_one")]
+    pub log_z_zoom: f32,
+    #[serde(default)]
+    pub log_z_pan: f32,
     pub vis: WindowVisibility,
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 impl VizWindow {
@@ -446,6 +454,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }
@@ -473,6 +483,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }
@@ -492,6 +504,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: true,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }
@@ -516,6 +530,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }
@@ -535,6 +551,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }
@@ -554,6 +572,8 @@ impl VizWindow {
             zoom_2d: 1.0,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
+            log_z_zoom: 1.0,
+            log_z_pan: 0.0,
             vis,
         }
     }

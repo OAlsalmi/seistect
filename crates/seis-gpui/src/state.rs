@@ -247,6 +247,9 @@ pub struct SeisWorkstation {
     pub xplot_y_curve: String,
     pub xplot_brush: Option<(f32, f32, f32, f32)>,
     pub xplot_dragging: bool,
+    pub xplot_hover: Option<(String, f32, f32, f32)>,
+    pub xplot_picker_axis: Option<u8>,
+    pub xplot_brushed_z_range: Option<(f32, f32)>,
 
     // 2D Seismic Section Window state (Inline / Crossline / Z-Slice / Well Composite / Map Attr)
     pub section_2d_axis: SliceAxis,
@@ -269,12 +272,20 @@ pub struct SeisWorkstation {
     pub scroll_2d_accum: f32,
     pub pan_2d_last_pos: Option<(usize, f32, f32)>,
     pub wheeler_image: Option<Arc<RenderImage>>,
-    pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize)>,
+    pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize, u8)>,
+    pub wheeler_values: Option<(usize, usize, Vec<f32>, f32, f32)>,
+    pub wheeler_cmap: ColormapPreset,
+    pub wheeler_hover: Option<(usize, f32, f32)>,
     pub wheeler_last_hiatus: f32,
     pub wheeler_last_rgt_span: String,
 
     // Explicit Multi-Well Log View & Pinning state (zero presets — explicit unless pinned!)
     pub log_fixed_scale: bool,
+    pub log_wavelet_hz: f32,
+    pub log_hover_z: Option<f32>,
+    pub log_scrubbing: bool,
+    pub log_tie_cache: std::collections::HashMap<(usize, usize), Vec<f32>>,
+    pub log_synth_cache: std::collections::HashMap<(usize, u32), Vec<f32>>,
     pub highlighted_log_curve: Option<(usize, usize)>,
     pub pinned_log_wells: Vec<usize>,
     pub pinned_log_tracks: Vec<String>,
@@ -701,6 +712,9 @@ impl SeisWorkstation {
             xplot_y_curve: "RHOB".into(),
             xplot_brush: None,
             xplot_dragging: false,
+            xplot_hover: None,
+            xplot_picker_axis: None,
+            xplot_brushed_z_range: None,
             section_2d_axis: SliceAxis::Inline,
             section_2d_show_wiggles: false,
             section_2d_show_overlays: true,
@@ -722,9 +736,17 @@ impl SeisWorkstation {
             pan_2d_last_pos: None,
             wheeler_image: None,
             wheeler_cache_key: None,
+            wheeler_values: None,
+            wheeler_cmap: ColormapPreset::SeismicRwb,
+            wheeler_hover: None,
             wheeler_last_hiatus: 0.0,
             wheeler_last_rgt_span: String::new(),
             log_fixed_scale: true,
+            log_wavelet_hz: 28.0,
+            log_hover_z: None,
+            log_scrubbing: false,
+            log_tie_cache: std::collections::HashMap::new(),
+            log_synth_cache: std::collections::HashMap::new(),
             highlighted_log_curve: None,
             pinned_log_wells: Vec::new(),
             pinned_log_tracks: Vec::new(),
@@ -1594,6 +1616,10 @@ impl SeisWorkstation {
         self.pick_redo_stack.clear();
         self.has_unsaved_changes = false;
         self.current_project_path = None;
+        self.log_tie_cache.clear();
+        self.log_synth_cache.clear();
+        self.wheeler_cache_key = None;
+        self.wheeler_values = None;
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
@@ -2057,6 +2083,10 @@ impl SeisWorkstation {
         self.pick_redo_stack.clear();
         self.has_unsaved_changes = false;
         self.current_project_path = None;
+        self.log_tie_cache.clear();
+        self.log_synth_cache.clear();
+        self.wheeler_cache_key = None;
+        self.wheeler_values = None;
         self.normalize_all_window_vis();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;

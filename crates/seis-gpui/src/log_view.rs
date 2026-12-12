@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Bounds, Context, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Styled, canvas, div, point,
-    px, rgb, rgba,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, ScrollDelta,
+    ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div, point, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
 use seis_interp::{WellBore, WellLogCurve};
@@ -115,9 +115,43 @@ fn style_for_curve(curve: &WellLogCurve, c_idx: usize, scale: (f32, f32)) -> (u3
     }
 }
 
-/// Compute a live 28 Hz Zero-Phase Ricker Synthetic Seismogram from well Acoustic Impedance `AI`
-/// (or derived `RHOB / DT`) when the user explicitly checks or pins `Ricker Synthetic`.
-fn compute_synthetic_seismogram(well: &WellBore) -> Vec<f32> {
+/// Detect whether a petrophysical curve should be plotted on a logarithmic (base-10) scale.
+fn is_log_scale_curve(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    matches!(u.as_str(), "ILD" | "RT" | "LLD" | "LLS" | "MSFL" | "RDEP" | "RMED")
+        || u.contains("RES")
+}
+
+fn pearson_corr(a: &[f32], b: &[f32]) -> Option<f32> {
+    let n = a.len().min(b.len());
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut cnt = 0usize;
+    for i in 0..n {
+        let (x, y) = (a[i], b[i]);
+        if x.is_finite() && y.is_finite() {
+            cnt += 1;
+            sx += x as f64;
+            sy += y as f64;
+            sxx += (x as f64) * (x as f64);
+            syy += (y as f64) * (y as f64);
+            sxy += (x as f64) * (y as f64);
+        }
+    }
+    if cnt < 8 {
+        return None;
+    }
+    let nf = cnt as f64;
+    let mx = sx / nf;
+    let my = sy / nf;
+    let cov = sxy / nf - mx * my;
+    let vx = (sxx / nf - mx * mx).max(1e-12);
+    let vy = (syy / nf - my * my).max(1e-12);
+    Some((cov / (vx * vy).sqrt()).clamp(-1.0, 1.0) as f32)
+}
+
+/// Compute a calibrated Zero-Phase Ricker Synthetic Seismogram from well Acoustic Impedance `AI`
+/// (or derived `RHOB / DT`) using the actual sample interval and chosen wavelet frequency.
+fn compute_synthetic_seismogram(well: &WellBore, wavelet_hz: f32, dt_sec: f32) -> Vec<f32> {
     let n = well.z_values.len();
     if n < 8 {
         return Vec::new();
@@ -152,13 +186,15 @@ fn compute_synthetic_seismogram(well: &WellBore) -> Vec<f32> {
         }
     }
 
-    let half_w = 10isize;
-    let sigma = 3.2f32;
+    let dt_eff = dt_sec.clamp(0.0005, 0.02);
+    let f0 = wavelet_hz.clamp(8.0, 100.0);
+    let half_w = ((1.2 / (f0 * dt_eff)).ceil() as isize).clamp(6, 48);
     let mut wavelet = Vec::with_capacity((2 * half_w + 1) as usize);
+    let pi_f = std::f32::consts::PI * f0;
     for k in -half_w..=half_w {
-        let x = k as f32 / sigma;
-        let x2 = x * x;
-        wavelet.push((1.0 - 2.0 * x2) * (-x2).exp());
+        let t = k as f32 * dt_eff;
+        let a = (pi_f * t).powi(2);
+        wavelet.push((1.0 - 2.0 * a) * (-a).exp());
     }
 
     let mut syn = vec![0.0f32; n];
@@ -183,16 +219,87 @@ fn well_color_hex(color: [f32; 4]) -> u32 {
 }
 
 impl SeisWorkstation {
+    /// 1-Click Quick Well Tie setup: checks the active well + GR, AI (if available), Seismic Tie, and Synthetic!
+    pub fn quick_well_tie_in_tab(&mut self, tab_idx: usize) {
+        if self.wells.is_empty() {
+            return;
+        }
+        let wi = self.active_well.min(self.wells.len() - 1);
+        self.set_well_in_log_tab(tab_idx, wi, true);
+        if let Some(tab) = self.viz_tabs.get_mut(tab_idx) {
+            if let Some(slot) = tab.vis.well_seismic_tie.get_mut(wi) {
+                *slot = true;
+            }
+            if let Some(slot) = tab.vis.well_synthetic.get_mut(wi) {
+                *slot = true;
+            }
+            let w = &self.wells[wi];
+            for (ci, c) in w.logs.iter().enumerate() {
+                let u = c.name.to_ascii_uppercase();
+                if matches!(u.as_str(), "GR" | "AI")
+                    && let Some(curves) = tab.vis.well_log_curves.get_mut(wi)
+                    && let Some(slot) = curves.get_mut(ci)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        self.refresh_log_tab_title(tab_idx);
+        self.status_msg = format!("Quick Well Tie ready for {}", self.wells[wi].name);
+    }
+
+    /// Cached Seismic Well-Tie extraction (avoids re-reading traces on every UI frame).
+    fn cached_well_seismic_trace(&mut self, w_idx: usize) -> Vec<f32> {
+        let key = (self.volumes.active_id().0, w_idx);
+        if let Some(v) = self.log_tie_cache.get(&key) {
+            return v.clone();
+        }
+        let tr = self.extract_well_seismic_trace(w_idx);
+        self.log_tie_cache.insert(key, tr.clone());
+        tr
+    }
+
+    /// Cached Ricker Synthetic Seismogram (calibrated to survey sample rate & `log_wavelet_hz`).
+    fn cached_well_synthetic(&mut self, w_idx: usize) -> Vec<f32> {
+        let f_key = (self.log_wavelet_hz.round() as u32).max(8);
+        let key = (w_idx, f_key);
+        if let Some(v) = self.log_synth_cache.get(&key) {
+            return v.clone();
+        }
+        let Some(well) = self.wells.get(w_idx) else {
+            return Vec::new();
+        };
+        let survey = self.volume.survey();
+        let dt_sec = if survey.z_domain == seis_core::ZDomain::TimeMs {
+            (survey.z.step * 0.001).clamp(0.0005, 0.02)
+        } else {
+            // Depth survey (~2000 m/s nominal replacement velocity -> 1 m ≈ 1 ms TWT)
+            (survey.z.step * 0.001).clamp(0.001, 0.02)
+        };
+        let syn = compute_synthetic_seismogram(well, self.log_wavelet_hz, dt_sec);
+        self.log_synth_cache.insert(key, syn.clone());
+        syn
+    }
+
     /// Explicit Multi-Well Petrophysical Log Window (NO presets, NO template bar!).
     /// - Shows ONLY the wells explicitly checked for this window (via Object Tree or well chips).
     /// - Under each well, shows ONLY the tracks explicitly checked (or auto-applied from user Pins).
-    /// - Any well or track can be pinned so future wells / Log tabs reuse your preferred layout.
+    /// - Supports vertical depth zoom/pan, horizontal multi-well scroll, formation marker labels,
+    ///   calibrated Ricker wavelet & correlation readout, logarithmic resistivity, and 1-click Quick Tie.
     pub fn render_log_view(&mut self, tab_idx: usize, cx: &mut Context<Self>) -> AnyElement {
         let tab_snapshot = self.viz_tabs.get(tab_idx).cloned();
         let log_fixed_scale = tab_snapshot
             .as_ref()
             .map(|t| t.log_fixed_scale)
             .unwrap_or(self.log_fixed_scale);
+        let z_zoom = tab_snapshot
+            .as_ref()
+            .map(|t| t.log_z_zoom.clamp(1.0, 16.0))
+            .unwrap_or(1.0);
+        let z_pan = tab_snapshot
+            .as_ref()
+            .map(|t| t.log_z_pan.clamp(0.0, (1.0 - 1.0 / z_zoom).max(0.0)))
+            .unwrap_or(0.0);
 
         let selected_wells: Vec<usize> = tab_snapshot
             .as_ref()
@@ -207,10 +314,22 @@ impl SeisWorkstation {
             .unwrap_or_default();
 
         let survey = self.volume.survey().clone();
-        let z_min = survey.z.start;
-        let z_max = survey.z.stop().max(z_min + 1.0);
-        let z_span = z_max - z_min;
-        let active_z_frac = ((survey.z.value_at(self.z_idx) - z_min) / z_span).clamp(0.0, 1.0);
+        let full_z_min = survey.z.start;
+        let full_z_max = survey.z.stop().max(full_z_min + 1.0);
+        let full_z_span = full_z_max - full_z_min;
+        let z_min = full_z_min + z_pan * full_z_span;
+        let z_span = (full_z_span / z_zoom).max(1.0);
+        let z_max = z_min + z_span;
+        let active_z_frac = ((survey.z.value_at(self.z_idx) - z_min) / z_span).clamp(-0.05, 1.05);
+        let wavelet_hz = self.log_wavelet_hz;
+        let next_hz = match wavelet_hz.round() as u32 {
+            20 => 25.0,
+            25 => 28.0,
+            28 => 35.0,
+            35 => 45.0,
+            _ => 20.0,
+        };
+        let export_well_idx = selected_wells.first().copied().unwrap_or(self.active_well);
 
         let has_pins = !self.pinned_log_wells.is_empty() || !self.pinned_log_tracks.is_empty();
         let pin_summary = {
@@ -323,6 +442,69 @@ impl SeisWorkstation {
                     .items_center()
                     .gap(px(5.))
                     .child(icon_action_button(
+                        ("lv-quick-tie", tab_idx),
+                        Icon::Bolt,
+                        0xffffff,
+                        "Quick Tie",
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            this.quick_well_tie_in_tab(tab_idx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id(("lv-wavelet-hz", tab_idx))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(c(ACCENT_HORIZON))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.log_wavelet_hz = next_hz;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("Ricker {wavelet_hz:.0}Hz")),
+                    )
+                    .child(
+                        div()
+                            .id(("lv-zoom-reset", tab_idx))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(if z_zoom > 1.01 {
+                                c(crate::theme::ACCENT_BLUE)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(if z_zoom > 1.01 {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        tab.log_z_zoom = 1.0;
+                                        tab.log_z_pan = 0.0;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("Z {z_zoom:.1}×")),
+                    )
+                    .child(icon_action_button(
                         ("lv-pin-current", tab_idx),
                         Icon::Pin,
                         ACCENT_HORIZON,
@@ -370,7 +552,8 @@ impl SeisWorkstation {
                         ACCENT_WELL,
                         "Export LAS",
                         false,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(move |this, _, _, cx| {
+                            this.active_well = export_well_idx;
                             this.export_active_well_las_dialog();
                             cx.notify();
                         }),
@@ -578,6 +761,12 @@ impl SeisWorkstation {
                     ),
             );
 
+        let brushed_z_band = self.xplot_brushed_z_range.map(|(bz0, bz1)| {
+            let f0 = ((bz0 - z_min) / z_span).clamp(0.0, 1.0);
+            let f1 = ((bz1 - z_min) / z_span).clamp(0.0, 1.0);
+            (f0.min(f1), f0.max(f1))
+        });
+
         let mut wells_container = div()
             .id(("lv-tracks-area", tab_idx))
             .flex_1()
@@ -586,8 +775,35 @@ impl SeisWorkstation {
             .flex()
             .flex_row()
             .gap(px(10.))
-            .overflow_hidden()
-            .cursor_ns_resize()
+            .overflow_x_scroll()
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let dy_px = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y * 28.0,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if dy_px.abs() < 0.1 {
+                    return;
+                }
+                if ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
+                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                        let fac = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                        let old_span = 1.0 / tab.log_z_zoom.max(1.0);
+                        let center = tab.log_z_pan + old_span * 0.5;
+                        let nz = (tab.log_z_zoom * fac).clamp(1.0, 16.0);
+                        let nspan = 1.0 / nz;
+                        tab.log_z_zoom = nz;
+                        tab.log_z_pan = (center - nspan * 0.5).clamp(0.0, (1.0 - nspan).max(0.0));
+                    }
+                    cx.notify();
+                } else if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
+                    && tab.log_z_zoom > 1.01
+                {
+                    let span = 1.0 / tab.log_z_zoom;
+                    let delta = (-dy_px / 600.0) * span;
+                    tab.log_z_pan = (tab.log_z_pan + delta).clamp(0.0, (1.0 - span).max(0.0));
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -595,23 +811,51 @@ impl SeisWorkstation {
                     let h = f32::from(b.size.height).max(1.0);
                     let y = f32::from(ev.position.y - b.origin.y);
                     if y >= 0.0 && y <= h {
+                        this.log_scrubbing = true;
                         let f = (y / h).clamp(0.0, 1.0);
-                        let max_z = this.volume.survey().n_z().saturating_sub(1) as f32;
-                        this.set_slice_index(SliceAxis::ZSlice, (f * max_z).round() as usize);
+                        let target_z = z_min + f * z_span;
+                        let s = this.volume.survey();
+                        let zi = ((target_z - s.z.start) / s.z.step.max(1e-5))
+                            .round()
+                            .clamp(0.0, s.n_z().saturating_sub(1) as f32)
+                            as usize;
+                        this.set_slice_index(SliceAxis::ZSlice, zi);
                         cx.notify();
                     }
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.log_scrubbing = false;
+                }),
+            )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    let b = tb_move.get();
-                    let h = f32::from(b.size.height).max(1.0);
-                    let y = f32::from(ev.position.y - b.origin.y);
-                    if y >= 0.0 && y <= h {
-                        let f = (y / h).clamp(0.0, 1.0);
-                        let max_z = this.volume.survey().n_z().saturating_sub(1) as f32;
-                        this.set_slice_index(SliceAxis::ZSlice, (f * max_z).round() as usize);
+                let b = tb_move.get();
+                let h = f32::from(b.size.height).max(1.0);
+                let y = f32::from(ev.position.y - b.origin.y);
+                if y >= 0.0 && y <= h {
+                    let f = (y / h).clamp(0.0, 1.0);
+                    let z_val = z_min + f * z_span;
+                    let hover_changed = this
+                        .log_hover_z
+                        .is_none_or(|prev| (prev - z_val).abs() >= 0.5);
+                    if hover_changed {
+                        this.log_hover_z = Some(z_val);
+                    }
+                    if this.log_scrubbing && ev.pressed_button == Some(MouseButton::Left) {
+                        let s = this.volume.survey();
+                        let zi = ((z_val - s.z.start) / s.z.step.max(1e-5))
+                            .round()
+                            .clamp(0.0, s.n_z().saturating_sub(1) as f32)
+                            as usize;
+                        this.set_slice_index(SliceAxis::ZSlice, zi);
                         cx.notify();
+                    } else if ev.pressed_button != Some(MouseButton::Left) {
+                        this.log_scrubbing = false;
+                        if hover_changed {
+                            cx.notify();
+                        }
                     }
                 }
             }))
@@ -626,9 +870,9 @@ impl SeisWorkstation {
             let marker_lines: Vec<(f32, u32, String)> = well
                 .markers
                 .iter()
-                .map(|m| {
-                    let f = ((m.z_value - z_min) / z_span).clamp(0.0, 1.0);
-                    (f, well_color_hex(m.color), m.name.clone())
+                .filter_map(|m| {
+                    let f = (m.z_value - z_min) / z_span;
+                    (0.0..=1.0).contains(&f).then_some((f, well_color_hex(m.color), m.name.clone()))
                 })
                 .collect();
 
@@ -741,19 +985,23 @@ impl SeisWorkstation {
 
             let mut rendered_track_count = 0usize;
 
-            // 1) Explicit Seismic Well-Tie track (only if checked for this well!)
+            // 1) Explicit Seismic Well-Tie track (cached — zero per-frame volume reads!)
             let tie_on = tab_snapshot
                 .as_ref()
                 .is_some_and(|t| t.vis.is_tie_checked(w_idx));
-            if tie_on {
-                let seis_trace = self.extract_well_seismic_trace(w_idx);
-                let (smin, smax) = auto_range(&seis_trace, true);
+            let seis_trace_opt = if tie_on {
+                Some(self.cached_well_seismic_trace(w_idx))
+            } else {
+                None
+            };
+            if let Some(ref seis_trace) = seis_trace_opt {
+                let (smin, smax) = auto_range(seis_trace, true);
                 let pinned = self.is_track_pinned(TRACK_KEY_SEISMIC_TIE);
                 well_tracks_row = well_tracks_row.child(vertical_log_track(
                     ("trk-tie", tab_idx * 100 + w_idx),
                     "Seismic Tie",
                     "Amp",
-                    seis_trace,
+                    seis_trace.clone(),
                     &well.z_values,
                     z_min,
                     z_span,
@@ -762,9 +1010,12 @@ impl SeisWorkstation {
                     TrackFillMode::SeismicVa,
                     true,
                     false,
+                    false,
                     pinned,
                     active_z_frac,
+                    brushed_z_band,
                     &marker_lines,
+                    rendered_track_count == 0,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.focus_viz_tab(tab_idx);
@@ -781,19 +1032,27 @@ impl SeisWorkstation {
                 rendered_track_count += 1;
             }
 
-            // 2) Explicit Ricker Synthetic Seismogram track (only if checked for this well!)
+            // 2) Explicit calibrated Ricker Synthetic Seismogram track (cached + correlation r!)
             let synth_on = tab_snapshot
                 .as_ref()
                 .is_some_and(|t| t.vis.is_synth_checked(w_idx));
             if synth_on {
-                let syn = compute_synthetic_seismogram(&well);
+                let syn = self.cached_well_synthetic(w_idx);
                 if !syn.is_empty() {
                     let (lo, hi) = auto_range(&syn, true);
                     let pinned = self.is_track_pinned(TRACK_KEY_SYNTHETIC);
+                    let tie_for_corr = seis_trace_opt
+                        .clone()
+                        .unwrap_or_else(|| self.cached_well_seismic_trace(w_idx));
+                    let unit_lbl = if let Some(r) = pearson_corr(&syn, &tie_for_corr) {
+                        format!("{wavelet_hz:.0}Hz · r={r:+.2}")
+                    } else {
+                        format!("{wavelet_hz:.0}Hz")
+                    };
                     well_tracks_row = well_tracks_row.child(vertical_log_track(
                         ("trk-syn", tab_idx * 100 + w_idx),
                         "Synthetic",
-                        "28Hz",
+                        &unit_lbl,
                         syn,
                         &well.z_values,
                         z_min,
@@ -803,9 +1062,12 @@ impl SeisWorkstation {
                         TrackFillMode::SeismicVa,
                         true,
                         false,
+                        false,
                         pinned,
                         active_z_frac,
+                        brushed_z_band,
                         &marker_lines,
+                        rendered_track_count == 0,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.focus_viz_tab(tab_idx);
@@ -820,6 +1082,37 @@ impl SeisWorkstation {
                         })),
                     ));
                     rendered_track_count += 1;
+                } else {
+                    well_tracks_row = well_tracks_row.child(
+                        div()
+                            .min_w(px(120.))
+                            .flex_1()
+                            .h_full()
+                            .p(px(10.))
+                            .rounded(px(7.))
+                            .bg(c(BG_CARD))
+                            .border_1()
+                            .border_color(c(0xf59e0b))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(ACCENT_HORIZON))
+                                    .child("Synthetic N/A"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("Requires AI or RHOB+DT curves"),
+                            ),
+                    );
+                    rendered_track_count += 1;
                 }
             }
 
@@ -832,6 +1125,7 @@ impl SeisWorkstation {
                     continue;
                 }
                 let sym = curve.name.to_ascii_uppercase().contains("REL");
+                let log_scale = is_log_scale_curve(&curve.name);
                 let scale = if log_fixed_scale {
                     standard_scale_for(curve)
                 } else {
@@ -846,7 +1140,7 @@ impl SeisWorkstation {
                 well_tracks_row = well_tracks_row.child(vertical_log_track(
                     ("trk-cur", tab_idx * 10_000 + w_idx * 100 + c_idx),
                     &curve.name,
-                    &curve.unit,
+                    if log_scale { "log" } else { &curve.unit },
                     curve.values.clone(),
                     &well.z_values,
                     z_min,
@@ -855,10 +1149,13 @@ impl SeisWorkstation {
                     col,
                     fill_mode,
                     draw_zero,
+                    log_scale,
                     highlighted,
                     pinned,
                     active_z_frac,
+                    brushed_z_band,
                     &marker_lines,
+                    rendered_track_count == 0,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.focus_viz_tab(tab_idx);
@@ -943,9 +1240,11 @@ impl SeisWorkstation {
                 well_tracks_row.into_any_element()
             };
 
+            let min_well_w = (rendered_track_count.max(1) as f32 * 124.0).max(200.0);
             wells_container = wells_container.child(
                 div()
                     .flex_1()
+                    .min_w(px(min_well_w))
                     .h_full()
                     .rounded(px(8.))
                     .bg(c(0x0f141e))
@@ -970,6 +1269,10 @@ impl SeisWorkstation {
                     .to_string()
             })
             .collect();
+        let hover_str = self
+            .log_hover_z
+            .map(|hz| format!("Cursor: {hz:.1} {}  ·  ", survey.z_domain.unit_label()))
+            .unwrap_or_default();
 
         div()
             .flex_1()
@@ -993,7 +1296,7 @@ impl SeisWorkstation {
                     .text_color(c(TEXT_MUTED))
                     .child(format!("Wells: {}", displayed_names.join(" · ")))
                     .child(format!(
-                        "Synced Z-Slice: {:.1} {} (drag vertically to scrub 3D depth slice)",
+                        "{hover_str}Synced Z-Slice: {:.1} {}  ·  Ctrl+Scroll: Zoom Z  ·  Drag: Scrub 3D",
                         survey.z.value_at(self.z_idx),
                         survey.z_domain.unit_label()
                     )),
@@ -1038,18 +1341,23 @@ fn vertical_log_track(
     color_hex: u32,
     fill_mode: TrackFillMode,
     symmetric_zero: bool,
+    log_scale: bool,
     highlighted: bool,
     pinned: bool,
     active_z_frac: f32,
+    brushed_z_band: Option<(f32, f32)>,
     markers: &[(f32, u32, String)],
+    show_marker_labels: bool,
     on_pin: Box<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
     on_close: Box<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
 ) -> AnyElement {
-    let z_fracs: Vec<f32> = z_values
-        .iter()
-        .map(|&z| ((z - z_min) / z_span).clamp(0.0, 1.0))
-        .collect();
+    let z_fracs: Vec<f32> = z_values.iter().map(|&z| (z - z_min) / z_span).collect();
     let markers_owned: Vec<(f32, u32)> = markers.iter().map(|&(f, h, _)| (f, h)).collect();
+    let marker_labels: Vec<(f32, u32, String)> = if show_marker_labels {
+        markers.to_vec()
+    } else {
+        Vec::new()
+    };
 
     let fmt_val = |v: f32| -> String {
         if v.abs() >= 100_000.0 {
@@ -1061,8 +1369,252 @@ fn vertical_log_track(
         }
     };
 
+    let mut track_body = div()
+        .flex_1()
+        .w_full()
+        .relative()
+        .overflow_hidden()
+        .cursor_ns_resize()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width).max(4.0);
+                    let h = f32::from(bounds.size.height).max(4.0);
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let pad_x = 6.0f32;
+                    let pw = (w - 2.0 * pad_x).max(2.0);
+                    let span = (vmax - vmin).max(1e-6);
+                    let log_lo = vmin.max(1e-3).log10();
+                    let log_hi = vmax.max(vmin.max(1e-3) * 10.0).log10();
+                    let log_span = (log_hi - log_lo).max(1e-6);
+                    let map_fx = |v: f32| -> f32 {
+                        if log_scale {
+                            ((v.max(1e-3).log10() - log_lo) / log_span).clamp(0.0, 1.0)
+                        } else {
+                            ((v - vmin) / span).clamp(0.0, 1.0)
+                        }
+                    };
+
+                    // Linked Crossplot brushed depth band highlight!
+                    if let Some((bf0, bf1)) = brushed_z_band {
+                        let by0 = oy + bf0 * h;
+                        let bh = ((bf1 - bf0) * h).max(2.0);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(by0)),
+                                gpui::size(bounds.size.width, px(bh)),
+                            ),
+                            rgba(0xfbbf2422),
+                        ));
+                    }
+
+                    for i in 1..4 {
+                        let gx = ox + pad_x + (i as f32 / 4.0) * pw;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(px(gx), bounds.origin.y),
+                                gpui::size(px(1.), bounds.size.height),
+                            ),
+                            if symmetric_zero && i == 2 {
+                                c(BORDER_STRONG)
+                            } else {
+                                rgba(0xffffff0e)
+                            },
+                        ));
+                    }
+                    for i in 1..8 {
+                        let gy = oy + (i as f32 / 8.0) * h;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(gy)),
+                                gpui::size(bounds.size.width, px(1.)),
+                            ),
+                            rgba(0xffffff0c),
+                        ));
+                    }
+
+                    let n = values.len().min(z_fracs.len());
+                    if n >= 2 {
+                        let step_h = (h / (n as f32).min(240.0)).max(1.4);
+                        match fill_mode {
+                            TrackFillMode::None => {}
+                            TrackFillMode::GammaSandShale { cutoff_frac } => {
+                                let cut_x = ox + pad_x + cutoff_frac * pw;
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cut_x), bounds.origin.y),
+                                        gpui::size(px(1.), bounds.size.height),
+                                    ),
+                                    rgba(0xfacc1540),
+                                ));
+                                for i in 0..n {
+                                    let zf = z_fracs[i];
+                                    if !(0.0..=1.0).contains(&zf) {
+                                        continue;
+                                    }
+                                    let v = values[i];
+                                    if !v.is_finite() {
+                                        continue;
+                                    }
+                                    let fx = map_fx(v);
+                                    let vx = ox + pad_x + fx * pw;
+                                    let y = oy + zf * h;
+                                    if fx < cutoff_frac {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vx), px(y)),
+                                                gpui::size(px((cut_x - vx).max(0.5)), px(step_h)),
+                                            ),
+                                            rgba(0xfacc1544),
+                                        ));
+                                    } else {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(cut_x), px(y)),
+                                                gpui::size(px((vx - cut_x).max(0.5)), px(step_h)),
+                                            ),
+                                            rgba(0x47556944),
+                                        ));
+                                    }
+                                }
+                            }
+                            TrackFillMode::LeftArea(rgba_col) => {
+                                let left_x = ox + pad_x;
+                                for i in 0..n {
+                                    let zf = z_fracs[i];
+                                    if !(0.0..=1.0).contains(&zf) {
+                                        continue;
+                                    }
+                                    let v = values[i];
+                                    if !v.is_finite() {
+                                        continue;
+                                    }
+                                    let fx = map_fx(v);
+                                    let y = oy + zf * h;
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(left_x), px(y)),
+                                            gpui::size(px((fx * pw).max(0.5)), px(step_h)),
+                                        ),
+                                        rgba(rgba_col),
+                                    ));
+                                }
+                            }
+                            TrackFillMode::SeismicVa => {
+                                let zero_x = ox + pad_x + 0.5 * pw;
+                                for i in 0..n {
+                                    let zf = z_fracs[i];
+                                    if !(0.0..=1.0).contains(&zf) {
+                                        continue;
+                                    }
+                                    let v = values[i];
+                                    if !v.is_finite() {
+                                        continue;
+                                    }
+                                    let fx = map_fx(v);
+                                    let vx = ox + pad_x + fx * pw;
+                                    let y = oy + zf * h;
+                                    if vx >= zero_x {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(zero_x), px(y)),
+                                                gpui::size(px((vx - zero_x).max(0.5)), px(step_h)),
+                                            ),
+                                            rgba(0xef444466),
+                                        ));
+                                    } else {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vx), px(y)),
+                                                gpui::size(px((zero_x - vx).max(0.5)), px(step_h)),
+                                            ),
+                                            rgba(0x3b82f666),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Formation markers across the track
+                    for &(mf, mcol) in &markers_owned {
+                        let y = oy + mf * h;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(y)),
+                                gpui::size(bounds.size.width, px(1.2)),
+                            ),
+                            rgb(mcol),
+                        ));
+                    }
+
+                    // Curve polyline
+                    if n >= 2 {
+                        let mut pb = PathBuilder::stroke(px(1.65));
+                        let mut started = false;
+                        for i in 0..n {
+                            let zf = z_fracs[i];
+                            let v = values[i];
+                            if !v.is_finite() || !(-0.02..=1.02).contains(&zf) {
+                                started = false;
+                                continue;
+                            }
+                            let fx = map_fx(v);
+                            let p = point(px(ox + pad_x + fx * pw), px(oy + zf * h));
+                            if !started {
+                                pb.move_to(p);
+                                started = true;
+                            } else {
+                                pb.line_to(p);
+                            }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgb(color_hex));
+                        }
+                    }
+
+                    // Synchronized active Z-Slice crosshair
+                    if (0.0..=1.0).contains(&active_z_frac) {
+                        let zy = oy + active_z_frac * h;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(zy)),
+                                gpui::size(bounds.size.width, px(1.8)),
+                            ),
+                            c(ACCENT_INLINE),
+                        ));
+                    }
+                },
+            )
+            .size_full(),
+        );
+
+    // Floating formation top labels on the first track of each well
+    for (mf, mcol, mname) in marker_labels.into_iter().take(12) {
+        if (0.02..=0.96).contains(&mf) {
+            track_body = track_body.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top(gpui::relative(mf))
+                    .mt(px(-11.))
+                    .px(px(4.))
+                    .py(px(0.5))
+                    .rounded(px(3.))
+                    .bg(rgba(0x0b0e14cc))
+                    .text_size(px(8.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(mcol))
+                    .child(mname),
+            );
+        }
+    }
+
     div()
         .flex_1()
+        .min_w(px(116.))
         .h_full()
         .flex()
         .flex_col()
@@ -1146,199 +1698,6 @@ fn vertical_log_track(
                         .child(fmt_val(vmax)),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let w = f32::from(bounds.size.width).max(4.0);
-                            let h = f32::from(bounds.size.height).max(4.0);
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let pad_x = 6.0f32;
-                            let pw = (w - 2.0 * pad_x).max(2.0);
-                            let span = (vmax - vmin).max(1e-6);
-
-                            for i in 1..4 {
-                                let gx = ox + pad_x + (i as f32 / 4.0) * pw;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(
-                                        point(px(gx), bounds.origin.y),
-                                        gpui::size(px(1.), bounds.size.height),
-                                    ),
-                                    if symmetric_zero && i == 2 {
-                                        c(BORDER_STRONG)
-                                    } else {
-                                        rgba(0xffffff0e)
-                                    },
-                                ));
-                            }
-                            for i in 1..8 {
-                                let gy = oy + (i as f32 / 8.0) * h;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(
-                                        point(bounds.origin.x, px(gy)),
-                                        gpui::size(bounds.size.width, px(1.)),
-                                    ),
-                                    rgba(0xffffff0c),
-                                ));
-                            }
-
-                            let n = values.len().min(z_fracs.len());
-                            if n >= 2 {
-                                let step_h = (h / n as f32).max(1.4);
-                                match fill_mode {
-                                    TrackFillMode::None => {}
-                                    TrackFillMode::GammaSandShale { cutoff_frac } => {
-                                        let cut_x = ox + pad_x + cutoff_frac * pw;
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(px(cut_x), bounds.origin.y),
-                                                gpui::size(px(1.), bounds.size.height),
-                                            ),
-                                            rgba(0xfacc1540),
-                                        ));
-                                        for i in 0..n {
-                                            let v = values[i];
-                                            if !v.is_finite() {
-                                                continue;
-                                            }
-                                            let fx = ((v - vmin) / span).clamp(0.0, 1.0);
-                                            let vx = ox + pad_x + fx * pw;
-                                            let y = oy + z_fracs[i] * h;
-                                            if fx < cutoff_frac {
-                                                window.paint_quad(gpui::fill(
-                                                    Bounds::new(
-                                                        point(px(vx), px(y)),
-                                                        gpui::size(
-                                                            px((cut_x - vx).max(0.5)),
-                                                            px(step_h),
-                                                        ),
-                                                    ),
-                                                    rgba(0xfacc1544),
-                                                ));
-                                            } else {
-                                                window.paint_quad(gpui::fill(
-                                                    Bounds::new(
-                                                        point(px(cut_x), px(y)),
-                                                        gpui::size(
-                                                            px((vx - cut_x).max(0.5)),
-                                                            px(step_h),
-                                                        ),
-                                                    ),
-                                                    rgba(0x47556944),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    TrackFillMode::LeftArea(rgba_col) => {
-                                        let left_x = ox + pad_x;
-                                        for i in 0..n {
-                                            let v = values[i];
-                                            if !v.is_finite() {
-                                                continue;
-                                            }
-                                            let fx = ((v - vmin) / span).clamp(0.0, 1.0);
-                                            let y = oy + z_fracs[i] * h;
-                                            window.paint_quad(gpui::fill(
-                                                Bounds::new(
-                                                    point(px(left_x), px(y)),
-                                                    gpui::size(px((fx * pw).max(0.5)), px(step_h)),
-                                                ),
-                                                rgba(rgba_col),
-                                            ));
-                                        }
-                                    }
-                                    TrackFillMode::SeismicVa => {
-                                        let zero_x = ox + pad_x + 0.5 * pw;
-                                        for i in 0..n {
-                                            let v = values[i];
-                                            if !v.is_finite() {
-                                                continue;
-                                            }
-                                            let fx = ((v - vmin) / span).clamp(0.0, 1.0);
-                                            let vx = ox + pad_x + fx * pw;
-                                            let y = oy + z_fracs[i] * h;
-                                            if vx >= zero_x {
-                                                window.paint_quad(gpui::fill(
-                                                    Bounds::new(
-                                                        point(px(zero_x), px(y)),
-                                                        gpui::size(
-                                                            px((vx - zero_x).max(0.5)),
-                                                            px(step_h),
-                                                        ),
-                                                    ),
-                                                    rgba(0xef444466),
-                                                ));
-                                            } else {
-                                                window.paint_quad(gpui::fill(
-                                                    Bounds::new(
-                                                        point(px(vx), px(y)),
-                                                        gpui::size(
-                                                            px((zero_x - vx).max(0.5)),
-                                                            px(step_h),
-                                                        ),
-                                                    ),
-                                                    rgba(0x3b82f666),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Formation markers across the track
-                            for &(mf, mcol) in &markers_owned {
-                                let y = oy + mf * h;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(
-                                        point(bounds.origin.x, px(y)),
-                                        gpui::size(bounds.size.width, px(1.2)),
-                                    ),
-                                    rgb(mcol),
-                                ));
-                            }
-
-                            // Curve polyline
-                            if n >= 2 {
-                                let mut pb = PathBuilder::stroke(px(1.65));
-                                let mut started = false;
-                                for i in 0..n {
-                                    let v = values[i];
-                                    if !v.is_finite() {
-                                        started = false;
-                                        continue;
-                                    }
-                                    let fx = ((v - vmin) / span).clamp(0.0, 1.0);
-                                    let p = point(px(ox + pad_x + fx * pw), px(oy + z_fracs[i] * h));
-                                    if !started {
-                                        pb.move_to(p);
-                                        started = true;
-                                    } else {
-                                        pb.line_to(p);
-                                    }
-                                }
-                                if let Ok(path) = pb.build() {
-                                    window.paint_path(path, rgb(color_hex));
-                                }
-                            }
-
-                            // Synchronized active Z-Slice crosshair
-                            let zy = oy + active_z_frac * h;
-                            window.paint_quad(gpui::fill(
-                                Bounds::new(
-                                    point(bounds.origin.x, px(zy)),
-                                    gpui::size(bounds.size.width, px(1.8)),
-                                ),
-                                c(ACCENT_INLINE),
-                            ));
-                        },
-                    )
-                    .size_full(),
-                ),
-        )
+        .child(track_body)
         .into_any_element()
 }
