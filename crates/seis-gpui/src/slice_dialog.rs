@@ -148,7 +148,7 @@ fn quick_attribute_presets() -> [(&'static str, AttributeKind); 12] {
                 cycles: 3.0,
                 phase_deg: 0.0,
                 mode: GsdMode::Convolution,
-                max_filter_len: 129.0,
+                max_filter_len: 0.5,
             },
         ),
         ("Inst. Freq", AttributeKind::InstantaneousFrequency),
@@ -979,7 +979,7 @@ impl SeisWorkstation {
         let mut card = div()
             .id("add-slice-dialog-card")
             .w(px(540.))
-            .max_h(px(680.))
+            .max_h(px(640.))
             .overflow_y_scroll()
             .rounded(px(12.))
             .bg(c(BG_CARD))
@@ -989,7 +989,16 @@ impl SeisWorkstation {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.slice_dialog.editing_name {
+                        this.slice_dialog.editing_name = false;
+                        cx.notify();
+                    }
+                }),
+            )
             // Header
             .child(
                 div()

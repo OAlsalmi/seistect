@@ -3,8 +3,8 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, px, rgb, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_attrib::{AttributeKind, ComputeBackend, MojoBackend};
 use seis_core::TrcKeyZSampling;
@@ -749,6 +749,9 @@ impl SeisWorkstation {
         if !self.mojo_build_log.is_empty() {
             runtime_card = runtime_card.child(
                 div()
+                    .id("mojo-build-log-scroll")
+                    .max_h(px(140.))
+                    .overflow_y_scroll()
                     .p(px(7.))
                     .rounded(px(6.))
                     .bg(c(0x0a0d12))
@@ -853,7 +856,15 @@ impl SeisWorkstation {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.activate_custom_kernel_overlay(idx);
+                                                        if is_overlay {
+                                                            this.overlay_enabled = false;
+                                                            this.refresh_all_slices();
+                                                            this.dirty_frame = true;
+                                                            this.dirty_section_2d = true;
+                                                            this.status_msg = "Disabled custom Mojo overlay".into();
+                                                        } else {
+                                                            this.activate_custom_kernel_overlay(idx);
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 )

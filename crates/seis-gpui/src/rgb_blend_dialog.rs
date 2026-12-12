@@ -489,6 +489,27 @@ impl SeisWorkstation {
             };
 
             let freq_row = |ch: usize, lbl: &'static str, col: u32, hz: f32| {
+                let step_chip = |id_tag: &'static str, delta: f32, txt: &'static str| {
+                    div()
+                        .id((id_tag, ch))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.rgb_dialog.freqs_hz[ch] =
+                                    (this.rgb_dialog.freqs_hz[ch] + delta).clamp(2.0, 120.0);
+                                cx.notify();
+                            }),
+                        )
+                        .child(txt)
+                };
                 div()
                     .flex()
                     .items_center()
@@ -503,50 +524,74 @@ impl SeisWorkstation {
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id(("rgb-f-dn", ch))
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(c(BG_CONTROL))
-                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                    .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.rgb_dialog.freqs_hz[ch] =
-                                                (this.rgb_dialog.freqs_hz[ch] - 2.0).clamp(2.0, 120.0);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("−2"),
-                            )
-                            .child(
-                                div()
-                                    .id(("rgb-f-up", ch))
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(c(BG_CONTROL))
-                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                    .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.rgb_dialog.freqs_hz[ch] =
-                                                (this.rgb_dialog.freqs_hz[ch] + 2.0).clamp(2.0, 120.0);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("+2"),
-                            ),
+                            .gap(px(3.))
+                            .child(step_chip("rgb-f-dn5", -5.0, "−5"))
+                            .child(step_chip("rgb-f-dn1", -1.0, "−1"))
+                            .child(step_chip("rgb-f-up1", 1.0, "+1"))
+                            .child(step_chip("rgb-f-up5", 5.0, "+5")),
                     )
+            };
+
+            // Live visual Amplitude Spectrum plot with R / G / B frequency markers!
+            let spec_plot = if let Some(sp) = &d.spectrum
+                && sp.amplitudes.len() >= 4
+            {
+                let amps = sp.amplitudes.clone();
+                let freqs = sp.freqs_hz.clone();
+                let f_max = freqs.last().copied().unwrap_or(100.0).max(1.0);
+                let a_max = amps.iter().copied().fold(1e-6f32, f32::max);
+                let rgb_f = d.freqs_hz;
+                Some(
+                    div()
+                        .w_full()
+                        .h(px(62.))
+                        .rounded(px(6.))
+                        .bg(c(0x0b0f17))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .overflow_hidden()
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let ox = f32::from(bounds.origin.x);
+                                    let oy = f32::from(bounds.origin.y);
+                                    let w = f32::from(bounds.size.width).max(1.0);
+                                    let h = f32::from(bounds.size.height).max(1.0);
+                                    let mut pb = gpui::PathBuilder::stroke(px(1.5));
+                                    for (i, (&f, &a)) in freqs.iter().zip(amps.iter()).enumerate() {
+                                        let x = ox + (f / f_max).clamp(0.0, 1.0) * w;
+                                        let y = oy + (1.0 - (a / a_max).clamp(0.0, 1.0)) * (h - 6.0) + 3.0;
+                                        if i == 0 {
+                                            pb.move_to(gpui::point(px(x), px(y)));
+                                        } else {
+                                            pb.line_to(gpui::point(px(x), px(y)));
+                                        }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, c(ACCENT_ZSLICE));
+                                    }
+                                    for (fi, col) in [
+                                        (rgb_f[0], rgb(0xf87171)),
+                                        (rgb_f[1], rgb(0x4ade80)),
+                                        (rgb_f[2], rgb(0x60a5fa)),
+                                    ] {
+                                        let mx = ox + (fi / f_max).clamp(0.0, 1.0) * w;
+                                        window.paint_quad(gpui::fill(
+                                            gpui::Bounds::new(
+                                                gpui::point(px(mx), px(oy)),
+                                                gpui::size(px(1.8), px(h)),
+                                            ),
+                                            col,
+                                        ));
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+            } else {
+                None
             };
 
             let is_conv = d.gsd_mode == GsdMode::Convolution;
@@ -558,7 +603,11 @@ impl SeisWorkstation {
                         .text_color(c(TEXT_MUTED))
                         .child("INPUT UNSTRETCHED SEISMIC VOLUME"),
                 )
-                .child(in_vols)
+                .child(in_vols);
+            if let Some(plot_el) = spec_plot {
+                source_panel = source_panel.child(plot_el);
+            }
+            source_panel = source_panel
                 .child(
                     div()
                         .flex()
@@ -869,12 +918,19 @@ impl SeisWorkstation {
                 );
             }
             RgbProbeGeometry::SingleHorizon | RgbProbeGeometry::ProportionalStratal => {
-                if self.horizons.is_empty() {
+                if self.horizons.is_empty()
+                    || (d.geometry == RgbProbeGeometry::ProportionalStratal
+                        && self.horizons.len() < 2)
+                {
                     geom_panel = geom_panel.child(
                         div()
                             .text_size(px(11.))
                             .text_color(c(ACCENT_HORIZON))
-                            .child("No interpreted horizons yet — pick a horizon first or use Planar Z-Slice."),
+                            .child(if d.geometry == RgbProbeGeometry::ProportionalStratal {
+                                "Proportional Stratal requires at least 2 horizons (Top & Base) — pick another horizon or use Single Horizon / Z-Slice."
+                            } else {
+                                "No interpreted horizons yet — pick a horizon first or use Planar Z-Slice."
+                            }),
                     );
                 } else {
                     if d.geometry == RgbProbeGeometry::SingleHorizon {
@@ -1287,12 +1343,50 @@ impl SeisWorkstation {
                     } else {
                         "Log Scale: OFF"
                     }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_MUTED))
+                            .child("Clip Percentile:"),
+                    )
+                    .children(
+                        [(0.95f32, "95%"), (0.98, "98%"), (0.99, "99%"), (0.995, "99.5%")]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ci, (val, lbl))| {
+                                let sel = (d.clip_pct - val).abs() < 0.002;
+                                div()
+                                    .id(("rgb-clip-pct", ci))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(if sel { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(if sel { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.rgb_dialog.clip_pct = val;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lbl)
+                            }),
+                    ),
             );
 
         let modal = div()
             .id("rgb-blend-modal")
             .w(px(660.))
-            .max_h(px(780.))
+            .max_h(px(660.))
             .rounded(px(12.))
             .bg(c(BG_HEADER))
             .border_1()

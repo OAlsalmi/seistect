@@ -5,8 +5,8 @@ use std::process::Command;
 use std::thread;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, px, rgb, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_attrib::AttributeKind;
 use seis_core::{ColormapPreset, SurvInfo, VolumeBrick};
@@ -567,10 +567,6 @@ impl SeisWorkstation {
         let Some(n_z) = self.flattener_artifacts.as_ref().map(|a| a.x1_brick.layout.n_z) else {
             return;
         };
-        // Hide older horizons so the freshly extracted 5-horizon RGT stack shines cleanly
-        for h in &mut self.horizons {
-            h.visible = false;
-        }
         for k in 1..=5 {
             let u = ((n_z as f32) * (k as f32 / 6.0)).round() as usize;
             self.extract_rgt_horizon_at(u, false);
@@ -841,9 +837,12 @@ impl SeisWorkstation {
                 },
                 0xffffff,
                 if self.flattener_running {
-                    "Flattening 3D Volume..."
+                    "Flattening 3D Volume...".to_string()
                 } else {
-                    "Run 3D Flattening (Mojo)"
+                    format!(
+                        "Run 3D Flattening ({})",
+                        self.flattener_params.backend.label()
+                    )
                 },
                 true,
                 cx.listener(|this, _, window, cx| {
@@ -855,6 +854,9 @@ impl SeisWorkstation {
         if !self.flattener_log.is_empty() {
             cfg_card = cfg_card.child(
                 div()
+                    .id("flattener-log-scroll")
+                    .max_h(px(140.))
+                    .overflow_y_scroll()
                     .p(px(7.))
                     .rounded(px(6.))
                     .bg(c(0x0a0d12))
@@ -922,6 +924,17 @@ impl SeisWorkstation {
                         .text_color(c(TEXT_MUTED))
                         .child("Tip: In Flattened view, scrub the Z-Slice to inspect paleogeographic stratal slices!"),
                 )
+                .child(icon_action_button(
+                    "btn-open-wheeler-res",
+                    Icon::Layers,
+                    0xffffff,
+                    "Open Wheeler Diagram",
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_wheeler_tab();
+                        cx.notify();
+                    }),
+                ))
                 .child(icon_action_button(
                     "btn-ext-hor-z",
                     Icon::Horizon,

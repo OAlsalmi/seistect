@@ -2,8 +2,8 @@ use std::path::Path;
 
 use glam::Vec3;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
-    px, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use image::RgbaImage;
 use seis_attrib::AttributeKind;
@@ -829,6 +829,8 @@ impl SeisWorkstation {
         let modal = div()
             .id("export-modal-box")
             .w(px(640.))
+            .max_h(px(640.))
+            .overflow_y_scroll()
             .rounded(px(12.))
             .bg(c(0x11151d))
             .border_1()
@@ -1095,14 +1097,37 @@ impl SeisWorkstation {
                                     "exp-save-proj",
                                     Icon::Save,
                                     ACCENT_WELL,
-                                    "Save Project (.stproj.json)",
+                                    "Save Project",
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.save_project_dialog();
                                         cx.notify();
                                     }),
+                                ))
+                                .child(icon_action_button(
+                                    "exp-save-proj-as",
+                                    Icon::Save,
+                                    ACCENT_ZSLICE,
+                                    "Save As...",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.save_project_as_dialog();
+                                        cx.notify();
+                                    }),
                                 )),
                         ),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(c(0x0b0e14))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .text_size(px(10.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(format!("Status: {}", self.status_msg)),
                     ),
             );
 
@@ -1186,6 +1211,8 @@ impl SeisWorkstation {
         let modal = div()
             .id("guide-modal-box")
             .w(px(640.))
+            .max_h(px(640.))
+            .overflow_y_scroll()
             .rounded(px(12.))
             .bg(c(0x11151d))
             .border_1()

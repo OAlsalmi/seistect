@@ -1732,8 +1732,10 @@ impl SeisWorkstation {
                 }
             }
             DrawerTab::SurveyInfo => div()
+                .id("drawer-survey-info-scroll")
                 .flex_1()
                 .h_full()
+                .overflow_y_scroll()
                 .p(px(10.))
                 .rounded(px(8.))
                 .bg(c(0x0b0e14))

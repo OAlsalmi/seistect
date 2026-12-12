@@ -354,6 +354,45 @@ impl AttributeComputeDialogState {
         }
     }
 
+    fn current_numeric_param(&self, slot: u8) -> Option<f32> {
+        match (self.op, slot) {
+            (AttributeDialogOp::RmsEnergy, 0) => Some(self.rms_half_window as f32),
+            (AttributeDialogOp::RelativeAcousticImpedance, 0) => Some(self.rai_low_cut_hz),
+            (AttributeDialogOp::Bandpass, 0) => Some(self.bp_low_hz),
+            (AttributeDialogOp::Bandpass, 1) => Some(self.bp_high_hz),
+            (AttributeDialogOp::Gsd, 0) => Some(self.gsd_freq_hz),
+            (AttributeDialogOp::Gsd, 1) => Some(self.gsd_cycles),
+            (AttributeDialogOp::Gsd, 2) => Some(self.gsd_phase_deg),
+            (AttributeDialogOp::Gsd, 3) => Some(self.gsd_max_filter_len),
+            (AttributeDialogOp::Similarity, 0) => Some(self.sim_il_stepout as f32),
+            (AttributeDialogOp::Similarity, 1) => Some(self.sim_xl_stepout as f32),
+            (AttributeDialogOp::Similarity, 2) => Some(self.sim_z_half_window as f32),
+            (AttributeDialogOp::DipGuidedVariance, 0) => Some(self.dip_var_radius_xy as f32),
+            (AttributeDialogOp::DipGuidedVariance, 1) => Some(self.dip_var_z_half_window as f32),
+            (AttributeDialogOp::Sobel, 0) => Some(self.dip_var_z_half_window as f32),
+            (
+                AttributeDialogOp::Chaos
+                | AttributeDialogOp::CurvatureMostPos
+                | AttributeDialogOp::CurvatureMostNeg
+                | AttributeDialogOp::GstDipSet,
+                0,
+            ) => Some(self.smooth_xy as f32),
+            (
+                AttributeDialogOp::Chaos
+                | AttributeDialogOp::CurvatureMostPos
+                | AttributeDialogOp::CurvatureMostNeg
+                | AttributeDialogOp::GstDipSet,
+                1,
+            ) => Some(self.smooth_z as f32),
+            (AttributeDialogOp::GstDipSet, 2) => Some(self.gst_max_dip),
+            (AttributeDialogOp::DipSteeredMedian, 0) => Some(self.dsm_radius_xy as f32),
+            (AttributeDialogOp::CustomMojo(_), s) if (s as usize) < 4 => {
+                Some(self.mojo_params[s as usize])
+            }
+            _ => None,
+        }
+    }
+
     fn apply_numeric_param(&mut self, slot: u8, val: f32) {
         match (self.op, slot) {
             (AttributeDialogOp::RmsEnergy, 0) => {
@@ -966,7 +1005,11 @@ impl SeisWorkstation {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         this.commit_dialog_numeric_buf();
-                                        this.attr_dialog.apply_numeric_param(slot, cur_val - step);
+                                        let live = this
+                                            .attr_dialog
+                                            .current_numeric_param(slot)
+                                            .unwrap_or(cur_val);
+                                        this.attr_dialog.apply_numeric_param(slot, live - step);
                                         this.refresh_attr_dialog_default_name();
                                         cx.notify();
                                     }),
@@ -1026,7 +1069,11 @@ impl SeisWorkstation {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         this.commit_dialog_numeric_buf();
-                                        this.attr_dialog.apply_numeric_param(slot, cur_val + step);
+                                        let live = this
+                                            .attr_dialog
+                                            .current_numeric_param(slot)
+                                            .unwrap_or(cur_val);
+                                        this.attr_dialog.apply_numeric_param(slot, live + step);
                                         this.refresh_attr_dialog_default_name();
                                         cx.notify();
                                     }),
@@ -1762,15 +1809,24 @@ impl SeisWorkstation {
                     ),
             );
 
+        let will_overwrite = self
+            .volumes
+            .entries()
+            .iter()
+            .any(|e| e.meta.name.eq_ignore_ascii_case(d.output_name.trim()));
         // Modal dialog container (stops backdrop click propagation)
         let modal = div()
             .id("attr-compute-modal")
             .w(px(640.))
-            .max_h(px(760.))
+            .max_h(px(660.))
             .rounded(px(12.))
             .bg(c(BG_HEADER))
             .border_1()
-            .border_color(c(BORDER_STRONG))
+            .border_color(if will_overwrite {
+                c(0xf59e0b)
+            } else {
+                c(BORDER_STRONG)
+            })
             .shadow_lg()
             .overflow_hidden()
             .flex()
