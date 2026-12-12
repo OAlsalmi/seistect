@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, px, rgb, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
 use seis_interp::TrackEvent;
@@ -10,13 +10,50 @@ use crate::flattener_ui::{FlattenBackend, FlattenDisplayMode, FlattenMethod};
 use crate::icons::{Icon, icon};
 use crate::state::{InteractionMode, RibbonTab, SeisWorkstation};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_CLOUD, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
-    ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
+    ACCENT_WELL, ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 use crate::viz_tabs::Map2DMode;
 
 type ClickHandler = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>;
+
+/// Disabled-aware ribbon button (visually muted + non-interactive when `enabled == false`).
+#[allow(clippy::too_many_arguments)]
+fn ribbon_btn_enabled(
+    id: &'static str,
+    ic: Icon,
+    ic_col: u32,
+    label: impl Into<String>,
+    active: bool,
+    primary: bool,
+    enabled: bool,
+    on_click: ClickHandler,
+) -> AnyElement {
+    if !enabled {
+        return div()
+            .id(id)
+            .h(px(40.))
+            .min_w(px(52.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .opacity(0.42)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.5))
+            .child(icon(ic, 14.0, TEXT_MUTED))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child(label.into()),
+            )
+            .into_any_element();
+    }
+    ribbon_btn(id, ic, ic_col, label, active, primary, on_click)
+}
 
 /// Single vertical ribbon tool button (crisp icon above compact label).
 fn ribbon_btn(
@@ -438,6 +475,7 @@ impl SeisWorkstation {
             };
             container = container.child(
                 div()
+                    .id("ribbon-strip-scroll")
                     .w_full()
                     .h(px(62.))
                     .px(px(6.))
@@ -446,7 +484,7 @@ impl SeisWorkstation {
                     .border_color(c(BORDER_SUBTLE))
                     .flex()
                     .items_center()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
                     .child(strip_body),
             );
         }
@@ -466,6 +504,30 @@ impl SeisWorkstation {
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
                         this.open_segy_dialog();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "rh-open-sbrk",
+                    Icon::Database,
+                    ACCENT_CROSSLINE,
+                    "Open .sbrk",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.open_bricked_dialog();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "rh-open-proj",
+                    Icon::FolderOpen,
+                    ACCENT_HORIZON,
+                    "Open Proj",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.open_project_dialog();
                         cx.notify();
                     })),
                 ),
@@ -756,15 +818,29 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ),
-                ribbon_btn(
+                ribbon_btn_enabled(
                     "ri-undo",
                     Icon::Undo,
-                    TEXT_SECONDARY,
+                    ACCENT_HORIZON,
                     "Undo",
                     false,
                     false,
+                    !self.pick_undo_stack.is_empty(),
                     Box::new(cx.listener(|this, _, _, cx| {
                         this.undo_last_pick();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn_enabled(
+                    "ri-redo",
+                    Icon::Refresh,
+                    ACCENT_ZSLICE,
+                    "Redo",
+                    false,
+                    false,
+                    !self.pick_redo_stack.is_empty(),
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.redo_last_pick();
                         cx.notify();
                     })),
                 ),
@@ -1258,13 +1334,14 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ),
-                ribbon_btn(
+                ribbon_btn_enabled(
                     "rf-flat",
                     Icon::Layers,
                     0x34d399,
                     "Flattened",
                     mode == FlattenDisplayMode::Flattened,
                     false,
+                    has_art,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         if has_art {
                             this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
@@ -1272,13 +1349,14 @@ impl SeisWorkstation {
                         }
                     })),
                 ),
-                ribbon_btn(
+                ribbon_btn_enabled(
                     "rf-rgt",
                     Icon::Palette,
                     ACCENT_HORIZON,
                     "RGT (u1)",
                     mode == FlattenDisplayMode::Rgt,
                     false,
+                    has_art,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         if has_art {
                             this.set_flatten_display_mode(FlattenDisplayMode::Rgt);
@@ -1321,13 +1399,14 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ),
-                ribbon_btn(
+                ribbon_btn_enabled(
                     "rf-ext-hor",
                     Icon::Horizon,
                     ACCENT_WELL,
                     "Extract RGT Hor",
                     false,
                     false,
+                    has_art,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         if has_art {
                             let z = this.z_idx;

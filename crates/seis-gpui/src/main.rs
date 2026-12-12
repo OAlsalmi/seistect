@@ -58,6 +58,7 @@ impl Render for SeisWorkstation {
         }
 
         let mut root = div()
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .flex()
@@ -73,33 +74,137 @@ impl Render for SeisWorkstation {
                     cx.notify();
                     return;
                 }
-                if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
-                    && ev.keystroke.key.eq_ignore_ascii_case("z")
-                {
-                    this.undo_last_pick();
-                    cx.notify();
+
+                let key = ev.keystroke.key.as_str();
+                let mods = &ev.keystroke.modifiers;
+                let cmd = mods.control || mods.platform;
+
+                // Swallow all keys behind open modal overlays (Escape closes the topmost one).
+                let any_modal = this.export_modal_open
+                    || this.guide_modal_open
+                    || this.agent_modal_open
+                    || this.palette_menu_open
+                    || this.new_window_menu_open;
+                if any_modal {
+                    if key == "escape" {
+                        if this.palette_menu_open {
+                            this.palette_menu_open = false;
+                        } else if this.new_window_menu_open {
+                            this.new_window_menu_open = false;
+                        } else if this.export_modal_open {
+                            this.export_modal_open = false;
+                        } else if this.guide_modal_open {
+                            this.guide_modal_open = false;
+                        } else if this.agent_modal_open {
+                            this.agent_modal_open = false;
+                        }
+                        cx.notify();
+                    }
                     return;
                 }
-                match ev.keystroke.key.as_str() {
-                    "1" => {
+
+                // Command / Ctrl shortcuts
+                if cmd && !mods.alt {
+                    match key.to_ascii_lowercase().as_str() {
+                        "z" => {
+                            if mods.shift {
+                                this.redo_last_pick();
+                            } else {
+                                this.undo_last_pick();
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        "y" => {
+                            this.redo_last_pick();
+                            cx.notify();
+                            return;
+                        }
+                        "s" => {
+                            this.save_project_dialog();
+                            cx.notify();
+                            return;
+                        }
+                        "o" => {
+                            this.open_project_dialog();
+                            cx.notify();
+                            return;
+                        }
+                        "w" => {
+                            let idx = this.active_viz_tab;
+                            this.close_viz_tab(idx);
+                            cx.notify();
+                            return;
+                        }
+                        "tab" => {
+                            if this.viz_tabs.len() > 1 {
+                                let n = this.viz_tabs.len();
+                                let next = if mods.shift {
+                                    (this.active_viz_tab + n - 1) % n
+                                } else {
+                                    (this.active_viz_tab + 1) % n
+                                };
+                                this.focus_viz_tab(next);
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        "b" => {
+                            this.sidebar_open = !this.sidebar_open;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                            return;
+                        }
+                        "i" => {
+                            this.inspector_open = !this.inspector_open;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                            return;
+                        }
+                        "j" => {
+                            this.drawer_open = !this.drawer_open;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                            return;
+                        }
+                        "\\" => {
+                            if this.viz_tabs.len() >= 2 {
+                                this.tile_split_mode = !this.tile_split_mode;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+
+                // Guard bare single-key bindings against Alt/Ctrl/Platform modifiers
+                if cmd || mods.alt {
+                    return;
+                }
+
+                let is_3d_active = this.active_viz_kind() == Some(viz_tabs::VizWindowKind::Scene3D);
+                match key {
+                    "1" if is_3d_active => {
                         this.show_inline = !this.show_inline;
                         this.sync_runtime_into_active_tab();
                         this.mark_frame_dirty();
                         cx.notify();
                     }
-                    "2" => {
+                    "2" if is_3d_active => {
                         this.show_crossline = !this.show_crossline;
                         this.sync_runtime_into_active_tab();
                         this.mark_frame_dirty();
                         cx.notify();
                     }
-                    "3" => {
+                    "3" if is_3d_active => {
                         this.show_zslice = !this.show_zslice;
                         this.sync_runtime_into_active_tab();
                         this.mark_frame_dirty();
                         cx.notify();
                     }
-                    "4" => {
+                    "4" if is_3d_active => {
                         this.vol_render.enabled = !this.vol_render.enabled;
                         this.sync_runtime_into_active_tab();
                         this.mark_frame_dirty();
@@ -119,20 +224,47 @@ impl Render for SeisWorkstation {
                             };
                         cx.notify();
                     }
+                    "[" | "]" => {
+                        let delta = if key == "]" { 1 } else { -1 };
+                        let ax = this
+                            .active_viz_window()
+                            .map(|t| t.section_axis)
+                            .unwrap_or(seis_core::SliceAxis::Inline);
+                        this.nudge_slice(ax, delta);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }
+                    "delete" | "backspace" => {
+                        if let state::TreeSelection::ExtraSlice(id) = this.selected_node {
+                            this.remove_extra_slice(id);
+                            cx.notify();
+                        }
+                    }
+                    "enter" | "return"
+                        if this.interaction_mode == InteractionMode::PickFaultStick =>
+                    {
+                        let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                        if let Some(f) = this.faults.get_mut(fi) {
+                            f.start_new_stick();
+                            this.status_msg = format!("Started new stick on '{}'", f.name);
+                            cx.notify();
+                        }
+                    }
                     "escape" => {
-                        this.context_menu_pos = None;
-                        this.tree_context_menu = None;
-                        this.tree_rename_target = None;
-                        this.tree_search_focused = false;
-                        this.export_modal_open = false;
-                        this.guide_modal_open = false;
-                        this.agent_modal_open = false;
-                        this.attr_dialog.open = false;
-                        this.rgb_dialog.open = false;
-                        this.slice_dialog.open = false;
-                        this.new_window_menu_open = false;
-                        this.palette_menu_open = false;
-                        this.interaction_mode = InteractionMode::Navigate;
+                        // Layered Escape: close one overlay/state per press
+                        if this.context_menu_pos.is_some() {
+                            this.context_menu_pos = None;
+                        } else if this.tree_context_menu.is_some() {
+                            this.tree_context_menu = None;
+                        } else if this.xplot_brush.is_some() {
+                            this.xplot_brush = None;
+                            this.xplot_dragging = false;
+                        } else if this.drag_action.is_some() || this.colorbar_dragging {
+                            this.drag_action = None;
+                            this.colorbar_dragging = false;
+                        } else if this.interaction_mode != InteractionMode::Navigate {
+                            this.interaction_mode = InteractionMode::Navigate;
+                        }
                         cx.notify();
                     }
                     _ => {}

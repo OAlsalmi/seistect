@@ -29,6 +29,14 @@ pub enum PickUndoEntry {
     PointPick(usize),
 }
 
+/// Redoable interpretation pick payload (powers `Ctrl+Shift+Z` / `Ctrl+Y`).
+#[derive(Debug, Clone)]
+pub enum PickRedoEntry {
+    HorizonSeed(usize, seis_interp::SeedPoint),
+    FaultPick(usize, [f32; 3]),
+    PointPick(usize, seis_interp::PickPoint3D),
+}
+
 /// Serializable SeisTect interpretation project (`.stproj.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeisProjectFile {
@@ -110,24 +118,35 @@ impl SeisWorkstation {
         };
         match entry {
             PickUndoEntry::HorizonSeed(h_idx) => {
-                let undone_name = if let Some(hor) = self.horizons.get_mut(h_idx)
-                    && hor.seeds.pop().is_some()
+                let undone = if let Some(hor) = self.horizons.get_mut(h_idx)
+                    && let Some(seed) = hor.seeds.pop()
                 {
-                    Some(hor.name.clone())
+                    Some((hor.name.clone(), seed))
                 } else {
                     None
                 };
-                if let Some(name) = undone_name {
+                if let Some((name, seed)) = undone {
+                    self.pick_redo_stack
+                        .push(PickRedoEntry::HorizonSeed(h_idx, seed));
                     self.active_horizon = h_idx;
                     self.retrack_active_horizon();
                     self.status_msg = format!("Undid last horizon seed on '{name}'");
                 }
             }
             PickUndoEntry::FaultPick(f_idx) => {
+                let popped_pt = self
+                    .faults
+                    .get(f_idx)
+                    .and_then(|f| f.sticks.last())
+                    .and_then(|st| st.points.last().copied());
                 if let Some(flt) = self.faults.get_mut(f_idx)
                     && flt.pop_last_pick()
                 {
+                    if let Some(pt) = popped_pt {
+                        self.pick_redo_stack.push(PickRedoEntry::FaultPick(f_idx, pt));
+                    }
                     self.dirty_interp = true;
+                    self.dirty_section_2d = true;
                     self.dirty_frame = true;
                     self.status_msg = format!(
                         "Undid last fault pick on '{}' ({} pts left)",
@@ -140,9 +159,62 @@ impl SeisWorkstation {
                 if let Some(ps) = self.point_sets.get_mut(p_idx)
                     && let Some(removed) = ps.points.pop()
                 {
+                    let label = removed.label.clone();
+                    self.pick_redo_stack
+                        .push(PickRedoEntry::PointPick(p_idx, removed));
                     self.dirty_interp = true;
+                    self.dirty_section_2d = true;
                     self.dirty_frame = true;
-                    self.status_msg = format!("Undid point '{}' from '{}'", removed.label, ps.name);
+                    self.status_msg = format!("Undid point '{label}' from '{}'", ps.name);
+                }
+            }
+        }
+    }
+
+    /// Redo the most recently undone interpretation pick (`Ctrl+Shift+Z` / `Ctrl+Y`).
+    pub fn redo_last_pick(&mut self) {
+        let Some(entry) = self.pick_redo_stack.pop() else {
+            self.status_msg = "Nothing to redo".into();
+            return;
+        };
+        match entry {
+            PickRedoEntry::HorizonSeed(h_idx, seed) => {
+                let redone_name = if let Some(hor) = self.horizons.get_mut(h_idx) {
+                    hor.visible = true;
+                    hor.seeds.push(seed);
+                    Some(hor.name.clone())
+                } else {
+                    None
+                };
+                if let Some(name) = redone_name {
+                    self.pick_undo_stack
+                        .push(PickUndoEntry::HorizonSeed(h_idx));
+                    self.active_horizon = h_idx;
+                    self.retrack_active_horizon();
+                    self.status_msg = format!("Redid horizon seed on '{name}'");
+                }
+            }
+            PickRedoEntry::FaultPick(f_idx, pt) => {
+                if let Some(flt) = self.faults.get_mut(f_idx) {
+                    flt.visible = true;
+                    flt.add_pick(pt[0], pt[1], pt[2]);
+                    self.pick_undo_stack.push(PickUndoEntry::FaultPick(f_idx));
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Redid fault pick on '{}'", flt.name);
+                }
+            }
+            PickRedoEntry::PointPick(p_idx, pt) => {
+                if let Some(ps) = self.point_sets.get_mut(p_idx) {
+                    let lbl = pt.label.clone();
+                    ps.visible = true;
+                    ps.points.push(pt);
+                    self.pick_undo_stack.push(PickUndoEntry::PointPick(p_idx));
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.dirty_frame = true;
+                    self.status_msg = format!("Redid point '{lbl}' in '{}'", ps.name);
                 }
             }
         }
@@ -562,6 +634,7 @@ impl SeisWorkstation {
                         self.active_well = 0;
                     }
                     self.pick_undo_stack.clear();
+                    self.pick_redo_stack.clear();
                     self.normalize_all_window_vis();
                     self.apply_tab_to_runtime(self.active_viz_tab);
                     self.dirty_geom = true;

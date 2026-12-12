@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, px, rgb, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
 
@@ -815,12 +815,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::Scene3D)
-            .count()
-            + 1;
+        let seq = id as usize;
         let curve_counts: Vec<usize> = self.wells.iter().map(|w| w.logs.len()).collect();
         let vis = WindowVisibility::new_empty_3d(
             self.horizons.len(),
@@ -849,12 +844,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::Section2D)
-            .count()
-            + 1;
+        let seq = id as usize;
         let vis = self.make_default_window_vis();
         let tab = VizWindow::new_2d(id, seq, axis, vis);
         let name = tab.title.clone();
@@ -873,12 +863,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::Map2D)
-            .count()
-            + 1;
+        let seq = id as usize;
         let vis = self.make_default_window_vis();
         let tab = VizWindow::new_map(id, seq, vis);
         let name = tab.title.clone();
@@ -939,12 +924,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::Crossplot)
-            .count()
-            + 1;
+        let seq = id as usize;
         let vis = self.make_default_window_vis();
         let tab = VizWindow::new_crossplot(id, seq, vis);
         if !self.viz_tabs.is_empty() {
@@ -953,6 +933,7 @@ impl SeisWorkstation {
         self.viz_tabs.push(tab);
         let new_idx = self.viz_tabs.len() - 1;
         self.active_viz_tab = new_idx;
+        self.apply_tab_to_runtime(new_idx);
         self.status_msg = format!("Opened Crossplot #{seq} (Rock-Physics + Oracles QC)");
     }
 
@@ -961,12 +942,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::Wheeler)
-            .count()
-            + 1;
+        let seq = id as usize;
         let vis = self.make_default_window_vis();
         let tab = VizWindow::new_wheeler(id, seq, vis);
         if !self.viz_tabs.is_empty() {
@@ -975,6 +951,7 @@ impl SeisWorkstation {
         self.viz_tabs.push(tab);
         let new_idx = self.viz_tabs.len() - 1;
         self.active_viz_tab = new_idx;
+        self.apply_tab_to_runtime(new_idx);
         self.wheeler_cache_key = None;
         self.status_msg = format!("Opened Wheeler #{seq} (Chronostratigraphic RGT view)");
     }
@@ -986,12 +963,7 @@ impl SeisWorkstation {
         self.sync_runtime_into_active_tab();
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
-        let seq = self
-            .viz_tabs
-            .iter()
-            .filter(|t| t.kind == VizWindowKind::WellLogs)
-            .count()
-            + 1;
+        let seq = id as usize;
         let vis = self.make_explicit_log_vis();
         let tab = VizWindow::new_logs(id, seq, format!("Well Logs #{seq}"), vis);
         if !self.viz_tabs.is_empty() {
@@ -1309,7 +1281,7 @@ impl SeisWorkstation {
             self.active_viz_tab = 0;
             self.secondary_viz_tab = None;
             self.tile_split_mode = false;
-            self.status_msg = format!("Closed '{}' — click + 3D / + 2D / + Log to open a window", closed.title);
+            self.status_msg = format!("Closed '{}' — click + New in the tab bar to open a window", closed.title);
             return;
         }
 
@@ -1356,10 +1328,12 @@ impl SeisWorkstation {
     /// Render the closable visualization tab bar (`[Tab ✕]` + `+ New` + `Tile 2-Up`).
     pub fn render_viz_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs_row = div()
+            .id("viz-tabs-scroll")
             .flex()
             .items_center()
             .gap(px(3.))
-            .overflow_hidden();
+            .flex_1()
+            .overflow_x_scroll();
 
         for (idx, tab) in self.viz_tabs.iter().enumerate() {
             let active = idx == self.active_viz_tab;
@@ -1688,10 +1662,32 @@ impl SeisWorkstation {
                                     "empty-add-log",
                                     Icon::LogTracks,
                                     ACCENT_WELL,
-                                    "New Well Log Window",
+                                    "Well Logs",
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.add_log_tab();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(icon_action_button(
+                                    "empty-add-wheeler",
+                                    Icon::Layers,
+                                    0x34d399,
+                                    "Wheeler",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_wheeler_tab();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(icon_action_button(
+                                    "empty-add-xplot",
+                                    Icon::Gauge,
+                                    0xf472b6,
+                                    "Crossplot",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_crossplot_tab();
                                         cx.notify();
                                     }),
                                 )),

@@ -96,7 +96,8 @@ impl SeisWorkstation {
         let title = self.ribbon_tab.inspector_title();
         let body = match self.ribbon_tab {
             RibbonTab::Home => self.render_tab_data(cx),
-            RibbonTab::SeismicInterp | RibbonTab::WellsLogs => self.render_tab_interpret(cx),
+            RibbonTab::SeismicInterp => self.render_tab_interpret(cx),
+            RibbonTab::WellsLogs => self.render_tab_wells(cx),
             RibbonTab::Attributes => self.render_tab_attributes(cx),
             RibbonTab::Flattening => self.render_flattener_panel(cx),
             RibbonTab::MojoKernels => self.render_tab_mojo(cx),
@@ -1026,6 +1027,168 @@ impl SeisWorkstation {
     }
 
     /// Dedicated Agent Co-Presence, Autonomous Discovery & Hypothesis Staging Review Tab.
+    fn render_tab_wells(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut well_list = div().flex().flex_col().gap(px(4.));
+        if self.wells.is_empty() {
+            well_list = well_list.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(c(TEXT_MUTED))
+                    .child("No wells loaded — import a CWLS LAS 2.0 file below."),
+            );
+        } else {
+            for (wi, w) in self.wells.iter().enumerate() {
+                let active = wi == self.active_well;
+                well_list = well_list.child(
+                    div()
+                        .id(("insp-well-row", wi))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(if active {
+                            c(BG_ACTIVE_TINT)
+                        } else {
+                            c(0x0d121b)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            c(ACCENT_WELL)
+                        } else {
+                            c(BORDER_SUBTLE)
+                        })
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.active_well = wi;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(w.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(format!(
+                                            "{} curves · {} tops",
+                                            w.logs.len(),
+                                            w.markers.len()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("insp-well-open", wi))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_log_view_for(wi, None);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Open Logs"),
+                        ),
+                );
+            }
+        }
+
+        let wells_card = card("WELLS & PETROPHYSICS")
+            .child(well_list)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "insp-well-imp-las",
+                        Icon::Well,
+                        ACCENT_WELL,
+                        "Import LAS",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.import_las_well_dialog();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "insp-well-exp-las",
+                        Icon::Export,
+                        ACCENT_ZSLICE,
+                        "Export LAS",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.export_active_well_las_dialog();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let tie_card = card("SEISMIC WELL-TIE & TOPS")
+            .child(icon_action_button(
+                "insp-well-tie-qc",
+                Icon::Gauge,
+                0xffffff,
+                "Run Well-Tie Oracle QC",
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.run_all_geoscientific_oracles();
+                    cx.notify();
+                }),
+            ))
+            .child(if let Some(wt) = &self.last_well_tie_oracle {
+                div()
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(c(0x0d121b))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .text_size(px(10.5))
+                    .text_color(if wt.passed { c(0x34d399) } else { c(0xfbbf24) })
+                    .child(format!(
+                        "{}: |r| = {:.2} · lag {:+} samp · {}",
+                        wt.well_name,
+                        wt.best_corr,
+                        wt.best_lag_samples,
+                        if wt.passed { "PASS" } else { "WARN" }
+                    ))
+            } else {
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Run Well-Tie QC to correlate synthetic seismogram against 3D seismic.")
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(wells_card)
+            .child(tie_card)
+            .into_any_element()
+    }
+
     fn render_tab_agent(&self, cx: &mut Context<Self>) -> AnyElement {
         let listening = self
             .agent_bridge

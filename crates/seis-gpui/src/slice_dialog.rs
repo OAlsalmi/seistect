@@ -557,7 +557,7 @@ impl SeisWorkstation {
             self.slice_dialog.editing_name = false;
             return true;
         }
-        if key == "enter" {
+        if key == "enter" || key == "return" {
             let dlg = self.slice_dialog.clone();
             let src = if let Some(gb) = dlg.source_geobody_idx {
                 SliceSource::Geobody { geobody_idx: gb }
@@ -593,7 +593,8 @@ impl SeisWorkstation {
                 return true;
             }
         }
-        false
+        // Swallow all unhandled keys while dialog is open so global shortcuts cannot leak behind it.
+        true
     }
 
     pub fn render_slice_dialog(&self, cx: &mut Context<Self>) -> AnyElement {

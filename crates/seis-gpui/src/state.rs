@@ -339,6 +339,8 @@ pub struct SeisWorkstation {
     pub new_window_menu_open: bool,
     pub palette_menu_open: bool,
     pub pick_undo_stack: Vec<PickUndoEntry>,
+    pub pick_redo_stack: Vec<crate::export_hub::PickRedoEntry>,
+    pub focus_handle: gpui::FocusHandle,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
     pub flattener_env: Option<(PathBuf, PathBuf)>,
@@ -604,6 +606,9 @@ impl SeisWorkstation {
             VizWindow::new_logs(3, 1, "Well Logs", log_vis),
         ];
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
         Self {
             volumes,
             volume,
@@ -767,6 +772,8 @@ impl SeisWorkstation {
             new_window_menu_open: false,
             palette_menu_open: false,
             pick_undo_stack: Vec::new(),
+            pick_redo_stack: Vec::new(),
+            focus_handle,
             flattener_env: detect_flattener_python(),
             flattener_params: FlattenerParams::default(),
             flattener_running: false,
@@ -1195,6 +1202,7 @@ impl SeisWorkstation {
             ps.add_point(il_f, xl_f, z_f, format!("Pick-{idx}"), amp);
             self.pick_undo_stack
                 .push(PickUndoEntry::PointPick(self.active_pointset));
+            self.pick_redo_stack.clear();
             self.status_msg = format!(
                 "Added Pick-{idx} to '{}' (IL {}, XL {}, Z {:.0}{}, Amp {:+.3})",
                 ps.name,
@@ -1486,6 +1494,7 @@ impl SeisWorkstation {
         self.extra_slices.clear();
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
+        self.pick_redo_stack.clear();
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
@@ -1614,6 +1623,7 @@ impl SeisWorkstation {
             });
             self.pick_undo_stack
                 .push(PickUndoEntry::HorizonSeed(h_idx));
+            self.pick_redo_stack.clear();
         }
         self.retrack_active_horizon();
     }
@@ -1646,6 +1656,7 @@ impl SeisWorkstation {
             flt.visible = true;
             flt.add_pick(hit.il_f, hit.xl_f, hit.z_f);
             self.pick_undo_stack.push(PickUndoEntry::FaultPick(f_idx));
+            self.pick_redo_stack.clear();
             self.dirty_interp = true;
             self.dirty_section_2d = true;
             self.dirty_frame = true;
@@ -1942,6 +1953,7 @@ impl SeisWorkstation {
         self.extra_slices.clear();
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
+        self.pick_redo_stack.clear();
         self.normalize_all_window_vis();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
