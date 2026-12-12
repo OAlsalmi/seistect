@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, RenderImage, ScrollDelta,
-    ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb, rgba,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, RenderImage,
+    ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb, rgba,
 };
 use image::{Frame, RgbaImage};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
@@ -41,7 +41,18 @@ impl SeisWorkstation {
             .viz_tabs
             .get(tab_idx)
             .is_some_and(|t| t.kind == crate::viz_tabs::VizWindowKind::Map2D);
-        let (axis, show_wiggles_raw, show_overlays, well_composite, map_mode, tab_vis) = self
+        let (
+            tab_id,
+            axis,
+            show_wiggles_raw,
+            show_overlays,
+            well_composite,
+            map_mode,
+            zoom_2d,
+            pan_2d,
+            fit_aspect_2d,
+            tab_vis,
+        ) = self
             .viz_tabs
             .get(tab_idx)
             .map(|t| {
@@ -51,15 +62,20 @@ impl SeisWorkstation {
                     t.section_axis
                 };
                 (
+                    t.id as usize,
                     ax,
                     t.section_wiggles,
                     t.section_overlays,
                     !is_map && t.section_well_composite,
                     if is_map { t.map_mode } else { Map2DMode::ZSlice },
+                    t.zoom_2d.clamp(1.0, 16.0),
+                    t.pan_2d,
+                    t.fit_aspect_2d,
                     Some(t.vis.clone()),
                 )
             })
             .unwrap_or((
+                tab_idx,
                 if is_map {
                     SliceAxis::ZSlice
                 } else {
@@ -69,6 +85,9 @@ impl SeisWorkstation {
                 self.section_2d_show_overlays,
                 false,
                 Map2DMode::ZSlice,
+                1.0,
+                [0.0, 0.0],
+                is_map,
                 None,
             ));
 
@@ -122,7 +141,7 @@ impl SeisWorkstation {
         let axis_btn = |id: &'static str, target: SliceAxis, lbl: &'static str, accent: u32| {
             let active = !well_composite && axis == target;
             div()
-                .id(id)
+                .id((id, tab_id))
                 .px(px(8.))
                 .py(px(3.))
                 .rounded(px(5.))
@@ -179,7 +198,7 @@ impl SeisWorkstation {
                 let active = map_mode == m;
                 left_controls = left_controls.child(
                     div()
-                        .id(("map-mode-btn", mi))
+                        .id(("map-mode-btn", (tab_id << 4) | mi))
                         .px(px(6.))
                         .py(px(2.5))
                         .rounded(px(4.))
@@ -237,7 +256,7 @@ impl SeisWorkstation {
             if matches!(map_mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
                 left_controls = left_controls.child(
                     div()
-                        .id("map-edit-rgb-btn")
+                        .id(("map-edit-rgb-btn", tab_id))
                         .px(px(7.))
                         .py(px(2.5))
                         .rounded(px(4.))
@@ -281,7 +300,7 @@ impl SeisWorkstation {
                 ))
                 .child(
                     div()
-                        .id("v2d-well-comp")
+                        .id(("v2d-well-comp", tab_id))
                         .px(px(7.))
                         .py(px(3.))
                         .rounded(px(5.))
@@ -333,9 +352,10 @@ impl SeisWorkstation {
         left_controls = left_controls
             .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
             .child(step_btn(
-                "v2d-prev",
+                ("v2d-prev", tab_id),
                 "−",
                 cx.listener(move |this, _, _, cx| {
+                    this.focus_viz_tab(tab_idx);
                     this.nudge_slice(axis, -1);
                     cx.notify();
                 }),
@@ -349,19 +369,84 @@ impl SeisWorkstation {
                     .child(title),
             )
             .child(step_btn(
-                "v2d-next",
+                ("v2d-next", tab_id),
                 "+",
                 cx.listener(move |this, _, _, cx| {
+                    this.focus_viz_tab(tab_idx);
                     this.nudge_slice(axis, 1);
                     cx.notify();
                 }),
             ));
 
         let mut right_controls = div().flex().items_center().gap(px(5.));
+        right_controls = right_controls
+            .child(
+                div()
+                    .id(("v2d-fit", tab_id))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if fit_aspect_2d {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(if fit_aspect_2d {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                tab.fit_aspect_2d = !tab.fit_aspect_2d;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(if fit_aspect_2d { "1:1" } else { "Fill" }),
+            )
+            .child(
+                div()
+                    .id(("v2d-zoom-reset", tab_id))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if zoom_2d > 1.01 {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(if zoom_2d > 1.01 {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                tab.zoom_2d = 1.0;
+                                tab.pan_2d = [0.0, 0.0];
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("{zoom_2d:.1}×")),
+            );
         if !is_map {
             right_controls = right_controls.child(
                 div()
-                    .id("v2d-wiggles")
+                    .id(("v2d-wiggles", tab_id))
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -406,7 +491,7 @@ impl SeisWorkstation {
         right_controls = right_controls
             .child(
                 div()
-                    .id("v2d-overlays")
+                    .id(("v2d-overlays", tab_id))
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -449,7 +534,7 @@ impl SeisWorkstation {
             )
             .child(
                 div()
-                    .id("v2d-palette")
+                    .id(("v2d-palette", tab_id))
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -478,7 +563,7 @@ impl SeisWorkstation {
             )
             .child(
                 div()
-                    .id("v2d-png")
+                    .id(("v2d-png", tab_id))
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -494,7 +579,7 @@ impl SeisWorkstation {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.section_2d_axis = axis;
-                            this.export_2d_png_dialog();
+                            this.export_2d_tab_png_dialog(tab_idx);
                             cx.notify();
                         }),
                     )
@@ -503,7 +588,7 @@ impl SeisWorkstation {
             )
             .child(
                 div()
-                    .id("v2d-close")
+                    .id(("v2d-close", tab_id))
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -578,7 +663,9 @@ impl SeisWorkstation {
         // Precompute visible horizon polylines (vertical sections) OR Z-level intersection contours (2D Map)
         let mut horizon_paths: Vec<(u32, Vec<Option<(f32, f32)>>)> = Vec::new();
         let mut map_horizon_dots: Vec<(u32, f32, f32)> = Vec::new();
-        if show_overlays {
+        let show_z_horizon_dots =
+            !is_map || matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb);
+        if show_overlays && !well_composite {
             for (h_i, h) in self.horizons.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -605,7 +692,7 @@ impl SeisWorkstation {
                         }
                         horizon_paths.push((col, pts));
                     }
-                    SliceAxis::ZSlice => {
+                    SliceAxis::ZSlice if show_z_horizon_dots => {
                         // Plan-view Z-level contour band where this horizon intersects the current Z-slice
                         let z_target = self.z_idx as f32;
                         let step_il = (h.n_il / 80).max(1);
@@ -624,13 +711,14 @@ impl SeisWorkstation {
                             }
                         }
                     }
+                    SliceAxis::ZSlice => {}
                 }
             }
         }
 
         // Precompute nearby fault stick segments
         let mut fault_lines: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
-        if show_overlays {
+        if show_overlays && !well_composite {
             for (f_i, flt) in self.faults.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -656,11 +744,11 @@ impl SeisWorkstation {
             }
         }
 
-        // Precompute nearby wells & point sets (plus wellhead / pierce rings on 2D Maps!)
+        // Precompute nearby wells & point sets (plus wellhead / pierce rings + names on 2D Maps!)
         let mut well_paths: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
-        let mut map_well_pins: Vec<(u32, f32, f32)> = Vec::new();
+        let mut map_well_pins: Vec<(u32, f32, f32, String)> = Vec::new();
         let mut point_markers: Vec<(u32, f32, f32)> = Vec::new();
-        if show_overlays {
+        if show_overlays && !well_composite {
             for (w_i, w) in self.wells.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -677,7 +765,13 @@ impl SeisWorkstation {
                         let db = (b[2] - self.z_idx as f32).abs();
                         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                     }) {
-                        map_well_pins.push((col, best[1] / n_xl_m1, best[0] / n_il_m1));
+                        let short_name = w
+                            .name
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or(&w.name)
+                            .to_string();
+                        map_well_pins.push((col, best[1] / n_xl_m1, best[0] / n_il_m1, short_name));
                     }
                 } else {
                     let mut seg = Vec::new();
@@ -728,26 +822,748 @@ impl SeisWorkstation {
             }
         }
 
+        // Natural data aspect ratio for 1:1 mode
+        let natural_aspect = if well_composite {
+            (self.well_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
+        } else {
+            match axis {
+                SliceAxis::Inline => survey.n_xl().max(1) as f32 / survey.n_z().max(1) as f32,
+                SliceAxis::Crossline => survey.n_il().max(1) as f32 / survey.n_z().max(1) as f32,
+                SliceAxis::ZSlice => survey.n_xl().max(1) as f32 / survey.n_il().max(1) as f32,
+            }
+        };
+
+        // Visible normalized window [u0..u1, v0..v1] for axes
+        let inv_z = 1.0 / zoom_2d;
+        let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
+        let u1 = (u0 + inv_z).min(1.0);
+        let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
+        let v1 = (v0 + inv_z).min(1.0);
+
+        let (x_axis_lbl, x_min, x_max) = if well_composite {
+            (
+                "Trace",
+                0.0f32,
+                self.well_section_trace_coords.len().saturating_sub(1) as f32,
+            )
+        } else {
+            match axis {
+                SliceAxis::Inline | SliceAxis::ZSlice => (
+                    "XL",
+                    survey.crossline.start as f32,
+                    survey.crossline.stop as f32,
+                ),
+                SliceAxis::Crossline => ("IL", survey.inline.start as f32, survey.inline.stop as f32),
+            }
+        };
+        let (y_axis_lbl, y_min, y_max) = match axis {
+            SliceAxis::ZSlice if !well_composite => {
+                ("IL", survey.inline.start as f32, survey.inline.stop as f32)
+            }
+            _ => (
+                survey.z_domain.unit_label(),
+                survey.z.start,
+                survey.z.stop(),
+            ),
+        };
+
+        let top_axis_bar = {
+            let mut row = div()
+                .h(px(18.))
+                .w_full()
+                .pl(px(46.))
+                .pr(px(44.))
+                .bg(c(0x0d1119))
+                .border_b_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(9.5))
+                .text_color(c(TEXT_MUTED));
+            for i in 0..5 {
+                let f = i as f32 / 4.0;
+                let u = u0 + f * (u1 - u0);
+                let val = x_min + u * (x_max - x_min);
+                let txt = if i == 0 {
+                    format!("{x_axis_lbl} {val:.0}")
+                } else {
+                    format!("{val:.0}")
+                };
+                row = row.child(div().child(txt));
+            }
+            row
+        };
+
+        let left_axis_bar = {
+            let mut col = div()
+                .w(px(46.))
+                .h_full()
+                .py(px(4.))
+                .px(px(3.))
+                .bg(c(0x0d1119))
+                .border_r_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .items_end()
+                .text_size(px(9.))
+                .text_color(c(TEXT_MUTED));
+            for i in 0..5 {
+                let f = i as f32 / 4.0;
+                let v = v0 + f * (v1 - v0);
+                let val = y_min + v * (y_max - y_min);
+                let txt = if i == 0 {
+                    format!("{val:.0} {y_axis_lbl}")
+                } else {
+                    format!("{val:.0}")
+                };
+                col = col.child(div().child(txt));
+            }
+            col
+        };
+
+        // Active colorbar legend (matches actual displayed mapper or R/G/B bands!)
+        let is_rgb_map = is_map && matches!(map_mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb);
+        let active_cbar_mapper = if is_map
+            && !is_rgb_map
+            && map_mode != Map2DMode::ZSlice
+            && let Some((_, _, _, ref m, _)) = self.map_attr_values
+        {
+            m.clone()
+        } else {
+            self.primary_mapper.clone()
+        };
+        let (cbar_lo, cbar_hi) = active_cbar_mapper.effective_range();
+        let right_cbar = if is_rgb_map {
+            let [fr, fg, fb] = self.rgb_dialog.freqs_hz;
+            div()
+                .w(px(44.))
+                .h_full()
+                .py(px(8.))
+                .px(px(3.))
+                .bg(c(0x0d1119))
+                .border_l_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0xf87171)).child(format!("R {fr:.0}")))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x4ade80)).child(format!("G {fg:.0}")))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x60a5fa)).child(format!("B {fb:.0}")))
+                .child(div().text_size(px(8.)).text_color(c(TEXT_MUTED)).child("Hz"))
+        } else {
+            let mut strips = div()
+                .flex_1()
+                .w(px(12.))
+                .rounded(px(3.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_col();
+            for step in 0..24 {
+                let t = 1.0 - (step as f32 / 23.0);
+                let v = cbar_lo + t * (cbar_hi - cbar_lo);
+                let rgba_px = active_cbar_mapper.map_rgba(v);
+                let hex = ((rgba_px[0] as u32) << 16)
+                    | ((rgba_px[1] as u32) << 8)
+                    | (rgba_px[2] as u32);
+                strips = strips.child(div().flex_1().w_full().bg(rgb(hex)));
+            }
+            div()
+                .w(px(44.))
+                .h_full()
+                .py(px(5.))
+                .px(px(3.))
+                .bg(c(0x0d1119))
+                .border_l_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_between()
+                .gap(px(3.))
+                .child(div().text_size(px(8.5)).text_color(c(TEXT_SECONDARY)).child(format!("{cbar_hi:.2}")))
+                .child(strips)
+                .child(div().text_size(px(8.5)).text_color(c(TEXT_SECONDARY)).child(format!("{cbar_lo:.2}")))
+        };
+
         // Footer probe readout
-        let probe = if let Some((il_f, xl_f, z_f, amp)) = self.section_2d_hover {
+        let probe_val_label = if is_map && map_mode != Map2DMode::ZSlice && !is_rgb_map {
+            map_mode.label()
+        } else {
+            "Amp"
+        };
+        let probe = if let Some((il_f, xl_f, z_f, val)) = self.section_2d_hover {
             format!(
-                "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  Amp {:+.3}   |   Click: Move Crosshair · Scroll: Step Slice",
+                "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  {probe_val_label} {:+.3}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
                 survey.inline.start as f32 + il_f * survey.inline.step as f32,
                 survey.crossline.start as f32 + xl_f * survey.crossline.step as f32,
                 survey.z.start + z_f * survey.z.step,
                 survey.z_domain.unit_label(),
-                amp
+                val
             )
         } else {
             format!(
-                "2D {} View  ·  {}   |   Click: Jump Intersection · Scroll: Step Slice",
-                axis.label(),
+                "2D {} View  ·  {}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
+                if well_composite { "Well Composite" } else { axis.label() },
                 self.primary_attrib.display_name()
             )
         };
 
+        let bounds_scroll = bounds_cell.clone();
+        let bounds_pan = bounds_cell.clone();
+        let well_markers_paint = if well_composite {
+            self.well_section_markers.clone()
+        } else {
+            Vec::new()
+        };
+        let empty_msg = if img.is_none() {
+            Some(if is_map && !self.map_attr_summary.is_empty() && map_mode != Map2DMode::ZSlice {
+                self.map_attr_summary.clone()
+            } else if is_map && !show_zslice_bg {
+                "Z-Slice hidden in this Map tab — check Z-Slice in Input Tree".to_string()
+            } else {
+                "No 2D data available for current mode".to_string()
+            })
+        } else {
+            None
+        };
+
+        let map_well_labels = map_well_pins.clone();
+        let mut canvas_host = div()
+            .id(("view-2d-canvas", tab_id))
+            .flex_1()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .cursor_crosshair()
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                let (dy_lines, dy_px) = match ev.delta {
+                    ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
+                    ScrollDelta::Pixels(p) => (f32::from(p.y) / 28.0, f32::from(p.y)),
+                };
+                if ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
+                    // Zoom-to-cursor!
+                    let b = bounds_scroll.get();
+                    if let Some((u, v)) =
+                        screen_to_2d_uv(b, ev.position, natural_aspect, fit_aspect_2d, zoom_2d, pan_2d)
+                    {
+                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                            let factor = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                            let new_zoom = (tab.zoom_2d * factor).clamp(1.0, 16.0);
+                            let old_span = 1.0 / tab.zoom_2d;
+                            let new_span = 1.0 / new_zoom;
+                            let rel_u = ((u - tab.pan_2d[0]) / old_span).clamp(0.0, 1.0);
+                            let rel_v = ((v - tab.pan_2d[1]) / old_span).clamp(0.0, 1.0);
+                            tab.zoom_2d = new_zoom;
+                            tab.pan_2d[0] = (u - rel_u * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
+                            tab.pan_2d[1] = (v - rel_v * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                // Trackpad-friendly slice step accumulator
+                if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                    if dy_lines.abs() > 0.01 {
+                        this.nudge_slice(axis, if dy_lines > 0.0 { 1 } else { -1 });
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }
+                } else {
+                    this.scroll_2d_accum += dy_px;
+                    let step_thresh = 24.0;
+                    if this.scroll_2d_accum.abs() >= step_thresh {
+                        let steps = (this.scroll_2d_accum / step_thresh).trunc() as isize;
+                        this.scroll_2d_accum -= steps as f32 * step_thresh;
+                        this.nudge_slice(axis, steps);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.focus_viz_tab(tab_idx);
+                    this.pan_2d_last_pos =
+                        Some((tab_idx, f32::from(ev.position.x), f32::from(ev.position.y)));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.focus_viz_tab(tab_idx);
+                    this.pan_2d_last_pos =
+                        Some((tab_idx, f32::from(ev.position.x), f32::from(ev.position.y)));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.pan_2d_last_pos = None;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.pan_2d_last_pos = None;
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                // Handle Right / Middle drag panning when zoomed in
+                if matches!(
+                    ev.pressed_button,
+                    Some(MouseButton::Right) | Some(MouseButton::Middle)
+                ) {
+                    if let Some((pan_tab, lx, ly)) = this.pan_2d_last_pos
+                        && pan_tab == tab_idx
+                    {
+                        let cx_p = f32::from(ev.position.x);
+                        let cy_p = f32::from(ev.position.y);
+                        let dx = cx_p - lx;
+                        let dy = cy_p - ly;
+                        this.pan_2d_last_pos = Some((tab_idx, cx_p, cy_p));
+                        let b = bounds_pan.get();
+                        let bw = f32::from(b.size.width).max(1.0);
+                        let bh = f32::from(b.size.height).max(1.0);
+                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
+                            && tab.zoom_2d > 1.01
+                        {
+                            let span = 1.0 / tab.zoom_2d;
+                            tab.pan_2d[0] = (tab.pan_2d[0] - (dx / bw) * span)
+                                .clamp(0.0, (1.0 - span).max(0.0));
+                            tab.pan_2d[1] = (tab.pan_2d[1] - (dy / bh) * span)
+                                .clamp(0.0, (1.0 - span).max(0.0));
+                            cx.notify();
+                        }
+                        return;
+                    }
+                } else if this.pan_2d_last_pos.is_some() {
+                    this.pan_2d_last_pos = None;
+                }
+
+                if let Some((u, v)) = screen_to_2d_uv(
+                    bounds_move.get(),
+                    ev.position,
+                    natural_aspect,
+                    fit_aspect_2d,
+                    zoom_2d,
+                    pan_2d,
+                ) && let Some((il_f, xl_f, z_f)) =
+                    this.uv_to_2d_grid(axis, well_composite, u, v)
+                {
+                    let s = this.volume.survey();
+                    let il = (il_f.round() as usize).min(s.n_il().saturating_sub(1));
+                    let xl = (xl_f.round() as usize).min(s.n_xl().saturating_sub(1));
+                    let z = (z_f.round() as usize).min(s.n_z().saturating_sub(1));
+                    let val = if is_map
+                        && map_mode != Map2DMode::ZSlice
+                        && !is_rgb_map
+                        && let Some((mn_il, mn_xl, ref mvals, _, _)) = this.map_attr_values
+                    {
+                        mvals
+                            .get(il.min(mn_il.saturating_sub(1)) * mn_xl + xl.min(mn_xl.saturating_sub(1)))
+                            .copied()
+                            .unwrap_or(0.0)
+                    } else if well_composite {
+                        this.volume.read_trace(il, xl).get(z).copied().unwrap_or(0.0)
+                    } else {
+                        let sl = match axis {
+                            SliceAxis::Inline => &this.inline_prim,
+                            SliceAxis::Crossline => &this.crossline_prim,
+                            SliceAxis::ZSlice => &this.zslice_prim,
+                        };
+                        let col = ((u * sl.width.saturating_sub(1) as f32).round() as usize)
+                            .min(sl.width.saturating_sub(1));
+                        let row = ((v * sl.height.saturating_sub(1) as f32).round() as usize)
+                            .min(sl.height.saturating_sub(1));
+                        sl.values.get(row * sl.width + col).copied().unwrap_or(0.0)
+                    };
+                    let changed = this.section_2d_hover.is_none_or(|(pi, px, pz, _)| {
+                        (pi - il_f).abs() >= 0.5
+                            || (px - xl_f).abs() >= 0.5
+                            || (pz - z_f).abs() >= 0.5
+                    });
+                    if changed {
+                        this.section_2d_hover = Some((il_f, xl_f, z_f, val));
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.focus_viz_tab(tab_idx);
+                    let Some((u, v)) = screen_to_2d_uv(
+                        bounds_down.get(),
+                        ev.position,
+                        natural_aspect,
+                        fit_aspect_2d,
+                        zoom_2d,
+                        pan_2d,
+                    ) else {
+                        return;
+                    };
+                    let Some((il_f, xl_f, z_f)) = this.uv_to_2d_grid(axis, well_composite, u, v)
+                    else {
+                        return;
+                    };
+                    let quick_pick = ev.modifiers.shift;
+                    if this.interaction_mode == InteractionMode::PickHorizonSeed || quick_pick {
+                        let hit = seis_render::SlicePickHit {
+                            axis,
+                            il_f,
+                            xl_f,
+                            z_f,
+                            t: 0.0,
+                        };
+                        this.pick_horizon_seed_at_hit(hit);
+                    } else if this.interaction_mode == InteractionMode::PickFaultStick {
+                        let hit = seis_render::SlicePickHit {
+                            axis,
+                            il_f,
+                            xl_f,
+                            z_f,
+                            t: 0.0,
+                        };
+                        this.pick_fault_at_hit(hit);
+                    } else if this.interaction_mode == InteractionMode::PickPoint {
+                        this.pick_point_at(il_f, xl_f, z_f);
+                    } else {
+                        // Move orthogonal slices to clicked 2D position!
+                        this.set_slice_index(SliceAxis::Inline, il_f.round() as usize);
+                        this.set_slice_index(SliceAxis::Crossline, xl_f.round() as usize);
+                        this.set_slice_index(SliceAxis::ZSlice, z_f.round() as usize);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    move |bounds, _, window, _| {
+                        let (rx, ry, rw, rh) = compute_2d_image_rect(
+                            bounds,
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_2d,
+                            pan_2d,
+                        );
+                        let img_bounds = Bounds::new(
+                            point(px(rx), px(ry)),
+                            gpui::size(px(rw), px(rh)),
+                        );
+                        if let Some(ri) = img.clone() {
+                            let _ = window.paint_image(
+                                img_bounds,
+                                Corners::all(px(0.)),
+                                ri,
+                                0,
+                                false,
+                            );
+                        }
+
+                        let ox = rx;
+                        let oy = ry;
+                        let w = rw.max(1.0);
+                        let h = rh.max(1.0);
+
+                        // Optional seismic wiggle traces drawn over color density
+                        if show_wiggles
+                            && !well_composite
+                            && active_slice.width >= 2
+                            && active_slice.height >= 2
+                        {
+                            let step_x = (active_slice.width / 36).max(1);
+                            let trace_dx = (w / active_slice.width as f32) * step_x as f32;
+                            let amp_px = trace_dx * 0.48;
+                            let step_y = (active_slice.height / 140).max(1);
+
+                            for col_i in (0..active_slice.width).step_by(step_x) {
+                                let base_x =
+                                    ox + (col_i as f32 / (active_slice.width - 1) as f32) * w;
+                                let mut pb = PathBuilder::stroke(px(1.0));
+                                let mut started = false;
+                                for row_i in (0..active_slice.height).step_by(step_y) {
+                                    let v =
+                                        active_slice.values[row_i * active_slice.width + col_i];
+                                    let norm = ((v - clip_lo) / clip_span) * 2.0 - 1.0;
+                                    let px_x =
+                                        (base_x + norm.clamp(-1.3, 1.3) * amp_px).clamp(ox, ox + w);
+                                    let px_y =
+                                        oy + (row_i as f32 / (active_slice.height - 1) as f32) * h;
+                                    let pt = point(px(px_x), px(px_y));
+                                    if !started {
+                                        pb.move_to(pt);
+                                        started = true;
+                                    } else {
+                                        pb.line_to(pt);
+                                    }
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, rgba(0x0b0e14cc));
+                                }
+                            }
+                        }
+
+                        if !show_overlays {
+                            return;
+                        }
+
+                        if !well_composite {
+                            // Intersection crosshairs (where the orthogonal slices cross this 2D window)
+                            let cx_x = ox + cross_u.clamp(0.0, 1.0) * w;
+                            let cx_y = oy + cross_v.clamp(0.0, 1.0) * h;
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(px(cx_x), px(oy)),
+                                    gpui::size(px(1.2), px(h)),
+                                ),
+                                c(cross_u_col),
+                            ));
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(px(ox), px(cx_y)),
+                                    gpui::size(px(w), px(1.2)),
+                                ),
+                                c(cross_v_col),
+                            ));
+                        }
+
+                        // Projected 3D Horizons
+                        for (col, pts) in &horizon_paths {
+                            let mut pb = PathBuilder::stroke(px(2.2));
+                            let mut started = false;
+                            let mut prev_v: Option<f32> = None;
+                            for opt in pts {
+                                if let Some((u, v)) = *opt {
+                                    if prev_v.is_some_and(|pv| (v - pv).abs() > 0.04) {
+                                        started = false;
+                                    }
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if !started {
+                                        pb.move_to(p);
+                                        started = true;
+                                    } else {
+                                        pb.line_to(p);
+                                    }
+                                    prev_v = Some(v);
+                                } else {
+                                    started = false;
+                                    prev_v = None;
+                                }
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(*col));
+                            }
+                        }
+
+                        // Projected Fault Sticks
+                        for (col, seg) in &fault_lines {
+                            let mut pb = PathBuilder::stroke(px(2.4));
+                            for (i, &(u, v)) in seg.iter().enumerate() {
+                                let p = point(px(ox + u * w), px(oy + v * h));
+                                if i == 0 {
+                                    pb.move_to(p);
+                                } else {
+                                    pb.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(*col));
+                            }
+                        }
+
+                        // Projected Wellbore Trajectories
+                        for (col, seg) in &well_paths {
+                            let mut pb = PathBuilder::stroke(px(2.6));
+                            for (i, &(u, v)) in seg.iter().enumerate() {
+                                let p = point(px(ox + u * w), px(oy + v * h));
+                                if i == 0 {
+                                    pb.move_to(p);
+                                } else {
+                                    pb.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(*col));
+                            }
+                        }
+
+                        // 2D Map Horizon Z-Intersection Contours
+                        for &(col, u, v) in &map_horizon_dots {
+                            let px_x = ox + u * w;
+                            let px_y = oy + v * h;
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - 2.0), px(px_y - 2.0)),
+                                        gpui::size(px(4.), px(4.)),
+                                    ),
+                                    rgb(col),
+                                )
+                                .corner_radii(px(2.)),
+                            );
+                        }
+
+                        // 2D Map Wellhead / Z-Pierce Symbols (ring + core dot)
+                        for &(col, u, v, _) in &map_well_pins {
+                            let px_x = ox + u * w;
+                            let px_y = oy + v * h;
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - 6.0), px(px_y - 6.0)),
+                                        gpui::size(px(12.), px(12.)),
+                                    ),
+                                    rgba(0x0b0e14dd),
+                                )
+                                .corner_radii(px(6.)),
+                            );
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - 4.0), px(px_y - 4.0)),
+                                        gpui::size(px(8.), px(8.)),
+                                    ),
+                                    rgb(col),
+                                )
+                                .corner_radii(px(4.)),
+                            );
+                        }
+
+                        // Projected 3D Point Picks (bright squares + outline)
+                        for &(col, u, v) in &point_markers {
+                            let px_x = ox + u * w;
+                            let px_y = oy + v * h;
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - 4.5), px(px_y - 4.5)),
+                                        gpui::size(px(9.), px(9.)),
+                                    ),
+                                    rgb(col),
+                                )
+                                .corner_radii(px(4.5)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            );
+
+        // Floating well name labels on 2D Maps (when not zoomed out of view)
+        if show_overlays && is_map {
+            for (col, u, v, wlabel) in map_well_labels {
+                let lu = (u - u0) / (u1 - u0).max(1e-5);
+                let lv = (v - v0) / (v1 - v0).max(1e-5);
+                if (0.0..=1.0).contains(&lu) && (0.0..=1.0).contains(&lv) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(lu))
+                            .top(gpui::relative(lv))
+                            .ml(px(7.))
+                            .mt(px(-9.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(rgba(0x0b0e14cc))
+                            .border_1()
+                            .border_color(rgb(col))
+                            .text_size(px(9.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(wlabel),
+                    );
+                }
+            }
+        }
+
+        // Well Composite wellhead & formation-top labels
+        if well_composite {
+            for (wname, wu, wcol, markers) in well_markers_paint {
+                let lu = (wu - u0) / (u1 - u0).max(1e-5);
+                if !(0.0..=1.0).contains(&lu) {
+                    continue;
+                }
+                let col_hex = rgba_f32_to_hex(wcol);
+                let short_w = wname.split_whitespace().next().unwrap_or(&wname).to_string();
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(gpui::relative(lu))
+                        .top(px(4.))
+                        .ml(px(4.))
+                        .px(px(5.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .bg(rgba(0x0b0e14dd))
+                        .border_1()
+                        .border_color(rgb(col_hex))
+                        .text_size(px(9.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(col_hex))
+                        .child(short_w),
+                );
+                for (mname, mv) in markers.into_iter().take(8) {
+                    let lv = (mv - v0) / (v1 - v0).max(1e-5);
+                    if (0.03..=0.97).contains(&lv) {
+                        canvas_host = canvas_host.child(
+                            div()
+                                .absolute()
+                                .left(gpui::relative(lu))
+                                .top(gpui::relative(lv))
+                                .ml(px(5.))
+                                .mt(px(-7.))
+                                .px(px(3.5))
+                                .py(px(0.5))
+                                .rounded(px(3.))
+                                .bg(rgba(0x0b0e14bb))
+                                .text_size(px(8.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(mname),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = empty_msg {
+            canvas_host = canvas_host.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded(px(8.))
+                            .bg(rgba(0x0f141ee6))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .text_size(px(11.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(msg),
+                    ),
+            );
+        }
+
         div()
-            .id("view-2d-root")
+            .id(("view-2d-root", tab_id))
             .flex_1()
             .h_full()
             .bg(c(0x0a0d13))
@@ -756,268 +1572,17 @@ impl SeisWorkstation {
             .flex()
             .flex_col()
             .child(header)
+            .child(top_axis_bar)
             .child(
                 div()
-                    .id("view-2d-canvas")
                     .flex_1()
                     .w_full()
-                    .relative()
-                    .cursor_crosshair()
-                    .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
-                        let dy = match ev.delta {
-                            ScrollDelta::Lines(p) => p.y,
-                            ScrollDelta::Pixels(p) => f32::from(p.y),
-                        };
-                        if dy.abs() > 0.01 {
-                            this.nudge_slice(axis, if dy > 0.0 { 1 } else { -1 });
-                            this.note_interactive_motion();
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if let Some((il_f, xl_f, z_f)) =
-                            this.screen_to_2d_grid_in(axis, bounds_move.get(), ev.position)
-                        {
-                            let s = this.volume.survey();
-                            let il = (il_f.round() as usize).min(s.n_il().saturating_sub(1));
-                            let xl = (xl_f.round() as usize).min(s.n_xl().saturating_sub(1));
-                            let z = (z_f.round() as usize).min(s.n_z().saturating_sub(1));
-                            let amp = this.volume.read_trace(il, xl).get(z).copied().unwrap_or(0.0);
-                            this.section_2d_hover = Some((il_f, xl_f, z_f, amp));
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.focus_viz_tab(tab_idx);
-                            let Some((il_f, xl_f, z_f)) =
-                                this.screen_to_2d_grid_in(axis, bounds_down.get(), ev.position)
-                            else {
-                                return;
-                            };
-                            if this.interaction_mode == InteractionMode::PickHorizonSeed {
-                                let hit = seis_render::SlicePickHit {
-                                    axis,
-                                    il_f,
-                                    xl_f,
-                                    z_f,
-                                    t: 0.0,
-                                };
-                                this.pick_horizon_seed_at_hit(hit);
-                            } else if this.interaction_mode == InteractionMode::PickFaultStick {
-                                let hit = seis_render::SlicePickHit {
-                                    axis,
-                                    il_f,
-                                    xl_f,
-                                    z_f,
-                                    t: 0.0,
-                                };
-                                this.pick_fault_at_hit(hit);
-                            } else if this.interaction_mode == InteractionMode::PickPoint {
-                                this.pick_point_at(il_f, xl_f, z_f);
-                            } else {
-                                // Move orthogonal slices to clicked 2D position!
-                                this.set_slice_index(SliceAxis::Inline, il_f.round() as usize);
-                                this.set_slice_index(SliceAxis::Crossline, xl_f.round() as usize);
-                                this.set_slice_index(SliceAxis::ZSlice, z_f.round() as usize);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                bounds_cell.set(bounds);
-                            },
-                            move |bounds, _, window, _| {
-                                if let Some(ri) = img.clone() {
-                                    let _ = window.paint_image(
-                                        bounds,
-                                        Corners::all(px(0.)),
-                                        ri,
-                                        0,
-                                        false,
-                                    );
-                                }
-
-                                let w = f32::from(bounds.size.width).max(1.0);
-                                let h = f32::from(bounds.size.height).max(1.0);
-                                let ox = f32::from(bounds.origin.x);
-                                let oy = f32::from(bounds.origin.y);
-
-                                // Optional seismic wiggle traces drawn over color density
-                                if show_wiggles && active_slice.width >= 2 && active_slice.height >= 2 {
-                                    let step_x = (active_slice.width / 36).max(1);
-                                    let trace_dx = (w / active_slice.width as f32) * step_x as f32;
-                                    let amp_px = trace_dx * 0.48;
-                                    let step_y = (active_slice.height / 140).max(1);
-
-                                    for col_i in (0..active_slice.width).step_by(step_x) {
-                                        let base_x = ox
-                                            + (col_i as f32 / (active_slice.width - 1) as f32) * w;
-                                        let mut pb = PathBuilder::stroke(px(1.0));
-                                        let mut started = false;
-                                        for row_i in (0..active_slice.height).step_by(step_y) {
-                                            let v = active_slice.values
-                                                [row_i * active_slice.width + col_i];
-                                            let norm = ((v - clip_lo) / clip_span) * 2.0 - 1.0;
-                                            let px_x = (base_x + norm.clamp(-1.3, 1.3) * amp_px)
-                                                .clamp(ox, ox + w);
-                                            let px_y = oy
-                                                + (row_i as f32 / (active_slice.height - 1) as f32)
-                                                    * h;
-                                            let pt = point(px(px_x), px(px_y));
-                                            if !started {
-                                                pb.move_to(pt);
-                                                started = true;
-                                            } else {
-                                                pb.line_to(pt);
-                                            }
-                                        }
-                                        if let Ok(path) = pb.build() {
-                                            window.paint_path(path, rgba(0x0b0e14cc));
-                                        }
-                                    }
-                                }
-
-                                if !show_overlays {
-                                    return;
-                                }
-
-                                // Intersection crosshairs (where the orthogonal slices cross this 2D window)
-                                let cx_x = ox + cross_u.clamp(0.0, 1.0) * w;
-                                let cx_y = oy + cross_v.clamp(0.0, 1.0) * h;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(px(cx_x), bounds.origin.y), gpui::size(px(1.2), bounds.size.height)),
-                                    c(cross_u_col),
-                                ));
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(bounds.origin.x, px(cx_y)), gpui::size(bounds.size.width, px(1.2))),
-                                    c(cross_v_col),
-                                ));
-
-                                // Projected 3D Horizons
-                                for (col, pts) in &horizon_paths {
-                                    let mut pb = PathBuilder::stroke(px(2.2));
-                                    let mut started = false;
-                                    let mut prev_v: Option<f32> = None;
-                                    for opt in pts {
-                                        if let Some((u, v)) = *opt {
-                                            if prev_v.is_some_and(|pv| (v - pv).abs() > 0.04) {
-                                                started = false;
-                                            }
-                                            let p = point(px(ox + u * w), px(oy + v * h));
-                                            if !started {
-                                                pb.move_to(p);
-                                                started = true;
-                                            } else {
-                                                pb.line_to(p);
-                                            }
-                                            prev_v = Some(v);
-                                        } else {
-                                            started = false;
-                                            prev_v = None;
-                                        }
-                                    }
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, rgb(*col));
-                                    }
-                                }
-
-                                // Projected Fault Sticks
-                                for (col, seg) in &fault_lines {
-                                    let mut pb = PathBuilder::stroke(px(2.4));
-                                    for (i, &(u, v)) in seg.iter().enumerate() {
-                                        let p = point(px(ox + u * w), px(oy + v * h));
-                                        if i == 0 {
-                                            pb.move_to(p);
-                                        } else {
-                                            pb.line_to(p);
-                                        }
-                                    }
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, rgb(*col));
-                                    }
-                                }
-
-                                // Projected Wellbore Trajectories
-                                for (col, seg) in &well_paths {
-                                    let mut pb = PathBuilder::stroke(px(2.6));
-                                    for (i, &(u, v)) in seg.iter().enumerate() {
-                                        let p = point(px(ox + u * w), px(oy + v * h));
-                                        if i == 0 {
-                                            pb.move_to(p);
-                                        } else {
-                                            pb.line_to(p);
-                                        }
-                                    }
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, rgb(*col));
-                                    }
-                                }
-
-                                // 2D Map Horizon Z-Intersection Contours
-                                for &(col, u, v) in &map_horizon_dots {
-                                    let px_x = ox + u * w;
-                                    let px_y = oy + v * h;
-                                    window.paint_quad(
-                                        gpui::fill(
-                                            Bounds::new(
-                                                point(px(px_x - 2.0), px(px_y - 2.0)),
-                                                gpui::size(px(4.), px(4.)),
-                                            ),
-                                            rgb(col),
-                                        )
-                                        .corner_radii(px(2.)),
-                                    );
-                                }
-
-                                // 2D Map Wellhead / Z-Pierce Symbols (ring + core dot)
-                                for &(col, u, v) in &map_well_pins {
-                                    let px_x = ox + u * w;
-                                    let px_y = oy + v * h;
-                                    window.paint_quad(
-                                        gpui::fill(
-                                            Bounds::new(
-                                                point(px(px_x - 6.0), px(px_y - 6.0)),
-                                                gpui::size(px(12.), px(12.)),
-                                            ),
-                                            rgba(0x0b0e14dd),
-                                        )
-                                        .corner_radii(px(6.)),
-                                    );
-                                    window.paint_quad(
-                                        gpui::fill(
-                                            Bounds::new(
-                                                point(px(px_x - 4.0), px(px_y - 4.0)),
-                                                gpui::size(px(8.), px(8.)),
-                                            ),
-                                            rgb(col),
-                                        )
-                                        .corner_radii(px(4.)),
-                                    );
-                                }
-
-                                // Projected 3D Point Picks (bright squares + outline)
-                                for &(col, u, v) in &point_markers {
-                                    let px_x = ox + u * w;
-                                    let px_y = oy + v * h;
-                                    window.paint_quad(
-                                        gpui::fill(
-                                            Bounds::new(
-                                                point(px(px_x - 4.5), px(px_y - 4.5)),
-                                                gpui::size(px(9.), px(9.)),
-                                            ),
-                                            rgb(col),
-                                        )
-                                        .corner_radii(px(4.5)),
-                                    );
-                                }
-                            },
-                        )
-                        .size_full(),
-                    ),
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(left_axis_bar)
+                    .child(canvas_host)
+                    .child(right_cbar),
             )
             .child(
                 div()
@@ -1035,24 +1600,23 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    fn screen_to_2d_grid_in(
+    fn uv_to_2d_grid(
         &self,
         axis: SliceAxis,
-        b: Bounds<Pixels>,
-        pos: gpui::Point<gpui::Pixels>,
+        well_composite: bool,
+        u: f32,
+        v: f32,
     ) -> Option<(f32, f32, f32)> {
-        let w = f32::from(b.size.width);
-        let h = f32::from(b.size.height);
-        if w < 10.0 || h < 10.0 {
-            return None;
-        }
-        let u = (f32::from(pos.x - b.origin.x) / w).clamp(0.0, 1.0);
-        let v = (f32::from(pos.y - b.origin.y) / h).clamp(0.0, 1.0);
         let s = self.volume.survey();
         let max_il = s.n_il().saturating_sub(1) as f32;
         let max_xl = s.n_xl().saturating_sub(1) as f32;
         let max_z = s.n_z().saturating_sub(1) as f32;
-
+        if well_composite && !self.well_section_trace_coords.is_empty() {
+            let max_x = self.well_section_trace_coords.len().saturating_sub(1);
+            let col = ((u.clamp(0.0, 1.0) * max_x as f32).round() as usize).min(max_x);
+            let [il_f, xl_f] = self.well_section_trace_coords[col];
+            return Some((il_f.clamp(0.0, max_il), xl_f.clamp(0.0, max_xl), v.clamp(0.0, 1.0) * max_z));
+        }
         Some(match axis {
             SliceAxis::Inline => (self.il_idx as f32, u * max_xl, v * max_z),
             SliceAxis::Crossline => (u * max_il, self.xl_idx as f32, v * max_z),
@@ -1075,15 +1639,23 @@ impl SeisWorkstation {
             Map2DMode::SpectralRgb => 5u8,
             Map2DMode::HorizonProbeRgb => 6u8,
         };
+        let hor_rev: u64 = self
+            .horizons
+            .iter()
+            .fold(0u64, |acc, h| acc.wrapping_mul(131).wrapping_add(h.pick_count() as u64));
         let extra_hash = if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
-            self.rgb_dialog.render_hash()
+            self.rgb_dialog.render_hash() ^ hor_rev
         } else {
-            0
+            hor_rev
+        };
+        let z_dep = match mode {
+            Map2DMode::HorizonRms | Map2DMode::HorizonAmplitude | Map2DMode::Isopach => 0,
+            _ => self.z_idx,
         };
         let key = (
             self.volumes.active_id().0,
             self.active_horizon,
-            self.z_idx,
+            z_dep,
             mode_tag,
             extra_hash,
         );
@@ -1313,11 +1885,17 @@ impl SeisWorkstation {
         let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
         let map = match mode {
             Map2DMode::HorizonRms => {
-                let h = self.horizons.get(self.active_horizon)?;
+                let Some(h) = self.horizons.get(self.active_horizon) else {
+                    self.map_attr_summary = "Pick a horizon first to extract Horizon RMS".into();
+                    return None;
+                };
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::RmsWindow { half_window: 4 })
             }
             Map2DMode::HorizonAmplitude => {
-                let h = self.horizons.get(self.active_horizon)?;
+                let Some(h) = self.horizons.get(self.active_horizon) else {
+                    self.map_attr_summary = "Pick a horizon first to extract Horizon Amplitude".into();
+                    return None;
+                };
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::Amplitude)
             }
             Map2DMode::Isopach => {
@@ -1390,6 +1968,7 @@ impl SeisWorkstation {
         }
         let frame = Frame::new(rgba);
         let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+        self.map_attr_values = Some((map.n_il, map.n_xl, map.values, mapper, map.unit));
         self.map_attr_image = Some(ri.clone());
         self.map_attr_cache_key = Some(key);
         Some(ri)
@@ -1423,6 +2002,7 @@ impl SeisWorkstation {
             waypoints = crate::state::default_random_waypoints(&survey);
         }
         let sec = extract_random_line(self.volume.as_ref(), &waypoints);
+        self.well_section_trace_coords = sec.trace_coords.clone();
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
         let mut rgba = RgbaImage::new(width as u32, height as u32);
@@ -1487,6 +2067,62 @@ impl SeisWorkstation {
         self.well_section_cache_key = Some(key);
         Some(ri)
     }
+}
+
+fn compute_2d_image_rect(
+    bounds: Bounds<Pixels>,
+    natural_aspect: f32,
+    fit_aspect: bool,
+    zoom: f32,
+    pan: [f32; 2],
+) -> (f32, f32, f32, f32) {
+    let bw = f32::from(bounds.size.width).max(1.0);
+    let bh = f32::from(bounds.size.height).max(1.0);
+    let box_ox = f32::from(bounds.origin.x);
+    let box_oy = f32::from(bounds.origin.y);
+
+    let (base_w, base_h) = if fit_aspect && natural_aspect.is_finite() && natural_aspect > 0.05 {
+        let cur_aspect = bw / bh;
+        if cur_aspect > natural_aspect {
+            (bh * natural_aspect, bh)
+        } else {
+            (bw, bw / natural_aspect)
+        }
+    } else {
+        (bw, bh)
+    };
+    let base_ox = box_ox + (bw - base_w) * 0.5;
+    let base_oy = box_oy + (bh - base_h) * 0.5;
+
+    let z = zoom.clamp(1.0, 16.0);
+    let span = 1.0 / z;
+    let px_pan = pan[0].clamp(0.0, (1.0 - span).max(0.0));
+    let py_pan = pan[1].clamp(0.0, (1.0 - span).max(0.0));
+
+    let full_w = base_w * z;
+    let full_h = base_h * z;
+    let rx = base_ox - px_pan * full_w;
+    let ry = base_oy - py_pan * full_h;
+    (rx, ry, full_w, full_h)
+}
+
+fn screen_to_2d_uv(
+    bounds: Bounds<Pixels>,
+    pos: gpui::Point<Pixels>,
+    natural_aspect: f32,
+    fit_aspect: bool,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<(f32, f32)> {
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if bw < 10.0 || bh < 10.0 {
+        return None;
+    }
+    let (rx, ry, rw, rh) = compute_2d_image_rect(bounds, natural_aspect, fit_aspect, zoom, pan);
+    let u = ((f32::from(pos.x) - rx) / rw.max(1.0)).clamp(0.0, 1.0);
+    let v = ((f32::from(pos.y) - ry) / rh.max(1.0)).clamp(0.0, 1.0);
+    Some((u, v))
 }
 
 #[allow(clippy::too_many_arguments)]

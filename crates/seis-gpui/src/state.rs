@@ -232,11 +232,15 @@ pub struct SeisWorkstation {
     pub map_attr_image: Option<Arc<RenderImage>>,
     pub map_attr_cache_key: Option<(usize, usize, usize, u8, u64)>,
     pub map_attr_summary: String,
+    pub map_attr_values: Option<(usize, usize, Vec<f32>, ColorMapper, String)>,
     pub rgb_dialog: RgbBlendDialogState,
     pub spectral_rgb_cache: Option<(usize, u64, SpectralRgbResult)>,
     pub well_section_image: Option<Arc<RenderImage>>,
     pub well_section_cache_key: Option<(usize, Vec<usize>)>,
+    pub well_section_trace_coords: Vec<[f32; 2]>,
     pub well_section_markers: Vec<(String, f32, [f32; 4], Vec<(String, f32)>)>,
+    pub scroll_2d_accum: f32,
+    pub pan_2d_last_pos: Option<(usize, f32, f32)>,
     pub wheeler_image: Option<Arc<RenderImage>>,
     pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize)>,
     pub wheeler_last_hiatus: f32,
@@ -667,11 +671,15 @@ impl SeisWorkstation {
             map_attr_image: None,
             map_attr_cache_key: None,
             map_attr_summary: String::new(),
+            map_attr_values: None,
             rgb_dialog: RgbBlendDialogState::default(),
             spectral_rgb_cache: None,
             well_section_image: None,
             well_section_cache_key: None,
+            well_section_trace_coords: Vec::new(),
             well_section_markers: Vec::new(),
+            scroll_2d_accum: 0.0,
+            pan_2d_last_pos: None,
             wheeler_image: None,
             wheeler_cache_key: None,
             wheeler_last_hiatus: 0.0,
@@ -1357,9 +1365,8 @@ impl SeisWorkstation {
             }
         }
         self.dirty_frame = true;
-        if self.section_2d_axis == axis {
-            self.dirty_section_2d = true;
-        }
+        self.section_2d_dirty_axes[axis as usize] = true;
+        self.dirty_section_2d = true;
     }
 
     pub fn refresh_all_slices(&mut self) {

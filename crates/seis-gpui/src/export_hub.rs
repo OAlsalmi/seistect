@@ -166,32 +166,83 @@ impl SeisWorkstation {
         }
     }
 
-    /// Export the active 2D Inline / Crossline / Z-Slice section as a PNG image.
-    pub fn export_2d_png_dialog(&mut self) {
-        let slice = match self.section_2d_axis {
-            SliceAxis::Inline => &self.inline_prim,
-            SliceAxis::Crossline => &self.crossline_prim,
-            SliceAxis::ZSlice => &self.zslice_prim,
+    /// Export the active 2D section / map / well composite image as PNG (preserving Map/RGB/Composite modes).
+    pub fn export_2d_tab_png_dialog(&mut self, tab_idx: usize) {
+        let tab = self.viz_tabs.get(tab_idx).cloned();
+        let (img_opt, suggested) = if let Some(t) = tab {
+            if t.kind == crate::viz_tabs::VizWindowKind::Map2D && t.map_mode != crate::viz_tabs::Map2DMode::ZSlice {
+                let rgba = self
+                    .map_attr_image
+                    .as_ref()
+                    .and_then(|ri| render_image_to_rgba(ri));
+                (
+                    rgba,
+                    format!(
+                        "seistect_map_{}.png",
+                        sanitize_filename(t.map_mode.label())
+                    ),
+                )
+            } else if t.kind == crate::viz_tabs::VizWindowKind::Section2D && t.section_well_composite {
+                let rgba = self
+                    .well_section_image
+                    .as_ref()
+                    .and_then(|ri| render_image_to_rgba(ri));
+                (rgba, "seistect_well_composite.png".to_string())
+            } else {
+                let ax = if t.kind == crate::viz_tabs::VizWindowKind::Map2D {
+                    SliceAxis::ZSlice
+                } else {
+                    t.section_axis
+                };
+                let slice = match ax {
+                    SliceAxis::Inline => &self.inline_prim,
+                    SliceAxis::Crossline => &self.crossline_prim,
+                    SliceAxis::ZSlice => &self.zslice_prim,
+                };
+                (
+                    slice_to_rgba_image(slice, &self.primary_mapper),
+                    format!(
+                        "seistect_{}_{}.png",
+                        ax.label().to_lowercase(),
+                        self.slice_index(ax)
+                    ),
+                )
+            }
+        } else {
+            let slice = match self.section_2d_axis {
+                SliceAxis::Inline => &self.inline_prim,
+                SliceAxis::Crossline => &self.crossline_prim,
+                SliceAxis::ZSlice => &self.zslice_prim,
+            };
+            (
+                slice_to_rgba_image(slice, &self.primary_mapper),
+                format!(
+                    "seistect_{}_{}.png",
+                    self.section_2d_axis.label().to_lowercase(),
+                    self.slice_index(self.section_2d_axis)
+                ),
+            )
         };
-        let Some(img) = slice_to_rgba_image(slice, &self.primary_mapper) else {
-            self.status_msg = "2D section image unavailable".into();
+        let Some(img) = img_opt else {
+            self.status_msg = "2D view image unavailable to export".into();
             return;
         };
-        let suggested = format!(
-            "seistect_{}_{}.png",
-            self.section_2d_axis.label().to_lowercase(),
-            self.slice_index(self.section_2d_axis)
-        );
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&suggested)
             .add_filter("PNG Image", &["png"])
             .save_file()
         {
             match img.save(&path) {
-                Ok(()) => self.status_msg = format!("Saved 2D section PNG to {}", path.display()),
+                Ok(()) => self.status_msg = format!("Saved 2D PNG to {}", path.display()),
                 Err(e) => self.status_msg = format!("2D PNG export failed: {e}"),
             }
         }
+    }
+
+    /// Export the active 2D Inline / Crossline / Z-Slice section as a PNG image.
+    pub fn export_2d_png_dialog(&mut self) {
+        let active_idx = self.active_viz_tab;
+        self.export_2d_tab_png_dialog(active_idx);
     }
 
     /// Export the 2D Random Line traverse as a PNG image.

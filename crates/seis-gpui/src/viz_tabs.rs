@@ -423,6 +423,9 @@ pub struct VizWindow {
     pub map_mode: Map2DMode,
     pub active_well: usize,
     pub log_fixed_scale: bool,
+    pub zoom_2d: f32,
+    pub pan_2d: [f32; 2],
+    pub fit_aspect_2d: bool,
     pub vis: WindowVisibility,
 }
 
@@ -439,6 +442,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: false,
             vis,
         }
     }
@@ -463,6 +469,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: false,
             vis,
         }
     }
@@ -479,6 +488,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: true,
             vis,
         }
     }
@@ -500,6 +512,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: false,
             vis,
         }
     }
@@ -516,6 +531,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: false,
             vis,
         }
     }
@@ -532,6 +550,9 @@ impl VizWindow {
             map_mode: Map2DMode::ZSlice,
             active_well: 0,
             log_fixed_scale: true,
+            zoom_2d: 1.0,
+            pan_2d: [0.0, 0.0],
+            fit_aspect_2d: false,
             vis,
         }
     }
