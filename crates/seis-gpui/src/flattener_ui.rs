@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -234,18 +236,9 @@ impl SeisWorkstation {
         }
 
         // Always flatten the original un-flattened seismic volume if we're currently viewing RGT/Flattened!
-        let source_vol: &dyn VolumeStore = if let Some((orig, _)) = &self.flatten_original_backup {
-            orig.as_ref()
-        } else {
-            self.volume.as_ref()
-        };
-        let survey = source_vol.survey().clone();
-        let input_brick = source_vol.read_brick(survey.full_sampling());
-        let (n_il, n_xl, n_z) = (
-            input_brick.layout.n_il,
-            input_brick.layout.n_xl,
-            input_brick.layout.n_z,
-        );
+        let source_store = self.volumes.primary_raw().store.clone();
+        let survey = source_store.survey().clone();
+        let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
 
         let barrier_grid = if self.flattener_params.use_active_horizon_barrier {
             self.horizons.get(self.active_horizon).and_then(|h| {
@@ -260,6 +253,8 @@ impl SeisWorkstation {
         };
 
         let params = self.flattener_params.clone();
+        let job_label = format!("3D Flattening ({})", params.backend.label());
+        let (job_id, cancel) = self.begin_bg_job(job_label, window, cx);
         self.flattener_running = true;
         self.flattener_log = format!(
             "Running {} ({}) on {}×{}×{} ({:.2}M voxels)...",
@@ -273,6 +268,7 @@ impl SeisWorkstation {
         self.status_msg = self.flattener_log.clone();
 
         let (tx, rx) = async_channel::bounded::<Result<FlattenerArtifacts, String>>(1);
+        let cancel_bg = cancel.clone();
 
         thread::spawn(move || {
             let job_dir = std::env::temp_dir().join(format!(
@@ -284,6 +280,10 @@ impl SeisWorkstation {
                     .unwrap_or(0)
             ));
             let res: Result<FlattenerArtifacts, String> = (|| {
+                let input_brick = source_store.read_brick(survey.full_sampling());
+                if cancel_bg.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".into());
+                }
                 std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
                 let in_path = job_dir.join("input.f32");
                 let out_dir = job_dir.join("out");
@@ -316,11 +316,29 @@ impl SeisWorkstation {
                 let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
                 std::fs::write(&cfg_path, cfg_json).map_err(|e| e.to_string())?;
 
-                let output = Command::new(&py_bin)
+                let mut child = Command::new(&py_bin)
                     .arg(&bridge_script)
                     .arg(&cfg_path)
-                    .output()
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
                     .map_err(|e| format!("Failed to invoke flattener python: {e}"))?;
+
+                loop {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Cancelled by user".into());
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(80)),
+                        Err(e) => return Err(format!("Failed waiting for flattener: {e}")),
+                    }
+                }
+                let output = child
+                    .wait_with_output()
+                    .map_err(|e| format!("Failed reading flattener output: {e}"))?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -368,6 +386,12 @@ impl SeisWorkstation {
             if let Ok(result) = rx.recv().await {
                 let _ = this.update_in(cx, |this, _, cx| {
                     this.flattener_running = false;
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        this.flattener_log = "3D Flattening cancelled.".into();
+                        cx.notify();
+                        return;
+                    }
                     match result {
                         Ok(art) => {
                             let m = art.metrics.clone();
@@ -407,10 +431,21 @@ impl SeisWorkstation {
                             );
                             // Automatically switch into Flattened (Wheeler/Stratal) view so user immediately sees the flattened cube!
                             this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
+                            this.push_toast(
+                                crate::state::ToastLevel::Success,
+                                format!(
+                                    "3D Flattening complete in {:.2}s ({})",
+                                    m.elapsed_ms / 1000.0,
+                                    m.backend
+                                ),
+                            );
                         }
                         Err(err) => {
                             this.flattener_log = err.clone();
-                            this.status_msg = "3D Flattening failed — see Mojo / Flattener log".into();
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                "3D Flattening failed — see Flattening log",
+                            );
                         }
                     }
                     cx.notify();
@@ -828,28 +863,58 @@ impl SeisWorkstation {
                         }),
                     )),
             )
-            .child(icon_action_button(
-                "btn-run-flatten",
+            .child({
+                let mut run_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().child(icon_action_button(
+                        "btn-run-flatten",
+                        if self.flattener_running {
+                            Icon::Refresh
+                        } else {
+                            Icon::Play
+                        },
+                        0xffffff,
+                        if self.flattener_running {
+                            "Flattening 3D Volume...".to_string()
+                        } else {
+                            format!(
+                                "Run 3D Flattening ({})",
+                                self.flattener_params.backend.label()
+                            )
+                        },
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            this.run_3d_flattening(window, cx);
+                            cx.notify();
+                        }),
+                    )));
                 if self.flattener_running {
-                    Icon::Refresh
-                } else {
-                    Icon::Play
-                },
-                0xffffff,
-                if self.flattener_running {
-                    "Flattening 3D Volume...".to_string()
-                } else {
-                    format!(
-                        "Run 3D Flattening ({})",
-                        self.flattener_params.backend.label()
-                    )
-                },
-                true,
-                cx.listener(|this, _, window, cx| {
-                    this.run_3d_flattening(window, cx);
-                    cx.notify();
-                }),
-            ));
+                    run_row = run_row.child(
+                        div()
+                            .id("btn-cancel-flatten")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(c(0x7f1d1d))
+                            .hover(|s| s.bg(c(0x991b1b)))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_bg_job();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Cancel"),
+                    );
+                }
+                run_row
+            });
 
         if !self.flattener_log.is_empty() {
             cfg_card = cfg_card.child(

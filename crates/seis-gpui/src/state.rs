@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
@@ -169,6 +170,16 @@ pub enum DragAction {
         target: SliceRef,
         axis: SliceAxis,
     },
+}
+
+/// Unified state for a long-running background compute/I/O job (flattening, full-cube attributes,
+/// GSD spectral decomposition, GST dip, discovery scan, Mojo/C compile, SEG-Y export).
+pub struct ActiveBgJob {
+    pub id: u64,
+    pub label: String,
+    pub started_at: Instant,
+    pub cancel: Arc<AtomicBool>,
+    pub task: Option<Task<()>>,
 }
 
 pub struct SeisWorkstation {
@@ -382,6 +393,9 @@ pub struct SeisWorkstation {
     pub current_project_path: Option<PathBuf>,
     pub toast: Option<ToastMessage>,
     pub pending_confirm: Option<PendingConfirm>,
+    pub active_job: Option<ActiveBgJob>,
+    pub next_job_id: u64,
+    pub job_ticker_task: Option<Task<()>>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
     pub flattener_env: Option<(PathBuf, PathBuf)>,
@@ -830,6 +844,9 @@ impl SeisWorkstation {
             current_project_path: None,
             toast: None,
             pending_confirm: None,
+            active_job: None,
+            next_job_id: 1,
+            job_ticker_task: None,
             flattener_env: detect_flattener_python(),
             flattener_params: FlattenerParams::default(),
             flattener_running: false,
@@ -2173,6 +2190,198 @@ impl SeisWorkstation {
         );
     }
 
+    /// Start a tracked background job with a live status-bar progress pill and Cancel handle.
+    pub fn begin_bg_job(
+        &mut self,
+        label: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (u64, Arc<AtomicBool>) {
+        if let Some(prev) = self.active_job.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        let label = label.into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.status_msg = format!("{label}...");
+        self.active_job = Some(ActiveBgJob {
+            id,
+            label,
+            started_at: Instant::now(),
+            cancel: cancel.clone(),
+            task: None,
+        });
+        // Lightweight 250 ms ticker to update the elapsed counter while the job runs.
+        self.job_ticker_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = this.update_in(cx, |this, _, cx| {
+                    let active = this.active_job.as_ref().is_some_and(|j| j.id == id);
+                    if active {
+                        cx.notify();
+                    }
+                    active
+                });
+                match keep {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }));
+        (id, cancel)
+    }
+
+    pub fn set_bg_job_task(&mut self, id: u64, task: Task<()>) {
+        if let Some(job) = self.active_job.as_mut()
+            && job.id == id
+        {
+            job.task = Some(task);
+        }
+    }
+
+    pub fn finish_bg_job(&mut self, id: u64) {
+        if self.active_job.as_ref().is_some_and(|j| j.id == id) {
+            self.active_job = None;
+            self.job_ticker_task = None;
+        }
+    }
+
+    pub fn cancel_active_bg_job(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.job_ticker_task = None;
+            self.flattener_running = false;
+            let msg = format!("Cancelled job: {}", job.label);
+            self.push_toast(ToastLevel::Warning, msg);
+        }
+    }
+
+    /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence volumes asynchronously off the UI thread.
+    #[allow(dead_code)]
+    pub fn compute_and_register_dip_volumes_async(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_entry = self.volumes.primary_raw().clone();
+        let store = raw_entry.store.clone();
+        let survey = store.survey().clone();
+        let (job_id, cancel) = self.begin_bg_job("Computing 3D GST Dip volumes", window, cx);
+        let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
+        let cancel_bg = cancel.clone();
+        let survey_bg = survey.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            let dip_set = compute_structure_tensor_dip(&brick, &DipConfig::default());
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = tx.send_blocking((dip_set, ms));
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok((dip_set, ms)) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    let _il_id = this.volumes.upsert(
+                        "Dip Inline (GST)",
+                        VolumeRole::DipInline,
+                        "RAM GST",
+                        "3D Structure Tensor dz/dil",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_il)),
+                    );
+                    let _xl_id = this.volumes.upsert(
+                        "Dip Crossline (GST)",
+                        VolumeRole::DipCrossline,
+                        "RAM GST",
+                        "3D Structure Tensor dz/dxl",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_xl)),
+                    );
+                    let mag_id = this.volumes.upsert(
+                        "Dip Magnitude (GST)",
+                        VolumeRole::DipMagnitude,
+                        "RAM GST",
+                        "3D Structure Tensor |dip|",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_magnitude)),
+                    );
+                    let _coh_id = this.volumes.upsert(
+                        "Structure Coherence (GST)",
+                        VolumeRole::StructureCoherence,
+                        "RAM GST",
+                        "3D Structure Tensor planarity",
+                        Arc::new(InMemoryVolume::new(survey, dip_set.coherence)),
+                    );
+                    this.select_volume(mag_id);
+                    this.push_toast(
+                        ToastLevel::Success,
+                        format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
+    /// Run SeisTect's Autonomous Geological Discovery Scan asynchronously off the UI thread.
+    pub fn run_discovery_scan_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_entry = self.volumes.primary_raw().clone();
+        let store = raw_entry.store.clone();
+        let survey = store.survey().clone();
+        let horizons = self.horizons.clone();
+        let wells = self.wells.clone();
+        let (job_id, cancel) = self.begin_bg_job("Running Autonomous Discovery Scan", window, cx);
+        let (tx, rx) = async_channel::bounded::<(seis_interp::DiscoveryScanResult, f32)>(1);
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            let scan = run_autonomous_discovery_scan(&brick, &survey, &horizons, &wells);
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = tx.send_blocking((scan, ms));
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok((scan, ms)) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    let nh = scan.hypotheses.len();
+                    let ng = scan.geobodies.len();
+                    this.hypotheses = scan.hypotheses;
+                    this.geobodies = scan.geobodies;
+                    this.has_unsaved_changes = true;
+                    this.normalize_all_window_vis();
+                    this.dirty_interp = true;
+                    this.dirty_frame = true;
+                    this.tree_open_hypotheses = true;
+                    this.tree_open_geobodies = true;
+                    this.push_toast(
+                        ToastLevel::Success,
+                        format!(
+                            "Discovery Scan ({ms:.0} ms): {nh} hypotheses · {ng} 3D geobodies"
+                        ),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
     /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence volumes from the primary raw cube
     /// and register all of them into the Multi-Volume Registry.
     pub fn compute_and_register_dip_volumes(&mut self) {
@@ -2220,6 +2429,7 @@ impl SeisWorkstation {
 
     /// Run SeisTect's Autonomous Geological Discovery Scan on the primary seismic cube,
     /// populating 3D Geobodies and staged `Proposed` Hypotheses for human review.
+    #[allow(dead_code)]
     pub fn run_discovery_scan(&mut self) {
         let t0 = Instant::now();
         let raw_entry = self.volumes.primary_raw().clone();

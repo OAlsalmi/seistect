@@ -1,10 +1,15 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
-use seis_attrib::{AmplitudeSpectrum, GsdMode, compute_amplitude_spectrum, compute_gsd_rgb};
+use seis_attrib::{
+    AmplitudeSpectrum, GsdMode, compute_amplitude_spectrum, compute_gsd_rgb,
+    compute_gsd_rgb_with_backend,
+};
 use seis_core::TrcKeyZSampling;
 use seis_io::{InMemoryVolume, VolumeId, VolumeRole};
 
@@ -66,6 +71,7 @@ pub struct RgbBlendDialogState {
     pub save_gsd_volumes: bool,
     pub spectrum_vol_id: Option<VolumeId>,
     pub spectrum: Option<AmplitudeSpectrum>,
+    pub spectrum_loading: bool,
 
     // Existing-volumes blend settings (explicit R, G, B volume IDs)
     pub vol_r_id: VolumeId,
@@ -103,6 +109,7 @@ impl Default for RgbBlendDialogState {
             save_gsd_volumes: false,
             spectrum_vol_id: None,
             spectrum: None,
+            spectrum_loading: false,
             vol_r_id: VolumeId(0),
             vol_g_id: VolumeId(0),
             vol_b_id: VolumeId(0),
@@ -173,6 +180,7 @@ impl RgbBlendDialogState {
 
 impl SeisWorkstation {
     /// Ensure amplitude spectrum readout is up-to-date for `rgb_dialog.input_volume_id`.
+    #[allow(dead_code)]
     fn refresh_rgb_dialog_spectrum(&mut self, auto_fill_freqs: bool) {
         let vid = self.rgb_dialog.input_volume_id;
         if self.rgb_dialog.spectrum_vol_id != Some(vid) || self.rgb_dialog.spectrum.is_none() {
@@ -204,7 +212,67 @@ impl SeisWorkstation {
         }
     }
 
+    /// Compute the volume amplitude spectrum asynchronously so switching input volumes in the
+    /// RGB Blend modal never stalls the UI thread.
+    pub fn refresh_rgb_dialog_spectrum_async(
+        &mut self,
+        auto_fill_freqs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vid = self.rgb_dialog.input_volume_id;
+        if self.rgb_dialog.spectrum_vol_id == Some(vid) && self.rgb_dialog.spectrum.is_some() {
+            if auto_fill_freqs
+                && let Some(spec) = &self.rgb_dialog.spectrum
+            {
+                self.rgb_dialog.freqs_hz = [
+                    spec.suggested_rgb_spread_hz[0].round().max(3.0),
+                    spec.suggested_rgb_spread_hz[1].round().max(6.0),
+                    spec.suggested_rgb_spread_hz[2].round().max(10.0),
+                ];
+            }
+            return;
+        }
+        let entry = self
+            .volumes
+            .get(vid)
+            .cloned()
+            .unwrap_or_else(|| self.volumes.active().clone());
+        let store = entry.store.clone();
+        let s = store.survey().clone();
+        self.rgb_dialog.spectrum = None;
+        self.rgb_dialog.spectrum_vol_id = None;
+        self.rgb_dialog.spectrum_loading = true;
+        let (tx, rx) = async_channel::bounded::<AmplitudeSpectrum>(1);
+        std::thread::spawn(move || {
+            let brick = store.read_brick(TrcKeyZSampling::full(&s));
+            let spec = compute_amplitude_spectrum(&brick, s.z.step.max(1.0));
+            let _ = tx.send_blocking(spec);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(spec) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if this.rgb_dialog.input_volume_id == vid {
+                        this.rgb_dialog.spectrum_loading = false;
+                        if auto_fill_freqs {
+                            this.rgb_dialog.freqs_hz = [
+                                spec.suggested_rgb_spread_hz[0].round().max(3.0),
+                                spec.suggested_rgb_spread_hz[1].round().max(6.0),
+                                spec.suggested_rgb_spread_hz[2].round().max(10.0),
+                            ];
+                        }
+                        this.rgb_dialog.spectrum = Some(spec);
+                        this.rgb_dialog.spectrum_vol_id = Some(vid);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Open the intentional RGB Blend & Horizon/Stratal Probe configuration dialog.
+    #[allow(dead_code)]
     pub fn open_rgb_blend_dialog(&mut self, default_geometry: Option<RgbProbeGeometry>) {
         self.rgb_dialog.open = true;
         if let Some(g) = default_geometry {
@@ -227,8 +295,42 @@ impl SeisWorkstation {
         }
     }
 
+    /// Async-friendly opener that avoids blocking the UI thread on full-brick spectrum measurement.
+    pub fn open_rgb_blend_dialog_async(
+        &mut self,
+        default_geometry: Option<RgbProbeGeometry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rgb_dialog.open = true;
+        if let Some(g) = default_geometry {
+            self.rgb_dialog.geometry = g;
+        }
+        if !self.rgb_dialog.configured {
+            let active_id = self.volumes.active_id();
+            self.rgb_dialog.input_volume_id = active_id;
+            self.rgb_dialog.vol_r_id = active_id;
+            self.rgb_dialog.vol_g_id = active_id;
+            self.rgb_dialog.vol_b_id = active_id;
+            if self.horizons.len() >= 2 {
+                self.rgb_dialog.top_horizon_idx = 0;
+                self.rgb_dialog.base_horizon_idx = 1;
+            }
+            self.rgb_dialog.horizon_idx =
+                self.active_horizon.min(self.horizons.len().saturating_sub(1));
+            self.refresh_rgb_dialog_spectrum_async(true, window, cx);
+        } else {
+            self.refresh_rgb_dialog_spectrum_async(false, window, cx);
+        }
+    }
+
     /// Handle Escape/Enter while the RGB Blend dialog is open.
-    pub fn handle_rgb_blend_dialog_key(&mut self, ev: &KeyDownEvent) -> bool {
+    pub fn handle_rgb_blend_dialog_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.rgb_dialog.open {
             return false;
         }
@@ -238,11 +340,171 @@ impl SeisWorkstation {
                 true
             }
             "enter" | "return" => {
-                self.apply_rgb_blend_dialog();
+                self.apply_rgb_blend_dialog_async(window, cx);
                 true
             }
             _ => true,
         }
+    }
+
+    /// Apply the user's RGB Blend / Probe configuration asynchronously so 3-band GSD spectral
+    /// decomposition runs off the UI thread with full cancellation and toast feedback.
+    pub fn apply_rgb_blend_dialog_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rgb_dialog.geometry == RgbProbeGeometry::ProportionalStratal
+            && self.horizons.len() < 2
+        {
+            self.push_toast(
+                crate::state::ToastLevel::Warning,
+                "Proportional Stratal RGB requires at least 2 horizons",
+            );
+            return;
+        }
+
+        let target_mode = match self.rgb_dialog.geometry {
+            RgbProbeGeometry::ZSlice => Map2DMode::SpectralRgb,
+            RgbProbeGeometry::SingleHorizon | RgbProbeGeometry::ProportionalStratal => {
+                Map2DMode::HorizonProbeRgb
+            }
+        };
+
+        if self.rgb_dialog.source_mode == RgbSourceMode::ExistingVolumes {
+            self.apply_rgb_blend_dialog();
+            return;
+        }
+
+        let vid = self.rgb_dialog.input_volume_id;
+        let phash = self.rgb_dialog.gsd_volume_hash();
+        let cache_hit = self
+            .spectral_rgb_cache
+            .as_ref()
+            .is_some_and(|(cv, ch, _)| *cv == vid.0 && *ch == phash);
+        if cache_hit && !self.rgb_dialog.save_gsd_volumes {
+            self.apply_rgb_blend_dialog();
+            return;
+        }
+
+        self.rgb_dialog.configured = true;
+        self.rgb_dialog.open = false;
+
+        let entry = self
+            .volumes
+            .get(vid)
+            .cloned()
+            .unwrap_or_else(|| self.volumes.active().clone());
+        let store = entry.store.clone();
+        let s = store.survey().clone();
+        let entry_name = entry.meta.name.clone();
+        let freqs = self.rgb_dialog.freqs_hz;
+        let cycles = self.rgb_dialog.cycles;
+        let phase_deg = self.rgb_dialog.phase_deg;
+        let gsd_mode = self.rgb_dialog.gsd_mode;
+        let max_filter_len = self.rgb_dialog.max_filter_len;
+        let save_gsd_volumes = self.rgb_dialog.save_gsd_volumes;
+        let backend = self.engine.backend_arc();
+
+        let (job_id, cancel) = self.begin_bg_job(
+            format!("Computing GSD RGB ({:.0}/{:.0}/{:.0} Hz)", freqs[0], freqs[1], freqs[2]),
+            window,
+            cx,
+        );
+        let (tx, rx) = async_channel::bounded::<(seis_attrib::SpectralRgbResult, f32)>(1);
+        let cancel_bg = cancel.clone();
+        let s_bg = s.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            let rgb = compute_gsd_rgb_with_backend(
+                &brick,
+                s_bg.z.step.max(1.0),
+                freqs,
+                cycles,
+                phase_deg,
+                gsd_mode,
+                max_filter_len,
+                backend.as_ref(),
+            );
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = tx.send_blocking((rgb, ms));
+        });
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok((rgb, ms)) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    if save_gsd_volumes {
+                        let pfx = if entry_name.contains("F3") {
+                            "F3".to_string()
+                        } else {
+                            entry_name
+                                .split('(')
+                                .next()
+                                .unwrap_or("Seis")
+                                .trim()
+                                .replace(' ', "_")
+                        };
+                        let m = match gsd_mode {
+                            GsdMode::Convolution => "Conv",
+                            GsdMode::Correlation => "Corr",
+                        };
+                        let prov = format!(
+                            "GSD ({cycles:.0}c, {phase_deg:+.0}°, {m}) from {entry_name}"
+                        );
+                        let id_r = this.volumes.upsert(
+                            format!("{pfx}_GSD_{:.0}Hz_{m}", freqs[0]),
+                            VolumeRole::Attribute,
+                            "RAM GSD",
+                            &prov,
+                            Arc::new(InMemoryVolume::new(s.clone(), rgb.low_band.clone())),
+                        );
+                        let id_g = this.volumes.upsert(
+                            format!("{pfx}_GSD_{:.0}Hz_{m}", freqs[1]),
+                            VolumeRole::Attribute,
+                            "RAM GSD",
+                            &prov,
+                            Arc::new(InMemoryVolume::new(s.clone(), rgb.mid_band.clone())),
+                        );
+                        let id_b = this.volumes.upsert(
+                            format!("{pfx}_GSD_{:.0}Hz_{m}", freqs[2]),
+                            VolumeRole::Attribute,
+                            "RAM GSD",
+                            &prov,
+                            Arc::new(InMemoryVolume::new(s, rgb.high_band.clone())),
+                        );
+                        this.rgb_dialog.vol_r_id = id_r;
+                        this.rgb_dialog.vol_g_id = id_g;
+                        this.rgb_dialog.vol_b_id = id_b;
+                    }
+                    this.spectral_rgb_cache = Some((vid.0, phash, rgb));
+                    let already_map = this
+                        .active_viz_window()
+                        .is_some_and(|t| t.kind == crate::viz_tabs::VizWindowKind::Map2D);
+                    if !already_map {
+                        this.add_map_tab();
+                    }
+                    if let Some(tab) = this.active_viz_window_mut() {
+                        tab.map_mode = target_mode;
+                    }
+                    this.map_attr_cache_key = None;
+                    this.record_compute_duration("GSD RGB", ms);
+                    this.push_toast(
+                        crate::state::ToastLevel::Success,
+                        format!(
+                            "Computed GSD RGB ({:.0}/{:.0}/{:.0} Hz) in {ms:.0} ms",
+                            freqs[0], freqs[1], freqs[2]
+                        ),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
     }
 
     /// Apply the user's explicit RGB Blend / Probe configuration, optionally materialize
@@ -416,9 +678,9 @@ impl SeisWorkstation {
                 "On-the-Fly GSD Spectral",
                 d.source_mode == RgbSourceMode::OnTheFlyGsd,
                 ACCENT_BLUE,
-                Box::new(cx.listener(|this, _, _, cx| {
+                Box::new(cx.listener(|this, _, window, cx| {
                     this.rgb_dialog.source_mode = RgbSourceMode::OnTheFlyGsd;
-                    this.refresh_rgb_dialog_spectrum(false);
+                    this.refresh_rgb_dialog_spectrum_async(false, window, cx);
                     cx.notify();
                 })),
             ))
@@ -465,9 +727,9 @@ impl SeisWorkstation {
                         .text_color(if sel { c(TEXT_PRIMARY) } else { c(TEXT_SECONDARY) })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 this.rgb_dialog.input_volume_id = vid;
-                                this.refresh_rgb_dialog_spectrum(true);
+                                this.refresh_rgb_dialog_spectrum_async(true, window, cx);
                                 cx.notify();
                             }),
                         )
@@ -484,6 +746,8 @@ impl SeisWorkstation {
                     sp.octave_bandwidth,
                     sp.dc_ratio * 100.0
                 )
+            } else if d.spectrum_loading {
+                "Measuring volume amplitude spectrum...".into()
             } else {
                 "Spectrum not measured yet".into()
             };
@@ -1552,8 +1816,8 @@ impl SeisWorkstation {
                                     .text_color(rgb(0xffffff))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.apply_rgb_blend_dialog();
+                                        cx.listener(|this, _, window, cx| {
+                                            this.apply_rgb_blend_dialog_async(window, cx);
                                             cx.notify();
                                         }),
                                     )

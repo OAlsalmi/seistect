@@ -228,7 +228,7 @@ impl SeisWorkstation {
                         })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 this.focus_viz_tab(tab_idx);
                                 // Avoid 1-click surprise: prompt for explicit RGB Blend / Probe config if not yet configured.
                                 if matches!(m, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb)
@@ -239,7 +239,7 @@ impl SeisWorkstation {
                                     } else {
                                         RgbProbeGeometry::ZSlice
                                     };
-                                    this.open_rgb_blend_dialog(Some(geom));
+                                    this.open_rgb_blend_dialog_async(Some(geom), window, cx);
                                     cx.notify();
                                     return;
                                 }
@@ -270,8 +270,8 @@ impl SeisWorkstation {
                         .text_color(c(ACCENT_BLUE))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_rgb_blend_dialog(None);
+                            cx.listener(|this, _, window, cx| {
+                                this.open_rgb_blend_dialog_async(None, window, cx);
                                 cx.notify();
                             }),
                         )

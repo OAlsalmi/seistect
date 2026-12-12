@@ -744,7 +744,76 @@ impl SeisWorkstation {
         self.status_msg = format!("Oracles QC complete · {h_str} · {w_str}");
     }
 
+    /// Extract ranked 3D amplitude/attribute bright-spot geobodies asynchronously off the UI thread.
+    pub fn extract_bright_spot_geobodies_async(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.volumes.active().clone();
+        let store = entry.store.clone();
+        let survey = store.survey().clone();
+        let stats = entry.meta.stats;
+        let use_abs = entry.meta.role.is_symmetric();
+        let vol_name = entry.meta.name.clone();
+        let thr = if use_abs {
+            (stats.p98_abs * 1.15).max(stats.rms * 2.4)
+        } else {
+            stats.min + (stats.max - stats.min) * 0.72
+        };
+        let (job_id, cancel) =
+            self.begin_bg_job(format!("Extracting 3D geobodies from {vol_name}"), window, cx);
+        let (tx, rx) = async_channel::bounded::<Vec<seis_interp::Geobody3D>>(1);
+        let cancel_bg = cancel.clone();
+        let vol_name_bg = vol_name.clone();
+        std::thread::spawn(move || {
+            let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+            if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let bodies = extract_geobodies(
+                &brick,
+                &survey,
+                thr,
+                use_abs,
+                20,
+                8,
+                format!("{vol_name_bg} threshold={thr:.2}"),
+            );
+            let _ = tx.send_blocking(bodies);
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(bodies) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    let n = bodies.len();
+                    let top_grv = bodies
+                        .first()
+                        .map(|b| b.gross_rock_volume_m3 / 1e6)
+                        .unwrap_or(0.0);
+                    this.geobodies = bodies;
+                    this.has_unsaved_changes = true;
+                    this.normalize_all_window_vis();
+                    this.dirty_interp = true;
+                    this.dirty_frame = true;
+                    this.tree_open_geobodies = true;
+                    this.push_toast(
+                        crate::state::ToastLevel::Success,
+                        format!("Extracted {n} 3D geobodies (largest {top_grv:.2}M m³) from {vol_name}"),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
     /// Extract ranked 3D amplitude/attribute bright-spot geobodies from the active volume.
+    #[allow(dead_code)]
     pub fn extract_bright_spot_geobodies(&mut self) {
         let survey = self.volume.survey().clone();
         let entry = self.volumes.active().clone();

@@ -206,20 +206,26 @@ impl SeisWorkstation {
         self.status_msg = format!("Ready to edit: {}", dst.display());
     }
 
-    /// Compile `self.mojo_source_path` with `mojo build --emit shared-lib` into a unique
-    /// versioned `.so` path (avoiding Linux `dlopen` handle caching) and hot-reload it live.
-    pub fn compile_and_hot_reload_mojo(&mut self) {
+    /// Compile `self.mojo_source_path` asynchronously with `mojo build --emit shared-lib`
+    /// into a unique versioned `.so` path and hot-reload it live without freezing the UI.
+    pub fn compile_and_hot_reload_mojo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mojo_cli_path = detect_mojo_cli();
         let Some(mojo_bin) = self.mojo_cli_path.clone() else {
             self.mojo_build_log = "mojo CLI not found on PATH.\nInstall Modular Mojo (pixi/modular) or click 'Build Native ABI Demo (.so)' to test all 5 custom kernels immediately.".into();
-            self.status_msg = "mojo CLI not found — use Native ABI Demo or install Mojo".into();
+            self.push_toast(
+                crate::state::ToastLevel::Warning,
+                "mojo CLI not found — use Native ABI Demo or install Mojo",
+            );
             return;
         };
 
         let src = self.mojo_source_path.clone();
         if !src.exists() {
             self.mojo_build_log = format!("Source file not found: {}", src.display());
-            self.status_msg = format!("Missing Mojo source: {}", src.display());
+            self.push_toast(
+                crate::state::ToastLevel::Error,
+                format!("Missing Mojo source: {}", src.display()),
+            );
             return;
         }
 
@@ -230,64 +236,103 @@ impl SeisWorkstation {
             self.mojo_build_seq
         ));
 
-        let output = Command::new(&mojo_bin)
-            .args(["build", "--emit", "shared-lib"])
-            .arg(&src)
-            .arg("-o")
-            .arg(&out_so)
-            .output();
-
-        match output {
-            Ok(res) if res.status.success() => {
-                self.mojo_last_mtime = file_mtime(&src);
-                match MojoBackend::load(&out_so) {
-                    Ok(backend) => {
-                        let fname = src
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("seis_kernels.mojo");
-                        self.mojo_build_log = format!(
-                            "Compiled & loaded {fname} -> {}\nAll {} custom kernels ready.",
-                            out_so.display(),
-                            backend.custom_kernels().len()
-                        );
-                        self.apply_loaded_mojo_backend(backend, format!("Mojo ({fname})"));
-                    }
-                    Err(e) => {
-                        self.mojo_build_log = format!("Compiled .so but load failed:\n{e}");
-                        self.status_msg = format!("Mojo load error: {e}");
-                    }
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seis_kernels.mojo")
+            .to_string();
+        let (job_id, cancel) = self.begin_bg_job(format!("Compiling {fname}"), window, cx);
+        self.mojo_build_log = format!("Compiling {fname} -> {}...", out_so.display());
+        let (tx, rx) = async_channel::bounded::<Result<std::path::PathBuf, String>>(1);
+        let src_bg = src.clone();
+        let out_bg = out_so.clone();
+        std::thread::spawn(move || {
+            let res = match Command::new(&mojo_bin)
+                .args(["build", "--emit", "shared-lib"])
+                .arg(&src_bg)
+                .arg("-o")
+                .arg(&out_bg)
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(out_bg),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    Err(format!(
+                        "mojo build failed (exit {:?}):\n{}{}",
+                        out.status.code(),
+                        stderr.trim(),
+                        if stdout.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{}", stdout.trim())
+                        }
+                    ))
                 }
-            }
-            Ok(res) => {
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                self.mojo_build_log = format!(
-                    "mojo build failed (exit {:?}):\n{}{}",
-                    res.status.code(),
-                    stderr.trim(),
-                    if stdout.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{}", stdout.trim())
+                Err(e) => Err(format!("Failed to invoke mojo CLI: {e}")),
+            };
+            let _ = tx.send_blocking(res);
+        });
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.notify();
+                        return;
                     }
-                );
-                self.status_msg = "Mojo build failed — see build log in Mojo Studio".into();
+                    match result {
+                        Ok(so_path) => {
+                            this.mojo_last_mtime = file_mtime(&src);
+                            match MojoBackend::load(&so_path) {
+                                Ok(backend) => {
+                                    this.mojo_build_log = format!(
+                                        "Compiled & loaded {fname} -> {}\nAll {} custom kernels ready.",
+                                        so_path.display(),
+                                        backend.custom_kernels().len()
+                                    );
+                                    this.apply_loaded_mojo_backend(
+                                        backend,
+                                        format!("Mojo ({fname})"),
+                                    );
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Success,
+                                        format!("Hot-reloaded Mojo ({fname})"),
+                                    );
+                                }
+                                Err(e) => {
+                                    this.mojo_build_log =
+                                        format!("Compiled .so but load failed:\n{e}");
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Error,
+                                        format!("Mojo load error: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.mojo_build_log = err;
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                "Mojo build failed — see build log in Mojo Studio",
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.mojo_build_log = format!("Failed to invoke mojo CLI: {e}");
-                self.status_msg = format!("Mojo CLI error: {e}");
-            }
-        }
+        });
+        self.set_bg_job_task(job_id, task);
     }
 
     /// Build and hot-load the exact ABI-v1 native C companion (`mojo/reference_c_kernels.c`)
-    /// with `clang -O3 -march=native -shared` so users can immediately run all 5 custom kernels
-    /// and test the live dynamic plugin pipeline even before installing the Mojo SDK.
-    pub fn build_and_load_native_abi_demo(&mut self) {
+    /// asynchronously with `clang -O3 -march=native -shared` so users can immediately run all 5
+    /// custom kernels without freezing the UI.
+    pub fn build_and_load_native_abi_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cc) = self.native_cc_path.clone().or_else(detect_native_cc) else {
             self.mojo_build_log = "No C compiler (clang/gcc) found on PATH.".into();
-            self.status_msg = "No C compiler available".into();
+            self.push_toast(crate::state::ToastLevel::Error, "No C compiler available");
             return;
         };
 
@@ -304,35 +349,73 @@ impl SeisWorkstation {
             self.mojo_build_seq
         ));
 
-        let output = Command::new(&cc)
-            .args(["-O3", "-march=native", "-ffast-math", "-fPIC", "-shared"])
-            .arg(&src_c)
-            .args(["-lm", "-o"])
-            .arg(&out_so)
-            .output();
+        let (job_id, cancel) = self.begin_bg_job(format!("Building Native ABI Demo ({cc})"), window, cx);
+        self.mojo_build_log = format!("Building {} with {cc} -O3...", src_c.display());
+        let (tx, rx) = async_channel::bounded::<Result<std::path::PathBuf, String>>(1);
+        let cc_bg = cc.clone();
+        let out_bg = out_so.clone();
+        std::thread::spawn(move || {
+            let res = match Command::new(&cc_bg)
+                .args(["-O3", "-march=native", "-ffast-math", "-fPIC", "-shared"])
+                .arg(&src_c)
+                .args(["-lm", "-o"])
+                .arg(&out_bg)
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(out_bg),
+                Ok(out) => Err(format!(
+                    "{cc_bg} build failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                Err(e) => Err(format!("Failed to launch {cc_bg}: {e}")),
+            };
+            let _ = tx.send_blocking(res);
+        });
 
-        match output {
-            Ok(res) if res.status.success() => match MojoBackend::load(&out_so) {
-                Ok(backend) => {
-                    self.mojo_build_log = format!(
-                        "Built & loaded ABI v1 Native Demo ({cc} -O3 -march=native)\n5 custom kernels + 2 accelerated built-ins active.\nSwap in your own .mojo file anytime via Compile & Hot-Reload!"
-                    );
-                    self.apply_loaded_mojo_backend(backend, "Mojo ABI v1 Demo (.so)".into());
-                }
-                Err(e) => {
-                    self.mojo_build_log = format!("Failed to load built .so:\n{e}");
-                }
-            },
-            Ok(res) => {
-                self.mojo_build_log = format!(
-                    "{cc} build failed:\n{}",
-                    String::from_utf8_lossy(&res.stderr).trim()
-                );
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok(so_path) => match MojoBackend::load(&so_path) {
+                            Ok(backend) => {
+                                this.mojo_build_log = format!(
+                                    "Built & loaded ABI v1 Native Demo ({cc} -O3 -march=native)\n5 custom kernels + 2 accelerated built-ins active.\nSwap in your own .mojo file anytime via Compile & Hot-Reload!"
+                                );
+                                this.apply_loaded_mojo_backend(
+                                    backend,
+                                    "Mojo ABI v1 Demo (.so)".into(),
+                                );
+                                this.push_toast(
+                                    crate::state::ToastLevel::Success,
+                                    "Built & loaded Native ABI v1 Demo (.so)",
+                                );
+                            }
+                            Err(e) => {
+                                this.mojo_build_log = format!("Failed to load built .so:\n{e}");
+                                this.push_toast(
+                                    crate::state::ToastLevel::Error,
+                                    format!("Failed to load built .so: {e}"),
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            this.mojo_build_log = err;
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                "Native ABI build failed — see build log",
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.mojo_build_log = format!("Failed to launch {cc}: {e}");
-            }
-        }
+        });
+        self.set_bg_job_task(job_id, task);
     }
 
     /// Toggle automatic 1-second file watcher that recompiles & hot-reloads on save.
@@ -352,14 +435,14 @@ impl SeisWorkstation {
                 cx.background_executor()
                     .timer(Duration::from_millis(900))
                     .await;
-                let keep_going = this.update_in(cx, |this, _, cx| {
+                let keep_going = this.update_in(cx, |this, window, cx| {
                     if !this.mojo_auto_watch {
                         return false;
                     }
                     let cur_mtime = file_mtime(&this.mojo_source_path);
                     if cur_mtime.is_some() && cur_mtime != this.mojo_last_mtime {
                         this.mojo_last_mtime = cur_mtime;
-                        this.compile_and_hot_reload_mojo();
+                        this.compile_and_hot_reload_mojo(window, cx);
                         cx.notify();
                     }
                     true
@@ -663,8 +746,8 @@ impl SeisWorkstation {
                         ACCENT_WELL,
                         "Compile & Hot-Reload .mojo",
                         mojo_installed,
-                        cx.listener(|this, _, _, cx| {
-                            this.compile_and_hot_reload_mojo();
+                        cx.listener(|this, _, window, cx| {
+                            this.compile_and_hot_reload_mojo(window, cx);
                             cx.notify();
                         }),
                     )),
@@ -677,8 +760,8 @@ impl SeisWorkstation {
                 ACCENT_HORIZON,
                 "Build & Load ABI v1 Demo (.so)",
                 kernels.is_empty(),
-                cx.listener(|this, _, _, cx| {
-                    this.build_and_load_native_abi_demo();
+                cx.listener(|this, _, window, cx| {
+                    this.build_and_load_native_abi_demo(window, cx);
                     cx.notify();
                 }),
             ));

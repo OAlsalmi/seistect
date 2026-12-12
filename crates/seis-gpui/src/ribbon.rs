@@ -952,8 +952,8 @@ impl SeisWorkstation {
                     format!("Geobodies ({})", self.geobodies.len()),
                     false,
                     false,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.extract_bright_spot_geobodies();
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        this.extract_bright_spot_geobodies_async(window, cx);
                         cx.notify();
                     })),
                 ),
@@ -1132,8 +1132,8 @@ impl SeisWorkstation {
                     "RGB Blend...",
                     self.rgb_dialog.open,
                     false,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.open_rgb_blend_dialog(None);
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        this.open_rgb_blend_dialog_async(None, window, cx);
                         cx.notify();
                     })),
                 ),
@@ -1574,8 +1574,8 @@ impl SeisWorkstation {
                     "Compile & Load",
                     false,
                     true,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.compile_and_hot_reload_mojo();
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        this.compile_and_hot_reload_mojo(window, cx);
                         this.inspector_open = true;
                         cx.notify();
                     })),
@@ -1704,8 +1704,8 @@ impl SeisWorkstation {
                     "Discovery Scan",
                     false,
                     true,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.run_discovery_scan();
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        this.run_discovery_scan_async(window, cx);
                         this.inspector_open = true;
                         cx.notify();
                     })),

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use seis_core::{SliceAxis, SliceData, TrcKeyZSampling, VolumeBrick};
@@ -31,7 +32,7 @@ pub struct BackendBenchmark {
 /// Demand-driven seismic attribute execution & caching engine
 /// Demand-driven seismic attribute evaluation manager.
 pub struct AttributeEngine {
-    backend: Box<dyn ComputeBackend>,
+    backend: Arc<dyn ComputeBackend>,
     cache: HashMap<CacheKey, SliceData>,
     lru: VecDeque<CacheKey>,
     max_entries: usize,
@@ -48,13 +49,17 @@ impl Default for AttributeEngine {
 impl AttributeEngine {
     pub fn new(backend: Box<dyn ComputeBackend>, max_entries: usize) -> Self {
         Self {
-            backend,
+            backend: Arc::from(backend),
             cache: HashMap::new(),
             lru: VecDeque::new(),
             max_entries: max_entries.max(8),
             volume_gen: 1,
             last_compute_ms: 0.0,
         }
+    }
+
+    pub fn backend_arc(&self) -> Arc<dyn ComputeBackend> {
+        self.backend.clone()
     }
 
     pub fn backend_name(&self) -> &str {
@@ -81,7 +86,7 @@ impl AttributeEngine {
     }
 
     pub fn set_backend(&mut self, backend: Box<dyn ComputeBackend>) {
-        self.backend = backend;
+        self.backend = Arc::from(backend);
         self.invalidate();
     }
 

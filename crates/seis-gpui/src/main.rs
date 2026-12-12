@@ -65,9 +65,9 @@ impl Render for SeisWorkstation {
             .flex_col()
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if this.handle_attribute_dialog_key(ev)
-                    || this.handle_rgb_blend_dialog_key(ev)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.handle_attribute_dialog_key(ev, window, cx)
+                    || this.handle_rgb_blend_dialog_key(ev, window, cx)
                     || this.handle_slice_dialog_key(ev)
                     || this.handle_tree_key(ev)
                 {
@@ -284,7 +284,7 @@ impl Render for SeisWorkstation {
             }))
             .child(self.render_ribbon(cx))
             .child(body)
-            .child(self.render_status_bar());
+            .child(self.render_status_bar(cx));
 
         if self.export_modal_open {
             root = root.child(self.render_export_modal(cx));

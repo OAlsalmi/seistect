@@ -468,8 +468,8 @@ impl SeisWorkstation {
                         ACCENT_HORIZON,
                         "RGB Blend / Probe...",
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_rgb_blend_dialog(None);
+                        cx.listener(|this, _, window, cx| {
+                            this.open_rgb_blend_dialog_async(None, window, cx);
                             cx.notify();
                         }),
                     )),
@@ -506,8 +506,8 @@ impl SeisWorkstation {
                 ACCENT_HORIZON,
                 "Configure RGB Blend / Probe...",
                 self.rgb_dialog.open,
-                cx.listener(|this, _, _, cx| {
-                    this.open_rgb_blend_dialog(None);
+                cx.listener(|this, _, window, cx| {
+                    this.open_rgb_blend_dialog_async(None, window, cx);
                     cx.notify();
                 }),
             ));
@@ -959,8 +959,8 @@ impl SeisWorkstation {
                         ACCENT_HORIZON,
                         format!("Geobodies ({})", self.geobodies.len()),
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.extract_bright_spot_geobodies();
+                        cx.listener(|this, _, window, cx| {
+                            this.extract_bright_spot_geobodies_async(window, cx);
                             cx.notify();
                         }),
                     ))
@@ -1260,8 +1260,8 @@ impl SeisWorkstation {
             0xffffff,
             "Run Autonomous Discovery Scan",
             true,
-            cx.listener(|this, _, _, cx| {
-                this.run_discovery_scan();
+            cx.listener(|this, _, window, cx| {
+                this.run_discovery_scan_async(window, cx);
                 cx.notify();
             }),
         ));
@@ -1533,8 +1533,8 @@ impl SeisWorkstation {
                 ACCENT_HORIZON,
                 "Export Active Attribute SEG-Y...",
                 false,
-                cx.listener(|this, _, _, cx| {
-                    this.export_active_attribute_segy_dialog();
+                cx.listener(|this, _, window, cx| {
+                    this.export_active_attribute_segy_dialog(window, cx);
                     cx.notify();
                 }),
             ))
@@ -1798,7 +1798,7 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    pub fn render_status_bar(&self) -> AnyElement {
+    pub fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let gpu_tag = if self.last_render_px.0 > 0 {
             format!(
                 "GPU {:.1}ms · {}% ({}×{}){}",
@@ -1929,6 +1929,57 @@ impl SeisWorkstation {
             .items_center()
             .gap(px(8.))
             .overflow_hidden();
+        if let Some(job) = &self.active_job {
+            let secs = job.started_at.elapsed().as_secs_f32();
+            left_status = left_status.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded(px(4.))
+                    .bg(rgba(0x3b82f628))
+                    .border_1()
+                    .border_color(c(ACCENT_BLUE))
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(c(ACCENT_BLUE)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0x93c5fd))
+                            .child(format!("{} · {secs:.1}s", job.label)),
+                    )
+                    .child(
+                        div()
+                            .id("status-cancel-job-btn")
+                            .px(px(5.))
+                            .py(px(0.5))
+                            .rounded(px(3.))
+                            .bg(c(0x7f1d1d))
+                            .hover(|s| s.bg(c(0x991b1b)))
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_active_bg_job();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Cancel"),
+                    ),
+            );
+        }
         if self.has_unsaved_changes {
             left_status = left_status.child(
                 div()

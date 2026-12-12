@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_attrib::{
     AttributeKind, DipConfig, GsdMode, compute_structure_tensor_dip, dip_steered_median_filter,
@@ -619,7 +620,12 @@ impl SeisWorkstation {
 
     /// Handle keyboard events while the Compute Attribute modal dialog is open.
     /// Returns `true` when the key was consumed so global shortcuts (1/2/3/4/r/m) don't fire while typing.
-    pub fn handle_attribute_dialog_key(&mut self, ev: &KeyDownEvent) -> bool {
+    pub fn handle_attribute_dialog_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.attr_dialog.open {
             return false;
         }
@@ -640,7 +646,7 @@ impl SeisWorkstation {
                 if matches!(self.attr_dialog.focus, AttributeDialogFocus::NumericParam(_)) {
                     self.commit_dialog_numeric_buf();
                 } else {
-                    self.execute_attribute_dialog();
+                    self.execute_attribute_dialog_async(window, cx);
                 }
                 return true;
             }
@@ -708,11 +714,10 @@ impl SeisWorkstation {
         true
     }
 
-    /// Execute the configured attribute from `self.attr_dialog`, registering the resulting
-    /// 3D seismic attribute volume(s) into `self.volumes` under the user-chosen output name.
-    pub fn execute_attribute_dialog(&mut self) {
+    /// Execute the configured attribute from `self.attr_dialog` asynchronously on a worker thread,
+    /// registering the resulting 3D seismic attribute volume(s) into `self.volumes` on completion.
+    pub fn execute_attribute_dialog_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_dialog_numeric_buf();
-        let t0 = Instant::now();
         let d = self.attr_dialog.clone();
 
         let input_entry = self
@@ -721,9 +726,9 @@ impl SeisWorkstation {
             .cloned()
             .unwrap_or_else(|| self.volumes.active().clone());
         let input_name = input_entry.meta.name.clone();
-        let survey = input_entry.store.survey().clone();
+        let store = input_entry.store.clone();
+        let survey = store.survey().clone();
         let dt_ms = survey.z.step.max(1.0);
-        let input_brick = input_entry.store.read_brick(TrcKeyZSampling::full(&survey));
 
         let custom_name = match d.op {
             AttributeDialogOp::CustomMojo(ki) => self
@@ -742,7 +747,9 @@ impl SeisWorkstation {
             }
         };
 
-        // Special multi-output or dip-conditioned volume workflows
+        // Close modal right away so the user stays productive while computing in the background.
+        self.attr_dialog.open = false;
+
         match d.op {
             AttributeDialogOp::GstDipSet => {
                 let cfg = DipConfig {
@@ -750,93 +757,151 @@ impl SeisWorkstation {
                     smooth_z: d.smooth_z,
                     max_dip: d.gst_max_dip,
                 };
-                let dip_set = compute_structure_tensor_dip(&input_brick, &cfg);
-                let prov = format!(
-                    "GST ({}x{}, max_dip={:.1}) from {}",
-                    d.smooth_xy, d.smooth_z, d.gst_max_dip, input_name
-                );
-                let _il = self.volumes.upsert(
-                    format!("{out_name}_DipIL"),
-                    VolumeRole::DipInline,
-                    "RAM GST",
-                    &prov,
-                    Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_il)),
-                );
-                let _xl = self.volumes.upsert(
-                    format!("{out_name}_DipXL"),
-                    VolumeRole::DipCrossline,
-                    "RAM GST",
-                    &prov,
-                    Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_xl)),
-                );
-                let mag_id = self.volumes.upsert(
-                    format!("{out_name}_DipMag"),
-                    VolumeRole::DipMagnitude,
-                    "RAM GST",
-                    &prov,
-                    Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_magnitude)),
-                );
-                let _coh = self.volumes.upsert(
-                    format!("{out_name}_Coherence"),
-                    VolumeRole::StructureCoherence,
-                    "RAM GST",
-                    &prov,
-                    Arc::new(InMemoryVolume::new(survey.clone(), dip_set.coherence)),
-                );
-                let _ch = self.volumes.upsert(
-                    format!("{out_name}_Chaos"),
-                    VolumeRole::Attribute,
-                    "RAM GST",
-                    &prov,
-                    Arc::new(InMemoryVolume::new(survey, dip_set.chaos)),
-                );
-                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                self.attr_dialog.open = false;
-                if d.activate_after_compute {
-                    self.select_volume(mag_id);
-                }
-                self.status_msg = format!(
-                    "Created 5 GST Dip/Coherence/Chaos volumes ('{out_name}_*') in {ms:.0} ms"
-                );
+                let (job_id, cancel) =
+                    self.begin_bg_job(format!("Computing GST Dip '{out_name}'"), window, cx);
+                let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
+                let cancel_bg = cancel.clone();
+                let survey_bg = survey.clone();
+                std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let dip_set = compute_structure_tensor_dip(&input_brick, &cfg);
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx.send_blocking((dip_set, ms));
+                });
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    if let Ok((dip_set, ms)) = rx.recv().await {
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            this.finish_bg_job(job_id);
+                            if cancel.load(Ordering::Relaxed) {
+                                cx.notify();
+                                return;
+                            }
+                            let prov = format!(
+                                "GST ({}x{}, max_dip={:.1}) from {}",
+                                d.smooth_xy, d.smooth_z, d.gst_max_dip, input_name
+                            );
+                            let _il = this.volumes.upsert(
+                                format!("{out_name}_DipIL"),
+                                VolumeRole::DipInline,
+                                "RAM GST",
+                                &prov,
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_il)),
+                            );
+                            let _xl = this.volumes.upsert(
+                                format!("{out_name}_DipXL"),
+                                VolumeRole::DipCrossline,
+                                "RAM GST",
+                                &prov,
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_xl)),
+                            );
+                            let mag_id = this.volumes.upsert(
+                                format!("{out_name}_DipMag"),
+                                VolumeRole::DipMagnitude,
+                                "RAM GST",
+                                &prov,
+                                Arc::new(InMemoryVolume::new(
+                                    survey.clone(),
+                                    dip_set.dip_magnitude,
+                                )),
+                            );
+                            let _coh = this.volumes.upsert(
+                                format!("{out_name}_Coherence"),
+                                VolumeRole::StructureCoherence,
+                                "RAM GST",
+                                &prov,
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip_set.coherence)),
+                            );
+                            let _ch = this.volumes.upsert(
+                                format!("{out_name}_Chaos"),
+                                VolumeRole::Attribute,
+                                "RAM GST",
+                                &prov,
+                                Arc::new(InMemoryVolume::new(survey, dip_set.chaos)),
+                            );
+                            if d.activate_after_compute {
+                                this.select_volume(mag_id);
+                            }
+                            this.push_toast(
+                                crate::state::ToastLevel::Success,
+                                format!("Created 5 GST volumes '{out_name}_*' in {ms:.0} ms"),
+                            );
+                            cx.notify();
+                        });
+                    }
+                });
+                self.set_bg_job_task(job_id, task);
                 return;
             }
             AttributeDialogOp::DipSteeredMedian => {
-                let dip_set = compute_structure_tensor_dip(&input_brick, &DipConfig::default());
-                let filtered = dip_steered_median_filter(
-                    &input_brick,
-                    &dip_set.dip_il,
-                    &dip_set.dip_xl,
-                    d.dsm_radius_xy,
-                );
-                let prov = format!(
-                    "Dip-Steered Median (r={}) from {}",
-                    d.dsm_radius_xy, input_name
-                );
-                let id = self.volumes.upsert(
-                    out_name.clone(),
-                    VolumeRole::Attribute,
-                    "RAM DSM",
-                    prov,
-                    Arc::new(InMemoryVolume::new(survey, filtered)),
-                );
-                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                self.attr_dialog.open = false;
-                if d.activate_after_compute {
-                    self.select_volume(id);
-                    self.primary_mapper.preset = ColormapPreset::SeismicRwb;
-                    self.primary_mapper.symmetric = true;
-                    self.auto_clip_primary();
-                    self.dirty_luts = true;
-                }
-                self.status_msg = format!(
-                    "Created seismic attribute volume '{out_name}' in {ms:.0} ms — added to Input Tree"
-                );
+                let (job_id, cancel) =
+                    self.begin_bg_job(format!("Computing Dip-Steered Median '{out_name}'"), window, cx);
+                let (tx, rx) = async_channel::bounded::<(seis_core::VolumeBrick, f32)>(1);
+                let cancel_bg = cancel.clone();
+                let survey_bg = survey.clone();
+                std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let dip_set = compute_structure_tensor_dip(&input_brick, &DipConfig::default());
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let filtered = dip_steered_median_filter(
+                        &input_brick,
+                        &dip_set.dip_il,
+                        &dip_set.dip_xl,
+                        d.dsm_radius_xy,
+                    );
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx.send_blocking((filtered, ms));
+                });
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    if let Ok((filtered, ms)) = rx.recv().await {
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            this.finish_bg_job(job_id);
+                            if cancel.load(Ordering::Relaxed) {
+                                cx.notify();
+                                return;
+                            }
+                            let prov = format!(
+                                "Dip-Steered Median (r={}) from {}",
+                                d.dsm_radius_xy, input_name
+                            );
+                            let id = this.volumes.upsert(
+                                out_name.clone(),
+                                VolumeRole::Attribute,
+                                "RAM DSM",
+                                prov,
+                                Arc::new(InMemoryVolume::new(survey, filtered)),
+                            );
+                            if d.activate_after_compute {
+                                this.select_volume(id);
+                                this.primary_mapper.preset = ColormapPreset::SeismicRwb;
+                                this.primary_mapper.symmetric = true;
+                                this.auto_clip_primary();
+                                this.dirty_luts = true;
+                            }
+                            this.push_toast(
+                                crate::state::ToastLevel::Success,
+                                format!("Created '{out_name}' in {ms:.0} ms"),
+                            );
+                            cx.notify();
+                        });
+                    }
+                });
+                self.set_bg_job_task(job_id, task);
                 return;
             }
             _ => {}
         }
 
-        // Standard single-volume AttributeKind execution
+        // Standard single-volume AttributeKind (including Custom Mojo!) execution off UI thread
         let kind = match d.op {
             AttributeDialogOp::Envelope => AttributeKind::Envelope,
             AttributeDialogOp::RmsEnergy => AttributeKind::RmsEnergy {
@@ -890,8 +955,10 @@ impl SeisWorkstation {
             },
             AttributeDialogOp::CustomMojo(ki) => {
                 let Some(ck) = self.engine.custom_kernels().get(ki).cloned() else {
-                    self.status_msg = "Selected Mojo kernel is no longer loaded".into();
-                    self.attr_dialog.open = false;
+                    self.push_toast(
+                        crate::state::ToastLevel::Warning,
+                        "Selected Mojo kernel is no longer loaded",
+                    );
                     return;
                 };
                 ck.to_attribute_kind(Some(d.mojo_params))
@@ -899,43 +966,70 @@ impl SeisWorkstation {
             AttributeDialogOp::GstDipSet | AttributeDialogOp::DipSteeredMedian => unreachable!(),
         };
 
-        let (out_brick, ms) = self.engine.compute_full_brick(&input_brick, &kind, dt_ms);
-        let role = match d.op {
-            AttributeDialogOp::Similarity
-            | AttributeDialogOp::DipGuidedVariance
-            | AttributeDialogOp::Sobel => {
-                VolumeRole::StructureCoherence
+        let backend = self.engine.backend_arc();
+        let kind_label = kind.display_name().to_string();
+        let (job_id, cancel) =
+            self.begin_bg_job(format!("Computing {kind_label} -> '{out_name}'"), window, cx);
+        let (tx, rx) = async_channel::bounded::<(seis_core::VolumeBrick, f32)>(1);
+        let cancel_bg = cancel.clone();
+        let survey_bg = survey.clone();
+        let kind_bg = kind.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
             }
-            AttributeDialogOp::CustomMojo(_) => VolumeRole::Custom,
-            _ => VolumeRole::Attribute,
-        };
-        let storage_lbl = match d.op {
-            AttributeDialogOp::Gsd => "RAM GSD",
-            AttributeDialogOp::CustomMojo(_) => "RAM MOJO",
-            _ => "RAM ATTR",
-        };
-        let prov = format!("{} from {}", kind.display_name(), input_name);
-        let id = self.volumes.upsert(
-            out_name.clone(),
-            role,
-            storage_lbl,
-            prov,
-            Arc::new(InMemoryVolume::new(survey, out_brick)),
-        );
+            let out_brick = backend.compute_brick(&input_brick, &kind_bg, dt_ms);
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = tx.send_blocking((out_brick, ms));
+        });
 
-        self.attr_dialog.open = false;
-        if d.activate_after_compute {
-            self.select_volume(id);
-            self.primary_mapper.preset = kind.default_colormap();
-            self.primary_mapper.symmetric = kind.is_symmetric();
-            self.auto_clip_primary();
-            self.dirty_luts = true;
-        }
-        self.record_compute_duration(kind.display_name(), ms);
-        self.status_msg = format!(
-            "Created seismic attribute volume '{out_name}' ({}) in {ms:.1} ms — added to Input Tree",
-            kind.display_name()
-        );
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok((out_brick, ms)) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    let role = match d.op {
+                        AttributeDialogOp::Similarity
+                        | AttributeDialogOp::DipGuidedVariance
+                        | AttributeDialogOp::Sobel => VolumeRole::StructureCoherence,
+                        AttributeDialogOp::CustomMojo(_) => VolumeRole::Custom,
+                        _ => VolumeRole::Attribute,
+                    };
+                    let storage_lbl = match d.op {
+                        AttributeDialogOp::Gsd => "RAM GSD",
+                        AttributeDialogOp::CustomMojo(_) => "RAM MOJO",
+                        _ => "RAM ATTR",
+                    };
+                    let prov = format!("{} from {}", kind.display_name(), input_name);
+                    let id = this.volumes.upsert(
+                        out_name.clone(),
+                        role,
+                        storage_lbl,
+                        prov,
+                        Arc::new(InMemoryVolume::new(survey, out_brick)),
+                    );
+                    if d.activate_after_compute {
+                        this.select_volume(id);
+                        this.primary_mapper.preset = kind.default_colormap();
+                        this.primary_mapper.symmetric = kind.is_symmetric();
+                        this.auto_clip_primary();
+                        this.dirty_luts = true;
+                    }
+                    this.record_compute_duration(kind.display_name(), ms);
+                    this.push_toast(
+                        crate::state::ToastLevel::Success,
+                        format!("Created '{out_name}' ({}) in {ms:.0} ms", kind.display_name()),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
     }
 
     /// Render the interactive **Compute Seismic Attribute** modal popover dialog.
@@ -1991,8 +2085,8 @@ impl SeisWorkstation {
                                     .text_color(rgb(0xffffff))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.execute_attribute_dialog();
+                                        cx.listener(|this, _, window, cx| {
+                                            this.execute_attribute_dialog_async(window, cx);
                                             cx.notify();
                                         }),
                                     )

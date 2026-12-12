@@ -404,8 +404,12 @@ impl SeisWorkstation {
     }
 
     /// Compute the currently active attribute (or Custom Mojo Kernel!) across the ENTIRE 3D survey
-    /// and export it directly as a standard IEEE SEG-Y 3D volume.
-    pub fn export_active_attribute_segy_dialog(&mut self) {
+    /// asynchronously on a background thread and export it directly as a standard IEEE SEG-Y 3D volume.
+    pub fn export_active_attribute_segy_dialog(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let attr_name = self.primary_attrib.display_name().to_string();
         let suggested = format!("seistect_{}.sgy", sanitize_filename(&attr_name));
         let Some(path) = rfd::FileDialog::new()
@@ -416,28 +420,70 @@ impl SeisWorkstation {
             return;
         };
 
-        if matches!(self.primary_attrib, AttributeKind::RawAmplitude) {
-            match write_segy_file(&path, self.volume.as_ref(), false) {
-                Ok(()) => self.status_msg = format!("Exported SEG-Y to {}", path.display()),
-                Err(e) => self.status_msg = format!("SEG-Y export failed: {e}"),
-            }
-            return;
-        }
-
-        let survey = self.volume.survey().clone();
-        let full_brick = self.volume.read_brick(survey.full_sampling());
+        let store = self.volumes.active().store.clone();
+        let survey = store.survey().clone();
         let kind = self.primary_attrib.clone();
-        let (out_brick, ms) = self.engine.compute_full_brick(&full_brick, &kind, survey.z.step);
-        let attr_vol = InMemoryVolume::new(survey, out_brick);
-        match write_segy_file(&path, &attr_vol, false) {
-            Ok(()) => {
-                self.status_msg = format!(
-                    "Computed '{attr_name}' ({ms:.1} ms) & exported 3D SEG-Y to {}",
-                    path.display()
-                );
+        let backend = self.engine.backend_arc();
+        let is_raw = matches!(kind, AttributeKind::RawAmplitude);
+        let (job_id, cancel) = self.begin_bg_job(
+            format!("Exporting {attr_name} SEG-Y"),
+            window,
+            cx,
+        );
+        let (tx, rx) = async_channel::bounded::<Result<(String, f32), String>>(1);
+        let cancel_bg = cancel.clone();
+        let path_bg = path.clone();
+        let attr_name_bg = attr_name.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let res = if is_raw {
+                write_segy_file(&path_bg, store.as_ref(), false).map_err(|e| e.to_string())
+            } else {
+                let full_brick = store.read_brick(survey.full_sampling());
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let out_brick = backend.compute_brick(&full_brick, &kind, survey.z.step);
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let attr_vol = InMemoryVolume::new(survey, out_brick);
+                write_segy_file(&path_bg, &attr_vol, false).map_err(|e| e.to_string())
+            };
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = tx.send_blocking(res.map(|()| (attr_name_bg, ms)));
+        });
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok((name, ms)) => {
+                            this.push_toast(
+                                crate::state::ToastLevel::Success,
+                                format!(
+                                    "Exported '{name}' 3D SEG-Y ({ms:.0} ms) -> {}",
+                                    path.display()
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                format!("SEG-Y export failed: {e}"),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
             }
-            Err(e) => self.status_msg = format!("Attribute SEG-Y export failed: {e}"),
-        }
+        });
+        self.set_bg_job_task(job_id, task);
     }
 
     /// One-click Export All Deliverables to a chosen directory (report + PNGs + horizons + faults + points + wells).
@@ -1066,8 +1112,8 @@ impl SeisWorkstation {
                                     ACCENT_HORIZON,
                                     format!("Attribute SEG-Y ({attr_name})"),
                                     false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.export_active_attribute_segy_dialog();
+                                    cx.listener(|this, _, window, cx| {
+                                        this.export_active_attribute_segy_dialog(window, cx);
                                         cx.notify();
                                     }),
                                 ))

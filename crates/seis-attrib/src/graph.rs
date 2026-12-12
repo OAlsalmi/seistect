@@ -284,7 +284,7 @@ impl AttributeDag {
 
 /// Compute 3-frequency Generalized Spectral Decomposition (GSD) volumes for RGB geomorphology
 /// blending with explicit control over carrier cycles, phase rotation, and correlation sharpening.
-pub fn compute_gsd_rgb(
+pub fn compute_gsd_rgb_with_backend(
     input: &VolumeBrick,
     dt_ms: f32,
     freqs_hz: [f32; 3],
@@ -292,22 +292,20 @@ pub fn compute_gsd_rgb(
     phase_deg: f32,
     mode: GsdMode,
     max_filter_len: f32,
-    engine: &mut AttributeEngine,
+    backend: &dyn crate::backend::ComputeBackend,
 ) -> SpectralRgbResult {
-    let mut run_freq = |freq_hz: f32| -> VolumeBrick {
-        engine
-            .compute_full_brick(
-                input,
-                &AttributeKind::Gsd {
-                    freq_hz,
-                    cycles,
-                    phase_deg,
-                    mode,
-                    max_filter_len,
-                },
-                dt_ms,
-            )
-            .0
+    let run_freq = |freq_hz: f32| -> VolumeBrick {
+        backend.compute_brick(
+            input,
+            &AttributeKind::Gsd {
+                freq_hz,
+                cycles,
+                phase_deg,
+                mode,
+                max_filter_len,
+            },
+            dt_ms,
+        )
     };
     let low_band = run_freq(freqs_hz[0]);
     let mid_band = run_freq(freqs_hz[1]);
@@ -323,6 +321,31 @@ pub fn compute_gsd_rgb(
             (freqs_hz[2] - half_w, freqs_hz[2] + half_w),
         ],
     }
+}
+
+/// Compute 3-frequency Generalized Spectral Decomposition (GSD) volumes for RGB geomorphology
+/// blending with explicit control over carrier cycles, phase rotation, and correlation sharpening.
+pub fn compute_gsd_rgb(
+    input: &VolumeBrick,
+    dt_ms: f32,
+    freqs_hz: [f32; 3],
+    cycles: f32,
+    phase_deg: f32,
+    mode: GsdMode,
+    max_filter_len: f32,
+    engine: &mut AttributeEngine,
+) -> SpectralRgbResult {
+    let backend = engine.backend_arc();
+    compute_gsd_rgb_with_backend(
+        input,
+        dt_ms,
+        freqs_hz,
+        cycles,
+        phase_deg,
+        mode,
+        max_filter_len,
+        backend.as_ref(),
+    )
 }
 
 /// Compute 3-band Spectral Decomposition envelopes (e.g., Red = 12–22 Hz, Green = 22–38 Hz, Blue = 38–60 Hz)
