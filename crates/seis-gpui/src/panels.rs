@@ -24,7 +24,8 @@ impl SeisWorkstation {
     /// `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) live on the Top Ribbon.
     pub fn render_input_tree_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(286.))
+            .w(px(self.sidebar_width))
+            .flex_shrink_0()
             .h_full()
             .bg(c(BG_SIDEBAR))
             .border_r_1()
@@ -105,7 +106,8 @@ impl SeisWorkstation {
         };
 
         div()
-            .w(px(304.))
+            .w(px(self.inspector_width))
+            .flex_shrink_0()
             .h_full()
             .bg(c(BG_SIDEBAR))
             .border_l_1()
@@ -1279,72 +1281,111 @@ impl SeisWorkstation {
                 let focus = hyp.focus_grid;
                 let status_col = hyp.status.accent_hex();
                 let status_lbl = hyp.status.badge();
+                let expanded = self.expanded_hypotheses.contains(&hid);
+                let ev_count = hyp.evidence.len();
                 let first_ev = hyp
                     .evidence
                     .first()
                     .map(|e| e.summary.clone())
                     .unwrap_or_else(|| hyp.claim.clone());
-                hyp_card = hyp_card.child(
-                    div()
-                        .id(("ag-hyp-row", hid))
-                        .p(px(7.))
-                        .rounded(px(6.))
-                        .bg(c(0x0d121b))
-                        .border_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .hover(|s| s.bg(c(BG_HOVER)))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.focus_grid_point(focus);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
+
+                let mut card_div = div()
+                    .id(("ag-hyp-row", hid))
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(c(0x0d121b))
+                    .border_1()
+                    .border_color(if expanded {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_grid_point(focus);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(c(status_col))
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x0b0e14))
+                                    .child(status_lbl),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format!("{:.0}% conf", hyp.confidence * 100.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(hyp.title.clone()),
+                    );
+
+                if expanded {
+                    card_div = card_div.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(hyp.claim.clone()),
+                    );
+                    for (ei, ev) in hyp.evidence.iter().enumerate() {
+                        card_div = card_div.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(c(status_col))
-                                        .text_size(px(8.5))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(0x0b0e14))
-                                        .child(status_lbl),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .text_color(c(TEXT_SECONDARY))
-                                        .child(format!("{:.0}% conf", hyp.confidence * 100.0)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child(hyp.title.clone()),
-                        )
-                        .child(
-                            div()
+                                .pl(px(6.))
+                                .border_l_2()
+                                .border_color(c(ACCENT_ZSLICE))
                                 .text_size(px(9.5))
                                 .text_color(c(TEXT_MUTED))
-                                .child(first_ev),
-                        )
+                                .child(format!(
+                                    "{}. [{}] {}",
+                                    ei + 1,
+                                    ev.kind,
+                                    ev.summary
+                                )),
+                        );
+                    }
+                } else {
+                    card_div = card_div.child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(c(TEXT_MUTED))
+                            .child(first_ev),
+                    );
+                }
+
+                card_div = card_div.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .pt(px(2.))
                         .child(
                             div()
                                 .flex()
                                 .gap(px(4.))
-                                .pt(px(2.))
                                 .child(
                                     div()
                                         .id(("ag-hyp-acc", hid))
@@ -1393,8 +1434,36 @@ impl SeisWorkstation {
                                         )
                                         .child("✕ Reject"),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id(("ag-hyp-exp", hid))
+                                .px(px(5.))
+                                .py(px(1.5))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .text_color(c(TEXT_SECONDARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.expanded_hypotheses.remove(&hid) {
+                                            this.expanded_hypotheses.insert(hid);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if expanded {
+                                    "▾ Less".to_string()
+                                } else {
+                                    format!("▸ {ev_count} ev")
+                                }),
                         ),
                 );
+                hyp_card = hyp_card.child(card_div);
             }
         }
 
@@ -1749,7 +1818,8 @@ impl SeisWorkstation {
 
         div()
             .w_full()
-            .h(px(230.))
+            .h(px(self.drawer_height))
+            .flex_shrink_0()
             .bg(c(BG_SIDEBAR))
             .border_t_1()
             .border_color(c(BORDER_SUBTLE))

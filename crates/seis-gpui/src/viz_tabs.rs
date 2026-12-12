@@ -1,12 +1,13 @@
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, relative, rgb, rgba,
 };
 use seis_core::SliceAxis;
+use seis_render::OrbitCamera;
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
-use crate::state::SeisWorkstation;
+use crate::state::{PaneResizeHandle, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL, ACCENT_ZSLICE, BG_CARD, BG_CONTROL,
     BG_HEADER, BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -431,6 +432,8 @@ pub struct VizWindow {
     pub log_z_zoom: f32,
     #[serde(default)]
     pub log_z_pan: f32,
+    #[serde(skip)]
+    pub camera: Option<OrbitCamera>,
     pub vis: WindowVisibility,
 }
 
@@ -456,6 +459,7 @@ impl VizWindow {
             fit_aspect_2d: false,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -485,6 +489,7 @@ impl VizWindow {
             fit_aspect_2d: false,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -506,6 +511,7 @@ impl VizWindow {
             fit_aspect_2d: true,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -532,6 +538,7 @@ impl VizWindow {
             fit_aspect_2d: false,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -553,6 +560,7 @@ impl VizWindow {
             fit_aspect_2d: false,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -574,6 +582,7 @@ impl VizWindow {
             fit_aspect_2d: false,
             log_z_zoom: 1.0,
             log_z_pan: 0.0,
+            camera: None,
             vis,
         }
     }
@@ -667,6 +676,11 @@ impl SeisWorkstation {
             VizWindowKind::Scene3D => {
                 let mut interp_changed = false;
                 let mut frame_changed = false;
+
+                if let Some(cam) = tab.camera.clone() {
+                    self.camera = cam;
+                    frame_changed = true;
+                }
 
                 if self.show_inline != tab.vis.show_inline {
                     self.show_inline = tab.vis.show_inline;
@@ -778,10 +792,12 @@ impl SeisWorkstation {
         let ovl = self.section_2d_show_overlays;
         let well_idx = self.active_well;
         let fixed = self.log_fixed_scale;
+        let cam = self.camera.clone();
 
         if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab) {
             match tab.kind {
                 VizWindowKind::Scene3D => {
+                    tab.camera = Some(cam);
                     tab.vis.show_inline = il;
                     tab.vis.show_crossline = xl;
                     tab.vis.show_zslice = z;
@@ -814,21 +830,66 @@ impl SeisWorkstation {
         }
     }
 
-    /// Focus tab `idx`, remembering the previous tab as the companion tile for 2-Up tiled mode.
+    /// Focus tab `idx`, keeping 2-Up split left/right slots stable without unexpected pane swapping.
     pub fn focus_viz_tab(&mut self, idx: usize) {
         if idx >= self.viz_tabs.len() {
             return;
         }
         if idx != self.active_viz_tab {
+            let prev = self.active_viz_tab;
             self.sync_runtime_into_active_tab();
-            if self.active_viz_tab < self.viz_tabs.len() {
-                self.secondary_viz_tab = Some(self.active_viz_tab);
+            if self.tile_split_mode {
+                let (l, r) = self.resolved_split_slots();
+                if idx != l && idx != r {
+                    // Replace whichever slot was previously active so the companion stays anchored
+                    if prev == l {
+                        self.split_left_tab = Some(idx);
+                        self.split_right_tab = Some(r);
+                    } else {
+                        self.split_left_tab = Some(l);
+                        self.split_right_tab = Some(idx);
+                    }
+                }
+            }
+            if prev < self.viz_tabs.len() {
+                self.secondary_viz_tab = Some(prev);
             }
             self.active_viz_tab = idx;
             self.apply_tab_to_runtime(idx);
             self.dirty_section_2d = true;
             self.mark_frame_dirty();
         }
+    }
+
+    /// Resolve stable `(left_idx, right_idx)` slots for 2-Up tiled mode without index sorting flips.
+    pub fn resolved_split_slots(&self) -> (usize, usize) {
+        let n = self.viz_tabs.len();
+        if n < 2 {
+            return (0, 0);
+        }
+        let valid = |o: Option<usize>| o.filter(|&i| i < n);
+        if let (Some(l), Some(r)) = (valid(self.split_left_tab), valid(self.split_right_tab))
+            && l != r
+            && (l == self.active_viz_tab || r == self.active_viz_tab)
+        {
+            return (l, r);
+        }
+        let a = self.active_viz_tab.min(n - 1);
+        let b = self
+            .companion_viz_tab_index()
+            .unwrap_or(if a == 0 { 1 } else { 0 });
+        (a, b)
+    }
+
+    /// Explicitly swap Left and Right panes in 2-Up tiled mode.
+    pub fn swap_split_panes(&mut self) {
+        if self.viz_tabs.len() < 2 {
+            return;
+        }
+        let (l, r) = self.resolved_split_slots();
+        self.split_left_tab = Some(r);
+        self.split_right_tab = Some(l);
+        self.mark_frame_dirty();
     }
 
     /// Manually add a new 3D Window tab and focus it.
@@ -1322,6 +1383,15 @@ impl SeisWorkstation {
         if self.secondary_viz_tab == Some(self.active_viz_tab) {
             self.secondary_viz_tab = None;
         }
+        for slot in [&mut self.split_left_tab, &mut self.split_right_tab] {
+            if let Some(s) = *slot {
+                if s == idx {
+                    *slot = None;
+                } else if s > idx {
+                    *slot = Some(s - 1);
+                }
+            }
+        }
         if self.viz_tabs.len() < 2 {
             self.tile_split_mode = false;
         }
@@ -1554,11 +1624,23 @@ impl SeisWorkstation {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.viz_tabs.len() < 2 {
-                        // Automatically add a companion 2D Inline tab when user clicks Tile 2-Up with only 1 tab!
-                        this.add_2d_tab(SliceAxis::Inline);
+                        // Open a complementary companion tab so we never duplicate an identical pane!
+                        let cur_kind = this.active_viz_kind();
+                        if cur_kind == Some(VizWindowKind::Section2D) {
+                            this.add_3d_tab();
+                        } else {
+                            this.add_2d_tab(SliceAxis::Inline);
+                        }
                         this.tile_split_mode = true;
+                        this.split_left_tab = Some(0);
+                        this.split_right_tab = Some(1);
                     } else {
                         this.tile_split_mode = !this.tile_split_mode;
+                        if this.tile_split_mode {
+                            let (l, r) = this.resolved_split_slots();
+                            this.split_left_tab = Some(l);
+                            this.split_right_tab = Some(r);
+                        }
                     }
                     this.dirty_section_2d = true;
                     this.mark_frame_dirty();
@@ -1599,7 +1681,36 @@ impl SeisWorkstation {
                     .child(tabs_row)
                     .child(add_bar),
             )
-            .child(tile_toggle)
+            .child({
+                let mut right_btns = div().flex().items_center().gap(px(4.));
+                if self.tile_split_mode && self.viz_tabs.len() >= 2 {
+                    right_btns = right_btns.child(
+                        div()
+                            .id("tab-swap-2up")
+                            .h(px(24.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.swap_split_panes();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("⇄ Swap"),
+                    );
+                }
+                right_btns.child(tile_toggle)
+            })
             .into_any_element()
     }
 
@@ -1730,9 +1841,10 @@ impl SeisWorkstation {
                 .into_any_element();
         }
 
-        // 2-Up Tiled mode: clicking either tile activates it and binds the Object Tree!
+        // 2-Up Tiled mode: stable Left/Right slots + draggable center sash!
         let active_idx = self.active_viz_tab;
-        let Some(comp_idx) = self.companion_viz_tab_index() else {
+        let (left_idx, right_idx) = self.resolved_split_slots();
+        if left_idx == right_idx || left_idx >= self.viz_tabs.len() || right_idx >= self.viz_tabs.len() {
             let content = self.render_single_viz_pane(active_idx, window, cx);
             return div()
                 .flex_1()
@@ -1741,24 +1853,83 @@ impl SeisWorkstation {
                 .overflow_hidden()
                 .child(content)
                 .into_any_element();
-        };
+        }
 
-        let left_idx = active_idx.min(comp_idx);
-        let right_idx = active_idx.max(comp_idx);
+        let both_3d = self.viz_tabs[left_idx].kind == VizWindowKind::Scene3D
+            && self.viz_tabs[right_idx].kind == VizWindowKind::Scene3D;
+        let left_tile = self.render_tiled_pane(left_idx, left_idx == active_idx, both_3d, window, cx);
+        let right_tile = self.render_tiled_pane(right_idx, right_idx == active_idx, both_3d, window, cx);
 
-        let left_tile = self.render_tiled_pane(left_idx, left_idx == active_idx, window, cx);
-        let right_tile = self.render_tiled_pane(right_idx, right_idx == active_idx, window, cx);
+        let stage_w_cell = self.stage_width_px.clone();
+        let split_resizing = self.active_resize == Some(PaneResizeHandle::Split2Up);
+        let sash = div()
+            .id("split-2up-sash")
+            .w(px(5.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .bg(if split_resizing { c(ACCENT_BLUE) } else { c(0x161d29) })
+            .hover(|s| s.bg(c(ACCENT_BLUE)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        this.split_ratio = 0.5;
+                        this.active_resize = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                        return;
+                    }
+                    this.active_resize = Some(PaneResizeHandle::Split2Up);
+                    this.resize_start_px = f32::from(ev.position.x);
+                    this.resize_start_val = this.split_ratio;
+                    cx.notify();
+                }),
+            );
 
         div()
+            .relative()
             .flex_1()
             .w_full()
             .flex()
             .flex_row()
-            .gap(px(2.))
             .bg(c(0x070a0f))
             .overflow_hidden()
-            .child(left_tile)
-            .child(right_tile)
+            .child(
+                div()
+                    .w(relative(self.split_ratio))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(left_tile),
+            )
+            .child(sash)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(right_tile),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let w = f32::from(bounds.size.width);
+                        if w > 10.0 {
+                            stage_w_cell.set(w);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(0.)),
+            )
             .into_any_element()
     }
 
@@ -1766,6 +1937,7 @@ impl SeisWorkstation {
         &mut self,
         tab_idx: usize,
         is_focused: bool,
+        both_3d: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1842,6 +2014,11 @@ impl SeisWorkstation {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(0x0b0e14))
                                     .child("TREE TARGET")
+                            } else if both_3d && tab.kind == VizWindowKind::Scene3D {
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(0xfbbf24))
+                                    .child("(shared GPU view — click to focus camera)")
                             } else {
                                 div()
                                     .text_size(px(9.5))

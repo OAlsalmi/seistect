@@ -23,12 +23,12 @@ mod widgets;
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
-    size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
-use state::{InteractionMode, SeisWorkstation};
-use theme::{BG_APP, TEXT_PRIMARY, c};
+use state::{InteractionMode, PaneResizeHandle, SeisWorkstation};
+use theme::{ACCENT_BLUE, BG_APP, TEXT_PRIMARY, c};
 
 impl Render for SeisWorkstation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -45,16 +45,103 @@ impl Render for SeisWorkstation {
             .child(stage);
 
         if self.drawer_open {
-            main_area = main_area.child(self.render_bottom_drawer(window, cx));
+            let dr_active = self.active_resize == Some(PaneResizeHandle::Drawer);
+            main_area = main_area
+                .child(
+                    div()
+                        .id("sash-drawer")
+                        .w_full()
+                        .h(px(4.))
+                        .flex_shrink_0()
+                        .cursor_row_resize()
+                        .bg(if dr_active { c(ACCENT_BLUE) } else { c(0x161d29) })
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.drawer_height = 230.0;
+                                    this.active_resize = None;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.active_resize = Some(PaneResizeHandle::Drawer);
+                                this.resize_start_px = f32::from(ev.position.y);
+                                this.resize_start_val = this.drawer_height;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_bottom_drawer(window, cx));
         }
 
         let mut body = div().flex_1().w_full().flex().flex_row().overflow_hidden();
         if self.sidebar_open {
-            body = body.child(self.render_input_tree_pane(cx));
+            let sb_active = self.active_resize == Some(PaneResizeHandle::Sidebar);
+            body = body
+                .child(self.render_input_tree_pane(cx))
+                .child(
+                    div()
+                        .id("sash-sidebar")
+                        .w(px(4.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .bg(if sb_active { c(ACCENT_BLUE) } else { c(0x161d29) })
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.sidebar_width = 286.0;
+                                    this.active_resize = None;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.active_resize = Some(PaneResizeHandle::Sidebar);
+                                this.resize_start_px = f32::from(ev.position.x);
+                                this.resize_start_val = this.sidebar_width;
+                                cx.notify();
+                            }),
+                        ),
+                );
         }
         body = body.child(main_area);
         if self.inspector_open {
-            body = body.child(self.render_inspector_pane(cx));
+            let in_active = self.active_resize == Some(PaneResizeHandle::Inspector);
+            body = body
+                .child(
+                    div()
+                        .id("sash-inspector")
+                        .w(px(4.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .bg(if in_active { c(ACCENT_BLUE) } else { c(0x161d29) })
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.inspector_width = 304.0;
+                                    this.active_resize = None;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.active_resize = Some(PaneResizeHandle::Inspector);
+                                this.resize_start_px = f32::from(ev.position.x);
+                                this.resize_start_val = this.inspector_width;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_inspector_pane(cx));
         }
 
         let mut root = div()
@@ -65,6 +152,48 @@ impl Render for SeisWorkstation {
             .flex_col()
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(handle) = this.active_resize else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.active_resize = None;
+                    cx.notify();
+                    return;
+                }
+                match handle {
+                    PaneResizeHandle::Sidebar => {
+                        let dx = f32::from(ev.position.x) - this.resize_start_px;
+                        this.sidebar_width = (this.resize_start_val + dx).clamp(200.0, 480.0);
+                    }
+                    PaneResizeHandle::Inspector => {
+                        let dx = f32::from(ev.position.x) - this.resize_start_px;
+                        this.inspector_width = (this.resize_start_val - dx).clamp(220.0, 500.0);
+                    }
+                    PaneResizeHandle::Drawer => {
+                        let dy = f32::from(ev.position.y) - this.resize_start_px;
+                        this.drawer_height = (this.resize_start_val - dy).clamp(140.0, 460.0);
+                    }
+                    PaneResizeHandle::Split2Up => {
+                        let dx = f32::from(ev.position.x) - this.resize_start_px;
+                        let sw = this.stage_width_px.get().max(240.0);
+                        this.split_ratio = (this.resize_start_val + dx / sw).clamp(0.25, 0.75);
+                    }
+                }
+                this.dirty_section_2d = true;
+                this.mark_frame_dirty();
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.active_resize.is_some() {
+                        this.active_resize = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.handle_attribute_dialog_key(ev, window, cx)
                     || this.handle_rgb_blend_dialog_key(ev, window, cx)
@@ -182,6 +311,11 @@ impl Render for SeisWorkstation {
                         "\\" => {
                             if this.viz_tabs.len() >= 2 {
                                 this.tile_split_mode = !this.tile_split_mode;
+                                if this.tile_split_mode {
+                                    let (l, r) = this.resolved_split_slots();
+                                    this.split_left_tab = Some(l);
+                                    this.split_right_tab = Some(r);
+                                }
                                 this.mark_frame_dirty();
                                 cx.notify();
                             }

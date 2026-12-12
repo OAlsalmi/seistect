@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -68,7 +69,6 @@ pub enum TreeSelection {
     Geobody(usize),
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
     Info,
@@ -160,6 +160,14 @@ pub enum DrawerTab {
     RandomLine,
     WellLogs,
     SurveyInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneResizeHandle {
+    Sidebar,
+    Inspector,
+    Drawer,
+    Split2Up,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,12 +415,22 @@ pub struct SeisWorkstation {
     pub flatten_display_mode: FlattenDisplayMode,
     pub flatten_original_backup: Option<(Box<dyn VolumeStore>, String)>,
 
-    // Closable multi-window visualization tabs + 2-Up tiling
+    // Closable multi-window visualization tabs + 2-Up tiling + resizable pane layout
     pub viz_tabs: Vec<VizWindow>,
     pub active_viz_tab: usize,
     pub secondary_viz_tab: Option<usize>,
+    pub split_left_tab: Option<usize>,
+    pub split_right_tab: Option<usize>,
     pub tile_split_mode: bool,
     pub next_viz_tab_id: u64,
+    pub sidebar_width: f32,
+    pub inspector_width: f32,
+    pub drawer_height: f32,
+    pub split_ratio: f32,
+    pub active_resize: Option<PaneResizeHandle>,
+    pub resize_start_px: f32,
+    pub resize_start_val: f32,
+    pub stage_width_px: Rc<Cell<f32>>,
 
     // Live Agent <-> GPUI Co-Presence IPC Bridge
     pub agent_bridge: Option<LiveBridgeHandle>,
@@ -422,6 +440,7 @@ pub struct SeisWorkstation {
     pub agent_provenance: Vec<seis_agent::ProvenanceEntry>,
     pub agent_next_seq: u64,
     pub agent_ops_count: usize,
+    pub expanded_hypotheses: HashSet<usize>,
 }
 
 impl SeisWorkstation {
@@ -858,8 +877,18 @@ impl SeisWorkstation {
             viz_tabs,
             active_viz_tab: 0,
             secondary_viz_tab: Some(1),
+            split_left_tab: Some(0),
+            split_right_tab: Some(1),
             tile_split_mode: false,
             next_viz_tab_id: 4,
+            sidebar_width: 286.0,
+            inspector_width: 304.0,
+            drawer_height: 230.0,
+            split_ratio: 0.5,
+            active_resize: None,
+            resize_start_px: 0.0,
+            resize_start_val: 0.0,
+            stage_width_px: Rc::new(Cell::new(1000.0)),
             agent_bridge: Some(bridge_handle),
             agent_socket_path,
             agent_read_only: false,
@@ -867,6 +896,7 @@ impl SeisWorkstation {
             agent_provenance: Vec::new(),
             agent_next_seq: 1,
             agent_ops_count: 0,
+            expanded_hypotheses: HashSet::new(),
         }
     }
 

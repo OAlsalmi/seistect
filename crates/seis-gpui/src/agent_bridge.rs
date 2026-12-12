@@ -1,24 +1,26 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_agent::{
     AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
     MutationFlags, ProvenanceEntry, default_socket_path, render_section_probe_png, serve_connection,
 };
-use seis_core::{ColormapPreset, SliceAxis};
-use seis_io::{SharedVolume, VolumeId};
+use seis_attrib::{DipConfig, compute_structure_tensor_dip};
+use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
+use seis_interp::run_autonomous_discovery_scan;
+use seis_io::{InMemoryVolume, SharedVolume, VolumeId, VolumeRole};
 use serde_json::json;
 
 use crate::export_hub::render_image_to_rgba;
 use crate::icons::{Icon, icon};
 use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
-use crate::state::{RibbonTab, SeisWorkstation};
+use crate::state::{RibbonTab, SeisWorkstation, ToastLevel};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_HORIZON, ACCENT_ZSLICE, BG_CARD, BG_CONTROL, BG_HEADER, BG_HOVER,
     BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -114,21 +116,190 @@ impl SeisWorkstation {
     pub fn handle_live_ipc_call(
         &mut self,
         call: IncomingBridgeCall,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let req_id = call.req.id;
         let actor = call.req.actor.clone();
         let cmd = call.req.command;
         let cmd_name = cmd.name();
+        let is_mutating = cmd.is_mutating();
         let t0 = Instant::now();
 
-        if self.agent_read_only && cmd.is_mutating() {
+        if self.agent_read_only && is_mutating {
             let msg = format!(
                 "Desktop workspace is in Read-Only Lock — cannot execute mutating command '{cmd_name}'. Unlock 'MCP Live' in the SeisTect header to allow live mutations."
             );
             let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, msg));
             return;
+        }
+
+        // Offload heavy full-cube agent compute commands off the GPUI UI thread so live
+        // co-presence never freezes the 3D viewport while the agent scans the volume.
+        match &cmd {
+            AgentCommand::ComputeDipVolumes => {
+                let store = self.volumes.primary_raw().store.clone();
+                let survey = store.survey().clone();
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Computing 3D GST Dip volumes"),
+                    window,
+                    cx,
+                );
+                let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
+                let reply_tx = call.reply_tx;
+                let s_bg = survey.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
+                    let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+                    let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx.send_blocking((dip, ms));
+                });
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    if let Ok((dip, ms)) = rx.recv().await {
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            this.finish_bg_job(job_id);
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = reply_tx.send(LiveBridgeResponse::err(
+                                    req_id,
+                                    "Cancelled by desktop user",
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                            let il_id = this.volumes.upsert(
+                                "Dip Inline (GST)",
+                                VolumeRole::DipInline,
+                                "RAM GST",
+                                "3D Structure Tensor",
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_il)),
+                            );
+                            let xl_id = this.volumes.upsert(
+                                "Dip Crossline (GST)",
+                                VolumeRole::DipCrossline,
+                                "RAM GST",
+                                "3D Structure Tensor",
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_xl)),
+                            );
+                            let mag_id = this.volumes.upsert(
+                                "Dip Magnitude (GST)",
+                                VolumeRole::DipMagnitude,
+                                "RAM GST",
+                                "3D Structure Tensor",
+                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_magnitude)),
+                            );
+                            let coh_id = this.volumes.upsert(
+                                "Structure Coherence (GST)",
+                                VolumeRole::StructureCoherence,
+                                "RAM GST",
+                                "3D Structure Tensor",
+                                Arc::new(InMemoryVolume::new(survey, dip.coherence)),
+                            );
+                            this.agent_ops_count += 1;
+                            this.record_compute_duration("GST Dip (Agent)", ms);
+                            this.push_agent_provenance(
+                                &actor,
+                                "compute_dip_volumes",
+                                format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
+                                ms,
+                            );
+                            this.sync_after_agent_mutation(
+                                MutationFlags {
+                                    volumes_changed: true,
+                                    ..Default::default()
+                                },
+                                "compute_dip_volumes",
+                                true,
+                            );
+                            let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                req_id,
+                                json!({
+                                    "dip_il_id": il_id.0,
+                                    "dip_xl_id": xl_id.0,
+                                    "dip_mag_id": mag_id.0,
+                                    "coherence_id": coh_id.0,
+                                    "elapsed_ms": ms,
+                                }),
+                            ));
+                            cx.notify();
+                        });
+                    }
+                });
+                self.set_bg_job_task(job_id, task);
+                cx.notify();
+                return;
+            }
+            AgentCommand::RunDiscoveryScan => {
+                let store = self.volumes.primary_raw().store.clone();
+                let survey = store.survey().clone();
+                let horizons = self.horizons.clone();
+                let wells = self.wells.clone();
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Autonomous Discovery Scan"),
+                    window,
+                    cx,
+                );
+                let (tx, rx) = async_channel::bounded::<(seis_interp::DiscoveryScanResult, f32)>(1);
+                let reply_tx = call.reply_tx;
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                    let scan = run_autonomous_discovery_scan(&brick, &survey, &horizons, &wells);
+                    let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx.send_blocking((scan, ms));
+                });
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    if let Ok((scan, ms)) = rx.recv().await {
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            this.finish_bg_job(job_id);
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = reply_tx.send(LiveBridgeResponse::err(
+                                    req_id,
+                                    "Cancelled by desktop user",
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                            this.geobodies = scan.geobodies;
+                            this.hypotheses = scan.hypotheses;
+                            this.agent_ops_count += 1;
+                            this.record_compute_duration("Discovery Scan (Agent)", ms);
+                            this.push_agent_provenance(
+                                &actor,
+                                "run_discovery_scan",
+                                format!(
+                                    "Emitted {} proposed hypotheses + {} geobodies in {ms:.0} ms",
+                                    this.hypotheses.len(),
+                                    this.geobodies.len()
+                                ),
+                                ms,
+                            );
+                            this.sync_after_agent_mutation(
+                                MutationFlags {
+                                    geobodies_changed: true,
+                                    hypotheses_changed: true,
+                                    ..Default::default()
+                                },
+                                "run_discovery_scan",
+                                true,
+                            );
+                            let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                req_id,
+                                json!({
+                                    "hypotheses": &this.hypotheses,
+                                    "geobody_count": this.geobodies.len(),
+                                    "elapsed_ms": ms,
+                                }),
+                            ));
+                            cx.notify();
+                        });
+                    }
+                });
+                self.set_bg_job_task(job_id, task);
+                cx.notify();
+                return;
+            }
+            _ => {}
         }
 
         let result: Result<(serde_json::Value, MutationFlags), String> = match cmd {
@@ -1195,7 +1366,7 @@ impl SeisWorkstation {
                         .unwrap_or(cmd_name);
                     self.record_compute_duration(op_lbl, reported_ms);
                 }
-                self.sync_after_agent_mutation(flags, cmd_name);
+                self.sync_after_agent_mutation(flags, cmd_name, is_mutating);
                 let _ = call.reply_tx.send(LiveBridgeResponse::ok(req_id, data));
             }
             Err(err) => {
@@ -1224,7 +1395,12 @@ impl SeisWorkstation {
         });
     }
 
-    fn sync_after_agent_mutation(&mut self, flags: MutationFlags, cmd_name: &str) {
+    fn sync_after_agent_mutation(
+        &mut self,
+        flags: MutationFlags,
+        cmd_name: &str,
+        is_mutating: bool,
+    ) {
         if flags.volumes_changed {
             let entry = self.volumes.active().clone();
             self.volume = Box::new(SharedVolume(entry.store.clone()));
@@ -1238,24 +1414,37 @@ impl SeisWorkstation {
             self.dirty_frame = true;
         }
         if flags.interp_changed {
+            self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
             self.dirty_interp = true;
             self.dirty_section_2d = true;
             self.dirty_frame = true;
         }
         if flags.geobodies_changed {
+            self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
             self.tree_open_geobodies = true;
             self.dirty_interp = true;
             self.dirty_frame = true;
         }
         if flags.hypotheses_changed {
+            self.has_unsaved_changes = true;
             self.tree_open_hypotheses = true;
         }
-        if let Some(last) = self.agent_provenance.last() {
-            self.status_msg = format!("[{}] {} ({:.0} ms)", last.actor, last.summary, last.elapsed_ms);
+        let msg = if let Some(last) = self.agent_provenance.last() {
+            format!("[{}] {} ({:.0} ms)", last.actor, last.summary, last.elapsed_ms)
         } else {
-            self.status_msg = format!("[MCP Live] Executed {cmd_name}");
+            format!("[MCP Live] Executed {cmd_name}")
+        };
+        if is_mutating
+            || flags.volumes_changed
+            || flags.interp_changed
+            || flags.geobodies_changed
+            || flags.hypotheses_changed
+        {
+            self.push_toast(ToastLevel::Info, msg);
+        } else {
+            self.status_msg = msg;
         }
     }
 
@@ -1291,7 +1480,7 @@ impl SeisWorkstation {
                     .child("No agent commands received yet. Connect any MCP client to `./target/release/seistect-mcp` — it will automatically attach to this live window."),
             );
         } else {
-            for entry in self.agent_provenance.iter().rev().take(18) {
+            for entry in self.agent_provenance.iter().rev() {
                 prov_rows = prov_rows.child(
                     div()
                         .px(px(8.))
@@ -1453,40 +1642,103 @@ impl SeisWorkstation {
                                     )
                                     .child(
                                         div()
-                                            .id("agent-ro-toggle")
-                                            .px(px(8.))
-                                            .py(px(3.))
-                                            .rounded(px(5.))
-                                            .bg(if read_only {
-                                                c(0xf59e0b)
-                                            } else {
-                                                c(ACCENT_BLUE)
-                                            })
-                                            .cursor_pointer()
-                                            .text_size(px(10.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(if read_only {
-                                                rgb(0x0b0e14)
-                                            } else {
-                                                rgb(0xffffff)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.agent_read_only = !this.agent_read_only;
-                                                    this.status_msg = if this.agent_read_only {
-                                                        "MCP Live Bridge locked to Read-Only".into()
-                                                    } else {
-                                                        "MCP Live Bridge unlocked (Read + Write)".into()
-                                                    };
-                                                    cx.notify();
-                                                }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("agent-copy-mcp-cfg")
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded(px(5.))
+                                                    .bg(c(BG_CONTROL))
+                                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.))
+                                                    .text_color(c(TEXT_PRIMARY))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let mcp_cmd = std::env::current_exe()
+                                                                .ok()
+                                                                .and_then(|p| {
+                                                                    p.parent().map(|d| {
+                                                                        d.join("seistect-mcp")
+                                                                    })
+                                                                })
+                                                                .filter(|p| p.exists())
+                                                                .map(|p| {
+                                                                    p.to_string_lossy().to_string()
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    "./target/release/seistect-mcp"
+                                                                        .to_string()
+                                                                });
+                                                            let cfg = serde_json::to_string_pretty(
+                                                                &json!({
+                                                                    "mcpServers": {
+                                                                        "seistect": {
+                                                                            "command": mcp_cmd
+                                                                        }
+                                                                    }
+                                                                }),
+                                                            )
+                                                            .unwrap_or_default();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(cfg),
+                                                            );
+                                                            this.push_toast(
+                                                                ToastLevel::Success,
+                                                                "Copied MCP client config JSON to clipboard",
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("Copy MCP Config"),
                                             )
-                                            .child(if read_only {
-                                                "Unlock Live Mutations"
-                                            } else {
-                                                "Lock Read-Only"
-                                            }),
+                                            .child(
+                                                div()
+                                                    .id("agent-ro-toggle")
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded(px(5.))
+                                                    .bg(if read_only {
+                                                        c(0xf59e0b)
+                                                    } else {
+                                                        c(ACCENT_BLUE)
+                                                    })
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if read_only {
+                                                        rgb(0x0b0e14)
+                                                    } else {
+                                                        rgb(0xffffff)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.agent_read_only =
+                                                                !this.agent_read_only;
+                                                            this.status_msg = if this.agent_read_only
+                                                            {
+                                                                "MCP Live Bridge locked to Read-Only"
+                                                                    .into()
+                                                            } else {
+                                                                "MCP Live Bridge unlocked (Read + Write)"
+                                                                    .into()
+                                                            };
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(if read_only {
+                                                        "Unlock Live Mutations"
+                                                    } else {
+                                                        "Lock Read-Only"
+                                                    }),
+                                            ),
                                     ),
                             )
                             .child(
@@ -1539,8 +1791,10 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
+                            .id("agent-prov-scroll")
                             .flex_1()
-                            .overflow_hidden()
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
                             .child(prov_rows),
                     ),
             )
