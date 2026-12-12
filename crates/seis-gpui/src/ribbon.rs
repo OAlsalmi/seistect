@@ -503,7 +503,7 @@ impl SeisWorkstation {
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.open_segy_dialog();
+                        this.request_confirm_or_run(crate::state::PendingConfirm::OpenSegy);
                         cx.notify();
                     })),
                 ),
@@ -527,7 +527,7 @@ impl SeisWorkstation {
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.open_project_dialog();
+                        this.request_confirm_or_run(crate::state::PendingConfirm::OpenProject);
                         cx.notify();
                     })),
                 ),
@@ -539,7 +539,7 @@ impl SeisWorkstation {
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.load_f3_real_dataset();
+                        this.request_confirm_or_run(crate::state::PendingConfirm::LoadF3);
                         cx.notify();
                     })),
                 ),
@@ -551,7 +551,7 @@ impl SeisWorkstation {
                     false,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.reset_synthetic();
+                        this.request_confirm_or_run(crate::state::PendingConfirm::LoadSynthetic);
                         cx.notify();
                     })),
                 ),

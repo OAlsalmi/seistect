@@ -67,6 +67,32 @@ pub enum TreeSelection {
     Geobody(usize),
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub level: ToastLevel,
+    pub text: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingConfirm {
+    LoadF3,
+    LoadSynthetic,
+    OpenSegy,
+    OpenProject,
+    ClearHorizon(usize),
+    ClearFault(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeContextTarget {
     Volume(VolumeId),
@@ -341,6 +367,10 @@ pub struct SeisWorkstation {
     pub pick_undo_stack: Vec<PickUndoEntry>,
     pub pick_redo_stack: Vec<crate::export_hub::PickRedoEntry>,
     pub focus_handle: gpui::FocusHandle,
+    pub has_unsaved_changes: bool,
+    pub current_project_path: Option<PathBuf>,
+    pub toast: Option<ToastMessage>,
+    pub pending_confirm: Option<PendingConfirm>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
     pub flattener_env: Option<(PathBuf, PathBuf)>,
@@ -774,6 +804,10 @@ impl SeisWorkstation {
             pick_undo_stack: Vec::new(),
             pick_redo_stack: Vec::new(),
             focus_handle,
+            has_unsaved_changes: false,
+            current_project_path: None,
+            toast: None,
+            pending_confirm: None,
             flattener_env: detect_flattener_python(),
             flattener_params: FlattenerParams::default(),
             flattener_running: false,
@@ -794,6 +828,68 @@ impl SeisWorkstation {
             agent_provenance: Vec::new(),
             agent_next_seq: 1,
             agent_ops_count: 0,
+        }
+    }
+
+    pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {
+        let text = msg.into();
+        self.status_msg = text.clone();
+        self.toast = Some(ToastMessage {
+            level,
+            text,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub fn request_confirm_or_run(&mut self, action: PendingConfirm) {
+        let needs_confirm = match action {
+            PendingConfirm::ClearHorizon(hi) => {
+                self.horizons.get(hi).is_some_and(|h| h.pick_count() > 0 || !h.seeds.is_empty())
+            }
+            PendingConfirm::ClearFault(fi) => {
+                self.faults.get(fi).is_some_and(|f| f.total_points() > 0)
+            }
+            PendingConfirm::LoadF3
+            | PendingConfirm::LoadSynthetic
+            | PendingConfirm::OpenSegy
+            | PendingConfirm::OpenProject => self.has_unsaved_changes,
+        };
+        if needs_confirm {
+            self.pending_confirm = Some(action);
+        } else {
+            self.execute_confirmed_action(action);
+        }
+    }
+
+    pub fn execute_confirmed_action(&mut self, action: PendingConfirm) {
+        self.pending_confirm = None;
+        match action {
+            PendingConfirm::LoadF3 => self.load_f3_real_dataset(),
+            PendingConfirm::LoadSynthetic => self.reset_synthetic(),
+            PendingConfirm::OpenSegy => self.open_segy_dialog(),
+            PendingConfirm::OpenProject => self.open_project_dialog(),
+            PendingConfirm::ClearHorizon(hi) => {
+                if let Some(h) = self.horizons.get_mut(hi) {
+                    let name = h.name.clone();
+                    h.clear();
+                    self.has_unsaved_changes = true;
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.push_toast(ToastLevel::Warning, format!("Cleared all picks on '{name}'"));
+                }
+            }
+            PendingConfirm::ClearFault(fi) => {
+                if let Some(f) = self.faults.get_mut(fi) {
+                    let name = f.name.clone();
+                    f.clear();
+                    self.has_unsaved_changes = true;
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.push_toast(ToastLevel::Warning, format!("Cleared all sticks on '{name}'"));
+                }
+            }
         }
     }
 
@@ -1203,6 +1299,7 @@ impl SeisWorkstation {
             self.pick_undo_stack
                 .push(PickUndoEntry::PointPick(self.active_pointset));
             self.pick_redo_stack.clear();
+            self.has_unsaved_changes = true;
             self.status_msg = format!(
                 "Added Pick-{idx} to '{}' (IL {}, XL {}, Z {:.0}{}, Amp {:+.3})",
                 ps.name,
@@ -1495,6 +1592,8 @@ impl SeisWorkstation {
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
+        self.has_unsaved_changes = false;
+        self.current_project_path = None;
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
@@ -1624,6 +1723,7 @@ impl SeisWorkstation {
             self.pick_undo_stack
                 .push(PickUndoEntry::HorizonSeed(h_idx));
             self.pick_redo_stack.clear();
+            self.has_unsaved_changes = true;
         }
         self.retrack_active_horizon();
     }
@@ -1657,6 +1757,7 @@ impl SeisWorkstation {
             flt.add_pick(hit.il_f, hit.xl_f, hit.z_f);
             self.pick_undo_stack.push(PickUndoEntry::FaultPick(f_idx));
             self.pick_redo_stack.clear();
+            self.has_unsaved_changes = true;
             self.dirty_interp = true;
             self.dirty_section_2d = true;
             self.dirty_frame = true;
@@ -1954,6 +2055,8 @@ impl SeisWorkstation {
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
+        self.has_unsaved_changes = false;
+        self.current_project_path = None;
         self.normalize_all_window_vis();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;

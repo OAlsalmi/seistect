@@ -79,6 +79,18 @@ impl Render for SeisWorkstation {
                 let mods = &ev.keystroke.modifiers;
                 let cmd = mods.control || mods.platform;
 
+                // Handle confirmation modal keys first
+                if let Some(action) = this.pending_confirm {
+                    if key == "escape" {
+                        this.pending_confirm = None;
+                        cx.notify();
+                    } else if key == "enter" || key == "return" {
+                        this.execute_confirmed_action(action);
+                        cx.notify();
+                    }
+                    return;
+                }
+
                 // Swallow all keys behind open modal overlays (Escape closes the topmost one).
                 let any_modal = this.export_modal_open
                     || this.guide_modal_open
@@ -300,6 +312,12 @@ impl Render for SeisWorkstation {
         }
         if self.tree_context_menu.is_some() {
             root = root.child(self.render_tree_context_menu(cx));
+        }
+        if let Some(toast_el) = self.render_toast_overlay(cx) {
+            root = root.child(toast_el);
+        }
+        if let Some(confirm_el) = self.render_confirm_modal(cx) {
+            root = root.child(confirm_el);
         }
         root
     }

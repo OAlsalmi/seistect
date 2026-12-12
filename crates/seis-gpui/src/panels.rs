@@ -703,12 +703,9 @@ impl SeisWorkstation {
                         "Clear",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(h) = this.horizons.get_mut(this.active_horizon) {
-                                h.clear();
-                                this.dirty_interp = true;
-                                this.mark_frame_dirty();
-                                cx.notify();
-                            }
+                            let hi = this.active_horizon;
+                            this.request_confirm_or_run(crate::state::PendingConfirm::ClearHorizon(hi));
+                            cx.notify();
                         }),
                     ))
                     .child(icon_action_button(
@@ -836,13 +833,8 @@ impl SeisWorkstation {
                         false,
                         cx.listener(|this, _, _, cx| {
                             let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
-                            if let Some(f) = this.faults.get_mut(fi) {
-                                f.clear();
-                                this.dirty_interp = true;
-                                this.dirty_section_2d = true;
-                                this.mark_frame_dirty();
-                                cx.notify();
-                            }
+                            this.request_confirm_or_run(crate::state::PendingConfirm::ClearFault(fi));
+                            cx.notify();
                         }),
                     )),
             );
@@ -1917,6 +1909,46 @@ impl SeisWorkstation {
                 )),
         );
 
+        let msg_lc = self.status_msg.to_ascii_lowercase();
+        let status_col = if msg_lc.contains("fail")
+            || msg_lc.contains("error")
+            || msg_lc.contains("cannot")
+            || msg_lc.contains("not found")
+        {
+            c(0xf87171)
+        } else if msg_lc.contains("warn") || msg_lc.contains("cleared") {
+            c(0xfbbf24)
+        } else {
+            c(TEXT_SECONDARY)
+        };
+
+        let mut left_status = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .overflow_hidden();
+        if self.has_unsaved_changes {
+            left_status = left_status.child(
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .bg(rgba(0xf59e0b2a))
+                    .border_1()
+                    .border_color(c(0xf59e0b))
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(0xfbbf24))
+                    .child("● Unsaved"),
+            );
+        }
+        left_status = left_status.child(
+            div()
+                .overflow_hidden()
+                .text_color(status_col)
+                .child(self.status_msg.clone()),
+        );
+
         div()
             .w_full()
             .h(px(26.))
@@ -1930,14 +1962,212 @@ impl SeisWorkstation {
             .gap(px(10.))
             .text_size(px(11.))
             .text_color(c(TEXT_MUTED))
-            .child(
-                div()
-                    .overflow_hidden()
-                    .text_color(c(TEXT_SECONDARY))
-                    .child(self.status_msg.clone()),
-            )
+            .child(left_status)
             .child(right_bar)
             .into_any_element()
+    }
+
+    /// Floating severity-styled toast banner (auto-fades after 6s, clickable to dismiss).
+    pub fn render_toast_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        if toast.created_at.elapsed().as_secs_f32() > 6.0 {
+            return None;
+        }
+        let (accent, badge) = match toast.level {
+            crate::state::ToastLevel::Success => (0x34d399, "OK"),
+            crate::state::ToastLevel::Warning => (0xfbbf24, "WARN"),
+            crate::state::ToastLevel::Error => (0xf87171, "ERR"),
+            crate::state::ToastLevel::Info => (ACCENT_BLUE, "INFO"),
+        };
+        Some(
+            div()
+                .id("toast-overlay-banner")
+                .absolute()
+                .bottom(px(36.))
+                .right(px(14.))
+                .max_w(px(460.))
+                .px(px(11.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(c(0x141b26))
+                .border_1()
+                .border_color(c(accent))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .bg(c(accent))
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(0x0b0e14))
+                        .child(badge),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.))
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(toast.text.clone()),
+                )
+                .child(
+                    div()
+                        .id("toast-dismiss-btn")
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_MUTED))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toast = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("×"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Confirmation modal guarding destructive clears and unsaved dataset switches.
+    pub fn render_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let action = self.pending_confirm?;
+        let (title, body, confirm_lbl) = match action {
+            crate::state::PendingConfirm::LoadF3 => (
+                "Unsaved Changes — Load F3 Real 3D?",
+                "Switching surveys will discard unsaved horizons, faults, and picks. Save your project first (Ctrl+S) or continue.",
+                "Load F3",
+            ),
+            crate::state::PendingConfirm::LoadSynthetic => (
+                "Unsaved Changes — Reset to Synthetic Basin?",
+                "Switching to the Synthetic Basin will discard unsaved interpretations. Save first (Ctrl+S) or continue.",
+                "Load Synthetic",
+            ),
+            crate::state::PendingConfirm::OpenSegy => (
+                "Unsaved Changes — Open SEG-Y?",
+                "Importing a new SEG-Y cube will replace the current workspace interpretations.",
+                "Open SEG-Y",
+            ),
+            crate::state::PendingConfirm::OpenProject => (
+                "Unsaved Changes — Open Project?",
+                "Loading another project file will replace your current unsaved interpretations.",
+                "Open Project",
+            ),
+            crate::state::PendingConfirm::ClearHorizon(_) => (
+                "Clear Active Horizon?",
+                "This removes all seeds and tracked traces from the active horizon.",
+                "Clear Horizon",
+            ),
+            crate::state::PendingConfirm::ClearFault(_) => (
+                "Clear Active Fault?",
+                "This removes all fault sticks and points from the active fault.",
+                "Clear Fault",
+            ),
+        };
+
+        Some(
+            div()
+                .id("confirm-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x04070dcc))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.pending_confirm = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("confirm-modal-card")
+                        .w(px(400.))
+                        .p(px(16.))
+                        .rounded(px(10.))
+                        .bg(c(crate::theme::BG_CARD))
+                        .border_1()
+                        .border_color(c(0xf59e0b))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .pt(px(4.))
+                                .child(
+                                    div()
+                                        .id("confirm-cancel-btn")
+                                        .px(px(12.))
+                                        .py(px(5.))
+                                        .rounded(px(6.))
+                                        .bg(c(BG_CONTROL))
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_confirm = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-ok-btn")
+                                        .px(px(12.))
+                                        .py(px(5.))
+                                        .rounded(px(6.))
+                                        .bg(c(0xdc2626))
+                                        .hover(|s| s.bg(c(0xef4444)))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.execute_confirmed_action(action);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(confirm_lbl),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 

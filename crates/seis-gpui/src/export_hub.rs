@@ -42,6 +42,8 @@ pub enum PickRedoEntry {
 pub struct SeisProjectFile {
     pub version: u32,
     pub survey_name: String,
+    #[serde(default)]
+    pub survey_dims: [usize; 3],
     pub il_idx: usize,
     pub xl_idx: usize,
     pub z_idx: usize,
@@ -52,10 +54,32 @@ pub struct SeisProjectFile {
     pub camera_distance: f32,
     pub primary_mapper: ColorMapper,
     pub overlay_mapper: ColorMapper,
+    #[serde(default)]
+    pub overlay_enabled: bool,
+    #[serde(default)]
+    pub vol_render_enabled: bool,
+    #[serde(default)]
+    pub vol_render_deadband: f32,
+    #[serde(default)]
+    pub vol_render_density: f32,
     pub horizons: Vec<Horizon3D>,
     pub faults: Vec<FaultSurface>,
     pub point_sets: Vec<PointSet3D>,
     pub wells: Vec<WellBore>,
+    #[serde(default)]
+    pub geobodies: Vec<seis_interp::Geobody3D>,
+    #[serde(default)]
+    pub hypotheses: Vec<seis_interp::GeologicalHypothesis>,
+    #[serde(default)]
+    pub viz_tabs: Vec<crate::viz_tabs::VizWindow>,
+    #[serde(default)]
+    pub active_viz_tab: usize,
+    #[serde(default)]
+    pub tile_split_mode: bool,
+    #[serde(default)]
+    pub pinned_log_wells: Vec<usize>,
+    #[serde(default)]
+    pub pinned_log_tracks: Vec<String>,
 }
 
 /// Render a 2D `SliceData` with a `ColorMapper` into an RGBA image for PNG export.
@@ -556,9 +580,11 @@ impl SeisWorkstation {
     }
 
     fn build_project_snapshot(&self) -> SeisProjectFile {
+        let s = self.volume.survey();
         SeisProjectFile {
-            version: 1,
-            survey_name: self.volume.survey().name.clone(),
+            version: 2,
+            survey_name: s.name.clone(),
+            survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
             il_idx: self.il_idx,
             xl_idx: self.xl_idx,
             z_idx: self.z_idx,
@@ -569,29 +595,67 @@ impl SeisWorkstation {
             camera_distance: self.camera.distance,
             primary_mapper: self.primary_mapper.clone(),
             overlay_mapper: self.overlay_mapper.clone(),
+            overlay_enabled: self.overlay_enabled,
+            vol_render_enabled: self.vol_render.enabled,
+            vol_render_deadband: self.vol_render.deadband,
+            vol_render_density: self.vol_render.density,
             horizons: self.horizons.clone(),
             faults: self.faults.clone(),
             point_sets: self.point_sets.clone(),
             wells: self.wells.clone(),
+            geobodies: self.geobodies.clone(),
+            hypotheses: self.hypotheses.clone(),
+            viz_tabs: self.viz_tabs.clone(),
+            active_viz_tab: self.active_viz_tab,
+            tile_split_mode: self.tile_split_mode,
+            pinned_log_wells: self.pinned_log_wells.clone(),
+            pinned_log_tracks: self.pinned_log_tracks.clone(),
         }
     }
 
-    /// Save interpretation workspace (horizons, faults, points, wells, camera, slices) to `.stproj.json`.
+    fn write_project_to_path(&mut self, path: &std::path::Path) {
+        self.sync_runtime_into_active_tab();
+        let snap = self.build_project_snapshot();
+        match serde_json::to_string_pretty(&snap) {
+            Ok(json) => match std::fs::write(path, json) {
+                Ok(()) => {
+                    self.current_project_path = Some(path.to_path_buf());
+                    self.has_unsaved_changes = false;
+                    self.push_toast(
+                        crate::state::ToastLevel::Success,
+                        format!("Saved project to {}", path.display()),
+                    );
+                }
+                Err(e) => self.push_toast(
+                    crate::state::ToastLevel::Error,
+                    format!("Project save failed: {e}"),
+                ),
+            },
+            Err(e) => self.push_toast(
+                crate::state::ToastLevel::Error,
+                format!("Project serialize error: {e}"),
+            ),
+        }
+    }
+
+    /// Save interpretation workspace: overwrites `current_project_path` if set, otherwise opens Save As.
     pub fn save_project_dialog(&mut self) {
+        if let Some(existing) = self.current_project_path.clone() {
+            self.write_project_to_path(&existing);
+            return;
+        }
+        self.save_project_as_dialog();
+    }
+
+    /// Save interpretation workspace to a chosen `.stproj.json` path.
+    pub fn save_project_as_dialog(&mut self) {
         let suggested = format!("{}.stproj.json", sanitize_filename(&self.volume.survey().name));
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&suggested)
             .add_filter("SeisTect Project", &["json", "stproj.json"])
             .save_file()
         {
-            let snap = self.build_project_snapshot();
-            match serde_json::to_string_pretty(&snap) {
-                Ok(json) => match std::fs::write(&path, json) {
-                    Ok(()) => self.status_msg = format!("Saved project to {}", path.display()),
-                    Err(e) => self.status_msg = format!("Project save failed: {e}"),
-                },
-                Err(e) => self.status_msg = format!("Project serialize error: {e}"),
-            }
+            self.write_project_to_path(&path);
         }
     }
 
@@ -606,7 +670,9 @@ impl SeisWorkstation {
                 .and_then(|txt| serde_json::from_str::<SeisProjectFile>(&txt).map_err(|e| e.to_string()))
             {
                 Ok(proj) => {
-                    let s = self.volume.survey();
+                    let s = self.volume.survey().clone();
+                    let dim_mismatch = proj.survey_dims != [0, 0, 0]
+                        && proj.survey_dims != [s.n_il(), s.n_xl(), s.n_z()];
                     self.il_idx = proj.il_idx.min(s.n_il().saturating_sub(1));
                     self.xl_idx = proj.xl_idx.min(s.n_xl().saturating_sub(1));
                     self.z_idx = proj.z_idx.min(s.n_z().saturating_sub(1));
@@ -617,12 +683,41 @@ impl SeisWorkstation {
                     self.camera.distance = proj.camera_distance;
                     self.primary_mapper = proj.primary_mapper;
                     self.overlay_mapper = proj.overlay_mapper;
+                    self.overlay_enabled = proj.overlay_enabled;
+                    if proj.version >= 2 {
+                        self.vol_render.enabled = proj.vol_render_enabled;
+                        if proj.vol_render_deadband > 0.0 {
+                            self.vol_render.deadband = proj.vol_render_deadband.clamp(0.0, 0.95);
+                        }
+                        if proj.vol_render_density > 0.0 {
+                            self.vol_render.density = proj.vol_render_density.clamp(0.1, 10.0);
+                        }
+                        self.geobodies = proj.geobodies;
+                        self.hypotheses = proj.hypotheses;
+                        self.pinned_log_wells = proj.pinned_log_wells;
+                        self.pinned_log_tracks = proj.pinned_log_tracks;
+                        if !proj.viz_tabs.is_empty() {
+                            self.viz_tabs = proj.viz_tabs;
+                            self.active_viz_tab =
+                                proj.active_viz_tab.min(self.viz_tabs.len().saturating_sub(1));
+                            self.tile_split_mode =
+                                proj.tile_split_mode && self.viz_tabs.len() >= 2;
+                            self.next_viz_tab_id = self
+                                .viz_tabs
+                                .iter()
+                                .map(|t| t.id)
+                                .max()
+                                .unwrap_or(0)
+                                + 1;
+                        }
+                    }
                     if !proj.horizons.is_empty() {
                         self.horizons = proj.horizons;
                         self.active_horizon = 0;
                     }
                     if !proj.faults.is_empty() {
                         self.faults = proj.faults;
+                        self.active_fault = 0;
                     }
                     if !proj.point_sets.is_empty() {
                         self.point_sets = proj.point_sets;
@@ -635,6 +730,8 @@ impl SeisWorkstation {
                     }
                     self.pick_undo_stack.clear();
                     self.pick_redo_stack.clear();
+                    self.has_unsaved_changes = false;
+                    self.current_project_path = Some(path.clone());
                     self.normalize_all_window_vis();
                     self.apply_tab_to_runtime(self.active_viz_tab);
                     self.dirty_geom = true;
@@ -644,9 +741,29 @@ impl SeisWorkstation {
                     self.section_2d_dirty_axes = [true, true, true];
                     self.dirty_frame = true;
                     self.refresh_all_slices();
-                    self.status_msg = format!("Loaded project '{}'", path.display());
+                    if dim_mismatch {
+                        self.push_toast(
+                            crate::state::ToastLevel::Warning,
+                            format!(
+                                "Loaded '{}' — survey dimensions {:?} differ from active cube {}×{}×{}",
+                                path.display(),
+                                proj.survey_dims,
+                                s.n_il(),
+                                s.n_xl(),
+                                s.n_z()
+                            ),
+                        );
+                    } else {
+                        self.push_toast(
+                            crate::state::ToastLevel::Success,
+                            format!("Loaded project '{}'", path.display()),
+                        );
+                    }
                 }
-                Err(e) => self.status_msg = format!("Project load failed: {e}"),
+                Err(e) => self.push_toast(
+                    crate::state::ToastLevel::Error,
+                    format!("Project load failed: {e}"),
+                ),
             }
         }
     }

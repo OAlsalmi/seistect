@@ -3,6 +3,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
+use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
 use crate::state::SeisWorkstation;
@@ -52,7 +53,7 @@ impl DisplaySupport {
 }
 
 /// Display mode for a horizontal `Map2D` window (Z-Slice, Spectral RGB, Horizon Attribute, Isopach, or Stratal).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Map2DMode {
     ZSlice,
     SpectralRgb,
@@ -78,7 +79,7 @@ impl Map2DMode {
 }
 
 /// Type of visualization hosted inside a closable tab / tile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VizWindowKind {
     /// Full 3D spatial scene (slices, volumetric cloud, 3D surfaces, faults, points, wellbores).
     Scene3D,
@@ -270,7 +271,7 @@ impl TreeObjectKind {
 }
 
 /// Independent per-window visibility state controlled by the Object Tree checkboxes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowVisibility {
     pub show_inline: bool,
     pub show_crossline: bool,
@@ -411,7 +412,7 @@ impl WindowVisibility {
 }
 
 /// An open visualization window tab (3D Scene, 2D Section, 2D Map, Well Log, or Wheeler Window).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VizWindow {
     pub id: u64,
     pub kind: VizWindowKind,
