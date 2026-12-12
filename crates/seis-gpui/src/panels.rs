@@ -598,29 +598,39 @@ impl SeisWorkstation {
                 div()
                     .flex()
                     .gap(px(4.))
-                    .children([TrackEvent::Peak, TrackEvent::Trough].into_iter().enumerate().map(|(ei, ev)| {
-                        let active = self.tracker_cfg.event == ev;
-                        div()
-                            .id(("track-ev", ei))
-                            .flex_1()
-                            .py(px(4.))
-                            .rounded(px(5.))
-                            .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
-                            .cursor_pointer()
-                            .flex()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.tracker_cfg.event = ev;
-                                    this.retrack_active_horizon();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(ev.name())
-                    })),
+                    .children(
+                        [
+                            (TrackEvent::Peak, "Peak+"),
+                            (TrackEvent::Trough, "Trough-"),
+                            (TrackEvent::ZeroCrossingPosNeg, "Zero+-"),
+                            (TrackEvent::ZeroCrossingNegPos, "Zero-+"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ei, (ev, lbl))| {
+                            let active = self.tracker_cfg.event == ev;
+                            div()
+                                .id(("track-ev", ei))
+                                .flex_1()
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                                .cursor_pointer()
+                                .flex()
+                                .justify_center()
+                                .text_size(px(10.))
+                                .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.tracker_cfg.event = ev;
+                                        this.retrack_active_horizon();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(lbl)
+                        }),
+                    ),
             )
             .child(labeled_slider(
                 "Fault Stop Strictness",
@@ -713,9 +723,15 @@ impl SeisWorkstation {
                     )),
             );
 
-        // Faults card
-        let flt_vis = self.faults.first().is_some_and(|f| f.visible);
-        let flt_pts = self.faults.first().map(|f| f.total_points()).unwrap_or(0);
+        // Faults card (multi-fault aware)
+        let active_fi = self.active_fault.min(self.faults.len().saturating_sub(1));
+        let flt_vis = self.faults.get(active_fi).is_some_and(|f| f.visible);
+        let flt_pts = self.faults.get(active_fi).map(|f| f.total_points()).unwrap_or(0);
+        let flt_name = self
+            .faults
+            .get(active_fi)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "Fault-1".into());
         let fault_card = card("FAULT STICKS")
             .child(
                 div()
@@ -731,8 +747,8 @@ impl SeisWorkstation {
                                 "sw-flt",
                                 flt_vis,
                                 ACCENT_FAULT,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(f) = this.faults.first_mut() {
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(f) = this.faults.get_mut(active_fi) {
                                         f.visible = !f.visible;
                                         this.dirty_interp = true;
                                         this.mark_frame_dirty();
@@ -744,14 +760,40 @@ impl SeisWorkstation {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child("Fault-1"),
+                                    .child(flt_name),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(c(TEXT_MUTED))
-                            .child(format!("{flt_pts} pts")),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!("{flt_pts} pts")),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-add-fault")
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(c(ACCENT_FAULT))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.add_new_fault();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ New"),
+                            ),
                     ),
             )
             .child(
@@ -764,12 +806,13 @@ impl SeisWorkstation {
                         ACCENT_FAULT,
                         "Stick",
                         self.interaction_mode == InteractionMode::PickFaultStick,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(f) = this.faults.first_mut() {
+                        cx.listener(move |this, _, _, cx| {
+                            let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                            if let Some(f) = this.faults.get_mut(fi) {
                                 f.start_new_stick();
                             }
                             this.interaction_mode = InteractionMode::PickFaultStick;
-                            this.status_msg = "Click along a fault plane on any 3D/2D slice".into();
+                            this.status_msg = "Click along a fault plane on any 3D/2D slice (Alt+Drag to orbit)".into();
                             cx.notify();
                         }),
                     ))
@@ -791,9 +834,11 @@ impl SeisWorkstation {
                         "Clear",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(f) = this.faults.first_mut() {
+                            let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                            if let Some(f) = this.faults.get_mut(fi) {
                                 f.clear();
                                 this.dirty_interp = true;
+                                this.dirty_section_2d = true;
                                 this.mark_frame_dirty();
                                 cx.notify();
                             }

@@ -26,6 +26,13 @@ impl SeisWorkstation {
         let bounds_cell = self.viewport_bounds.clone();
         let last_logical = self.last_logical_px;
         let frame_img = self.frame_image.clone();
+        let in_pick_mode = matches!(
+            self.interaction_mode,
+            InteractionMode::PickHorizonSeed
+                | InteractionMode::PickFaultStick
+                | InteractionMode::PickPoint
+        );
+        let is_dragging = self.drag_action.is_some();
 
         let mut container = div()
             .id("viewport-3d-root")
@@ -33,13 +40,22 @@ impl SeisWorkstation {
             .h_full()
             .relative()
             .overflow_hidden()
-            .bg(c(0x0a0d13))
-            // 3D Mouse Down: Pick & Drag Slice directly, Orbit on empty space / Alt+Drag, or Explicit Pick Mode
+            .bg(c(0x0a0d13));
+        container = if in_pick_mode {
+            container.cursor_crosshair()
+        } else if is_dragging {
+            container.cursor_grabbing()
+        } else {
+            container.cursor_grab()
+        };
+        let mut container = container
+            // 3D Mouse Down: Alt+Drag always orbits; double-click focuses; picks commit on MouseUp
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
                     this.context_menu_pos = None;
                     this.last_mouse_pos = Some(ev.position);
+                    this.pending_pick_down = None;
                     let mhit = this.raycast_viewport_pos(ev.position);
                     this.hovered_slice = mhit.map(|m| m.slice);
                     this.hovered_hit = mhit.map(|m| m.hit);
@@ -63,30 +79,32 @@ impl SeisWorkstation {
                         return;
                     }
 
-                    // Explicit interpretation pick modes ONLY (never spawn a surface on normal clicks!)
-                    if matches!(
+                    // Alt+Left-Drag ALWAYS orbits the 3D camera — even inside pick modes!
+                    if ev.modifiers.alt {
+                        this.drag_action = Some(DragAction::Orbit);
+                        return;
+                    }
+
+                    // Explicit interpretation pick modes OR Shift+Click quick-pick (committed on MouseUp)
+                    let is_pick_mode = matches!(
                         this.interaction_mode,
                         InteractionMode::PickHorizonSeed
                             | InteractionMode::PickFaultStick
                             | InteractionMode::PickPoint
-                    ) {
+                    );
+                    if is_pick_mode || ev.modifiers.shift {
                         if let Some(m) = mhit {
-                            let h = m.hit;
-                            if this.interaction_mode == InteractionMode::PickHorizonSeed {
-                                this.pick_horizon_seed_at_hit(h);
-                            } else if this.interaction_mode == InteractionMode::PickFaultStick {
-                                this.pick_fault_at_hit(h);
-                            } else if this.interaction_mode == InteractionMode::PickPoint {
-                                this.pick_point_at(h.il_f, h.xl_f, h.z_f);
-                            }
-                            cx.notify();
+                            this.pending_pick_down =
+                                Some((ev.position, m.hit, !is_pick_mode && ev.modifiers.shift));
+                        } else if is_pick_mode {
+                            // Dragging empty space in pick mode orbits smoothly
+                            this.drag_action = Some(DragAction::Orbit);
                         }
                         return;
                     }
 
-                    // Orbit-only mode or Alt+Left-Drag always orbits the 3D camera
-                    let force_orbit =
-                        this.interaction_mode == InteractionMode::SlideSlice || ev.modifiers.alt;
+                    // Orbit-only mode forces camera orbit; Navigate allows direct slice drag
+                    let force_orbit = this.interaction_mode == InteractionMode::SlideSlice;
                     if !force_orbit && let Some(m) = mhit {
                         let start_idx = match m.slice {
                             SliceRef::Primary(ax) => {
@@ -132,7 +150,24 @@ impl SeisWorkstation {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                    if let Some((down_pos, hit, shift_quick)) = this.pending_pick_down.take() {
+                        let dx = f32::from(ev.position.x - down_pos.x);
+                        let dy = f32::from(ev.position.y - down_pos.y);
+                        if dx * dx + dy * dy <= 25.0 {
+                            if shift_quick
+                                || this.interaction_mode == InteractionMode::PickHorizonSeed
+                            {
+                                this.pick_horizon_seed_at_hit(hit);
+                            } else if this.interaction_mode == InteractionMode::PickFaultStick {
+                                this.pick_fault_at_hit(hit);
+                            } else if this.interaction_mode == InteractionMode::PickPoint {
+                                this.pick_point_at(hit.il_f, hit.xl_f, hit.z_f);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
                     let was_busy = this.drag_action.is_some() || this.colorbar_dragging;
                     this.drag_action = None;
                     this.colorbar_dragging = false;
@@ -204,7 +239,10 @@ impl SeisWorkstation {
                             this.primary_mapper.clip_min = mid - half;
                             this.primary_mapper.clip_max = mid + half;
                         }
+                        this.dirty_luts = true;
                         this.dirty_random_img = true;
+                        this.dirty_section_2d = true;
+                        this.section_2d_dirty_axes = [true, true, true];
                         this.note_interactive_motion();
                         cx.notify();
                     }
@@ -234,7 +272,8 @@ impl SeisWorkstation {
                                 cx.notify();
                             }
                             DragAction::Pan => {
-                                this.camera.pan(dx, dy);
+                                let bh = f32::from(this.viewport_bounds.get().size.height);
+                                this.camera.pan_viewport(dx, dy, bh);
                                 this.note_interactive_motion();
                                 cx.notify();
                             }
@@ -276,10 +315,9 @@ impl SeisWorkstation {
                 } else {
                     None
                 };
-                let cursor_moved = this.viewport_cursor_xy != new_cursor;
                 this.viewport_cursor_xy = new_cursor;
 
-                // Throttled hover raycast: only repaint when rounded voxel changes; only re-render 3D when hovered slice changes!
+                // Throttled hover raycast: only repaint when rounded voxel or hovered slice changes!
                 if this.context_menu_pos.is_none() {
                     let prev_slice = this.hovered_slice;
                     let prev_voxel = this.hovered_voxel;
@@ -302,30 +340,47 @@ impl SeisWorkstation {
                             this.mark_frame_dirty();
                         }
                         cx.notify();
-                    } else if cursor_moved {
-                        cx.notify();
                     }
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(p) => p.y * 28.0,
-                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                let (dy_lines, dy_px) = match ev.delta {
+                    ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
+                    ScrollDelta::Pixels(p) => (f32::from(p.y) / 28.0, f32::from(p.y)),
                 };
-                if dy.abs() < 0.01 {
+                if dy_px.abs() < 0.01 {
                     return;
                 }
                 if (ev.modifiers.shift || ev.modifiers.alt)
                     && let Some(sl_ref) = this.hovered_slice
                 {
-                    let step = if dy > 0.0 { 1 } else { -1 };
+                    let step = if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                        if dy_lines > 0.0 { 1 } else { -1 }
+                    } else {
+                        this.scroll_3d_accum += dy_px;
+                        if this.scroll_3d_accum.abs() < 24.0 {
+                            return;
+                        }
+                        let s = (this.scroll_3d_accum / 24.0).trunc() as isize;
+                        this.scroll_3d_accum -= s as f32 * 24.0;
+                        s
+                    };
                     match sl_ref {
                         SliceRef::Primary(ax) => this.nudge_slice(ax, step),
                         SliceRef::Extra(id) => this.nudge_extra_slice(id, step),
                     }
                     this.note_interactive_motion();
                 } else {
-                    this.camera.zoom(dy);
+                    let cursor_world = this.hovered_hit.map(|h| {
+                        seis_interp::grid_to_scene(
+                            this.volume.survey(),
+                            h.il_f,
+                            h.xl_f,
+                            h.z_f,
+                            this.z_exaggeration,
+                        )
+                    });
+                    this.camera.zoom_toward(dy_px, cursor_world);
                     this.note_interactive_motion();
                 }
                 cx.notify();
@@ -335,8 +390,8 @@ impl SeisWorkstation {
                 canvas(
                     move |bounds, window, _cx| {
                         let scale = window.scale_factor();
-                        let bw = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 2560);
-                        let bh = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 1600);
+                        let bw = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 3840);
+                        let bh = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 2160);
                         bounds_cell.set(bounds);
                         if (bw, bh) != last_logical {
                             window.refresh();
@@ -374,11 +429,136 @@ impl SeisWorkstation {
             );
         }
 
+        // Empty-canvas onboarding callout when all 3D layers are currently hidden
+        let anything_visible = self.show_inline
+            || self.show_crossline
+            || self.show_zslice
+            || self.vol_render.enabled
+            || self.extra_slices.iter().any(|s| s.visible)
+            || self.horizons.iter().any(|h| h.visible)
+            || self.faults.iter().any(|f| f.visible)
+            || self.point_sets.iter().any(|p| p.visible)
+            || self.wells.iter().any(|w| w.visible)
+            || self.geobodies.iter().any(|g| g.visible);
+        if !anything_visible && self.renderer_err.is_none() {
+            container = container.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(14.))
+                            .rounded(px(10.))
+                            .bg(hud_bg())
+                            .border_1()
+                            .border_color(c(BORDER_STRONG))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("3D Canvas Ready — No Layers Checked"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child("Check volumes or slices in the Input Tree, press [1][2][3], or click below:"),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-3d-show-slices")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .bg(c(ACCENT_BLUE))
+                                    .hover(|s| s.bg(c(crate::theme::ACCENT_BLUE_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.show_inline = true;
+                                            this.show_crossline = true;
+                                            this.sync_runtime_into_active_tab();
+                                            this.mark_frame_dirty();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Show Inline + Crossline"),
+                            ),
+                    ),
+            );
+        }
+
+        // Active Pick Mode target badge (top-center)
+        if in_pick_mode {
+            let pick_label = match self.interaction_mode {
+                InteractionMode::PickHorizonSeed => {
+                    let h_name = self
+                        .horizons
+                        .get(self.active_horizon)
+                        .map(|h| h.name.as_str())
+                        .unwrap_or("Horizon");
+                    format!(
+                        "Picking Horizon: {h_name}  ·  Snap: {}  ·  Alt+Drag: Orbit  ·  Esc: Done",
+                        self.tracker_cfg.event.name()
+                    )
+                }
+                InteractionMode::PickFaultStick => {
+                    let f_name = self
+                        .faults
+                        .get(self.active_fault)
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("Fault");
+                    format!("Picking Fault Stick: {f_name}  ·  Alt+Drag: Orbit  ·  Esc: Done")
+                }
+                InteractionMode::PickPoint => {
+                    let p_name = self
+                        .point_sets
+                        .get(self.active_pointset)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("Points");
+                    format!("Picking 3D Point: {p_name}  ·  Alt+Drag: Orbit  ·  Esc: Done")
+                }
+                _ => String::new(),
+            };
+            container = container.child(
+                div()
+                    .absolute()
+                    .top(px(54.))
+                    .left(px(12.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .bg(rgba(0x1d3458ee))
+                    .border_1()
+                    .border_color(c(ACCENT_BLUE))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xffffff))
+                    .child(pick_label),
+            );
+        }
+
         // Floating Zed-glass HUD overlays directly on the 3D scene
         container = container
             .child(self.render_hud_top_left(cx))
             .child(self.render_hud_top_right(cx))
             .child(self.render_hud_right_colorbar(cx))
+            .child(self.render_hud_orientation_triad())
             .child(self.render_hud_bottom_left())
             .child(self.render_hud_bottom_right(cx));
 
@@ -466,6 +646,8 @@ impl SeisWorkstation {
             .border_1()
             .border_color(hud_border())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(self.hud_slice_chip(
                 "chip-il",
                 il_lbl,
@@ -716,6 +898,8 @@ impl SeisWorkstation {
             .border_1()
             .border_color(hud_border())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(self.mode_chip("mode-orbit", InteractionMode::Navigate, Icon::MoveSlice, "Drag Slice", cx))
             .child(self.mode_chip("mode-slide", InteractionMode::SlideSlice, Icon::Orbit, "Orbit", cx))
             .child(self.mode_chip("mode-seed", InteractionMode::PickHorizonSeed, Icon::Horizon, "Seed", cx))
@@ -826,6 +1010,12 @@ impl SeisWorkstation {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if mode == InteractionMode::PickFaultStick {
+                        let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                        if let Some(f) = this.faults.get_mut(fi) {
+                            f.start_new_stick();
+                        }
+                    }
                     this.interaction_mode = mode;
                     cx.notify();
                 }),
@@ -863,6 +1053,8 @@ impl SeisWorkstation {
             .border_1()
             .border_color(hud_border())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .text_size(px(10.))
@@ -954,8 +1146,91 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
+    /// Interactive 3D Orientation Triad & North Arrow honoring survey azimuth and live camera rotation.
+    fn render_hud_orientation_triad(&self) -> AnyElement {
+        let yaw = self.camera.yaw;
+        let pitch = self.camera.pitch;
+        let az = self.volume.survey().azimuth_deg.to_radians();
+        let view_rot = glam::Mat3::from_rotation_x(-pitch) * glam::Mat3::from_rotation_y(-yaw);
+        // Survey axes in scene coordinates: +X = XL, -Z = IL, -Y = Depth down
+        let north_world = glam::Vec3::new(az.sin(), 0.0, -az.cos());
+        let east_world = glam::Vec3::new(az.cos(), 0.0, az.sin());
+        let down_world = glam::Vec3::new(0.0, -1.0, 0.0);
+        let pn = view_rot * north_world;
+        let pe = view_rot * east_world;
+        let pz = view_rot * down_world;
+
+        div()
+            .absolute()
+            .bottom(px(46.))
+            .left(px(12.))
+            .w(px(58.))
+            .h(px(58.))
+            .rounded(px(9.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                        let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                        let rad = 20.0f32;
+                        let axes = [
+                            (pn, rgb(0xf87171)), // North (Red)
+                            (pe, rgb(0x34d399)), // East (Green)
+                            (pz, rgb(0x38bdf8)), // Depth/Z (Blue)
+                        ];
+                        for (v, col) in axes {
+                            let ex = cx + v.x * rad;
+                            let ey = cy - v.y * rad;
+                            let mut pb = gpui::PathBuilder::stroke(px(2.0));
+                            pb.move_to(point(px(cx), px(cy)));
+                            pb.line_to(point(px(ex), px(ey)));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, col);
+                            }
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(ex - 2.5), px(ey - 2.5)),
+                                        gpui::size(px(5.), px(5.)),
+                                    ),
+                                    col,
+                                )
+                                .corner_radii(px(2.5)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(5.))
+                    .text_size(px(8.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(ACCENT_INLINE))
+                    .child("N"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.))
+                    .right(px(5.))
+                    .text_size(px(8.))
+                    .text_color(c(ACCENT_ZSLICE))
+                    .child("Z"),
+            )
+            .into_any_element()
+    }
+
     fn render_hud_bottom_left(&self) -> AnyElement {
         let s = self.volume.survey();
+        let narrow = f32::from(self.viewport_bounds.get().size.width) < 760.0;
         let probe = if let Some(h) = self.hovered_hit {
             let il_v = s.inline.start as f32 + h.il_f * s.inline.step as f32;
             let xl_v = s.crossline.start as f32 + h.xl_f * s.crossline.step as f32;
@@ -974,12 +1249,14 @@ impl SeisWorkstation {
                 .map(|a| format!("  ·  Amp {a:+.3}"))
                 .unwrap_or_default();
             format!(
-                "{slice_lbl}  ·  IL {il_v:.0}  XL {xl_v:.0}  Z {z_v:.1} {}{amp}  ·  Drag to Move Slice",
+                "{slice_lbl}  ·  IL {il_v:.0}  XL {xl_v:.0}  Z {z_v:.1} {}{amp}",
                 s.z_domain.unit_label()
             )
+        } else if narrow {
+            format!("{} · Alt+Drag: Orbit", self.primary_attrib.display_name())
         } else {
             format!(
-                "{}  ·  Drag Slice: Move in 3D  ·  Drag Empty / Alt+Drag: Orbit  ·  Right-Click: Menu  ·  Dbl-Click: Focus",
+                "{}  ·  Drag Slice: Move  ·  Alt+Drag: Orbit  ·  Shift+Click: Pick Seed  ·  Dbl-Click: Focus",
                 self.primary_attrib.display_name()
             )
         };
@@ -988,13 +1265,15 @@ impl SeisWorkstation {
             .absolute()
             .bottom(px(12.))
             .left(px(12.))
+            .max_w(px(if narrow { 300. } else { 620. }))
+            .overflow_hidden()
             .px(px(10.))
             .py(px(5.))
             .rounded(px(8.))
             .bg(hud_bg())
             .border_1()
             .border_color(hud_border())
-            .text_size(px(11.5))
+            .text_size(px(11.))
             .text_color(c(TEXT_PRIMARY))
             .child(probe)
             .into_any_element()
@@ -1006,13 +1285,13 @@ impl SeisWorkstation {
                        cb: Box<dyn Fn(&mut SeisWorkstation)>| {
             div()
                 .id(id)
-                .px(px(8.))
+                .px(px(7.))
                 .py(px(3.))
                 .rounded(px(5.))
                 .bg(rgba(0x00000000))
                 .hover(|s| s.bg(c(BG_HOVER)))
                 .cursor_pointer()
-                .text_size(px(11.5))
+                .text_size(px(11.))
                 .text_color(c(TEXT_PRIMARY))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1039,10 +1318,13 @@ impl SeisWorkstation {
             .border_1()
             .border_color(hud_border())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(cam_btn("cam-iso", "Iso", Box::new(|w| w.camera.reset_isometric())))
             .child(cam_btn("cam-top", "Top", Box::new(|w| w.camera.view_top_down())))
             .child(cam_btn("cam-il", "IL", Box::new(|w| w.camera.view_inline())))
             .child(cam_btn("cam-xl", "XL", Box::new(|w| w.camera.view_crossline())))
+            .child(cam_btn("cam-fit", "Fit", Box::new(|w| w.camera.fit_all())))
             .into_any_element()
     }
 
@@ -1069,7 +1351,9 @@ impl SeisWorkstation {
             .bg(c(0x161c28))
             .border_1()
             .border_color(c(BORDER_STRONG))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
         if let Some(h) = hit {
             let s = self.volume.survey();
@@ -1198,10 +1482,12 @@ impl SeisWorkstation {
                 this.show_inline = true;
                 this.show_crossline = true;
                 this.show_zslice = true;
+                this.sync_runtime_into_active_tab();
                 this.mark_frame_dirty();
             }))
             .child(ctx_item("ctx-cloud", "Toggle 3D Volume Cloud", cx, |this| {
                 this.vol_render.enabled = !this.vol_render.enabled;
+                this.sync_runtime_into_active_tab();
                 this.mark_frame_dirty();
             }))
             .child(ctx_item("ctx-reset", "Reset Camera (Iso)", cx, |this| {
@@ -1478,9 +1764,27 @@ impl SeisWorkstation {
                             .text_color(c(TEXT_PRIMARY))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.auto_clip_primary();
+                                    if let Some(id) = extra_id_opt {
+                                        if let Some(sl) =
+                                            this.extra_slices.iter_mut().find(|s| s.id == id)
+                                        {
+                                            if sl.mapper.symmetric {
+                                                let m = sl.data.p98_abs.max(1e-5);
+                                                sl.mapper.clip_min = -m;
+                                                sl.mapper.clip_max = m;
+                                            } else {
+                                                sl.mapper.clip_min = sl.data.min;
+                                                sl.mapper.clip_max =
+                                                    sl.data.max.max(sl.data.min + 1e-5);
+                                            }
+                                            this.dirty_extra_slices = true;
+                                            this.dirty_frame = true;
+                                        }
+                                    } else {
+                                        this.auto_clip_primary();
+                                    }
                                     cx.notify();
                                 }),
                             )

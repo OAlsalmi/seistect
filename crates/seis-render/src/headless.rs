@@ -119,10 +119,10 @@ impl HeadlessSeismicRenderer {
     }
 
     /// Render the full depth-tested 3D seismic scene + optional raymarched volume and return
-    /// tightly-packed `BGRA8` pixels (`width * height * 4` bytes) + render time in ms.
+    /// tightly-packed `BGRA8` pixels (`w * h * 4` bytes) + render time in ms.
     ///
-    /// Width is aligned to a multiple of 64 pixels (256 bytes = `COPY_BYTES_PER_ROW_ALIGNMENT`)
-    /// so readback is always a single flat `memcpy` with zero row-striding overhead.
+    /// Renders at exact unpadded `(w, h)` so projection aspect matches the viewport 1:1 with zero
+    /// horizontal squashing or raycast drift, while aligning only the staging buffer stride to 256B.
     pub fn render_bgra(
         &mut self,
         width: u32,
@@ -130,9 +130,9 @@ impl HeadlessSeismicRenderer {
         params: &RenderFrameParams,
     ) -> (u32, u32, Vec<u8>, f32) {
         let t0 = Instant::now();
-        // Align width to 64px (256-byte row alignment) so GPU staging copy is flat contiguous!
-        let w = (width.clamp(64, 3840).div_ceil(64) * 64).min(3840);
+        let w = width.clamp(64, 3840);
         let h = height.clamp(64, 2160);
+        let padded_w = w.div_ceil(64) * 64;
 
         let mut encoder = self
             .device
@@ -143,7 +143,7 @@ impl HeadlessSeismicRenderer {
         self.renderer
             .render_offscreen(&self.device, &self.queue, &mut encoder, w, h, params);
 
-        let bpr = w * 4;
+        let bpr = padded_w * 4;
         debug_assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
 
         if self.staging_buf.is_none()
@@ -193,11 +193,22 @@ impl HeadlessSeismicRenderer {
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
-        let byte_len = (w * h * 4) as usize;
+        let row_bytes = (w * 4) as usize;
+        let stride_bytes = bpr as usize;
+        let byte_len = row_bytes * (h as usize);
         let mut out = vec![0u8; byte_len];
         if rx.recv().ok().and_then(Result::ok).is_some() {
             if let Ok(mapped) = slice.get_mapped_range() {
-                out.copy_from_slice(&mapped[..byte_len]);
+                if stride_bytes == row_bytes {
+                    out.copy_from_slice(&mapped[..byte_len]);
+                } else {
+                    for y in 0..(h as usize) {
+                        let src_off = y * stride_bytes;
+                        let dst_off = y * row_bytes;
+                        out[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+                    }
+                }
             }
             staging.unmap();
         }

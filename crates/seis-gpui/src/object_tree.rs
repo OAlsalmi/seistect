@@ -1186,7 +1186,8 @@ impl SeisWorkstation {
                     "+ Stick",
                     Box::new(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(f) = this.faults.first_mut() {
+                        let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                        if let Some(f) = this.faults.get_mut(fi) {
                             f.start_new_stick();
                         }
                         this.interaction_mode = InteractionMode::PickFaultStick;
@@ -1277,6 +1278,7 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.active_fault = idx;
                                     this.selected_node = TreeSelection::Fault(idx);
                                     this.tree_context_menu = None;
                                     cx.notify();
@@ -1286,6 +1288,7 @@ impl SeisWorkstation {
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
+                                    this.active_fault = idx;
                                     this.selected_node = TreeSelection::Fault(idx);
                                     this.tree_context_menu = Some((
                                         f32::from(ev.position.x),

@@ -268,7 +268,8 @@ impl SeisWorkstation {
 
     /// Export active Fault Surface sticks to standard seismic ASCII (`.txt`).
     pub fn export_active_fault_dialog(&mut self) {
-        let Some(flt) = self.faults.first() else {
+        let fi = self.active_fault.min(self.faults.len().saturating_sub(1));
+        let Some(flt) = self.faults.get(fi) else {
             self.status_msg = "No faults available to export".into();
             return;
         };
@@ -585,7 +586,8 @@ impl SeisWorkstation {
             .get(self.active_horizon)
             .map(|h| format!("{} ({} pts)", h.name, h.pick_count()))
             .unwrap_or_else(|| "None".into());
-        let flt_pts = self.faults.first().map(|f| f.total_points()).unwrap_or(0);
+        let fi = self.active_fault.min(self.faults.len().saturating_sub(1));
+        let flt_pts = self.faults.get(fi).map(|f| f.total_points()).unwrap_or(0);
         let ps_pts = self
             .point_sets
             .get(self.active_pointset)
@@ -1167,9 +1169,9 @@ impl SeisWorkstation {
                             .text_size(px(10.5))
                             .text_color(c(TEXT_SECONDARY))
                             .child(
-                                "CONTROLS:  Left-Drag = Orbit  ·  Right/Mid-Drag = Pan  ·  Wheel = Zoom  ·  Ctrl+Drag = Slide Slice in 3D\n\
-                                 PICKING:   Shift+Click = Drop Horizon Seed  ·  Right-Click Slice = Context Menu  ·  Double-Click = Focus\n\
-                                 SHORTCUTS: [1/2/3] Toggle Slices  ·  [4] 3D Cloud  ·  [M] Slide Mode  ·  [R] Reset Cam  ·  [Ctrl+Z] Undo Pick",
+                                "CONTROLS:  Left-Drag Slice = Move Slice  ·  Left-Drag Empty / Alt+Drag = Orbit  ·  Right/Mid-Drag = Pan  ·  Wheel = Zoom\n\
+                                 PICKING:   Shift+Click = Quick Horizon Seed  ·  Seed/Fault/Point Mode (Alt+Drag still orbits)  ·  Dbl-Click = Focus\n\
+                                 SHORTCUTS: [1/2/3] Toggle Slices  ·  [4] 3D Cloud  ·  [M] Orbit Mode  ·  [R] Reset Cam  ·  [Ctrl+Z] Undo Pick",
                             ),
                     ),
             );

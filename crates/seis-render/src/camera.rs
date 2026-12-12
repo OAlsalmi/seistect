@@ -52,25 +52,39 @@ impl OrbitCamera {
         *self = Self::default();
     }
 
-    pub fn view_top_down(&mut self) {
+    pub fn fit_all(&mut self) {
         self.target = Vec3::ZERO;
+        self.distance = 1.85;
+    }
+
+    pub fn view_top_down(&mut self) {
         self.yaw = 0.0;
         self.pitch = 1.54;
-        self.distance = 1.75;
+    }
+
+    pub fn view_bottom(&mut self) {
+        self.yaw = 0.0;
+        self.pitch = -1.54;
     }
 
     pub fn view_inline(&mut self) {
-        self.target = Vec3::ZERO;
         self.yaw = 0.0;
-        self.pitch = 0.06;
-        self.distance = 1.75;
+        self.pitch = 0.02;
+    }
+
+    pub fn view_inline_opposite(&mut self) {
+        self.yaw = std::f32::consts::PI;
+        self.pitch = 0.02;
     }
 
     pub fn view_crossline(&mut self) {
-        self.target = Vec3::ZERO;
         self.yaw = std::f32::consts::FRAC_PI_2;
-        self.pitch = 0.06;
-        self.distance = 1.75;
+        self.pitch = 0.02;
+    }
+
+    pub fn view_crossline_opposite(&mut self) {
+        self.yaw = -std::f32::consts::FRAC_PI_2;
+        self.pitch = 0.02;
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -87,16 +101,38 @@ impl OrbitCamera {
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.pan_viewport(dx, dy, 720.0);
+    }
+
+    pub fn pan_viewport(&mut self, dx: f32, dy: f32, viewport_h: f32) {
         let forward = (self.target - self.eye()).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let mut right = forward.cross(Vec3::Y);
+        if right.length_squared() < 1e-4 {
+            right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        }
+        right = right.normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        let scale = self.distance * 0.0018;
+        let world_h = 2.0 * self.distance * (0.5 * self.fov_y_rad).tan();
+        let scale = world_h / viewport_h.max(120.0);
         self.target += (-right * dx + up * dy) * scale;
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {
         let factor = (-scroll_delta * 0.0018).exp();
-        self.distance = (self.distance * factor).clamp(0.35, 8.0);
+        self.distance = (self.distance * factor).clamp(0.08, 8.0);
+    }
+
+    /// Zoom smoothly while drifting target slightly toward a world point under the cursor.
+    pub fn zoom_toward(&mut self, scroll_delta: f32, cursor_world: Option<Vec3>) {
+        let old_d = self.distance;
+        self.zoom(scroll_delta);
+        if let Some(pt) = cursor_world
+            && scroll_delta > 0.0
+            && old_d > 1e-4
+        {
+            let frac = ((old_d - self.distance) / old_d).clamp(0.0, 0.35);
+            self.target = self.target.lerp(pt, frac * 0.65);
+        }
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {

@@ -207,6 +207,7 @@ pub struct SeisWorkstation {
     pub horizons: Vec<Horizon3D>,
     pub active_horizon: usize,
     pub faults: Vec<FaultSurface>,
+    pub active_fault: usize,
     pub point_sets: Vec<PointSet3D>,
     pub active_pointset: usize,
     pub wells: Vec<WellBore>,
@@ -291,10 +292,13 @@ pub struct SeisWorkstation {
     pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub frame_image: Option<Arc<RenderImage>>,
     pub last_logical_px: (u32, u32),
+    pub resize_gen: u64,
     pub last_render_px: (u32, u32),
     pub last_render_ms: f32,
     pub last_compute_info: Option<(String, f32)>,
     pub viewport_cursor_xy: Option<(f32, f32)>,
+    pub scroll_3d_accum: f32,
+    pub pending_pick_down: Option<(gpui::Point<Pixels>, seis_render::SlicePickHit, bool)>,
     pub last_scale_pct: u8,
     pub last_was_preview: bool,
     pub last_interact_at: Option<Instant>,
@@ -648,6 +652,7 @@ impl SeisWorkstation {
             horizons,
             active_horizon: 0,
             faults,
+            active_fault: 0,
             point_sets,
             active_pointset: 0,
             wells,
@@ -719,10 +724,13 @@ impl SeisWorkstation {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             frame_image: None,
             last_logical_px: (0, 0),
+            resize_gen: 0,
             last_render_px: (0, 0),
             last_render_ms: 0.0,
             last_compute_info: None,
             viewport_cursor_xy: None,
+            scroll_3d_accum: 0.0,
+            pending_pick_down: None,
             last_scale_pct: 100,
             last_was_preview: false,
             last_interact_at: None,
@@ -797,6 +805,10 @@ impl SeisWorkstation {
 
     pub fn consume_completed_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(done) = self.worker.take_completed() {
+            if done.resize_gen < self.resize_gen {
+                cx.drop_image(done.image, Some(window));
+                return;
+            }
             if let Some(old_img) = self.frame_image.replace(done.image) {
                 cx.drop_image(old_img, Some(window));
             }
@@ -824,8 +836,8 @@ impl SeisWorkstation {
         }
         let bounds = self.viewport_bounds.get();
         let scale = window.scale_factor();
-        let full_w = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 2560);
-        let full_h = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 1600);
+        let full_w = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 3840);
+        let full_h = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 2160);
 
         if full_w <= 64 && full_h <= 64 && self.frame_image.is_some() {
             return;
@@ -833,6 +845,9 @@ impl SeisWorkstation {
         let size_changed = self.last_logical_px != (full_w, full_h);
         if !self.dirty_frame && !size_changed && self.frame_image.is_some() {
             return;
+        }
+        if size_changed {
+            self.resize_gen = self.resize_gen.wrapping_add(1);
         }
         self.last_logical_px = (full_w, full_h);
         self.dirty_frame = false;
@@ -981,6 +996,7 @@ impl SeisWorkstation {
                 height: target_h,
                 scale_pct,
                 is_preview,
+                resize_gen: self.resize_gen,
                 params,
             },
         );
@@ -1464,6 +1480,7 @@ impl SeisWorkstation {
         )];
         self.active_horizon = 0;
         self.faults = vec![FaultSurface::new("Fault-1", [0.95, 0.28, 0.72, 0.85])];
+        self.active_fault = 0;
         self.point_sets = vec![PointSet3D::new("Picked Points", [0.22, 0.95, 0.88, 1.0])];
         self.active_pointset = 0;
         self.extra_slices.clear();
@@ -1601,20 +1618,40 @@ impl SeisWorkstation {
         self.retrack_active_horizon();
     }
 
+    pub fn add_new_fault(&mut self) {
+        let idx = self.faults.len() + 1;
+        let palette: &[[f32; 4]] = &[
+            [0.95, 0.28, 0.72, 0.85],
+            [0.98, 0.45, 0.25, 0.85],
+            [0.76, 0.45, 0.98, 0.85],
+            [0.35, 0.85, 0.95, 0.85],
+        ];
+        let color = palette[(idx - 1) % palette.len()];
+        self.faults.push(FaultSurface::new(format!("Fault-{idx}"), color));
+        self.active_fault = self.faults.len() - 1;
+        self.normalize_all_window_vis();
+        self.dirty_interp = true;
+        self.dirty_frame = true;
+        self.status_msg = format!("Created Fault-{idx}");
+    }
+
     pub fn pick_fault_at_hit(&mut self, hit: SlicePickHit) {
+        let f_idx = self.active_fault.min(self.faults.len().saturating_sub(1));
         if let Some(tab) = self.active_viz_window_mut()
-            && let Some(slot) = tab.vis.faults.get_mut(0)
+            && let Some(slot) = tab.vis.faults.get_mut(f_idx)
         {
             *slot = true;
         }
-        if let Some(flt) = self.faults.first_mut() {
+        if let Some(flt) = self.faults.get_mut(f_idx) {
             flt.visible = true;
             flt.add_pick(hit.il_f, hit.xl_f, hit.z_f);
-            self.pick_undo_stack.push(PickUndoEntry::FaultPick(0));
+            self.pick_undo_stack.push(PickUndoEntry::FaultPick(f_idx));
             self.dirty_interp = true;
+            self.dirty_section_2d = true;
             self.dirty_frame = true;
             self.status_msg = format!(
-                "Picked fault stick point on {} ({} total pts)",
+                "Picked '{}' point on {} ({} total pts)",
+                flt.name,
                 hit.axis.label(),
                 flt.total_points()
             );
@@ -1896,6 +1933,7 @@ impl SeisWorkstation {
         self.horizons = f3.horizons;
         self.active_horizon = 0;
         self.faults = f3.faults;
+        self.active_fault = 0;
         self.point_sets = f3.point_sets;
         self.active_pointset = 0;
         self.wells = f3.wells;
@@ -2104,9 +2142,10 @@ pub fn default_synthetic_notes() -> &'static str {
      - Meandering fluvial channel visible on Z-slice ~540 ms (idx 135)\n\
      - Deviated exploration well EXP-1 with GR / DT / RHOB logs\n\n\
      3D CONTROLS:\n\
-     - Left-Drag: Orbit  |  Right/Middle-Drag: Pan  |  Scroll: Zoom\n\
-     - Ctrl + Left-Drag (or Slide mode): Drag any slice directly in 3D\n\
-     - Shift/Alt + Scroll: Step hovered slice 1 bin\n\
-     - Shift + Click (or Seed mode): Drop horizon seed & MPE auto-track\n\
+     - Direct Slice Drag: Left-Drag on any visible slice in 3D\n\
+     - Orbit: Left-Drag empty space, Alt+Left-Drag (works in pick modes too!), or [M] Orbit Mode\n\
+     - Pan: Right/Middle-Drag  |  Zoom-to-Cursor: Scroll\n\
+     - Step Hovered Slice: Shift/Alt + Scroll\n\
+     - Quick-Pick Horizon Seed: Shift + Left-Click (or select Seed / Fault / Point mode)\n\
      - Right-Click on slice: Context menu  |  Double-Click: Focus camera"
 }

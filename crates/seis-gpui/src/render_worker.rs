@@ -80,6 +80,7 @@ pub struct RenderJob {
     pub height: u32,
     pub scale_pct: u8,
     pub is_preview: bool,
+    pub resize_gen: u64,
     pub params: RenderFrameParams,
 }
 
@@ -90,6 +91,7 @@ pub struct CompletedFrame {
     pub height: u32,
     pub scale_pct: u8,
     pub is_preview: bool,
+    pub resize_gen: u64,
     pub render_ms: f32,
 }
 
@@ -136,15 +138,17 @@ impl RenderWorker {
                 loop {
                     let (sync, job) = {
                         let (lock, cvar) = &*mb_clone;
-                        let mut guard = lock.lock().unwrap();
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while guard.job.is_none() && !guard.shutdown {
-                            guard = cvar.wait(guard).unwrap();
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         if guard.shutdown {
                             return;
                         }
                         let sync = std::mem::take(&mut guard.sync);
-                        let job = guard.job.take().unwrap();
+                        let Some(job) = guard.job.take() else {
+                            continue;
+                        };
                         (sync, job)
                     };
 
@@ -195,6 +199,7 @@ impl RenderWorker {
                             height: rh,
                             scale_pct: job.scale_pct,
                             is_preview: job.is_preview,
+                            resize_gen: job.resize_gen,
                             render_ms,
                         };
                         if let Ok(mut slot) = lf_clone.lock() {
@@ -224,7 +229,7 @@ impl RenderWorker {
     /// Submit GPU uploads and a render request without ever blocking the UI thread.
     pub fn submit(&self, delta: GpuSyncDelta, job: RenderJob) {
         let (lock, cvar) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.sync.merge_from(delta);
         guard.job = Some(job);
         cvar.notify_one();

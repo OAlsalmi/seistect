@@ -735,11 +735,12 @@ impl SeisWorkstation {
                     mode == InteractionMode::PickFaultStick,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        if let Some(f) = this.faults.first_mut() {
+                        let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                        if let Some(f) = this.faults.get_mut(fi) {
                             f.start_new_stick();
                         }
                         this.interaction_mode = InteractionMode::PickFaultStick;
-                        this.status_msg = "Click along a fault plane on any 3D/2D slice".into();
+                        this.status_msg = "Click along a fault plane on any 3D/2D slice (Alt+Drag to orbit)".into();
                         cx.notify();
                     })),
                 ),
