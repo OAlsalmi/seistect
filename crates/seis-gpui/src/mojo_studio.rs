@@ -8,7 +8,7 @@ use gpui::{
 };
 use seis_attrib::{AttributeKind, ComputeBackend, MojoBackend};
 use seis_core::TrcKeyZSampling;
-use seis_io::{InMemoryVolume, extract_random_line};
+use seis_io::InMemoryVolume;
 
 use crate::icons::Icon;
 use crate::state::SeisWorkstation;
@@ -478,33 +478,37 @@ impl SeisWorkstation {
         let full_brick = self.volume.read_brick(survey.full_sampling());
         let voxels = full_brick.layout.len();
         let (out_brick, ms) = self.engine.compute_full_brick(&full_brick, &kind, survey.z.step);
-        let new_vol: Box<dyn seis_io::VolumeStore> = Box::new(InMemoryVolume::new(survey, out_brick));
+        let new_vol: std::sync::Arc<dyn seis_io::VolumeStore> =
+            std::sync::Arc::new(InMemoryVolume::new(survey, out_brick));
 
         // Preserve original survey once so the user can always revert after single or chained bakes.
-        let prev_vol = std::mem::replace(&mut self.volume, new_vol);
-        let prev_label = std::mem::replace(
-            &mut self.storage_label,
-            format!("Mojo Baked ({})", info.name),
-        );
         if self.original_volume_backup.is_none() {
-            self.original_volume_backup = Some((prev_vol, prev_label));
+            let orig_entry = self.volumes.active().clone();
+            self.original_volume_backup = Some((
+                Box::new(seis_io::SharedVolume(orig_entry.store.clone())),
+                orig_entry.meta.storage_label.clone(),
+            ));
         }
 
-        self.engine.invalidate();
-        self.primary_attrib = AttributeKind::RawAmplitude;
+        let baked_name = format!("{} (Mojo)", info.name);
+        let baked_id = self.volumes.upsert(
+            baked_name,
+            seis_io::VolumeRole::Custom,
+            format!("Mojo Baked ({})", info.name),
+            format!("Mojo kernel '{}' ({ms:.1} ms)", info.name),
+            new_vol,
+        );
+        self.select_volume(baked_id);
         self.primary_mapper.preset = info.colormap;
         self.primary_mapper.symmetric = info.symmetric;
         self.baked_kernel_label = Some(format!("{} ({:.1} ms)", info.name, ms));
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
-        self.dirty_random_img = true;
-        self.dirty_volume_3d = true;
-        self.dirty_section_2d = true;
         self.dirty_luts = true;
-        self.refresh_all_slices();
-        self.auto_clip_primary();
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.dirty_frame = true;
 
         self.status_msg = format!(
-            "Baked '{}' across {:.2}M voxels in {:.1} ms — 3D volume, MPE & well tie updated!",
+            "Baked '{}' across {:.2}M voxels in {:.1} ms — registered in Input Tree!",
             info.name,
             voxels as f32 / 1_000_000.0,
             ms
@@ -513,22 +517,12 @@ impl SeisWorkstation {
 
     /// Restore the original pre-bake seismic volume.
     pub fn restore_original_volume(&mut self) {
-        let Some((orig_vol, orig_label)) = self.original_volume_backup.take() else {
+        let Some((_orig_vol, _orig_label)) = self.original_volume_backup.take() else {
             return;
         };
-        self.volume = orig_vol;
-        self.storage_label = orig_label;
+        let raw_id = self.volumes.primary_raw().meta.id;
         self.baked_kernel_label = None;
-        self.engine.invalidate();
-        self.primary_attrib = AttributeKind::RawAmplitude;
-        self.primary_mapper.preset = seis_core::ColormapPreset::SeismicRwb;
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
-        self.dirty_random_img = true;
-        self.dirty_volume_3d = true;
-        self.dirty_section_2d = true;
-        self.dirty_luts = true;
-        self.refresh_all_slices();
-        self.auto_clip_primary();
+        self.select_volume(raw_id);
         self.status_msg = "Restored original pre-bake 3D seismic volume".into();
     }
 

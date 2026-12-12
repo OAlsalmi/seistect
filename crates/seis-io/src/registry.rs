@@ -236,6 +236,33 @@ impl VolumeRegistry {
         id
     }
 
+    /// Replace the backing store and storage label of an existing registered volume in place.
+    pub fn replace_store(
+        &mut self,
+        id: VolumeId,
+        storage_label: impl Into<String>,
+        store: Arc<dyn VolumeStore>,
+    ) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.meta.id == id) {
+            entry.meta.storage_label = storage_label.into();
+            entry.meta.stats = store.stats();
+            entry.store = store;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rename a registered volume by ID.
+    pub fn rename(&mut self, id: VolumeId, new_name: impl Into<String>) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.meta.id == id) {
+            entry.meta.name = new_name.into();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn entries(&self) -> &[VolumeEntry] {
         &self.entries
     }

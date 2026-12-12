@@ -646,10 +646,15 @@ impl SeisWorkstation {
                     Icon::Drawer,
                     ACCENT_INLINE,
                     "Trace FFT",
-                    self.drawer_open,
+                    self.drawer_open && self.drawer_tab == crate::state::DrawerTab::TraceFft,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.drawer_open = !this.drawer_open;
+                        if this.drawer_open && this.drawer_tab == crate::state::DrawerTab::TraceFft {
+                            this.drawer_open = false;
+                        } else {
+                            this.drawer_tab = crate::state::DrawerTab::TraceFft;
+                            this.drawer_open = true;
+                        }
                         this.mark_frame_dirty();
                         cx.notify();
                     })),
@@ -955,6 +960,21 @@ impl SeisWorkstation {
                     })),
                 ),
                 ribbon_btn(
+                    "ra-look-phase",
+                    Icon::Drawer,
+                    ACCENT_ZSLICE,
+                    "Phase",
+                    matches!(
+                        self.primary_attrib,
+                        seis_attrib::AttributeKind::InstantaneousPhase
+                    ),
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.apply_quick_look(3);
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
                     "ra-look-3",
                     Icon::Cloud3D,
                     ACCENT_CLOUD,
@@ -962,7 +982,14 @@ impl SeisWorkstation {
                     self.vol_render.enabled,
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
-                        this.apply_quick_look(3);
+                        this.vol_render.enabled = !this.vol_render.enabled;
+                        this.sync_runtime_into_active_tab();
+                        this.mark_frame_dirty();
+                        this.status_msg = if this.vol_render.enabled {
+                            "3D Volume Cloud enabled".into()
+                        } else {
+                            "3D Volume Cloud hidden".into()
+                        };
                         cx.notify();
                     })),
                 ),

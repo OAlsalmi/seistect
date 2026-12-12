@@ -486,7 +486,7 @@ impl SeisWorkstation {
                     self.il_idx = proj.il_idx.min(s.n_il().saturating_sub(1));
                     self.xl_idx = proj.xl_idx.min(s.n_xl().saturating_sub(1));
                     self.z_idx = proj.z_idx.min(s.n_z().saturating_sub(1));
-                    self.z_exaggeration = proj.z_exaggeration.clamp(0.4, 2.5);
+                    self.z_exaggeration = proj.z_exaggeration.clamp(0.25, 3.0);
                     self.camera.target = Vec3::from_array(proj.camera_target);
                     self.camera.yaw = proj.camera_yaw;
                     self.camera.pitch = proj.camera_pitch;
@@ -509,10 +509,15 @@ impl SeisWorkstation {
                         self.expanded_wells = vec![true; self.wells.len()];
                         self.active_well = 0;
                     }
+                    self.pick_undo_stack.clear();
                     self.normalize_all_window_vis();
+                    self.apply_tab_to_runtime(self.active_viz_tab);
                     self.dirty_geom = true;
                     self.dirty_interp = true;
                     self.dirty_luts = true;
+                    self.dirty_section_2d = true;
+                    self.section_2d_dirty_axes = [true, true, true];
+                    self.dirty_frame = true;
                     self.refresh_all_slices();
                     self.status_msg = format!("Loaded project '{}'", path.display());
                 }

@@ -1,11 +1,17 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, SharedString, Styled,
-    Window, canvas, div, point, px, rgb, rgba,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, SharedString,
+    Styled, Window, canvas, div, point, px, rgb, rgba,
 };
+
+thread_local! {
+    /// Persistent active slider drag key across GPUI re-renders so dragging a slider
+    /// continues smoothly even after `cx.notify()` rebuilds the element tree.
+    static ACTIVE_SLIDER_DRAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 use crate::icons::{Icon, icon};
 use crate::theme::{
@@ -182,28 +188,30 @@ pub fn toggle_switch(
 }
 
 /// Sleek interactive scrubbing slider with filled accent bar and crisp thumb knob.
-/// Supports click-to-jump and drag-to-scrub anywhere on the track.
+/// Supports click-to-jump and continuous drag-to-scrub anywhere across re-renders.
 pub fn sleek_slider(
     id: impl Into<ElementId>,
     fraction: f32,
     accent: u32,
     on_change: impl Fn(&f32, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let el_id: ElementId = id.into();
+    let drag_key = format!("{el_id:?}");
     let frac = fraction.clamp(0.0, 1.0);
     let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
-    let dragging: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let on_change = Rc::new(on_change);
 
     let b_paint = bounds_cell.clone();
     let b_down = bounds_cell.clone();
-    let b_move = bounds_cell.clone();
-    let d_down = dragging.clone();
-    let d_move = dragging.clone();
+    let b_win = bounds_cell.clone();
     let cb_down = on_change.clone();
-    let cb_move = on_change.clone();
+    let cb_win = on_change.clone();
+    let key_down = drag_key.clone();
+    let key_win_move = drag_key.clone();
+    let key_win_up = drag_key.clone();
 
     div()
-        .id(id.into())
+        .id(el_id)
         .w_full()
         .h(px(18.))
         .flex()
@@ -211,54 +219,84 @@ pub fn sleek_slider(
         .cursor_pointer()
         .relative()
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-            d_down.set(true);
+            ACTIVE_SLIDER_DRAG.with(|slot| *slot.borrow_mut() = Some(key_down.clone()));
             let b = b_down.get();
             let w = f32::from(b.size.width).max(1.0);
             let x = f32::from(ev.position.x - b.origin.x);
             let t = (x / w).clamp(0.0, 1.0);
             cb_down(&t, window, cx);
-        })
-        .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-            if ev.pressed_button == Some(MouseButton::Left) && d_move.get() {
-                let b = b_move.get();
-                let w = f32::from(b.size.width).max(1.0);
-                let x = f32::from(ev.position.x - b.origin.x);
-                let t = (x / w).clamp(0.0, 1.0);
-                cb_move(&t, window, cx);
-            } else if ev.pressed_button != Some(MouseButton::Left) {
-                d_move.set(false);
-            }
+            cx.stop_propagation();
         })
         .child(
-            // Capture exact screen bounds for accurate click/drag math.
+            // Capture exact screen bounds and handle window-wide drag/release so scrubbing stays
+            // smooth even when the cursor drifts vertically outside the 18px track.
             canvas(
                 move |bounds, _, _| {
                     b_paint.set(bounds);
                 },
                 move |bounds, _, window, _| {
+                    let key_m = key_win_move.clone();
+                    let b_m = b_win.clone();
+                    let cb_m = cb_win.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble {
+                            return;
+                        }
+                        let is_active = ACTIVE_SLIDER_DRAG
+                            .with(|slot| slot.borrow().as_deref() == Some(key_m.as_str()));
+                        if !is_active {
+                            return;
+                        }
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            let b = b_m.get();
+                            let w = f32::from(b.size.width).max(1.0);
+                            let x = f32::from(ev.position.x - b.origin.x);
+                            let t = (x / w).clamp(0.0, 1.0);
+                            cb_m(&t, window, cx);
+                        } else {
+                            ACTIVE_SLIDER_DRAG.with(|slot| *slot.borrow_mut() = None);
+                        }
+                    });
+                    let key_u = key_win_up.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, _cx| {
+                        if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            ACTIVE_SLIDER_DRAG.with(|slot| {
+                                if slot.borrow().as_deref() == Some(key_u.as_str()) {
+                                    *slot.borrow_mut() = None;
+                                }
+                            });
+                        }
+                    });
+
                     let track_h = px(4.);
                     let track_y = bounds.origin.y + (bounds.size.height - track_h) * 0.5;
                     let w_f = f32::from(bounds.size.width).max(1.0);
                     let fill_w = px((w_f * frac).clamp(0.0, w_f));
 
                     // Track background
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            point(bounds.origin.x, track_y),
-                            gpui::size(bounds.size.width, track_h),
-                        ),
-                        c(0x252f42),
-                    ).corner_radii(px(2.)));
+                    window.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x, track_y),
+                                gpui::size(bounds.size.width, track_h),
+                            ),
+                            c(0x252f42),
+                        )
+                        .corner_radii(px(2.)),
+                    );
 
                     // Filled progress bar
                     if f32::from(fill_w) > 0.5 {
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                point(bounds.origin.x, track_y),
-                                gpui::size(fill_w, track_h),
-                            ),
-                            c(accent),
-                        ).corner_radii(px(2.)));
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(bounds.origin.x, track_y),
+                                    gpui::size(fill_w, track_h),
+                                ),
+                                c(accent),
+                            )
+                            .corner_radii(px(2.)),
+                        );
                     }
 
                     // Glowing thumb knob

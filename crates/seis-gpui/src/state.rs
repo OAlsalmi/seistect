@@ -1439,6 +1439,7 @@ impl SeisWorkstation {
         self.active_pointset = 0;
         self.extra_slices.clear();
         self.dirty_extra_slices = true;
+        self.pick_undo_stack.clear();
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
@@ -1647,16 +1648,29 @@ impl SeisWorkstation {
     }
 
     pub fn save_bricked_dialog(&mut self) {
+        let suggested = format!(
+            "{}_{DEFAULT_BRICK_DIM}.sbrk",
+            self.volume
+                .survey()
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        );
         if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("survey_64.sbrk")
+            .set_file_name(&suggested)
             .add_filter("SeisTect Bricked Volume", &["sbrk"])
             .save_file()
         {
             match BrickedVolume::write_from_store(&path, self.volume.as_ref(), DEFAULT_BRICK_DIM) {
                 Ok(()) => match BrickedVolume::open(&path) {
                     Ok(bv) => {
-                        self.volume = Box::new(bv);
-                        self.storage_label = format!("MMAP {DEFAULT_BRICK_DIM}^3");
+                        let label = format!("MMAP {DEFAULT_BRICK_DIM}^3");
+                        let arc_bv: Arc<dyn VolumeStore> = Arc::new(bv);
+                        let active_id = self.volumes.active_id();
+                        self.volumes.replace_store(active_id, label.clone(), arc_bv.clone());
+                        self.volume = Box::new(SharedVolume(arc_bv));
+                        self.storage_label = label;
                         self.engine.invalidate();
                         self.status_msg = format!("Switched to 64^3 mmap volume: {}", path.display());
                     }
@@ -1858,6 +1872,9 @@ impl SeisWorkstation {
         self.wells = f3.wells;
         self.expanded_wells = vec![true; self.wells.len()];
         self.active_well = 0;
+        self.extra_slices.clear();
+        self.dirty_extra_slices = true;
+        self.pick_undo_stack.clear();
         self.normalize_all_window_vis();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
@@ -2026,6 +2043,7 @@ impl SeisWorkstation {
         self.il_idx = grid[0].min(s.n_il().saturating_sub(1));
         self.xl_idx = grid[1].min(s.n_xl().saturating_sub(1));
         self.z_idx = grid[2].min(s.n_z().saturating_sub(1));
+        self.dirty_geom = true;
         self.refresh_all_slices();
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
