@@ -95,6 +95,7 @@ pub enum PendingConfirm {
     OpenProject,
     ClearHorizon(usize),
     ClearFault(usize),
+    QuitApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +451,8 @@ pub struct SeisWorkstation {
     pub pending_autosave_recovery: bool,
     pub last_window_title: String,
     pub has_unsaved_changes: bool,
+    pub allow_close_without_prompt: bool,
+    pub is_shutting_down: bool,
     pub current_project_path: Option<PathBuf>,
     pub toast: Option<ToastMessage>,
     pub toast_dismiss_task: Option<Task<()>>,
@@ -939,6 +942,8 @@ impl SeisWorkstation {
             pending_autosave_recovery: false,
             last_window_title: String::new(),
             has_unsaved_changes: false,
+            allow_close_without_prompt: false,
+            is_shutting_down: false,
             current_project_path: None,
             toast: None,
             toast_dismiss_task: None,
@@ -1013,7 +1018,8 @@ impl SeisWorkstation {
             PendingConfirm::LoadF3
             | PendingConfirm::LoadSynthetic
             | PendingConfirm::OpenSegy
-            | PendingConfirm::OpenProject => self.has_unsaved_changes,
+            | PendingConfirm::OpenProject
+            | PendingConfirm::QuitApp => self.has_unsaved_changes,
         };
         if needs_confirm {
             self.pending_confirm = Some(action);
@@ -1051,6 +1057,63 @@ impl SeisWorkstation {
                     self.push_toast(ToastLevel::Warning, format!("Cleared all sticks on '{name}'"));
                 }
             }
+            PendingConfirm::QuitApp => {
+                self.allow_close_without_prompt = true;
+                self.prepare_for_shutdown();
+            }
+        }
+    }
+
+    /// Deterministically tear down all background tasks, embedded agent subprocesses (ACP/MCP),
+    /// live IPC sockets/discovery files, stale autosaves, and extra mmap handles prior to exit.
+    ///
+    /// Safe to call multiple times (idempotent) from `on_window_should_close`, `QuitApp`, and `Drop`.
+    pub fn prepare_for_shutdown(&mut self) {
+        if self.is_shutting_down {
+            return;
+        }
+        self.is_shutting_down = true;
+
+        // 1. Cancel any running background compute/flattener job & drop UI async tasks.
+        if let Some(job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.flattener_task = None;
+        self.flattener_running = false;
+        self.mojo_watch_task = None;
+        self.job_ticker_task = None;
+        self.toast_dismiss_task = None;
+        self.retrack_debounce_task = None;
+        self.refine_task = None;
+        self.agent_chat.event_task = None;
+
+        // 2. Synchronously stop embedded ACP/Native agent backends and reap all child trees.
+        self.agent_chat.backend = None;
+
+        // 3. Close live IPC channel, wake the acceptor loop, and unlink the socket / endpoint file.
+        self.agent_bridge = None;
+
+        // 4. Clean up stale crash-recovery autosave on a clean exit with no unsaved edits.
+        if !self.project.is_scratch() && !self.has_unsaved_changes {
+            let _ = std::fs::remove_file(self.project.autosave_path());
+        }
+
+        // 5. Drop any backup volume handles declared after `self.project` so Windows `mmap`
+        //    handles never block `ProjectWorkspace::drop()` from removing scratch directories.
+        self.original_volume_backup = None;
+        self.flatten_original_backup = None;
+    }
+
+    /// Request a clean application quit (prompts if there are unsaved changes).
+    pub fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_unsaved_changes && !self.allow_close_without_prompt {
+            self.pending_confirm = Some(PendingConfirm::QuitApp);
+            cx.notify();
+        } else {
+            self.allow_close_without_prompt = true;
+            self.prepare_for_shutdown();
+            window.remove_window();
+            cx.quit();
         }
     }
 
@@ -2763,6 +2826,12 @@ impl SeisWorkstation {
             s.z.value_at(self.z_idx),
             s.z_domain.unit_label()
         );
+    }
+}
+
+impl Drop for SeisWorkstation {
+    fn drop(&mut self) {
+        self.prepare_for_shutdown();
     }
 }
 

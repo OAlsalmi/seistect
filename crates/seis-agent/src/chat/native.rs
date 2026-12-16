@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -78,6 +78,8 @@ pub struct NativeRustBackend {
     event_rx: async_channel::Receiver<ChatEvent>,
     abort_flag: Arc<AtomicBool>,
     pending_perms: Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     label: String,
 }
 
@@ -96,6 +98,9 @@ impl NativeRustBackend {
         let abort_flag = Arc::new(AtomicBool::new(false));
         let pending_perms: Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_worker = done.clone();
 
         let label = format!("Native Rust ({})", config.model);
         let abort_clone = abort_flag.clone();
@@ -114,18 +119,34 @@ impl NativeRustBackend {
                         let _ = event_tx.send_blocking(ChatEvent::Error(format!(
                             "Failed to start agent Tokio runtime: {e}"
                         )));
+                        let (lock, cvar) = &*done_worker;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                            cvar.notify_all();
+                        }
                         return;
                     }
                 };
-                rt.block_on(run_native_worker(
-                    config,
-                    local_executor,
-                    read_only,
-                    cmd_rx,
-                    event_tx,
-                    abort_clone,
-                    perms_clone,
-                ));
+                rt.block_on(async {
+                    tokio::select! {
+                        _ = run_native_worker(
+                            config,
+                            local_executor,
+                            read_only,
+                            cmd_rx,
+                            event_tx,
+                            abort_clone,
+                            perms_clone,
+                        ) => {}
+                        _ = shutdown_rx.wait_for(|&v| v) => {}
+                    }
+                });
+                rt.shutdown_timeout(std::time::Duration::from_millis(400));
+                let (lock, cvar) = &*done_worker;
+                if let Ok(mut finished) = lock.lock() {
+                    *finished = true;
+                    cvar.notify_all();
+                }
             });
 
         Self {
@@ -133,6 +154,8 @@ impl NativeRustBackend {
             event_rx,
             abort_flag,
             pending_perms,
+            shutdown_tx,
+            done,
             label,
         }
     }
@@ -146,7 +169,22 @@ impl NativeRustBackend {
 impl Drop for NativeRustBackend {
     fn drop(&mut self) {
         self.abort_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut map) = self.pending_perms.lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(PermissionDecision::Deny);
+            }
+        }
+        let _ = self.shutdown_tx.send(true);
         let _ = self.cmd_tx.send_blocking(WorkerCommand::Shutdown);
+        self.cmd_tx.close();
+        let (lock, cvar) = &*self.done;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(
+                guard,
+                std::time::Duration::from_secs(2),
+                |&mut finished| !finished,
+            );
+        }
     }
 }
 

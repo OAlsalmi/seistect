@@ -7,7 +7,7 @@ pub mod process;
 
 pub use ipc::{
     BridgeClientError, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
-    default_socket_path, send_request, serve_connection,
+    LiveBridgeShutdown, default_socket_path, send_request, serve_connection,
 };
 pub use kernel::{
     AgentCommand, DomainViewMut, MutationFlags, ProvenanceEntry, RoiStats, WorkspaceKernel,

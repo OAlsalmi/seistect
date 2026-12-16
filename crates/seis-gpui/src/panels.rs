@@ -2406,7 +2406,101 @@ impl SeisWorkstation {
                 "This removes all fault sticks and points from the active fault.",
                 "Clear Fault",
             ),
+            crate::state::PendingConfirm::QuitApp => (
+                "Unsaved Changes — Exit SeisTect?",
+                "You have unsaved project changes. Save your project before exiting, or quit without saving.",
+                "Quit Without Saving",
+            ),
         };
+
+        let is_quit = matches!(action, crate::state::PendingConfirm::QuitApp);
+        let mut buttons = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(
+                div()
+                    .id("confirm-cancel-btn")
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(c(BG_CONTROL))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(c(TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pending_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Cancel"),
+            );
+
+        if is_quit {
+            buttons = buttons.child(
+                div()
+                    .id("confirm-save-quit-btn")
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(c(ACCENT_BLUE))
+                    .hover(|s| s.bg(c(0x3b82f6)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.pending_confirm = None;
+                            this.save_project_dialog();
+                            if !this.has_unsaved_changes {
+                                this.allow_close_without_prompt = true;
+                                this.prepare_for_shutdown();
+                                window.remove_window();
+                                cx.quit();
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child("Save & Quit"),
+            );
+        }
+
+        buttons = buttons.child(
+            div()
+                .id("confirm-ok-btn")
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(c(0xdc2626))
+                .hover(|s| s.bg(c(0xef4444)))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.execute_confirmed_action(action);
+                        if is_quit {
+                            window.remove_window();
+                            cx.quit();
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(confirm_lbl),
+        );
 
         Some(
             div()
@@ -2427,7 +2521,7 @@ impl SeisWorkstation {
                 .child(
                     div()
                         .id("confirm-modal-card")
-                        .w(px(400.))
+                        .w(px(420.))
                         .p(px(16.))
                         .rounded(px(10.))
                         .bg(c(crate::theme::BG_CARD))
@@ -2450,56 +2544,7 @@ impl SeisWorkstation {
                                 .text_color(c(TEXT_SECONDARY))
                                 .child(body),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .pt(px(4.))
-                                .child(
-                                    div()
-                                        .id("confirm-cancel-btn")
-                                        .px(px(12.))
-                                        .py(px(5.))
-                                        .rounded(px(6.))
-                                        .bg(c(BG_CONTROL))
-                                        .hover(|s| s.bg(c(BG_HOVER)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.pending_confirm = None;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("Cancel"),
-                                )
-                                .child(
-                                    div()
-                                        .id("confirm-ok-btn")
-                                        .px(px(12.))
-                                        .py(px(5.))
-                                        .rounded(px(6.))
-                                        .bg(c(0xdc2626))
-                                        .hover(|s| s.bg(c(0xef4444)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.execute_confirmed_action(action);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(confirm_lbl),
-                                ),
-                        ),
+                        .child(buttons),
                 )
                 .into_any_element(),
         )

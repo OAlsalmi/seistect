@@ -1,5 +1,6 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
@@ -111,6 +112,7 @@ struct Mailbox {
 pub struct RenderWorker {
     mailbox: Arc<(Mutex<Mailbox>, Condvar)>,
     completed_frames: Arc<Mutex<Vec<CompletedFrame>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     pub init_error: Option<String>,
 }
 
@@ -118,14 +120,28 @@ impl RenderWorker {
     pub fn spawn() -> (Self, async_channel::Receiver<()>) {
         let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let completed_frames = Arc::new(Mutex::new(Vec::<CompletedFrame>::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let mb_clone = mailbox.clone();
         let cf_clone = completed_frames.clone();
+        let done_clone = done.clone();
         let _ = thread::Builder::new()
             .name("seistect-gpu-worker".into())
             .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+                let _done_guard = DoneSignal(done_clone);
+
                 let mut renderer = match HeadlessSeismicRenderer::new() {
                     Ok(r) => {
                         let _ = init_tx.send(Ok(()));
@@ -225,6 +241,7 @@ impl RenderWorker {
             Self {
                 mailbox,
                 completed_frames,
+                done,
                 init_error,
             },
             wake_rx,
@@ -259,7 +276,14 @@ impl Drop for RenderWorker {
         let (lock, cvar) = &*self.mailbox;
         if let Ok(mut guard) = lock.lock() {
             guard.shutdown = true;
+            guard.jobs.clear();
             cvar.notify_one();
+        }
+        // Wait briefly for `HeadlessSeismicRenderer` (wgpu device/queues) to drop cleanly on its
+        // owning thread before process teardown.
+        let (done_lock, done_cvar) = &*self.done;
+        if let Ok(guard) = done_lock.lock() {
+            let _ = done_cvar.wait_timeout_while(guard, Duration::from_secs(2), |&mut f| !f);
         }
     }
 }

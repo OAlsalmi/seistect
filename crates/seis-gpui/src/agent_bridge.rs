@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
@@ -9,7 +9,8 @@ use gpui::{
 };
 use seis_agent::{
     AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
-    MutationFlags, ProvenanceEntry, default_socket_path, render_section_probe_png, serve_connection,
+    LiveBridgeShutdown, MutationFlags, ProvenanceEntry, default_socket_path,
+    render_section_probe_png, serve_connection,
 };
 use seis_attrib::{DipConfig, compute_structure_tensor_dip};
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
@@ -34,12 +35,18 @@ pub struct IncomingBridgeCall {
 }
 
 /// Handle to the live desktop IPC listener thread.
+///
+/// Implements [`Drop`] so closing `seistect-gpui` immediately closes the IPC channel, wakes the
+/// blocking `accept()` loop, unlinks the Unix socket or Windows TCP discovery file, and waits
+/// briefly for the acceptor thread to exit cleanly.
 pub struct LiveBridgeHandle {
     pub socket_path: PathBuf,
     pub endpoint_label: String,
     pub child_env: Vec<(String, String)>,
     pub init_error: Option<String>,
     pub call_tx: async_channel::Sender<IncomingBridgeCall>,
+    shutdown: Option<LiveBridgeShutdown>,
+    accept_done: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 fn pid_fallback_socket_path(default_path: &Path) -> PathBuf {
@@ -128,7 +135,10 @@ impl LiveBridgeHandle {
             Ok(listener) => {
                 let endpoint_label = listener.display_endpoint();
                 let child_env = listener.child_env_vars();
-                let path_clone = socket_path.clone();
+                let shutdown = listener.shutdown_handle();
+                let shutdown_loop = shutdown.clone();
+                let accept_done = Arc::new((Mutex::new(false), Condvar::new()));
+                let done_loop = accept_done.clone();
                 let _ = thread::Builder::new()
                     .name("seistect-ipc-server".into())
                     .spawn(move || {
@@ -136,6 +146,9 @@ impl LiveBridgeHandle {
                             let Ok(stream) = listener.accept() else {
                                 break;
                             };
+                            if shutdown_loop.is_shutdown() {
+                                break;
+                            }
                             let tx_conn = tx.clone();
                             // Handle each client connection on a lightweight worker so multiple agents
                             // never stall the acceptor loop.
@@ -164,7 +177,12 @@ impl LiveBridgeHandle {
                                     });
                                 });
                         }
-                        let _ = path_clone;
+                        drop(listener);
+                        let (lock, cvar) = &*done_loop;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                            cvar.notify_all();
+                        }
                     });
 
                 (
@@ -174,6 +192,8 @@ impl LiveBridgeHandle {
                         child_env,
                         init_error: None,
                         call_tx,
+                        shutdown: Some(shutdown),
+                        accept_done: Some(accept_done),
                     },
                     rx,
                 )
@@ -185,6 +205,8 @@ impl LiveBridgeHandle {
                     child_env: Vec::new(),
                     init_error: Some(err.to_string()),
                     call_tx,
+                    shutdown: None,
+                    accept_done: None,
                 },
                 rx,
             ),
@@ -193,6 +215,21 @@ impl LiveBridgeHandle {
 
     pub fn is_listening(&self) -> bool {
         self.init_error.is_none()
+    }
+}
+
+impl Drop for LiveBridgeHandle {
+    fn drop(&mut self) {
+        self.call_tx.close();
+        if let Some(ref shutdown) = self.shutdown {
+            shutdown.trigger();
+        }
+        if let Some(ref done) = self.accept_done {
+            let (lock, cvar) = &**done;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |&mut f| !f);
+            }
+        }
     }
 }
 

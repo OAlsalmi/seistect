@@ -187,12 +187,35 @@ pub mod tcp_endpoint {
         expected_token: String,
     }
 
+    /// Handle that cleanly wakes a blocking `TcpBridgeListener::accept()` loop and removes the
+    /// discovery file on shutdown.
+    #[derive(Clone)]
+    pub struct TcpBridgeShutdown {
+        addr: SocketAddr,
+        path: PathBuf,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TcpBridgeShutdown {
+        pub fn is_shutdown(&self) -> bool {
+            self.flag.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub fn trigger(&self) {
+            self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Poke the loopback listener so a blocking `accept()` returns immediately.
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     /// Ephemeral loopback listener (`127.0.0.1:0`) with per-session auth token and endpoint file cleanup.
     pub struct TcpBridgeListener {
         listener: TcpListener,
         addr: SocketAddr,
         token: String,
         path: PathBuf,
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl TcpBridgeListener {
@@ -250,7 +273,16 @@ pub mod tcp_endpoint {
                 addr,
                 token,
                 path: path.to_path_buf(),
+                shutdown_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
+        }
+
+        pub fn shutdown_handle(&self) -> TcpBridgeShutdown {
+            TcpBridgeShutdown {
+                addr: self.addr,
+                path: self.path.clone(),
+                flag: self.shutdown_flag.clone(),
+            }
         }
 
         pub fn path(&self) -> &Path {
@@ -448,10 +480,32 @@ mod unix_impl {
 
     use super::*;
 
+    /// Handle that cleanly wakes a blocking `LiveBridgeListener::accept()` loop and unlinks the
+    /// Unix socket file on shutdown.
+    #[derive(Clone)]
+    pub struct LiveBridgeShutdown {
+        path: PathBuf,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LiveBridgeShutdown {
+        pub fn is_shutdown(&self) -> bool {
+            self.flag.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub fn trigger(&self) {
+            self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Poke the Unix domain socket so a blocking `accept()` returns immediately.
+            let _ = UnixStream::connect(&self.path);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     /// Per-user Unix domain socket listener with automatic stale-socket cleanup and `0600` permissions.
     pub struct LiveBridgeListener {
         listener: UnixListener,
         path: PathBuf,
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl LiveBridgeListener {
@@ -484,7 +538,15 @@ mod unix_impl {
             Ok(Self {
                 listener,
                 path: path.to_path_buf(),
+                shutdown_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
+        }
+
+        pub fn shutdown_handle(&self) -> LiveBridgeShutdown {
+            LiveBridgeShutdown {
+                path: self.path.clone(),
+                flag: self.shutdown_flag.clone(),
+            }
         }
 
         pub fn path(&self) -> &Path {
@@ -577,11 +639,12 @@ mod unix_impl {
 }
 
 #[cfg(unix)]
-pub use unix_impl::{LiveBridgeListener, send_request, serve_connection};
+pub use unix_impl::{LiveBridgeListener, LiveBridgeShutdown, send_request, serve_connection};
 
 #[cfg(not(unix))]
 pub use tcp_endpoint::{
-    TcpBridgeListener as LiveBridgeListener, send_request, serve_connection,
+    TcpBridgeListener as LiveBridgeListener, TcpBridgeShutdown as LiveBridgeShutdown, send_request,
+    serve_connection,
 };
 
 #[cfg(test)]
@@ -718,5 +781,69 @@ mod tests {
 
         srv.join().expect("tcp server joined");
         assert!(!ep_path.exists(), "endpoint file removed on Drop");
+    }
+
+    #[test]
+    fn live_bridge_shutdown_wakes_accept_and_removes_endpoint_file() {
+        let ep_path = std::env::temp_dir().join(format!(
+            "seistect_ipc_shutdown_test_{}_{}.ep",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let listener = LiveBridgeListener::bind(&ep_path).expect("bind live bridge");
+        assert!(ep_path.exists(), "endpoint file created on bind");
+        let shutdown = listener.shutdown_handle();
+        let shutdown_loop = shutdown.clone();
+
+        let srv = thread::spawn(move || {
+            loop {
+                let Ok(_stream) = listener.accept() else {
+                    break;
+                };
+                if shutdown_loop.is_shutdown() {
+                    break;
+                }
+            }
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        shutdown.trigger();
+        srv.join().expect("acceptor exited cleanly on shutdown");
+        assert!(!ep_path.exists(), "endpoint file removed on shutdown");
+    }
+
+    #[test]
+    fn tcp_bridge_shutdown_wakes_accept_and_removes_discovery_file() {
+        let ep_path = std::env::temp_dir().join(format!(
+            "seistect_tcp_shutdown_test_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let listener = tcp_endpoint::TcpBridgeListener::bind(&ep_path).expect("bind tcp bridge");
+        assert!(ep_path.exists(), "discovery file created on bind");
+        let shutdown = listener.shutdown_handle();
+        let shutdown_loop = shutdown.clone();
+
+        let srv = thread::spawn(move || {
+            loop {
+                let Ok(_stream) = listener.accept() else {
+                    break;
+                };
+                if shutdown_loop.is_shutdown() {
+                    break;
+                }
+            }
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        shutdown.trigger();
+        srv.join().expect("tcp acceptor exited cleanly on shutdown");
+        assert!(!ep_path.exists(), "discovery file removed on shutdown");
     }
 }

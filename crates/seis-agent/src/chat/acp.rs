@@ -124,6 +124,8 @@ pub struct AcpLaunchContext {
 pub struct AcpHarnessBackend {
     cmd_tx: async_channel::Sender<AcpWorkerCmd>,
     event_rx: async_channel::Receiver<ChatEvent>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     label: String,
 }
 
@@ -131,6 +133,9 @@ impl AcpHarnessBackend {
     pub fn spawn(config: ChatConfig, ctx: AcpLaunchContext) -> Self {
         let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpWorkerCmd>();
         let (event_tx, event_rx) = async_channel::unbounded::<ChatEvent>();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_worker = done.clone();
         let label = format!("ACP ({})", config.acp_preset.label());
 
         // Eagerly initialize the ACP harness on spawn so modes, models, and slash commands
@@ -145,18 +150,34 @@ impl AcpHarnessBackend {
                     .enable_all()
                     .build();
                 match rt {
-                    Ok(rt) => rt.block_on(run_acp_worker(config, ctx, cmd_rx, event_tx)),
+                    Ok(rt) => {
+                        rt.block_on(run_acp_worker(
+                            config,
+                            ctx,
+                            cmd_rx,
+                            event_tx,
+                            &mut shutdown_rx,
+                        ));
+                        rt.shutdown_timeout(std::time::Duration::from_millis(400));
+                    }
                     Err(e) => {
                         let _ = event_tx.send_blocking(ChatEvent::Error(format!(
                             "Failed to start ACP async runtime: {e}"
                         )));
                     }
                 }
+                let (lock, cvar) = &*done_worker;
+                if let Ok(mut finished) = lock.lock() {
+                    *finished = true;
+                    cvar.notify_all();
+                }
             });
 
         Self {
             cmd_tx,
             event_rx,
+            shutdown_tx,
+            done,
             label,
         }
     }
@@ -164,7 +185,19 @@ impl AcpHarnessBackend {
 
 impl Drop for AcpHarnessBackend {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.cmd_tx.send_blocking(AcpWorkerCmd::Shutdown);
+        self.cmd_tx.close();
+        // Wait briefly for the worker to terminate & reap the ACP child tree + terminals
+        // so closing SeisTect never leaves orphaned subprocesses behind.
+        let (lock, cvar) = &*self.done;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(
+                guard,
+                std::time::Duration::from_secs(2),
+                |&mut finished| !finished,
+            );
+        }
     }
 }
 
@@ -1066,7 +1099,11 @@ async fn run_acp_session(
     initial_prompt: Option<UserPrompt>,
     cmd_rx: &async_channel::Receiver<AcpWorkerCmd>,
     event_tx: &async_channel::Sender<ChatEvent>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool, String> {
+    if *shutdown_rx.borrow() {
+        return Ok(true);
+    }
     let (program, args, used_npx_fallback) = config.resolved_acp_command()?;
     if used_npx_fallback {
         let _ = event_tx.send_blocking(ChatEvent::Status(format!(
@@ -1181,7 +1218,8 @@ async fn run_acp_session(
     let last_model_loop = last_confirmed_model.clone();
     let last_cfg_loop = last_confirmed_config.clone();
 
-    let sdk_res = Client
+    let mut shut_rx = shutdown_rx.clone();
+    let sdk_fut = Client
         .v1()
         .name("seistect-gpui")
         .on_receive_notification(
@@ -1833,8 +1871,15 @@ async fn run_acp_session(
             }
 
             Ok(())
-        })
-        .await;
+        });
+
+    let sdk_res = tokio::select! {
+        res = sdk_fut => res,
+        _ = shut_rx.wait_for(|&v| v) => {
+            shutdown_requested.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    };
 
     // Clean up any pending permissions, spawned terminals, and the ACP child process tree.
     cancel_pending_permissions(&pending_perms);
@@ -1894,28 +1939,42 @@ async fn run_acp_worker(
     ctx: AcpLaunchContext,
     cmd_rx: async_channel::Receiver<AcpWorkerCmd>,
     event_tx: async_channel::Sender<ChatEvent>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) {
-    while let Ok(cmd) = cmd_rx.recv().await {
+    while !*shutdown_rx.borrow() {
+        let cmd = tokio::select! {
+            res = cmd_rx.recv() => match res {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+            _ = shutdown_rx.wait_for(|&v| v) => break,
+        };
         match cmd {
             AcpWorkerCmd::Shutdown => break,
             AcpWorkerCmd::Connect => {
-                match run_acp_session(&config, &ctx, None, &cmd_rx, &event_tx).await {
+                match run_acp_session(&config, &ctx, None, &cmd_rx, &event_tx, shutdown_rx).await {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(err) => {
-                        let _ = event_tx.send_blocking(ChatEvent::Status(err));
+                        if !*shutdown_rx.borrow() {
+                            let _ = event_tx.send_blocking(ChatEvent::Status(err));
+                        }
                     }
                 }
             }
             AcpWorkerCmd::Prompt(prompt) => {
-                match run_acp_session(&config, &ctx, Some(prompt), &cmd_rx, &event_tx).await {
+                match run_acp_session(&config, &ctx, Some(prompt), &cmd_rx, &event_tx, shutdown_rx)
+                    .await
+                {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(err) => {
-                        let _ = event_tx.send_blocking(ChatEvent::Error(err));
-                        let _ = event_tx.send_blocking(ChatEvent::TurnFinished {
-                            finish_reason: "error".into(),
-                        });
+                        if !*shutdown_rx.borrow() {
+                            let _ = event_tx.send_blocking(ChatEvent::Error(err));
+                            let _ = event_tx.send_blocking(ChatEvent::TurnFinished {
+                                finish_reason: "error".into(),
+                            });
+                        }
                     }
                 }
             }

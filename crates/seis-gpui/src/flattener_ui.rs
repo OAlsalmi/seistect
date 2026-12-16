@@ -316,11 +316,14 @@ impl SeisWorkstation {
                 let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
                 std::fs::write(&cfg_path, cfg_json).map_err(|e| e.to_string())?;
 
-                let mut child = Command::new(&py_bin)
+                let mut py_cmd = Command::new(&py_bin);
+                py_cmd
                     .arg(&bridge_script)
                     .arg(&cfg_path)
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
+                    .stderr(Stdio::piped());
+                seis_agent::process::apply_no_window(&mut py_cmd);
+                let mut child = py_cmd
                     .spawn()
                     .map_err(|e| format!("Failed to invoke flattener python: {e}"))?;
 

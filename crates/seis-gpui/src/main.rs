@@ -483,6 +483,10 @@ impl Render for SeisWorkstation {
                             cx.notify();
                             return;
                         }
+                        "q" => {
+                            this.request_quit_app(window, cx);
+                            return;
+                        }
                         "w" => {
                             let idx = this.active_viz_tab;
                             this.close_viz_tab(idx);
@@ -774,6 +778,14 @@ fn main() {
             th.colors.popover_foreground = theme::c(theme::TEXT_PRIMARY).into();
         }
 
+        // Always exit the GPUI application cleanly once the last OS window closes (Linux/macOS/Windows).
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -785,6 +797,22 @@ fn main() {
         };
         cx.open_window(options, |window, cx| {
             let workstation = cx.new(|cx| SeisWorkstation::new(window, cx));
+            let ws_weak = workstation.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                let Some(ws) = ws_weak.upgrade() else {
+                    return true;
+                };
+                ws.update(cx, |this, cx| {
+                    if this.has_unsaved_changes && !this.allow_close_without_prompt {
+                        this.pending_confirm = Some(state::PendingConfirm::QuitApp);
+                        cx.notify();
+                        false
+                    } else {
+                        this.prepare_for_shutdown();
+                        true
+                    }
+                })
+            });
             cx.new(|cx| gpui_component::Root::new(workstation, window, cx))
         })
         .expect("failed to open SeisTect GPUI window");
