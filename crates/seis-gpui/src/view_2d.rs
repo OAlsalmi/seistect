@@ -824,6 +824,132 @@ impl SeisWorkstation {
             }
         }
 
+        // Precompute sliced 2D Geobody footprints (Salt Diapirs, Gas Shows, Chimneys, Channels)
+        // obeying live `HighlightState` spotlighting & dimming so 3D bodies appear crisply in 2D!
+        let mut geobody_2d_cells: Vec<(u32, u8, f32, f32, Vec<(f32, f32)>)> = Vec::new();
+        if show_overlays && !well_composite {
+            let spotlight = self.highlight.is_spotlight_active();
+            let (u_den, v_den) = match axis {
+                SliceAxis::Inline => (n_xl_m1, n_z_m1),
+                SliceAxis::Crossline => (n_il_m1, n_z_m1),
+                SliceAxis::ZSlice => (n_xl_m1, n_il_m1),
+            };
+            let cell_du = (1.0 / u_den.max(1.0)).max(0.004);
+            let cell_dv = (1.0 / v_den.max(1.0)).max(0.004);
+            for (g_i, gb) in self.geobodies.iter().enumerate() {
+                let vis = tab_vis
+                    .as_ref()
+                    .and_then(|v| v.geobodies.get(g_i).copied())
+                    .unwrap_or(gb.visible);
+                if !vis || gb.voxels.is_empty() {
+                    continue;
+                }
+                let cells = gb.slice_footprint_cells(axis, idx, 1);
+                if cells.is_empty() {
+                    continue;
+                }
+                let hl_vis = if spotlight {
+                    self.highlight.visual_for_member(
+                        &seis_interp::GeometryRef::Geobody(gb.name.clone()),
+                        &self.structures,
+                    )
+                } else {
+                    seis_interp::HighlightVisual::Normal
+                };
+                let (col, alpha_u8) = match hl_vis {
+                    seis_interp::HighlightVisual::Highlighted(_) => (rgba_f32_to_hex(gb.color), 0xb8u8),
+                    seis_interp::HighlightVisual::Dimmed(_) => (rgba_f32_to_hex(gb.color), 0x26u8),
+                    seis_interp::HighlightVisual::Normal => (rgba_f32_to_hex(gb.color), 0x72u8),
+                };
+                let stride = (cells.len() / 2400).max(1);
+                let mut uvs = Vec::with_capacity(cells.len() / stride + 1);
+                for &[cu, cv] in cells.iter().step_by(stride) {
+                    let (u, v) = match axis {
+                        SliceAxis::ZSlice => (cv as f32 / n_xl_m1, cu as f32 / n_il_m1),
+                        _ => (cu as f32 / u_den, cv as f32 / v_den),
+                    };
+                    uvs.push((u, v));
+                }
+                geobody_2d_cells.push((col, alpha_u8, cell_du, cell_dv, uvs));
+            }
+        }
+
+        // Precompute 2D ROI boxes & floating callout badges for all visible GeologicalStructures
+        let mut structure_2d_boxes: Vec<(u32, bool, u8, f32, f32, f32, f32)> = Vec::new();
+        let mut structure_2d_badges: Vec<(usize, String, String, u32, bool, f32, f32)> = Vec::new();
+        if show_overlays && !well_composite {
+            let spotlight = self.highlight.is_spotlight_active();
+            for st in &self.structures {
+                if !st.visible || st.status == seis_interp::StructureStatus::Archived {
+                    continue;
+                }
+                let intersects_slice = match axis {
+                    SliceAxis::Inline => {
+                        idx + 8 >= st.roi_min[0] && idx <= st.roi_max[0].saturating_add(8)
+                    }
+                    SliceAxis::Crossline => {
+                        idx + 8 >= st.roi_min[1] && idx <= st.roi_max[1].saturating_add(8)
+                    }
+                    SliceAxis::ZSlice => {
+                        idx + 12 >= st.roi_min[2] && idx <= st.roi_max[2].saturating_add(12)
+                    }
+                };
+                if !intersects_slice {
+                    continue;
+                }
+                let (bu0, bv0, bu1, bv1, fu, fv) = match axis {
+                    SliceAxis::Inline => (
+                        st.roi_min[1] as f32 / n_xl_m1,
+                        st.roi_min[2] as f32 / n_z_m1,
+                        st.roi_max[1] as f32 / n_xl_m1,
+                        st.roi_max[2] as f32 / n_z_m1,
+                        st.focus_grid[1] as f32 / n_xl_m1,
+                        st.focus_grid[2] as f32 / n_z_m1,
+                    ),
+                    SliceAxis::Crossline => (
+                        st.roi_min[0] as f32 / n_il_m1,
+                        st.roi_min[2] as f32 / n_z_m1,
+                        st.roi_max[0] as f32 / n_il_m1,
+                        st.roi_max[2] as f32 / n_z_m1,
+                        st.focus_grid[0] as f32 / n_il_m1,
+                        st.focus_grid[2] as f32 / n_z_m1,
+                    ),
+                    SliceAxis::ZSlice => (
+                        st.roi_min[1] as f32 / n_xl_m1,
+                        st.roi_min[0] as f32 / n_il_m1,
+                        st.roi_max[1] as f32 / n_xl_m1,
+                        st.roi_max[0] as f32 / n_il_m1,
+                        st.focus_grid[1] as f32 / n_xl_m1,
+                        st.focus_grid[0] as f32 / n_il_m1,
+                    ),
+                };
+                let is_hl = self.highlight.is_structure_highlighted(st);
+                let fill_alpha = if is_hl {
+                    0x34u8
+                } else if spotlight {
+                    0x0bu8
+                } else {
+                    0x18u8
+                };
+                let col = st.color_hex();
+                // Only paint ROI frame when spotlighted or for non-horizon localized structures
+                if is_hl || !st.kind.eq_ignore_ascii_case("Horizon") {
+                    structure_2d_boxes.push((col, is_hl, fill_alpha, bu0, bv0, bu1, bv1));
+                }
+                if self.highlight.show_labels {
+                    structure_2d_badges.push((
+                        st.id,
+                        st.name.clone(),
+                        st.kind.clone(),
+                        col,
+                        is_hl,
+                        fu.clamp(0.02, 0.96),
+                        fv.clamp(0.03, 0.94),
+                    ));
+                }
+            }
+        }
+
         // Precompute visible Polygon3D overlays (all polygons projected in plan-view on Map/ZSlice,
         // or vertices near the current Inline/Crossline section).
         let mut polygon_overlays: Vec<(u32, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
@@ -1176,6 +1302,7 @@ impl SeisWorkstation {
         };
 
         let map_well_labels = map_well_pins.clone();
+        let bounds_rmb = bounds_pan.clone();
         let mut canvas_host = div()
             .id(("view-2d-canvas", tab_id))
             .flex_1()
@@ -1230,8 +1357,42 @@ impl SeisWorkstation {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.focus_viz_tab(tab_idx);
+                    // Shift+Right-Click pins this exact 2D seismic coordinate into Agent Chat!
+                    if ev.modifiers.shift {
+                        if let Some((u, v)) = screen_to_2d_uv(
+                            bounds_rmb.get(),
+                            ev.position,
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_2d,
+                            pan_2d,
+                        ) && let Some((il_f, xl_f, z_f)) =
+                            this.uv_to_2d_grid(axis, well_composite, u, v)
+                        {
+                            let s = this.volume.survey();
+                            let pin = format!(
+                                "@[IL {:.0} (idx {}), XL {:.0} (idx {}), Z {:.0}{} (idx {})]",
+                                s.inline.start as f32 + il_f * s.inline.step as f32,
+                                il_f.round() as usize,
+                                s.crossline.start as f32 + xl_f * s.crossline.step as f32,
+                                xl_f.round() as usize,
+                                s.z.start + z_f * s.z.step,
+                                s.z_domain.unit_label(),
+                                z_f.round() as usize
+                            );
+                            this.record_canvas_pin(pin.clone());
+                            this.agent_chat.open = true;
+                            this.insert_text_into_chat_composer(&format!("{pin} "), window, cx);
+                            this.push_toast(
+                                crate::state::ToastLevel::Info,
+                                format!("Pinned {pin} to Agent Chat"),
+                            );
+                        }
+                        cx.notify();
+                        return;
+                    }
                     this.pan_2d_last_pos =
                         Some((tab_idx, f32::from(ev.position.x), f32::from(ev.position.y)));
                     cx.notify();
@@ -1434,6 +1595,121 @@ impl SeisWorkstation {
                     else {
                         return;
                     };
+                    // Alt+Click in any pick mode erases the nearest vertex/pick/seed (simple manual tweak!)
+                    if ev.modifiers.alt {
+                        let erased = match this.interaction_mode {
+                            InteractionMode::PickPolygon => {
+                                let pi = this.active_polygon;
+                                if let Some(poly) = this.polygons.get(pi)
+                                    && let Some((vi, _)) = poly
+                                        .vertices
+                                        .iter()
+                                        .enumerate()
+                                        .min_by(|(_, a), (_, b)| {
+                                            let da = (a[0] - il_f).powi(2)
+                                                + (a[1] - xl_f).powi(2)
+                                                + (a[2] - z_f).powi(2);
+                                            let db = (b[0] - il_f).powi(2)
+                                                + (b[1] - xl_f).powi(2)
+                                                + (b[2] - z_f).powi(2);
+                                            da.total_cmp(&db)
+                                        })
+                                {
+                                    let pt = poly.vertices[vi];
+                                    let dist2 = (pt[0] - il_f).powi(2)
+                                        + (pt[1] - xl_f).powi(2)
+                                        + (pt[2] - z_f).powi(2);
+                                    if dist2 <= 64.0 {
+                                        this.push_undo_checkpoint("Erase polygon vertex", None);
+                                        if let Some(p) = this.polygons.get_mut(pi) {
+                                            p.vertices.remove(vi);
+                                        }
+                                        this.dirty_interp = true;
+                                        this.mark_frame_dirty();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            InteractionMode::PickFaultStick => {
+                                let fi = this.active_fault;
+                                let mut best: Option<(usize, usize, f32)> = None;
+                                if let Some(flt) = this.faults.get(fi) {
+                                    for (si, stick) in flt.sticks.iter().enumerate() {
+                                        for (pi, pt) in stick.points.iter().enumerate() {
+                                            let d2 = (pt[0] - il_f).powi(2)
+                                                + (pt[1] - xl_f).powi(2)
+                                                + (pt[2] - z_f).powi(2);
+                                            if d2 <= 64.0
+                                                && best.is_none_or(|(_, _, bd)| d2 < bd)
+                                            {
+                                                best = Some((si, pi, d2));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((si, pi, _)) = best {
+                                    this.push_undo_checkpoint("Erase fault point", None);
+                                    if let Some(flt) = this.faults.get_mut(fi) {
+                                        if let Some(st) = flt.sticks.get_mut(si) {
+                                            st.points.remove(pi);
+                                        }
+                                        flt.sticks.retain(|s| !s.points.is_empty());
+                                    }
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            InteractionMode::PickHorizonSeed => {
+                                let hi = this.active_horizon;
+                                if let Some(h) = this.horizons.get(hi)
+                                    && let Some((si, _)) =
+                                        h.seeds.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                            let da = (a.il_idx as f32 - il_f).powi(2)
+                                                + (a.xl_idx as f32 - xl_f).powi(2)
+                                                + (a.z_idx - z_f).powi(2);
+                                            let db = (b.il_idx as f32 - il_f).powi(2)
+                                                + (b.xl_idx as f32 - xl_f).powi(2)
+                                                + (b.z_idx - z_f).powi(2);
+                                            da.total_cmp(&db)
+                                        })
+                                {
+                                    let sd = h.seeds[si];
+                                    let d2 = (sd.il_idx as f32 - il_f).powi(2)
+                                        + (sd.xl_idx as f32 - xl_f).powi(2)
+                                        + (sd.z_idx - z_f).powi(2);
+                                    if d2 <= 64.0 {
+                                        this.push_undo_checkpoint("Erase horizon seed", None);
+                                        if let Some(hor) = this.horizons.get_mut(hi) {
+                                            hor.seeds.remove(si);
+                                        }
+                                        this.retrack_active_horizon();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if erased {
+                            this.has_unsaved_changes = true;
+                            this.push_toast(
+                                crate::state::ToastLevel::Info,
+                                "Erased nearest pick (Ctrl+Z to undo)",
+                            );
+                            cx.notify();
+                            return;
+                        }
+                    }
                     let quick_pick = ev.modifiers.shift;
                     if this.interaction_mode == InteractionMode::PickHorizonSeed || quick_pick {
                         let hit = seis_render::SlicePickHit {
@@ -1713,6 +1989,52 @@ impl SeisWorkstation {
                             );
                         }
 
+                        // Sliced 3D Geobody Footprints (Salt Diapirs, Gas Shows, Chimneys, Channels)
+                        for (col, alpha_u8, cdu, cdv, uvs) in &geobody_2d_cells {
+                            let cw = (cdu * w * 1.15).max(3.0);
+                            let ch = (cdv * h * 1.15).max(3.0);
+                            let fill_col = rgba(((*col) << 8) | (*alpha_u8 as u32));
+                            for &(u, v) in uvs {
+                                let px_x = ox + u * w;
+                                let px_y = oy + v * h;
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - cw * 0.5), px(px_y - ch * 0.5)),
+                                        gpui::size(px(cw), px(ch)),
+                                    ),
+                                    fill_col,
+                                ));
+                            }
+                        }
+
+                        // GeologicalStructure ROI Frames (spotlighted structures glow crisply on 2D!)
+                        for &(col, is_hl, fill_alpha, bu0, bv0, bu1, bv1) in &structure_2d_boxes {
+                            let x0 = ox + bu0.min(bu1) * w;
+                            let x1 = ox + bu0.max(bu1) * w;
+                            let y0 = oy + bv0.min(bv1) * h;
+                            let y1 = oy + bv0.max(bv1) * h;
+                            let bw_s = (x1 - x0).max(6.0);
+                            let bh_s = (y1 - y0).max(6.0);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(px(x0), px(y0)), gpui::size(px(bw_s), px(bh_s))),
+                                rgba((col << 8) | (fill_alpha as u32)),
+                            ));
+                            let mut pb = PathBuilder::stroke(px(if is_hl { 2.4 } else { 1.3 }));
+                            pb.move_to(point(px(x0), px(y0)));
+                            pb.line_to(point(px(x1), px(y0)));
+                            pb.line_to(point(px(x1), px(y1)));
+                            pb.line_to(point(px(x0), px(y1)));
+                            pb.line_to(point(px(x0), px(y0)));
+                            if let Ok(path) = pb.build() {
+                                let stroke_col = if is_hl {
+                                    rgb(col)
+                                } else {
+                                    rgba((col << 8) | 0x99)
+                                };
+                                window.paint_path(path, stroke_col);
+                            }
+                        }
+
                         // Projected 3D/2D General Polygons (translucent fill + crisp outline + vertex nodes)
                         for (col, closed, filled, pts, _) in &polygon_overlays {
                             if *closed && *filled && pts.len() >= 3 {
@@ -1839,6 +2161,190 @@ impl SeisWorkstation {
                 )
             }
         };
+
+        // Interactive floating GeologicalStructure callout badges on 2D Section & Map!
+        if show_overlays && !well_composite {
+            let spotlight = self.highlight.is_spotlight_active();
+            for (sid, sname, skind, scol, is_hl, fu, fv) in structure_2d_badges {
+                let (lu, lv) = map_uv_to_canvas(fu, fv);
+                if (0.01..=0.98).contains(&lu) && (0.02..=0.95).contains(&lv) {
+                    let st_name_r = sname.clone();
+                    let st_kind_r = skind.clone();
+                    canvas_host = canvas_host.child(
+                        div()
+                            .id(("st-2d-badge", sid + tab_id * 1000))
+                            .absolute()
+                            .left(gpui::relative(lu))
+                            .top(gpui::relative(lv))
+                            .ml(px(4.))
+                            .mt(px(-10.))
+                            .opacity(if !spotlight || is_hl { 1.0 } else { 0.34 })
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(if is_hl {
+                                rgba((scol << 8) | 0x44)
+                            } else {
+                                rgba(0x0b0e14dd)
+                            })
+                            .border_1()
+                            .border_color(if is_hl {
+                                rgb(scol)
+                            } else {
+                                rgba((scol << 8) | 0x88)
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.spotlight_structure(sid, ev.modifiers.shift, true);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.agent_chat.open = true;
+                                    this.insert_text_into_chat_composer(
+                                        &format!("Analyze & verify @{st_name_r} ({st_kind_r}): "),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().w(px(5.5)).h(px(5.5)).rounded(px(3.)).bg(rgb(scol)))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_weight(if is_hl {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(sname),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.))
+                                    .text_color(rgb(scol))
+                                    .child(skind),
+                            ),
+                    );
+                }
+            }
+        }
+
+        // Unified Floating Manual Edit Pill right on 2D Sections & Maps + Structure Highlight Strip!
+        if !well_composite {
+            let mode_pill = |id: &'static str, mode: InteractionMode, label: &'static str| {
+                let active = self.interaction_mode == mode;
+                div()
+                    .id((id, tab_id))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if active { c(ACCENT_BLUE) } else { rgba(0x00000000) })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(c(ACCENT_BLUE))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if mode == InteractionMode::PickFaultStick {
+                                let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
+                                if let Some(f) = this.faults.get_mut(fi) {
+                                    f.start_new_stick();
+                                }
+                            } else if mode == InteractionMode::PickPolygon
+                                && this.polygons.is_empty()
+                            {
+                                this.add_new_polygon("General");
+                            } else if mode == InteractionMode::SelectInterpGrid {
+                                this.show_interp_grid_box = true;
+                            }
+                            this.interaction_mode = mode;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
+
+            canvas_host = canvas_host
+                .child(
+                    div()
+                        .id(("v2d-edit-pill", tab_id))
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .px(px(5.))
+                        .py(px(3.))
+                        .rounded(px(8.))
+                        .bg(rgba(0x0d121ce6))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(mode_pill("v2d-nav", InteractionMode::Navigate, "Nav"))
+                        .child(mode_pill("v2d-hor", InteractionMode::PickHorizonSeed, "Horizon"))
+                        .child(mode_pill("v2d-flt", InteractionMode::PickFaultStick, "Fault"))
+                        .child(mode_pill("v2d-pt", InteractionMode::PickPoint, "Point"))
+                        .child(mode_pill("v2d-poly", InteractionMode::PickPolygon, "Polygon"))
+                        .child(mode_pill("v2d-grid", InteractionMode::SelectInterpGrid, "Grid"))
+                        .child(div().w(px(1.)).h(px(12.)).bg(c(BORDER_SUBTLE)).mx(px(2.)))
+                        .child(
+                            div()
+                                .id(("v2d-undo", tab_id))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.))
+                                .text_color(
+                                    if self.undo_stack.can_undo() || !self.pick_undo_stack.is_empty() {
+                                        c(TEXT_PRIMARY)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    },
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.undo_workspace_action() {
+                                            this.undo_last_pick();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Undo"),
+                        ),
+                )
+                .child(self.render_structure_highlight_strip(cx));
+        }
 
         // Floating well name labels on 2D Maps (aligned to exact letterboxed/zoomed image rect)
         if show_overlays && is_map {

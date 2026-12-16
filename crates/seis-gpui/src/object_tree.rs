@@ -269,6 +269,275 @@ impl SeisWorkstation {
         }
 
         // ---------------------------------------------------------------------
+        // 0b. GEOLOGICAL STRUCTURES (Unified Faults / Salt / Gas / Horizons / Custom)
+        // ---------------------------------------------------------------------
+        {
+            let has_spot = self.highlight.is_spotlight_active();
+            let struct_count = self.structures.len();
+            let struct_action: Option<(
+                &'static str,
+                &'static str,
+                Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
+            )> = if has_spot {
+                Some((
+                    "tree-struct-clear-spot",
+                    "Show All",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.highlight.clear();
+                        this.dirty_interp = true;
+                        this.dirty_section_2d = true;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    })),
+                ))
+            } else {
+                Some((
+                    "tree-struct-scan",
+                    "✦ Scan",
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.insert_text_into_chat_composer(
+                            "Interpret key geological structures (faults, salt diapirs, gas shows, horizons) from the seismic volume, register them as structures, and highlight them on the canvas.",
+                            window,
+                            cx,
+                        );
+                    })),
+                ))
+            };
+            let mut struct_sec = tree_section_header(
+                "tree-sec-structures",
+                Icon::Layers,
+                "GEOLOGICAL STRUCTURES",
+                format!("{struct_count}"),
+                self.tree_open_structures,
+                0xa78bfa,
+                true,
+                active_kind.map(|k| k.badge()),
+                struct_action,
+                cx.listener(|this, _, _, cx| {
+                    this.tree_open_structures = !this.tree_open_structures;
+                    cx.notify();
+                }),
+            );
+
+            if self.tree_open_structures {
+                if self.structures.is_empty() {
+                    struct_sec = struct_sec.child(empty_tree_hint(
+                        "No structures yet — sketch a polygon or ask the Agent to interpret seismic.",
+                    ));
+                } else {
+                    let mut list = div().flex().flex_col().gap(px(3.));
+                    for (si, st) in self.structures.iter().enumerate() {
+                        if !matches_query(&st.name)
+                            && !matches_query(&st.kind)
+                            && !matches_query(&st.conclusion)
+                        {
+                            continue;
+                        }
+                        let st_id = st.id;
+                        let st_name = st.name.clone();
+                        let st_name_ask = st.name.clone();
+                        let st_kind = seis_interp::canonical_kind_label(&st.kind);
+                        let st_kind_ask = st_kind.clone();
+                        let dot_hex = st.color_hex();
+                        let is_spot = self.highlight.is_structure_highlighted(st);
+                        let is_selected = self.selected_node == TreeSelection::Structure(si);
+                        let visible = st.visible;
+                        let (status_sym, status_col) = match st.status {
+                            seis_interp::StructureStatus::Confirmed => ("✓", 0x34d399),
+                            seis_interp::StructureStatus::Proposed => ("•", 0xfbbf24),
+                            seis_interp::StructureStatus::Archived => ("◌", TEXT_MUTED),
+                        };
+
+                        list = list.child(
+                            div()
+                                .id(("tree-struct-row", si))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(if is_spot || is_selected {
+                                    c(BG_ACTIVE_TINT)
+                                } else {
+                                    c(0x101622)
+                                })
+                                .border_1()
+                                .border_color(if is_spot {
+                                    c(dot_hex)
+                                } else if is_selected {
+                                    c(ACCENT_BLUE)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.tree_search_focused = false;
+                                        this.tree_context_menu = None;
+                                        this.selected_node = TreeSelection::Structure(si);
+                                        let multi = ev.modifiers.shift || ev.modifiers.control;
+                                        this.spotlight_structure(st_id, multi, true);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.selected_node = TreeSelection::Structure(si);
+                                        this.tree_context_menu = Some((
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            TreeContextTarget::Structure(si),
+                                        ));
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .overflow_hidden()
+                                        .child(checkbox(
+                                            ("tstruct-vis", si),
+                                            visible,
+                                            dot_hex,
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(st) = this.structures.get_mut(si) {
+                                                    st.visible = !st.visible;
+                                                    let next_vis = st.visible;
+                                                    let refs = st.members.clone();
+                                                    for gref in refs {
+                                                        match gref {
+                                                            seis_interp::GeometryRef::Horizon(ref name) => {
+                                                                if let Some(h) = this.horizons.iter_mut().find(|h| &h.name == name) {
+                                                                    h.visible = next_vis;
+                                                                }
+                                                            }
+                                                            seis_interp::GeometryRef::Fault(ref name) => {
+                                                                if let Some(f) = this.faults.iter_mut().find(|f| &f.name == name) {
+                                                                    f.visible = next_vis;
+                                                                }
+                                                            }
+                                                            seis_interp::GeometryRef::Geobody(ref name) => {
+                                                                if let Some(g) = this.geobodies.iter_mut().find(|g| &g.name == name) {
+                                                                    g.visible = next_vis;
+                                                                }
+                                                            }
+                                                            seis_interp::GeometryRef::Polygon(ref name) => {
+                                                                if let Some(p) = this.polygons.iter_mut().find(|p| &p.name == name) {
+                                                                    p.visible = next_vis;
+                                                                }
+                                                            }
+                                                            seis_interp::GeometryRef::PointSet(ref name) => {
+                                                                if let Some(ps) = this.point_sets.iter_mut().find(|p| &p.name == name) {
+                                                                    ps.visible = next_vis;
+                                                                }
+                                                            }
+                                                            seis_interp::GeometryRef::RoiBox { .. } => {}
+                                                        }
+                                                    }
+                                                    this.sync_runtime_into_active_tab();
+                                                    this.has_unsaved_changes = true;
+                                                    this.dirty_interp = true;
+                                                    this.dirty_section_2d = true;
+                                                    this.mark_frame_dirty();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .flex_shrink_0()
+                                                .rounded(px(4.))
+                                                .bg(c(dot_hex)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(if is_spot || is_selected {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if visible {
+                                                    c(TEXT_PRIMARY)
+                                                } else {
+                                                    c(TEXT_MUTED)
+                                                })
+                                                .child(st_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(c(status_col))
+                                                .child(status_sym),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(c(0x162032))
+                                                .text_size(px(8.))
+                                                .text_color(c(dot_hex))
+                                                .child(st_kind),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("tstruct-ask", si))
+                                                .px(px(4.))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(c(BG_CONTROL))
+                                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                                .cursor_pointer()
+                                                .text_size(px(9.))
+                                                .text_color(c(0xa78bfa))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.insert_text_into_chat_composer(
+                                                            &format!(
+                                                                "Inspect and verify structure \"{st_name_ask}\" ({st_kind_ask}) from the seismic volume:"
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("✦"),
+                                        ),
+                                ),
+                        );
+                    }
+                    struct_sec = struct_sec.child(list);
+                }
+            }
+            root = root.child(struct_sec);
+        }
+
+        // ---------------------------------------------------------------------
         // 1. SEISMIC SURVEYS & VOLUMES
         //    (3D: IL+XL+Z+Cloud | 2D Sec: IL/XL | 2D Map: Z-Slice | Well Log: UNSUPPORTED)
         // ---------------------------------------------------------------------
@@ -2866,6 +3135,11 @@ impl SeisWorkstation {
                 .get(i)
                 .map(|g| g.name.clone())
                 .unwrap_or_default(),
+            TreeContextTarget::Structure(i) => self
+                .structures
+                .get(i)
+                .map(|st| st.name.clone())
+                .unwrap_or_default(),
         };
         if !current_name.is_empty() {
             self.tree_rename_target = Some((target, current_name));
@@ -2918,6 +3192,12 @@ impl SeisWorkstation {
             TreeContextTarget::Geobody(i) => {
                 if let Some(g) = self.geobodies.get_mut(i) {
                     g.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Structure(i) => {
+                if let Some(st) = self.structures.get_mut(i) {
+                    st.name = trimmed.clone();
+                    self.has_unsaved_changes = true;
                 }
             }
         }
@@ -3077,6 +3357,25 @@ impl SeisWorkstation {
                     self.status_msg = format!("Removed geobody '{name}'");
                 }
             }
+            TreeContextTarget::Structure(i) => {
+                if i < self.structures.len() {
+                    self.push_undo_checkpoint("Delete geological structure", None);
+                    let removed = self.structures.remove(i);
+                    self.highlight.active_structure_ids.retain(|&id| id != removed.id);
+                    if self.highlight.hovered_structure_id == Some(removed.id) {
+                        self.highlight.hovered_structure_id = None;
+                    }
+                    if self.selected_node == TreeSelection::Structure(i) {
+                        self.selected_node = TreeSelection::Survey;
+                    }
+                    self.tree_rename_target = None;
+                    self.has_unsaved_changes = true;
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.status_msg = format!("Removed structure '{}'", removed.name);
+                }
+            }
         }
     }
 
@@ -3112,7 +3411,131 @@ impl SeisWorkstation {
                 .into_any_element()
         };
 
+        let ask_prompt = match target {
+            TreeContextTarget::Volume(vid) => {
+                let n = self
+                    .volumes
+                    .get(vid)
+                    .map(|e| e.meta.name.clone())
+                    .unwrap_or_else(|| format!("Volume {}", vid.0));
+                format!("Analyze volume \"{n}\" (id={}) and recommend attributes or structures to inspect:", vid.0)
+            }
+            TreeContextTarget::ExtraSlice(id) => {
+                let n = self
+                    .extra_slices
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "Extra Slice".into());
+                format!("Inspect geological features visible on slice \"{n}\":")
+            }
+            TreeContextTarget::Horizon(hi) => {
+                let n = self
+                    .horizons
+                    .get(hi)
+                    .map(|h| h.name.clone())
+                    .unwrap_or_else(|| format!("Horizon {hi}"));
+                format!("Verify horizon \"{n}\" (index={hi}), check structural closure/continuity, and extract key attributes:")
+            }
+            TreeContextTarget::Fault(fi) => {
+                let n = self
+                    .faults
+                    .get(fi)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| format!("Fault {fi}"));
+                format!("Analyze fault \"{n}\" (index={fi}) throw, dip, and sealing potential from seismic:")
+            }
+            TreeContextTarget::PointSet(pi) => {
+                let n = self
+                    .point_sets
+                    .get(pi)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| format!("PointSet {pi}"));
+                format!("Evaluate point set \"{n}\" (index={pi}) against surrounding seismic attributes:")
+            }
+            TreeContextTarget::Polygon(pi) => {
+                let n = self
+                    .polygons
+                    .get(pi)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| format!("Polygon {pi}"));
+                format!("Use polygon \"{n}\" (index={pi}) as an ROI mask: extract/extend the structure in 3D and classify it:")
+            }
+            TreeContextTarget::Well(wi) => {
+                let n = self
+                    .wells
+                    .get(wi)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| format!("Well {wi}"));
+                format!("Run seismic-to-well tie QC and correlate markers for well \"{n}\" (index={wi}):")
+            }
+            TreeContextTarget::Geobody(gi) => {
+                let n = self
+                    .geobodies
+                    .get(gi)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| format!("Geobody {gi}"));
+                format!("Evaluate geobody \"{n}\" (index={gi}) amplitude/geometry and link it to a geological structure:")
+            }
+            TreeContextTarget::Structure(si) => {
+                let n = self
+                    .structures
+                    .get(si)
+                    .map(|st| format!("{} ({})", st.name, st.kind))
+                    .unwrap_or_else(|| format!("Structure {si}"));
+                format!("Review geological structure \"{n}\", check seismic evidence, and refine its 3D geometry:")
+            }
+        };
+        items.push(make_item(
+            "tctx-ask-agent",
+            "✦ Ask Agent about this...",
+            0xa78bfa,
+            Box::new(cx.listener(move |this, _, window, cx| {
+                this.tree_context_menu = None;
+                this.insert_text_into_chat_composer(&ask_prompt, window, cx);
+            })),
+        ));
+
         match target {
+            TreeContextTarget::Structure(si) => {
+                items.push(make_item(
+                    "tctx-struct-spot",
+                    "Spotlight & Focus",
+                    0xa78bfa,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(id) = this.structures.get(si).map(|s| s.id) {
+                            this.spotlight_structure(id, false, true);
+                        }
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-struct-confirm",
+                    "Mark Confirmed ✓",
+                    0x34d399,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(st) = this.structures.get_mut(si) {
+                            st.status = seis_interp::StructureStatus::Confirmed;
+                            this.has_unsaved_changes = true;
+                        }
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-struct-inspect",
+                    "Open in Properties",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.selected_node = TreeSelection::Structure(si);
+                        this.inspector_view = crate::state::InspectorView::Object;
+                        this.inspector_open = true;
+                        cx.notify();
+                    })),
+                ));
+            }
             TreeContextTarget::Volume(vid) => {
                 items.push(make_item(
                     "tctx-vol-sel",

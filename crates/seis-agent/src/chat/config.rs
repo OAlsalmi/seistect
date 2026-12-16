@@ -233,18 +233,19 @@ fn default_acp_preset() -> AcpPreset {
 impl Default for ChatConfig {
     fn default() -> Self {
         let provider = Self::detect_default_provider();
-        let (acp_cmd, acp_args) = AcpPreset::OpenCode.default_command_and_args();
+        let (active_backend, acp_preset) = Self::detect_default_backend();
+        let (acp_cmd, acp_args) = acp_preset.default_command_and_args();
         Self {
-            active_backend: BackendKind::NativeRust,
+            active_backend,
             provider,
             base_url: provider.default_base_url().to_string(),
             api_key: String::new(),
             model: provider.default_model().to_string(),
             max_tokens: default_max_tokens(),
             temperature: default_temperature(),
-            auto_approve_mutating: true,
+            auto_approve_mutating: false,
             load_all_tools: false,
-            acp_preset: AcpPreset::OpenCode,
+            acp_preset,
             acp_command: acp_cmd.to_string(),
             acp_args,
             mcp_servers: Vec::new(),
@@ -253,6 +254,25 @@ impl Default for ChatConfig {
 }
 
 impl ChatConfig {
+    /// ACP-First detection: prefer installed ACP harnesses (`OpenCode`, `Pi`, `Claude`, `Codex`,
+    /// `Gemini`) out of the box, falling back gracefully to `NativeRust` when none are on PATH.
+    fn detect_default_backend() -> (BackendKind, AcpPreset) {
+        let order = [
+            AcpPreset::OpenCode,
+            AcpPreset::PiAcp,
+            AcpPreset::ClaudeCode,
+            AcpPreset::Codex,
+            AcpPreset::GeminiCli,
+        ];
+        for preset in order {
+            let (cmd, _) = preset.default_command_and_args();
+            if !cmd.is_empty() && which::which(cmd).is_ok() {
+                return (BackendKind::AcpHarness, preset);
+            }
+        }
+        (BackendKind::NativeRust, AcpPreset::OpenCode)
+    }
+
     fn detect_default_provider() -> LlmProvider {
         if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
             LlmProvider::Anthropic

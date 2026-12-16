@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use seis_core::{SurvInfo, VolumeBrick, ZDomain};
+use seis_core::{SliceAxis, SurvInfo, VolumeBrick, ZDomain};
 use serde::{Deserialize, Serialize};
 
 /// 3D connected-component voxel geobody (channel, bright spot, gas chimney, salt body)
@@ -26,6 +26,30 @@ pub struct Geobody3D {
 impl Geobody3D {
     pub fn voxel_count(&self) -> usize {
         self.voxels.len()
+    }
+
+    /// Return `(u, v)` slice-plane cell coordinates where this 3D geobody intersects a 2D slice
+    /// (`Inline` -> `(xl, z)`, `Crossline` -> `(il, z)`, `ZSlice` -> `(il, xl)`), within `±half_thickness`.
+    pub fn slice_footprint_cells(
+        &self,
+        axis: SliceAxis,
+        slice_idx: usize,
+        half_thickness: usize,
+    ) -> Vec<[usize; 2]> {
+        let mut cells: Vec<[usize; 2]> = Vec::new();
+        for &[il, xl, z] in &self.voxels {
+            let (coord, u, v) = match axis {
+                SliceAxis::Inline => (il as usize, xl as usize, z as usize),
+                SliceAxis::Crossline => (xl as usize, il as usize, z as usize),
+                SliceAxis::ZSlice => (z as usize, il as usize, xl as usize),
+            };
+            if coord.abs_diff(slice_idx) <= half_thickness {
+                cells.push([u, v]);
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        cells
     }
 }
 

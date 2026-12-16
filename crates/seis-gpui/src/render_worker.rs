@@ -102,6 +102,7 @@ pub struct CompletedFrame {
 struct Mailbox {
     sync: GpuSyncDelta,
     jobs: Vec<RenderJob>,
+    sync_job: Option<(RenderJob, std::sync::mpsc::SyncSender<Option<RgbaImage>>)>,
     shutdown: bool,
 }
 
@@ -154,18 +155,22 @@ impl RenderWorker {
                 };
 
                 loop {
-                    let (sync, job) = {
+                    let (sync, job, sync_reply) = {
                         let (lock, cvar) = &*mb_clone;
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.jobs.is_empty() && !guard.shutdown {
+                        while guard.jobs.is_empty() && guard.sync_job.is_none() && !guard.shutdown {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         if guard.shutdown {
                             return;
                         }
                         let sync = std::mem::take(&mut guard.sync);
-                        let job = guard.jobs.remove(0);
-                        (sync, job)
+                        if let Some((sjob, reply_tx)) = guard.sync_job.take() {
+                            (sync, sjob, Some(reply_tx))
+                        } else {
+                            let job = guard.jobs.remove(0);
+                            (sync, job, None)
+                        }
                     };
 
                     if let Some((prim, ovl)) = sync.luts {
@@ -205,6 +210,15 @@ impl RenderWorker {
 
                     let (rw, rh, bgra, render_ms) =
                         renderer.render_bgra(job.width, job.height, &job.params);
+
+                    if let Some(reply_tx) = sync_reply {
+                        // Convert BGRA -> RGBA for immediate PNG save / vision inspection
+                        let mut rgba = bgra.clone();
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                        let _ = reply_tx.send(RgbaImage::from_raw(rw, rh, rgba));
+                    }
 
                     if let Some(buf) = RgbaImage::from_raw(rw, rh, bgra) {
                         let image =
@@ -259,6 +273,31 @@ impl RenderWorker {
             guard.jobs.push(job);
         }
         cvar.notify_one();
+    }
+
+    /// Flush pending GPU uploads and render a guaranteed-fresh RGBA frame synchronously
+    /// (used by `seistect_capture_live_viewport` so agents never receive stale screenshots).
+    pub fn render_rgba_sync(
+        &self,
+        delta: GpuSyncDelta,
+        job: RenderJob,
+        timeout: Duration,
+    ) -> Option<RgbaImage> {
+        if self.init_error.is_some() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<RgbaImage>>(1);
+        {
+            let (lock, cvar) = &*self.mailbox;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return None;
+            }
+            guard.sync.merge_from(delta);
+            guard.sync_job = Some((job, tx));
+            cvar.notify_one();
+        }
+        rx.recv_timeout(timeout).ok().flatten()
     }
 
     /// Drain all completed per-tab frames produced by the GPU worker thread.

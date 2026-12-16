@@ -79,6 +79,10 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_capture_live_viewport"
         | "seistect_render_visual_probe"
         | "seistect_open_window"
+        | "seistect_manage_structures"
+        | "seistect_highlight_structures"
+        | "seistect_query_seismic"
+        | "seistect_undo_turn"
         | "seistect_list_hypotheses" => ToolCategory::Core,
 
         "seistect_stats_roi"
@@ -115,6 +119,7 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_manage_slices" => ToolCategory::Visualization,
 
         "seistect_extract_geobodies"
+        | "seistect_seismic_structure_scan"
         | "seistect_run_discovery_scan"
         | "seistect_review_hypothesis"
         | "seistect_provenance_log" => ToolCategory::Discovery,
@@ -403,7 +408,7 @@ mod tests {
     fn progressive_registry_starts_compact_and_discovers_categories() {
         let mut reg = ProgressiveToolRegistry::new(false);
         let initial = reg.active_tools();
-        assert!(initial.len() <= 10, "expected compact core set, got {}", initial.len());
+        assert!(initial.len() <= 14, "expected compact core set, got {}", initial.len());
         assert!(initial.iter().any(|t| t.name == "seistect_discover_tools"));
         assert!(!initial.iter().any(|t| t.name == "seistect_launch_app"));
         assert!(!initial.iter().any(|t| t.name == "seistect_compute_attribute"));

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
@@ -9,16 +9,16 @@ use gpui::{
 };
 use seis_agent::{
     AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
-    LiveBridgeShutdown, MutationFlags, ProvenanceEntry, default_socket_path,
+    LiveBridgeShutdown, LoopbackHttpMcpServer, MutationFlags, ProvenanceEntry, default_socket_path,
     render_section_probe_png, serve_connection,
 };
 use seis_attrib::{
-    AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode,
-    compute_structure_tensor_dip, dip_steered_median_filter,
+    AttributeDag, AttributeEngine, DipConfig, VolumeOpParams, compute_structure_tensor_dip,
+    execute_volume_op, resolve_volume_op,
 };
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::run_autonomous_discovery_scan;
-use seis_io::{InMemoryVolume, SharedVolume, VolumeId, VolumeRole};
+use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, SharedVolume, VolumeBacking, VolumeId, VolumeRole};
 use serde_json::json;
 
 use crate::export_hub::render_image_to_rgba;
@@ -48,6 +48,10 @@ pub struct LiveBridgeHandle {
     pub child_env: Vec<(String, String)>,
     pub init_error: Option<String>,
     pub call_tx: async_channel::Sender<IncomingBridgeCall>,
+    /// In-process cross-platform loopback Streamable HTTP MCP endpoint (`127.0.0.1:<port>/mcp`).
+    pub http_mcp_url: Option<String>,
+    pub http_mcp_token: Option<String>,
+    http_mcp: Option<LoopbackHttpMcpServer>,
     shutdown: Option<LiveBridgeShutdown>,
     accept_done: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
@@ -124,6 +128,34 @@ impl LiveBridgeHandle {
         let (tx, rx) = async_channel::bounded::<IncomingBridgeCall>(64);
         let call_tx = tx.clone();
 
+        // Spawn in-process loopback Streamable HTTP MCP server wired directly to `call_tx`
+        // (eliminates the 3-process `seistect-mcp --embedded` boomerang across Windows/Linux/macOS).
+        let http_tx = call_tx.clone();
+        let http_seq = Arc::new(std::sync::atomic::AtomicU64::new(50_000));
+        let http_mcp = LoopbackHttpMcpServer::spawn(Arc::new(move |actor, command| {
+            let req_id = http_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<LiveBridgeResponse>(1);
+            let req = LiveBridgeRequest {
+                id: req_id,
+                actor: actor.to_string(),
+                command,
+            };
+            http_tx
+                .send_blocking(IncomingBridgeCall { req, reply_tx })
+                .map_err(|_| "SeisTect desktop window is shutting down".to_string())?;
+            let resp = reply_rx
+                .recv()
+                .map_err(|_| "SeisTect desktop dropped HTTP MCP reply channel".to_string())?;
+            if resp.ok {
+                Ok(resp.data.unwrap_or_else(|| json!({})))
+            } else {
+                Err(resp.error.unwrap_or_else(|| "Unknown MCP error".to_string()))
+            }
+        }))
+        .ok();
+        let http_mcp_url = http_mcp.as_ref().map(|s| s.url());
+        let http_mcp_token = http_mcp.as_ref().map(|s| s.bearer_token().to_string());
+
         let (socket_path, bind_res) = match LiveBridgeListener::bind(&default_path) {
             Ok(listener) => (default_path, Ok(listener)),
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
@@ -195,6 +227,9 @@ impl LiveBridgeHandle {
                         child_env,
                         init_error: None,
                         call_tx,
+                        http_mcp_url,
+                        http_mcp_token,
+                        http_mcp,
                         shutdown: Some(shutdown),
                         accept_done: Some(accept_done),
                     },
@@ -208,6 +243,9 @@ impl LiveBridgeHandle {
                     child_env: Vec::new(),
                     init_error: Some(err.to_string()),
                     call_tx,
+                    http_mcp_url,
+                    http_mcp_token,
+                    http_mcp,
                     shutdown: None,
                     accept_done: None,
                 },
@@ -224,6 +262,7 @@ impl LiveBridgeHandle {
 impl Drop for LiveBridgeHandle {
     fn drop(&mut self) {
         self.call_tx.close();
+        drop(self.http_mcp.take());
         if let Some(ref shutdown) = self.shutdown {
             shutdown.trigger();
         }
@@ -271,6 +310,14 @@ impl SeisWorkstation {
                 let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, msg));
                 return;
             }
+        }
+
+        // Coalesced turn-level Undo checkpoint before any mutating agent command (except undo itself)
+        if is_mutating
+            && !matches!(cmd, AgentCommand::UndoTurn { .. })
+            && let Some(tid) = self.agent_chat.active_turn_id
+        {
+            self.push_undo_checkpoint(format!("Agent turn #{tid}: {cmd_name}"), Some(tid));
         }
 
         // Offload heavy full-cube agent compute commands off the GPUI UI thread so live
@@ -585,217 +632,67 @@ impl SeisWorkstation {
                     },
                     None => self.volumes.active().clone(),
                 };
-                let s = in_entry.store.survey().clone();
-                let dt_ms = s.z.step.max(1.0);
-                let op_lc = operator.to_ascii_lowercase();
-                let in_name = in_entry.meta.name.clone();
-                let pfx = if in_name.contains("F3") {
-                    "F3".to_string()
-                } else {
-                    in_name
-                        .split('(')
-                        .next()
-                        .unwrap_or("Seis")
-                        .trim()
-                        .replace(' ', "_")
+                let op_params = VolumeOpParams {
+                    operator: operator.clone(),
+                    output_name: output_name.clone(),
+                    half_window: *half_window,
+                    low_hz: *low_hz,
+                    high_hz: *high_hz,
+                    freq_hz: *freq_hz,
+                    cycles: *cycles,
+                    phase_deg: *phase_deg,
+                    correlation: *correlation,
+                    max_filter_len: *max_filter_len,
+                    il_stepout: *il_stepout,
+                    xl_stepout: *xl_stepout,
+                    radius_xy: *radius_xy,
+                    smooth_xy: *smooth_xy,
+                    smooth_z: *smooth_z,
+                    max_dip: *max_dip,
                 };
-                let output_name_c = output_name.clone();
-                let activate_c = *activate;
-                let (half_window, low_hz, high_hz, freq_hz, cycles, phase_deg, correlation) = (
-                    *half_window,
-                    *low_hz,
-                    *high_hz,
-                    *freq_hz,
-                    *cycles,
-                    *phase_deg,
-                    *correlation,
-                );
-                let (max_filter_len, il_stepout, xl_stepout, radius_xy, smooth_xy, smooth_z, max_dip) = (
-                    *max_filter_len,
-                    *il_stepout,
-                    *xl_stepout,
-                    *radius_xy,
-                    *smooth_xy,
-                    *smooth_z,
-                    *max_dip,
-                );
-
-                enum BgAttrResult {
-                    GstDipSet {
-                        base: String,
-                        prov: String,
-                        dip: seis_attrib::DipVolumeSet,
-                        ms: f32,
-                    },
-                    Single {
-                        name: String,
-                        role: VolumeRole,
-                        storage_tag: &'static str,
-                        prov: String,
-                        op_label: String,
-                        default_cmap: &'static str,
-                        symmetric: bool,
-                        brick: seis_core::VolumeBrick,
-                        ms: f32,
-                    },
-                }
-
-                // Validate operator eagerly before spawning background thread.
-                let single_spec = if op_lc == "gst_dip_set"
-                    || op_lc == "dip_set"
-                    || op_lc == "dip_steered_median"
-                    || op_lc == "dip_filter"
-                {
-                    None
-                } else {
-                    let parsed = match op_lc.as_str() {
-                        "envelope" => Ok((AttributeKind::Envelope, "Envelope".to_string(), VolumeRole::Attribute)),
-                        "rms" | "rms_energy" => {
-                            let hw = half_window.unwrap_or(6).clamp(1, 64);
-                            Ok((AttributeKind::RmsEnergy { half_window: hw }, format!("RMS_w{hw}"), VolumeRole::Attribute))
-                        }
-                        "sweetness" => Ok((AttributeKind::Sweetness, "Sweetness".to_string(), VolumeRole::Attribute)),
-                        "rai" | "relative_acoustic_impedance" => {
-                            let lc = low_hz.unwrap_or(6.0).clamp(2.0, 25.0);
-                            Ok((AttributeKind::RelativeAcousticImpedance { low_cut_hz: lc }, format!("RAI_{lc:.0}Hz"), VolumeRole::Attribute))
-                        }
-                        "gsd" | "spectral" => {
-                            let f = freq_hz.unwrap_or(20.0).clamp(2.0, 125.0);
-                            let c = cycles.unwrap_or(3.0).clamp(1.0, 20.0);
-                            let ph = phase_deg.unwrap_or(0.0).clamp(-180.0, 180.0);
-                            let corr = correlation.unwrap_or(false);
-                            let m = if corr { GsdMode::Correlation } else { GsdMode::Convolution };
-                            let mf = max_filter_len.unwrap_or(0.5).clamp(0.0, 2.0);
-                            let tag = if corr { "Corr" } else { "Conv" };
-                            Ok((
-                                AttributeKind::Gsd { freq_hz: f, cycles: c, phase_deg: ph, mode: m, max_filter_len: mf },
-                                format!("GSD_{f:.0}Hz_{c:.0}c_{tag}"),
-                                VolumeRole::Attribute,
-                            ))
-                        }
-                        "bandpass" | "bp" => {
-                            let lo = low_hz.unwrap_or(10.0).clamp(1.0, 120.0);
-                            let hi = high_hz.unwrap_or(45.0).clamp(lo + 2.0, 125.0);
-                            Ok((AttributeKind::Bandpass { low_hz: lo, high_hz: hi }, format!("BP_{lo:.0}_{hi:.0}Hz"), VolumeRole::Attribute))
-                        }
-                        "inst_freq" | "instantaneous_frequency" => Ok((AttributeKind::InstantaneousFrequency, "InstFreq".to_string(), VolumeRole::Attribute)),
-                        "inst_phase" | "instantaneous_phase" => Ok((AttributeKind::InstantaneousPhase, "InstPhase".to_string(), VolumeRole::Attribute)),
-                        "apparent_polarity" | "polarity" => Ok((AttributeKind::ApparentPolarity, "AppPolarity".to_string(), VolumeRole::Attribute)),
-                        "deriv1" | "first_derivative" => Ok((AttributeKind::FirstDerivative, "Deriv1".to_string(), VolumeRole::Attribute)),
-                        "deriv2" | "second_derivative" => Ok((AttributeKind::SecondDerivative, "Deriv2".to_string(), VolumeRole::Attribute)),
-                        "similarity" | "coherence" => {
-                            let il = il_stepout.unwrap_or(1).clamp(1, 4);
-                            let xl = xl_stepout.unwrap_or(1).clamp(1, 4);
-                            let zw = half_window.unwrap_or(6).clamp(1, 32);
-                            Ok((AttributeKind::Similarity { il_stepout: il, xl_stepout: xl, z_half_window: zw }, format!("Sim_{il}x{xl}x{zw}"), VolumeRole::StructureCoherence))
-                        }
-                        "dip_guided_variance" | "dip_var" => {
-                            let r = radius_xy.unwrap_or(1).clamp(1, 2);
-                            let zw = half_window.unwrap_or(4).clamp(1, 24);
-                            Ok((AttributeKind::DipGuidedVariance { radius_xy: r, z_half_window: zw }, format!("DipVar_r{r}_w{zw}"), VolumeRole::StructureCoherence))
-                        }
-                        "sobel" | "sobel_3d" => {
-                            let zw = half_window.unwrap_or(2).clamp(0, 16);
-                            Ok((AttributeKind::Sobel { z_half_window: zw }, format!("Sobel_w{zw}"), VolumeRole::StructureCoherence))
-                        }
-                        "chaos" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(4).clamp(1, 16);
-                            Ok((AttributeKind::Chaos { smooth_xy: sxy, smooth_z: sz }, format!("Chaos_{sxy}x{sz}"), VolumeRole::Attribute))
-                        }
-                        "curv_pos" | "curvature_pos" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
-                            Ok((AttributeKind::CurvatureMostPos { smooth_xy: sxy, smooth_z: sz }, format!("CurvPos_{sxy}x{sz}"), VolumeRole::Attribute))
-                        }
-                        "curv_neg" | "curvature_neg" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
-                            Ok((AttributeKind::CurvatureMostNeg { smooth_xy: sxy, smooth_z: sz }, format!("CurvNeg_{sxy}x{sz}"), VolumeRole::Attribute))
-                        }
-                        other => Err(format!(
-                            "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, sobel, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
-                        )),
-                    };
-                    match parsed {
-                        Ok(spec) => Some(spec),
-                        Err(e) => {
-                            let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
-                            return;
-                        }
+                let resolved = match resolve_volume_op(&op_params, &in_entry.meta.name) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                        return;
                     }
                 };
-
+                let activate_c = *activate;
+                let op_title = operator.clone();
                 let (job_id, cancel) = self.begin_bg_job(
-                    format!("[{actor}] Computing 3D {op_lc}"),
+                    format!("[{actor}] Streaming 3D {op_title}"),
                     window,
                     cx,
                 );
-                let (tx, rx) = async_channel::bounded::<BgAttrResult>(1);
+                let progress = self
+                    .active_job
+                    .as_ref()
+                    .map(|j| j.progress_pct.clone());
+                let (tx, rx) =
+                    async_channel::bounded::<Result<seis_attrib::VolumeOpResult, String>>(1);
                 let reply_tx = call.reply_tx;
                 let store = in_entry.store.clone();
-                let s_bg = s.clone();
+                let in_name = in_entry.meta.name.clone();
+                let backend = self.engine.backend_arc();
+                let sbrk_dir = self.project.volumes_dir();
+                let cancel_bg = cancel.clone();
                 thread::spawn(move || {
-                    let t_bg = Instant::now();
-                    let in_brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
-                    let out = if op_lc == "gst_dip_set" || op_lc == "dip_set" {
-                        let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                        let sz = smooth_z.unwrap_or(4).clamp(1, 16);
-                        let md = max_dip.unwrap_or(3.0).clamp(0.5, 10.0);
-                        let base = output_name_c.unwrap_or_else(|| format!("{pfx}_GST_{sxy}x{sz}"));
-                        let dip = compute_structure_tensor_dip(
-                            &in_brick,
-                            &DipConfig {
-                                smooth_xy: sxy,
-                                smooth_z: sz,
-                                max_dip: md,
-                            },
-                        );
-                        BgAttrResult::GstDipSet {
-                            base,
-                            prov: format!("GST ({sxy}x{sz}) from {in_name}"),
-                            dip,
-                            ms: t_bg.elapsed().as_secs_f32() * 1000.0,
-                        }
-                    } else if op_lc == "dip_steered_median" || op_lc == "dip_filter" {
-                        let r = radius_xy.unwrap_or(1).clamp(1, 3);
-                        let out_name = output_name_c.unwrap_or_else(|| format!("{pfx}_DipMedian_r{r}"));
-                        let dip = compute_structure_tensor_dip(&in_brick, &DipConfig::default());
-                        let filtered = dip_steered_median_filter(&in_brick, &dip.dip_il, &dip.dip_xl, r);
-                        BgAttrResult::Single {
-                            name: out_name,
-                            role: VolumeRole::Attribute,
-                            storage_tag: "RAM DSM",
-                            prov: format!("Dip-Steered Median (r={r}) from {in_name}"),
-                            op_label: "dip_steered_median".into(),
-                            default_cmap: ColormapPreset::SeismicRwb.name(),
-                            symmetric: true,
-                            brick: filtered,
-                            ms: t_bg.elapsed().as_secs_f32() * 1000.0,
-                        }
-                    } else {
-                        let (kind, default_suffix, role) = single_spec.unwrap();
-                        let out_name = output_name_c.unwrap_or_else(|| format!("{pfx}_{default_suffix}"));
-                        let mut engine = AttributeEngine::default();
-                        let (out_brick, ms) = engine.compute_full_brick(&in_brick, &kind, dt_ms);
-                        BgAttrResult::Single {
-                            name: out_name,
-                            role,
-                            storage_tag: "RAM ATTR",
-                            prov: format!("{} from {in_name}", kind.display_name()),
-                            op_label: kind.display_name().to_string(),
-                            default_cmap: kind.default_colormap().name(),
-                            symmetric: kind.is_symmetric(),
-                            brick: out_brick,
-                            ms,
-                        }
-                    };
-                    let _ = tx.send_blocking(out);
+                    let res = execute_volume_op(
+                        store.as_ref(),
+                        &in_name,
+                        &resolved,
+                        Some(backend),
+                        Some(&sbrk_dir),
+                        DEFAULT_BRICK_DIM,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    );
+                    let _ = tx.send_blocking(res);
                 });
 
                 cx.spawn_in(window, async move |this, cx| {
                     match rx.recv().await {
-                        Ok(res) => {
+                        Ok(Ok(res)) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -806,104 +703,85 @@ impl SeisWorkstation {
                                     cx.notify();
                                     return;
                                 }
-                                let data = match res {
-                                    BgAttrResult::GstDipSet { base, prov, dip, ms } => {
-                                        let id_il = this.register_or_spill_volume(
-                                            format!("{base}_DipIL"),
-                                            VolumeRole::DipInline,
-                                            "RAM GST",
-                                            &prov,
-                                            InMemoryVolume::new(s.clone(), dip.dip_il),
-                                        );
-                                        let id_xl = this.register_or_spill_volume(
-                                            format!("{base}_DipXL"),
-                                            VolumeRole::DipCrossline,
-                                            "RAM GST",
-                                            &prov,
-                                            InMemoryVolume::new(s.clone(), dip.dip_xl),
-                                        );
-                                        let id_mag = this.register_or_spill_volume(
-                                            format!("{base}_DipMag"),
-                                            VolumeRole::DipMagnitude,
-                                            "RAM GST",
-                                            &prov,
-                                            InMemoryVolume::new(s.clone(), dip.dip_magnitude),
-                                        );
-                                        let id_coh = this.register_or_spill_volume(
-                                            format!("{base}_Coherence"),
-                                            VolumeRole::StructureCoherence,
-                                            "RAM GST",
-                                            &prov,
-                                            InMemoryVolume::new(s.clone(), dip.coherence),
-                                        );
-                                        let id_ch = this.register_or_spill_volume(
-                                            format!("{base}_Chaos"),
-                                            VolumeRole::Attribute,
-                                            "RAM GST",
-                                            &prov,
-                                            InMemoryVolume::new(s, dip.chaos),
-                                        );
-                                        if activate_c {
-                                            this.volumes.set_active(id_mag);
-                                        }
-                                        this.agent_ops_count += 1;
-                                        this.record_compute_duration("gst_dip_set", ms);
-                                        this.push_agent_provenance(
-                                            &actor,
-                                            "compute_attribute",
-                                            format!("Created 5 GST volumes '{base}_*'"),
-                                            ms,
-                                        );
-                                        json!({
-                                            "operator": "gst_dip_set",
-                                            "dip_il_id": id_il.0,
-                                            "dip_xl_id": id_xl.0,
-                                            "dip_mag_id": id_mag.0,
-                                            "coherence_id": id_coh.0,
-                                            "chaos_id": id_ch.0,
-                                            "activated": activate_c,
-                                            "elapsed_ms": ms,
+                                let mut ids = Vec::with_capacity(res.outputs.len());
+                                let mut names = Vec::with_capacity(res.outputs.len());
+                                let mut primary_meta = None;
+                                for out in res.outputs {
+                                    let backing = out
+                                        .sbrk_path
+                                        .as_ref()
+                                        .and_then(|p| p.file_name())
+                                        .map(|f| VolumeBacking::ProjectBricked {
+                                            rel_path: format!("volumes/{}", f.to_string_lossy()),
                                         })
+                                        .unwrap_or(VolumeBacking::Memory);
+                                    let id = this.volumes.upsert_with_backing(
+                                        out.name.clone(),
+                                        out.role,
+                                        out.storage_label,
+                                        out.provenance,
+                                        backing,
+                                        out.store,
+                                    );
+                                    if primary_meta.is_none()
+                                        || out.role == VolumeRole::DipMagnitude
+                                    {
+                                        primary_meta = Some((
+                                            id,
+                                            out.name.clone(),
+                                            out.default_colormap,
+                                            out.symmetric,
+                                        ));
                                     }
-                                    BgAttrResult::Single {
-                                        name,
-                                        role,
-                                        storage_tag,
-                                        prov,
-                                        op_label,
-                                        default_cmap,
-                                        symmetric,
-                                        brick,
-                                        ms,
-                                    } => {
-                                        let id = this.register_or_spill_volume(
-                                            name.clone(),
-                                            role,
-                                            storage_tag,
-                                            &prov,
-                                            InMemoryVolume::new(s, brick),
-                                        );
-                                        if activate_c {
-                                            this.volumes.set_active(id);
-                                        }
-                                        this.agent_ops_count += 1;
-                                        this.record_compute_duration(&op_label, ms);
-                                        this.push_agent_provenance(
-                                            &actor,
-                                            "compute_attribute",
-                                            format!("Created '{name}' ({op_label})"),
-                                            ms,
-                                        );
-                                        json!({
-                                            "volume_id": id.0,
-                                            "name": name,
-                                            "operator": op_label,
-                                            "default_colormap": default_cmap,
-                                            "symmetric": symmetric,
-                                            "activated": activate_c,
-                                            "elapsed_ms": ms,
-                                        })
+                                    ids.push(id.0);
+                                    names.push(out.name);
+                                }
+                                if activate_c {
+                                    if let Some((pid, _, _, _)) = &primary_meta {
+                                        this.volumes.set_active(*pid);
                                     }
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration(&res.operator_label, res.elapsed_ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "compute_attribute",
+                                    format!(
+                                        "Streamed {} ({})",
+                                        names.join(", "),
+                                        res.operator_label
+                                    ),
+                                    res.elapsed_ms,
+                                );
+                                let data = if res.operator_label == "gst_dip_set" && ids.len() >= 5
+                                {
+                                    json!({
+                                        "operator": "gst_dip_set",
+                                        "dip_il_id": ids[0],
+                                        "dip_xl_id": ids[1],
+                                        "dip_mag_id": ids[2],
+                                        "coherence_id": ids[3],
+                                        "chaos_id": ids[4],
+                                        "names": names,
+                                        "activated": activate_c,
+                                        "elapsed_ms": res.elapsed_ms,
+                                    })
+                                } else {
+                                    let (vid, vname, cmap, sym) = primary_meta.unwrap_or((
+                                        VolumeId(0),
+                                        String::new(),
+                                        "Viridis",
+                                        false,
+                                    ));
+                                    json!({
+                                        "volume_id": vid.0,
+                                        "name": vname,
+                                        "operator": res.operator_label,
+                                        "default_colormap": cmap,
+                                        "symmetric": sym,
+                                        "activated": activate_c,
+                                        "elapsed_ms": res.elapsed_ms,
+                                    })
                                 };
                                 this.sync_after_agent_mutation(
                                     MutationFlags {
@@ -916,6 +794,13 @@ impl SeisWorkstation {
                                 let _ = reply_tx.send(LiveBridgeResponse::ok(req_id, data));
                                 cx.notify();
                             });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
                         }
                         Err(_) => {
                             let _ = this.update_in(cx, |this, _, cx| {
@@ -1534,9 +1419,45 @@ impl SeisWorkstation {
                 if let Some(ptracks) = pin_log_tracks {
                     self.pinned_log_tracks = ptracks;
                 }
+                // Sync visibility across active tab regardless of tab kind (3D, Section2D, Map2D, Logs)
                 self.sync_runtime_into_active_tab();
+                if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab) {
+                    if let Some(v) = show_inline {
+                        tab.vis.show_inline = v;
+                    }
+                    if let Some(v) = show_crossline {
+                        tab.vis.show_crossline = v;
+                    }
+                    if let Some(v) = show_zslice {
+                        tab.vis.show_zslice = v;
+                    }
+                    if let Some(v) = show_volume_cloud {
+                        tab.vis.show_cloud = v;
+                    }
+                    for (i, h) in self.horizons.iter().enumerate() {
+                        if let Some(slot) = tab.vis.horizons.get_mut(i) {
+                            *slot = h.visible;
+                        }
+                    }
+                    for (i, f) in self.faults.iter().enumerate() {
+                        if let Some(slot) = tab.vis.faults.get_mut(i) {
+                            *slot = f.visible;
+                        }
+                    }
+                    for (i, p) in self.polygons.iter().enumerate() {
+                        if let Some(slot) = tab.vis.polygons.get_mut(i) {
+                            *slot = p.visible;
+                        }
+                    }
+                    for (i, g) in self.geobodies.iter().enumerate() {
+                        if let Some(slot) = tab.vis.geobodies.get_mut(i) {
+                            *slot = g.visible;
+                        }
+                    }
+                }
                 self.dirty_interp = true;
                 self.dirty_section_2d = true;
+                self.section_2d_dirty_axes = [true, true, true];
                 self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
@@ -1633,20 +1554,7 @@ impl SeisWorkstation {
                 horizon_name,
                 open_wheeler,
             } => {
-                let mut view = DomainViewMut {
-                    volumes: &mut self.volumes,
-                    engine: &mut self.engine,
-                    horizons: &mut self.horizons,
-                    faults: &mut self.faults,
-                    point_sets: &mut self.point_sets,
-                    polygons: &mut self.polygons,
-                    wells: &mut self.wells,
-                    geobodies: &mut self.geobodies,
-                    hypotheses: &mut self.hypotheses,
-                    provenance: &mut self.agent_provenance,
-                    next_seq: &mut self.agent_next_seq,
-                };
-                let res = view.execute(
+                let res = self.domain_view_mut().execute(
                     &actor,
                     AgentCommand::BuildHorizonRgt {
                         horizon_name,
@@ -1851,39 +1759,22 @@ impl SeisWorkstation {
                     let _ = std::fs::create_dir_all(parent);
                 }
 
-                // Prefer capturing the exact live framebuffer of the currently focused tab!
+                // Prefer capturing a guaranteed-fresh framebuffer of the currently focused tab!
                 let active_kind = self.active_viz_kind().unwrap_or(VizWindowKind::Scene3D);
-                let live_img = match active_kind {
-                    VizWindowKind::Scene3D => self.frame_image.clone(),
-                    VizWindowKind::Section2D => {
-                        let tab = self.active_viz_window();
-                        if tab.is_some_and(|t| t.section_well_composite) {
-                            self.well_section_image.clone()
-                        } else {
-                            let ax = tab.map(|t| t.section_axis).unwrap_or(SliceAxis::Inline);
-                            self.section_2d_images[ax as usize].clone()
-                        }
-                    }
-                    VizWindowKind::Map2D => {
-                        let tab = self.active_viz_window();
-                        if tab.is_some_and(|t| t.map_mode != Map2DMode::ZSlice) {
-                            self.map_attr_image.clone()
-                        } else {
-                            self.section_2d_images[SliceAxis::ZSlice as usize].clone()
-                        }
-                    }
-                    VizWindowKind::Wheeler => self.wheeler_image.clone(),
-                    _ => self.frame_image.clone(),
+                let active_tab_id = self.active_viz_window().map(|t| t.id);
+                let fresh_rgba = if active_kind == VizWindowKind::Scene3D {
+                    self.render_active_3d_rgba_sync()
+                } else {
+                    None
                 };
 
-                let res: Result<serde_json::Value, String> = if let Some(ri) = live_img
-                    && let Some(rgba) = render_image_to_rgba(&ri)
-                {
+                let res: Result<serde_json::Value, String> = if let Some(rgba) = fresh_rgba {
                     let (w, h) = (rgba.width(), rgba.height());
                     rgba.save(out_p).map_err(|e| e.to_string()).map(|()| {
                         json!({
                             "execution_mode": "live_desktop",
                             "live_gui_capture": true,
+                            "fresh_gpu_flush": true,
                             "window_kind": active_kind.badge(),
                             "path": output_path,
                             "width_px": w,
@@ -1891,27 +1782,69 @@ impl SeisWorkstation {
                         })
                     })
                 } else {
-                    // Fallback to deterministic active-slice PNG if GPU framebuffer hasn't painted yet
-                    let entry = self.volumes.active().clone();
-                    render_section_probe_png(
-                        entry.store.as_ref(),
-                        SliceAxis::Inline,
-                        self.il_idx,
-                        &self.horizons,
-                        &self.wells,
-                        entry.meta.role.default_colormap(),
-                        entry.meta.role.is_symmetric(),
-                        out_p,
-                    )
-                    .map(|meta| {
-                        let path_s = meta.path.clone();
-                        json!({
-                            "execution_mode": "live_desktop",
-                            "live_gui_capture": false,
-                            "path": path_s,
-                            "fallback_probe": meta,
+                    let tab_frame = active_tab_id
+                        .and_then(|tid| self.tab_caches.get(&tid))
+                        .and_then(|c| c.frame_image.clone());
+                    let live_img = match active_kind {
+                        VizWindowKind::Scene3D => tab_frame.or_else(|| self.frame_image.clone()),
+                        VizWindowKind::Section2D => {
+                            let tab = self.active_viz_window();
+                            if tab.is_some_and(|t| t.section_well_composite) {
+                                self.well_section_image.clone()
+                            } else {
+                                let ax = tab.map(|t| t.section_axis).unwrap_or(SliceAxis::Inline);
+                                self.section_2d_images[ax as usize].clone()
+                            }
+                        }
+                        VizWindowKind::Map2D => {
+                            let tab = self.active_viz_window();
+                            if tab.is_some_and(|t| t.map_mode != Map2DMode::ZSlice) {
+                                self.map_attr_image.clone()
+                            } else {
+                                self.section_2d_images[SliceAxis::ZSlice as usize].clone()
+                            }
+                        }
+                        VizWindowKind::Wheeler => self.wheeler_image.clone(),
+                        _ => tab_frame.or_else(|| self.frame_image.clone()),
+                    };
+
+                    if let Some(ri) = live_img
+                        && let Some(rgba) = render_image_to_rgba(&ri)
+                    {
+                        let (w, h) = (rgba.width(), rgba.height());
+                        rgba.save(out_p).map_err(|e| e.to_string()).map(|()| {
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "live_gui_capture": true,
+                                "window_kind": active_kind.badge(),
+                                "path": output_path,
+                                "width_px": w,
+                                "height_px": h,
+                            })
                         })
-                    })
+                    } else {
+                        // Fallback to deterministic active-slice PNG if GPU framebuffer hasn't painted yet
+                        let entry = self.volumes.active().clone();
+                        render_section_probe_png(
+                            entry.store.as_ref(),
+                            SliceAxis::Inline,
+                            self.il_idx,
+                            &self.horizons,
+                            &self.wells,
+                            entry.meta.role.default_colormap(),
+                            entry.meta.role.is_symmetric(),
+                            out_p,
+                        )
+                        .map(|meta| {
+                            let path_s = meta.path.clone();
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "live_gui_capture": false,
+                                "path": path_s,
+                                "fallback_probe": meta,
+                            })
+                        })
+                    }
                 };
                 match res {
                     Ok(val) => {
@@ -2022,20 +1955,10 @@ impl SeisWorkstation {
             }
 
             AgentCommand::ListWorkspace => {
-                let mut view = DomainViewMut {
-                    volumes: &mut self.volumes,
-                    engine: &mut self.engine,
-                    horizons: &mut self.horizons,
-                    faults: &mut self.faults,
-                    point_sets: &mut self.point_sets,
-                    polygons: &mut self.polygons,
-                    wells: &mut self.wells,
-                    geobodies: &mut self.geobodies,
-                    hypotheses: &mut self.hypotheses,
-                    provenance: &mut self.agent_provenance,
-                    next_seq: &mut self.agent_next_seq,
-                };
-                match view.execute(&actor, AgentCommand::ListWorkspace, "live_desktop") {
+                match self
+                    .domain_view_mut()
+                    .execute(&actor, AgentCommand::ListWorkspace, "live_desktop")
+                {
                     Ok((mut val, flags)) => {
                         let storage = self.project.storage_summary();
                         if let Some(obj) = val.as_object_mut() {
@@ -2080,20 +2003,7 @@ impl SeisWorkstation {
                         output_path
                     }
                 };
-                let mut view = DomainViewMut {
-                    volumes: &mut self.volumes,
-                    engine: &mut self.engine,
-                    horizons: &mut self.horizons,
-                    faults: &mut self.faults,
-                    point_sets: &mut self.point_sets,
-                    polygons: &mut self.polygons,
-                    wells: &mut self.wells,
-                    geobodies: &mut self.geobodies,
-                    hypotheses: &mut self.hypotheses,
-                    provenance: &mut self.agent_provenance,
-                    next_seq: &mut self.agent_next_seq,
-                };
-                view.execute(
+                self.domain_view_mut().execute(
                     &actor,
                     AgentCommand::ExportArtifact {
                         kind,
@@ -2105,6 +2015,48 @@ impl SeisWorkstation {
                     },
                     "live_desktop",
                 )
+            }
+
+            AgentCommand::HighlightStructures {
+                structure_ids,
+                structure_names,
+                category,
+                clear,
+                show_labels,
+                focus,
+            } => {
+                let res = self.domain_view_mut().execute(
+                    &actor,
+                    AgentCommand::HighlightStructures {
+                        structure_ids,
+                        structure_names,
+                        category,
+                        clear,
+                        show_labels,
+                        focus,
+                    },
+                    "live_desktop",
+                );
+                if let Ok((ref val, _)) = res
+                    && focus.unwrap_or(true)
+                    && let Some(arr) = val.get("focus_grid").and_then(|v| v.as_array())
+                    && arr.len() == 3
+                {
+                    let pt = [
+                        arr[0].as_u64().unwrap_or(0) as usize,
+                        arr[1].as_u64().unwrap_or(0) as usize,
+                        arr[2].as_u64().unwrap_or(0) as usize,
+                    ];
+                    self.focus_grid_point(pt);
+                    self.camera.target = seis_interp::grid_to_scene(
+                        self.volume.survey(),
+                        pt[0] as f32,
+                        pt[1] as f32,
+                        pt[2] as f32,
+                        self.z_exaggeration,
+                    );
+                }
+                res
             }
 
             AgentCommand::InterpretGrid {
@@ -2129,20 +2081,7 @@ impl SeisWorkstation {
                 smooth_passes,
                 show_grid_box,
             } => {
-                let mut view = DomainViewMut {
-                    volumes: &mut self.volumes,
-                    engine: &mut self.engine,
-                    horizons: &mut self.horizons,
-                    faults: &mut self.faults,
-                    point_sets: &mut self.point_sets,
-                    polygons: &mut self.polygons,
-                    wells: &mut self.wells,
-                    geobodies: &mut self.geobodies,
-                    hypotheses: &mut self.hypotheses,
-                    provenance: &mut self.agent_provenance,
-                    next_seq: &mut self.agent_next_seq,
-                };
-                let res = view.execute(
+                let res = self.domain_view_mut().execute(
                     &actor,
                     AgentCommand::InterpretGrid {
                         horizon_name,
@@ -2197,23 +2136,10 @@ impl SeisWorkstation {
                 res
             }
 
-            // Delegate all core geophysical / oracle / geobody / hypothesis / probe commands to shared DomainViewMut!
-            domain_cmd => {
-                let mut view = DomainViewMut {
-                    volumes: &mut self.volumes,
-                    engine: &mut self.engine,
-                    horizons: &mut self.horizons,
-                    faults: &mut self.faults,
-                    point_sets: &mut self.point_sets,
-                    polygons: &mut self.polygons,
-                    wells: &mut self.wells,
-                    geobodies: &mut self.geobodies,
-                    hypotheses: &mut self.hypotheses,
-                    provenance: &mut self.agent_provenance,
-                    next_seq: &mut self.agent_next_seq,
-                };
-                view.execute(&actor, domain_cmd, "live_desktop")
-            }
+            // Delegate all core geophysical / oracle / structure / geobody / query / undo commands!
+            domain_cmd => self
+                .domain_view_mut()
+                .execute(&actor, domain_cmd, "live_desktop"),
         };
 
         match result {
@@ -2256,6 +2182,27 @@ impl SeisWorkstation {
         cx.notify();
     }
 
+    /// Single helper assembling the borrowed [`DomainViewMut`] over live workstation state.
+    pub fn domain_view_mut(&mut self) -> DomainViewMut<'_> {
+        DomainViewMut {
+            volumes: &mut self.volumes,
+            engine: &mut self.engine,
+            horizons: &mut self.horizons,
+            faults: &mut self.faults,
+            point_sets: &mut self.point_sets,
+            polygons: &mut self.polygons,
+            wells: &mut self.wells,
+            geobodies: &mut self.geobodies,
+            hypotheses: &mut self.hypotheses,
+            structures: &mut self.structures,
+            synthesis: &mut self.synthesis,
+            highlight: &mut self.highlight,
+            undo: &mut self.undo_stack,
+            provenance: &mut self.agent_provenance,
+            next_seq: &mut self.agent_next_seq,
+        }
+    }
+
     fn push_agent_provenance(
         &mut self,
         actor: &str,
@@ -2265,10 +2212,18 @@ impl SeisWorkstation {
     ) {
         let seq = self.agent_next_seq;
         self.agent_next_seq += 1;
+        let timestamp_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         self.agent_provenance.push(ProvenanceEntry {
             seq,
+            timestamp_unix_ms,
+            turn_id: self.agent_chat.active_turn_id,
             actor: actor.to_string(),
             command_name: cmd_name.to_string(),
+            command_json: None,
+            affected_objects: Vec::new(),
             summary,
             elapsed_ms,
         });
@@ -2281,6 +2236,7 @@ impl SeisWorkstation {
         is_mutating: bool,
     ) {
         if flags.volumes_changed {
+            self.has_unsaved_changes = true;
             let entry = self.volumes.active().clone();
             self.volume = Box::new(SharedVolume(entry.store.clone()));
             self.storage_label = entry.meta.storage_label.clone();
@@ -2303,23 +2259,50 @@ impl SeisWorkstation {
             self.active_pointset = self
                 .active_pointset
                 .min(self.point_sets.len().saturating_sub(1));
+            self.active_polygon = self
+                .active_polygon
+                .min(self.polygons.len().saturating_sub(1));
             self.active_well = self.active_well.min(self.wells.len().saturating_sub(1));
             self.map_attr_cache_key = None;
             self.normalize_all_window_vis();
             self.dirty_interp = true;
             self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
             self.mark_frame_dirty();
         }
         if flags.geobodies_changed {
             self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
+            // Auto-make newly extracted geobodies visible in active tab so agent scans appear immediately!
+            if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab) {
+                for (i, gb) in self.geobodies.iter().enumerate() {
+                    if let Some(slot) = tab.vis.geobodies.get_mut(i) {
+                        *slot = gb.visible;
+                    }
+                }
+            }
             self.tree_open_geobodies = true;
             self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
             self.mark_frame_dirty();
         }
         if flags.hypotheses_changed {
             self.has_unsaved_changes = true;
             self.tree_open_hypotheses = true;
+        }
+        if flags.structures_changed {
+            self.has_unsaved_changes = true;
+            self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
+            self.mark_frame_dirty();
+        }
+        if flags.highlight_changed {
+            self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
+            self.mark_frame_dirty();
         }
         let msg = if let Some(last) = self.agent_provenance.last() {
             format!("[{}] {} ({:.0} ms)", last.actor, last.summary, last.elapsed_ms)
@@ -2331,6 +2314,7 @@ impl SeisWorkstation {
             || flags.interp_changed
             || flags.geobodies_changed
             || flags.hypotheses_changed
+            || flags.structures_changed
         {
             self.push_toast(ToastLevel::Info, msg);
         } else {

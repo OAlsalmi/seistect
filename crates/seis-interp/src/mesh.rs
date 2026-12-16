@@ -8,6 +8,7 @@ use crate::geobody::Geobody3D;
 use crate::horizon::{Horizon3D, InterpGridRegion};
 use crate::pointset::PointSet3D;
 use crate::polygon::{Polygon3D, triangulate_polygon_3d};
+use crate::structure::{GeologicalStructure, GeometryRef, HighlightState, HighlightVisual};
 use crate::well::WellBore;
 
 /// Lit 3D mesh vertex (matches `seis-render`'s `vs_mesh` layout).
@@ -119,16 +120,64 @@ pub fn build_interp_geometry_full(
     polygons: &[Polygon3D],
     interp_grid_box: Option<InterpGridRegion>,
 ) -> InterpSceneGeometry {
+    build_interp_geometry_highlighted(
+        survey,
+        z_exaggeration,
+        horizons,
+        max_fault_tear,
+        faults,
+        wells,
+        point_sets,
+        geobodies,
+        polygons,
+        interp_grid_box,
+        &[],
+        &HighlightState::default(),
+    )
+}
+
+/// Build the unified 3D interpretation scene with live [`HighlightState`] spotlighting:
+/// - Spotlighted [`GeologicalStructure`] members render at full intensity with an emissive lift
+///   and crisp 3D spotlight corner brackets around their ROI.
+/// - Non-spotlighted geometries softly dim (`dim_opacity`) so the active geological story pops out.
+#[allow(clippy::too_many_arguments)]
+pub fn build_interp_geometry_highlighted(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    max_fault_tear: f32,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    point_sets: &[PointSet3D],
+    geobodies: &[Geobody3D],
+    polygons: &[Polygon3D],
+    interp_grid_box: Option<InterpGridRegion>,
+    structures: &[GeologicalStructure],
+    highlight: &HighlightState,
+) -> InterpSceneGeometry {
     let mut out = InterpSceneGeometry::default();
+    let spotlight = highlight.is_spotlight_active();
 
     for h in horizons {
         if h.visible {
+            let m0 = out.mesh_vertices.len();
+            let l0 = out.line_vertices.len();
             append_horizon_mesh(survey, z_exaggeration, h, max_fault_tear, &mut out);
+            if spotlight {
+                let vis = highlight.visual_for_member(&GeometryRef::Horizon(h.name.clone()), structures);
+                apply_highlight_to_range(&mut out, m0, l0, vis);
+            }
         }
     }
     for f in faults {
         if f.visible {
+            let m0 = out.mesh_vertices.len();
+            let l0 = out.line_vertices.len();
             append_fault_geometry(survey, z_exaggeration, f, &mut out);
+            if spotlight {
+                let vis = highlight.visual_for_member(&GeometryRef::Fault(f.name.clone()), structures);
+                apply_highlight_to_range(&mut out, m0, l0, vis);
+            }
         }
     }
     for w in wells {
@@ -138,23 +187,165 @@ pub fn build_interp_geometry_full(
     }
     for ps in point_sets {
         if ps.visible {
+            let m0 = out.mesh_vertices.len();
+            let l0 = out.line_vertices.len();
             append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
+            if spotlight {
+                let vis = highlight.visual_for_member(&GeometryRef::PointSet(ps.name.clone()), structures);
+                apply_highlight_to_range(&mut out, m0, l0, vis);
+            }
         }
     }
     for gb in geobodies {
         if gb.visible {
+            let m0 = out.mesh_vertices.len();
+            let l0 = out.line_vertices.len();
             append_geobody_geometry(survey, z_exaggeration, gb, &mut out);
+            if spotlight {
+                let vis = highlight.visual_for_member(&GeometryRef::Geobody(gb.name.clone()), structures);
+                apply_highlight_to_range(&mut out, m0, l0, vis);
+            }
         }
     }
     for poly in polygons {
         if poly.visible {
+            let m0 = out.mesh_vertices.len();
+            let l0 = out.line_vertices.len();
             append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
+            if spotlight {
+                let vis = highlight.visual_for_member(&GeometryRef::Polygon(poly.name.clone()), structures);
+                apply_highlight_to_range(&mut out, m0, l0, vis);
+            }
+        }
+    }
+    // Render crisp 3D spotlight corner brackets & ROI frames for visible highlighted structures
+    // (or standalone ROI-only structures that don't yet have a full 3D mesh).
+    for st in structures {
+        if !st.visible {
+            continue;
+        }
+        let is_hl = highlight.is_structure_highlighted(st);
+        let has_mesh_member = st.members.iter().any(|m| {
+            matches!(
+                m,
+                GeometryRef::Horizon(_)
+                    | GeometryRef::Fault(_)
+                    | GeometryRef::Geobody(_)
+                    | GeometryRef::Polygon(_)
+                    | GeometryRef::PointSet(_)
+            )
+        });
+        if is_hl || !has_mesh_member {
+            let alpha = if is_hl {
+                1.0
+            } else if spotlight {
+                highlight.dim_opacity.clamp(0.12, 0.35)
+            } else {
+                0.78
+            };
+            let col = if is_hl {
+                [
+                    (st.color[0] * 0.7 + 0.3).min(1.0),
+                    (st.color[1] * 0.7 + 0.3).min(1.0),
+                    (st.color[2] * 0.7 + 0.3).min(1.0),
+                    alpha,
+                ]
+            } else {
+                [st.color[0], st.color[1], st.color[2], alpha]
+            };
+            append_structure_roi_brackets(survey, z_exaggeration, st.roi_min, st.roi_max, col, is_hl, &mut out);
         }
     }
     if let Some(grid_box) = interp_grid_box {
         append_interp_grid_box_geometry(survey, z_exaggeration, grid_box, &mut out);
     }
     out
+}
+
+fn apply_highlight_to_range(
+    out: &mut InterpSceneGeometry,
+    mesh_start: usize,
+    line_start: usize,
+    visual: HighlightVisual,
+) {
+    match visual {
+        HighlightVisual::Normal => {}
+        HighlightVisual::Highlighted(_accent) => {
+            for v in &mut out.mesh_vertices[mesh_start..] {
+                v.color[0] = (v.color[0] * 0.85 + 0.18).min(1.0);
+                v.color[1] = (v.color[1] * 0.85 + 0.18).min(1.0);
+                v.color[2] = (v.color[2] * 0.85 + 0.18).min(1.0);
+                v.color[3] = (v.color[3] * 1.15).clamp(0.45, 1.0);
+            }
+            for v in &mut out.line_vertices[line_start..] {
+                v.color[0] = (v.color[0] * 0.8 + 0.24).min(1.0);
+                v.color[1] = (v.color[1] * 0.8 + 0.24).min(1.0);
+                v.color[2] = (v.color[2] * 0.8 + 0.24).min(1.0);
+                v.color[3] = 1.0;
+            }
+        }
+        HighlightVisual::Dimmed(factor) => {
+            for v in &mut out.mesh_vertices[mesh_start..] {
+                let lum = 0.299 * v.color[0] + 0.587 * v.color[1] + 0.114 * v.color[2];
+                v.color[0] = v.color[0] * 0.45 + lum * 0.55;
+                v.color[1] = v.color[1] * 0.45 + lum * 0.55;
+                v.color[2] = v.color[2] * 0.45 + lum * 0.55;
+                v.color[3] *= factor;
+            }
+            for v in &mut out.line_vertices[line_start..] {
+                v.color[3] *= factor;
+            }
+        }
+    }
+}
+
+fn append_structure_roi_brackets(
+    survey: &SurvInfo,
+    z_exag: f32,
+    roi_min: [usize; 3],
+    roi_max: [usize; 3],
+    color: [f32; 4],
+    full_box: bool,
+    out: &mut InterpSceneGeometry,
+) {
+    let il0 = roi_min[0].min(survey.n_il().saturating_sub(1)) as f32;
+    let il1 = roi_max[0].min(survey.n_il().saturating_sub(1)) as f32;
+    let xl0 = roi_min[1].min(survey.n_xl().saturating_sub(1)) as f32;
+    let xl1 = roi_max[1].min(survey.n_xl().saturating_sub(1)) as f32;
+    let z0 = roi_min[2].min(survey.n_z().saturating_sub(1)) as f32;
+    let z1 = roi_max[2].min(survey.n_z().saturating_sub(1)) as f32;
+
+    let corners = [
+        grid_to_scene(survey, il0, xl0, z0, z_exag),
+        grid_to_scene(survey, il1, xl0, z0, z_exag),
+        grid_to_scene(survey, il1, xl1, z0, z_exag),
+        grid_to_scene(survey, il0, xl1, z0, z_exag),
+        grid_to_scene(survey, il0, xl0, z1, z_exag),
+        grid_to_scene(survey, il1, xl0, z1, z_exag),
+        grid_to_scene(survey, il1, xl1, z1, z_exag),
+        grid_to_scene(survey, il0, xl1, z1, z_exag),
+    ];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    for (a, b) in edges {
+        let pa = corners[a];
+        let pb = corners[b];
+        if full_box {
+            out.line_vertices.push(InterpLineVertex { pos: pa.to_array(), color });
+            out.line_vertices.push(InterpLineVertex { pos: pb.to_array(), color });
+        } else {
+            // Subtle corner-bracket ticks (22% of each edge) so multiple structures stay uncluttered
+            let t1 = pa.lerp(pb, 0.22);
+            let t2 = pb.lerp(pa, 0.22);
+            out.line_vertices.push(InterpLineVertex { pos: pa.to_array(), color });
+            out.line_vertices.push(InterpLineVertex { pos: t1.to_array(), color });
+            out.line_vertices.push(InterpLineVertex { pos: pb.to_array(), color });
+            out.line_vertices.push(InterpLineVertex { pos: t2.to_array(), color });
+        }
+    }
 }
 
 fn append_horizon_mesh(

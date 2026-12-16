@@ -37,9 +37,9 @@ use serde_json::{Value, json};
 use crate::chat::config::{ChatConfig, McpTransportConfig};
 use crate::chat::tools::extract_image_from_tool_output;
 use crate::chat::{
-    AgentBackend, ChatEvent, ChatImage, PermissionDecision, PlanItem, SessionConfigGroup,
-    SessionOption, SlashCommandInfo, ToolCallUpdatePayload, ToolDiffBlock, ToolLocation,
-    ToolTerminalOutput, UserPrompt,
+    AgentBackend, ChatEvent, ChatImage, PermissionDecision, PlanItem, SEISTECT_GEOSCIENCE_PLAYBOOK,
+    SessionConfigGroup, SessionOption, SlashCommandInfo, ToolCallUpdatePayload, ToolDiffBlock,
+    ToolLocation, ToolTerminalOutput, UserPrompt,
 };
 use crate::process::{ManagedChild, build_command, find_sibling_binary};
 
@@ -118,6 +118,11 @@ pub struct AcpLaunchContext {
     pub bridge_env: Vec<(String, String)>,
     /// Shared Read-Only Lock flag synced live with `SeisWorkstation::agent_read_only`.
     pub read_only: Arc<AtomicBool>,
+    /// Optional in-process loopback Streamable HTTP MCP URL (`http://127.0.0.1:<port>/mcp`).
+    /// Preferred over `seistect-mcp --embedded` stdio whenever the ACP harness supports HTTP MCP.
+    pub mcp_http_url: Option<String>,
+    /// Bearer token for `mcp_http_url`.
+    pub mcp_http_token: Option<String>,
 }
 
 /// External ACP harness backend implementing [`AgentBackend`], powered by Zed's `agent-client-protocol` SDK.
@@ -251,12 +256,28 @@ impl AgentBackend for AcpHarnessBackend {
     }
 }
 
-/// Build the typed ACP [`McpServer`] list for `session/new`, always including `seistect-mcp --embedded`
-/// wired to the live desktop bridge plus all enabled external MCP servers from [`ChatConfig`].
-pub fn build_acp_mcp_servers(config: &ChatConfig, ctx: &AcpLaunchContext) -> Vec<McpServer> {
+/// Build the typed ACP [`McpServer`] list for `session/new`.
+///
+/// Prefers SeisTect's in-process loopback Streamable HTTP MCP endpoint (`McpServer::Http`) whenever
+/// the ACP harness advertises `mcp_capabilities.http == true` — eliminating the 3-process
+/// `seistect-mcp --embedded` boomerang on Windows, Linux, and macOS. Falls back cleanly to
+/// `seistect-mcp --embedded` stdio when HTTP MCP is not advertised by the harness.
+pub fn build_acp_mcp_servers(
+    config: &ChatConfig,
+    ctx: &AcpLaunchContext,
+    prefer_http_mcp: bool,
+) -> (Vec<McpServer>, Option<String>) {
     let mut servers = Vec::new();
+    let mut warning = None;
 
-    if let Some(mcp_bin) = find_sibling_binary("seistect-mcp", Some(&ctx.workspace_root)) {
+    if prefer_http_mcp
+        && let (Some(url), Some(tok)) = (ctx.mcp_http_url.as_ref(), ctx.mcp_http_token.as_ref())
+    {
+        servers.push(McpServer::Http(
+            McpServerHttp::new("seistect", url.clone())
+                .headers(vec![HttpHeader::new("Authorization", format!("Bearer {tok}"))]),
+        ));
+    } else if let Some(mcp_bin) = find_sibling_binary("seistect-mcp", Some(&ctx.workspace_root)) {
         let mut env_vars = vec![EnvVariable::new("SEISTECT_EMBEDDED", "1")];
         for (k, v) in &ctx.bridge_env {
             env_vars.push(EnvVariable::new(k.clone(), v.clone()));
@@ -266,6 +287,11 @@ pub fn build_acp_mcp_servers(config: &ChatConfig, ctx: &AcpLaunchContext) -> Vec
                 .args(vec!["--embedded".into()])
                 .env(env_vars),
         ));
+    } else {
+        warning = Some(
+            "SeisTect MCP bridge unavailable (harness lacks HTTP MCP and sibling `seistect-mcp` binary was not found)."
+                .to_string(),
+        );
     }
 
     for srv in &config.mcp_servers {
@@ -301,7 +327,7 @@ pub fn build_acp_mcp_servers(config: &ChatConfig, ctx: &AcpLaunchContext) -> Vec
         }
     }
 
-    servers
+    (servers, warning)
 }
 
 fn tool_kind_str(kind: ToolKind) -> String {
@@ -922,6 +948,7 @@ async fn create_new_session(
     connection: &ConnectionTo<Agent>,
     config: &ChatConfig,
     ctx: &AcpLaunchContext,
+    prefer_http_mcp: bool,
     session_id_slot: &Arc<Mutex<SessionId>>,
     config_is_bool: &Arc<Mutex<HashMap<String, bool>>>,
     last_confirmed_mode: &Arc<Mutex<Option<String>>>,
@@ -929,8 +956,11 @@ async fn create_new_session(
     last_confirmed_config: &Arc<Mutex<Vec<SessionConfigGroup>>>,
     event_tx: &async_channel::Sender<ChatEvent>,
 ) -> Result<(), String> {
-    let req = NewSessionRequest::new(ctx.workspace_root.clone())
-        .mcp_servers(build_acp_mcp_servers(config, ctx));
+    let (mcp_servers, mcp_warn) = build_acp_mcp_servers(config, ctx, prefer_http_mcp);
+    if let Some(w) = mcp_warn {
+        let _ = event_tx.send_blocking(ChatEvent::Status(w));
+    }
+    let req = NewSessionRequest::new(ctx.workspace_root.clone()).mcp_servers(mcp_servers);
     // Send through the SDK using UntypedMessage so we can parse both the standard typed
     // `NewSessionResponse` (modes + configOptions) AND legacy `models` objects sent by older harnesses.
     let raw_params = serde_json::to_value(&req).map_err(|e| e.to_string())?;
@@ -1042,6 +1072,7 @@ fn spawn_prompt_turn(
     session_id: SessionId,
     prompt: UserPrompt,
     backend_lbl: String,
+    playbook_sent: Arc<AtomicBool>,
     in_flight_prompt: Arc<AtomicBool>,
     event_tx: async_channel::Sender<ChatEvent>,
 ) {
@@ -1059,10 +1090,14 @@ fn spawn_prompt_turn(
             backend: backend_lbl,
         });
         let mut text = prompt.text.trim().to_string();
+        let is_slash = text.starts_with('/');
         if let Some(ctx_s) = prompt.context_summary.as_deref()
             && !ctx_s.trim().is_empty()
         {
-            text = format!("[Live Workspace Context: {ctx_s}]\n\n{text}");
+            text = format!("[Live Workspace Context]\n{ctx_s}\n\n{text}");
+        }
+        if !is_slash && !playbook_sent.swap(true, Ordering::SeqCst) {
+            text = format!("[SeisTect Geoscience Playbook]\n{SEISTECT_GEOSCIENCE_PLAYBOOK}\n\n{text}");
         }
         let mut blocks = vec![ContentBlock::Text(TextContent::new(text))];
         for img in prompt.images {
@@ -1610,6 +1645,7 @@ async fn run_acp_session(
                 .unwrap_or_else(|| cfg_owned.acp_preset.label().to_string());
             let agent_version = init_resp.agent_info.as_ref().map(|a| a.version.clone());
             let supports_images = init_resp.agent_capabilities.prompt_capabilities.image;
+            let supports_http_mcp = init_resp.agent_capabilities.mcp_capabilities.http;
 
             let _ = ev_tx_c.send_blocking(ChatEvent::AgentInfo {
                 name: agent_name.clone(),
@@ -1618,10 +1654,12 @@ async fn run_acp_session(
             });
 
             let session_id_slot = Arc::new(Mutex::new(SessionId::new("default")));
+            let playbook_sent = Arc::new(AtomicBool::new(false));
             if let Err(e) = create_new_session(
                 &connection,
                 &cfg_owned,
                 &ctx_owned,
+                supports_http_mcp,
                 &session_id_slot,
                 &cfg_bool_loop,
                 &last_mode_loop,
@@ -1638,8 +1676,13 @@ async fn run_acp_session(
                 .as_deref()
                 .map(|v| format!(" v{v}"))
                 .unwrap_or_default();
+            let transport_tag = if supports_http_mcp && ctx_owned.mcp_http_url.is_some() {
+                " · HTTP MCP"
+            } else {
+                ""
+            };
             let _ = ev_tx_c.send_blocking(ChatEvent::Status(format!(
-                "{agent_name}{ver_suffix} ready"
+                "{agent_name}{ver_suffix} ready{transport_tag}"
             )));
 
             let backend_lbl = format!("ACP · {}", cfg_owned.acp_preset.label());
@@ -1653,6 +1696,7 @@ async fn run_acp_session(
                     sid,
                     prompt,
                     backend_lbl.clone(),
+                    playbook_sent.clone(),
                     in_flight_loop.clone(),
                     ev_tx_c.clone(),
                 );
@@ -1676,10 +1720,12 @@ async fn run_acp_session(
                     }
                     AcpWorkerCmd::NewSession => {
                         cancel_pending_permissions(&perms_for_loop);
+                        playbook_sent.store(false, Ordering::SeqCst);
                         if let Err(err) = create_new_session(
                             &connection,
                             &cfg_owned,
                             &ctx_owned,
+                            supports_http_mcp,
                             &session_id_slot,
                             &cfg_bool_loop,
                             &last_mode_loop,
@@ -1863,6 +1909,7 @@ async fn run_acp_session(
                             sid,
                             prompt,
                             backend_lbl.clone(),
+                            playbook_sent.clone(),
                             in_flight_loop.clone(),
                             ev_tx_c.clone(),
                         );
@@ -2114,6 +2161,8 @@ for line in sys.stdin:
             workspace_root: ws,
             bridge_env: vec![("SEISTECT_LIVE_SOCK".into(), "/tmp/test.sock".into())],
             read_only: Arc::new(AtomicBool::new(false)),
+            mcp_http_url: None,
+            mcp_http_token: None,
         };
 
         let backend = AcpHarnessBackend::spawn(cfg, ctx);

@@ -2,6 +2,7 @@ mod agent_bridge;
 mod agent_chat;
 mod attribute_dialog;
 mod chat_markdown;
+mod command_palette;
 mod crossplot_view;
 mod export_hub;
 mod f3_dataset;
@@ -440,6 +441,12 @@ impl Render for SeisWorkstation {
                     this.toggle_agent_chat(window, cx);
                     return;
                 }
+                if cmd && key.eq_ignore_ascii_case("k") {
+                    this.toggle_command_palette();
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                    return;
+                }
 
                 // Do not steal keystrokes while any gpui-component Input (chat composer/settings) has focus.
                 if window.has_focused_input(cx) {
@@ -463,10 +470,20 @@ impl Render for SeisWorkstation {
                     return;
                 }
 
-                // 2. Popovers & context menus
+                // 2. Command Palette (Ctrl+K)
+                if this.cmd_palette_open {
+                    if this.handle_command_palette_key(ev, window, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // 3. Popovers & context menus
                 if this.tree_context_menu.is_some()
                     || this.palette_menu_open
                     || this.new_window_menu_open
+                    || this.project_menu_open
+                    || this.display_menu_open
                 {
                     if key == "escape" {
                         if this.tree_context_menu.is_some() {
@@ -475,27 +492,11 @@ impl Render for SeisWorkstation {
                             this.palette_menu_open = false;
                         } else if this.new_window_menu_open {
                             this.new_window_menu_open = false;
+                        } else if this.project_menu_open {
+                            this.project_menu_open = false;
+                        } else if this.display_menu_open {
+                            this.display_menu_open = false;
                         }
-                        cx.notify();
-                    }
-                    return;
-                }
-
-                // 3. Interactive modal dialogs (topmost to bottommost: Slice -> RGB -> Attribute)
-                if this.slice_dialog.open {
-                    if this.handle_slice_dialog_key(ev) {
-                        cx.notify();
-                    }
-                    return;
-                }
-                if this.rgb_dialog.open {
-                    if this.handle_rgb_blend_dialog_key(ev, window, cx) {
-                        cx.notify();
-                    }
-                    return;
-                }
-                if this.attr_dialog.open {
-                    if this.handle_attribute_dialog_key(ev, window, cx) {
                         cx.notify();
                     }
                     return;
@@ -528,15 +529,19 @@ impl Render for SeisWorkstation {
                     match key.to_ascii_lowercase().as_str() {
                         "z" => {
                             if mods.shift {
-                                this.redo_last_pick();
-                            } else {
+                                if !this.redo_workspace_action() {
+                                    this.redo_last_pick();
+                                }
+                            } else if !this.undo_workspace_action() {
                                 this.undo_last_pick();
                             }
                             cx.notify();
                             return;
                         }
                         "y" => {
-                            this.redo_last_pick();
+                            if !this.redo_workspace_action() {
+                                this.redo_last_pick();
+                            }
                             cx.notify();
                             return;
                         }
@@ -742,20 +747,20 @@ impl Render for SeisWorkstation {
         if self.agent_modal_open {
             root = root.child(self.render_agent_modal(cx));
         }
-        if self.attr_dialog.open {
-            root = root.child(self.render_attribute_dialog(cx));
+        if self.project_menu_open {
+            root = root.child(self.render_project_menu_popover(cx));
         }
-        if self.rgb_dialog.open {
-            root = root.child(self.render_rgb_blend_dialog(cx));
-        }
-        if self.slice_dialog.open {
-            root = root.child(self.render_slice_dialog(cx));
+        if self.display_menu_open {
+            root = root.child(self.render_display_menu_popover(cx));
         }
         if self.new_window_menu_open {
             root = root.child(self.render_new_window_popover(cx));
         }
         if self.palette_menu_open {
             root = root.child(self.render_palette_popover(cx));
+        }
+        if self.cmd_palette_open {
+            root = root.child(self.render_command_palette(cx));
         }
         if self.tree_context_menu.is_some() {
             root = root.child(self.render_tree_context_menu(window, cx));

@@ -19,26 +19,15 @@ use crate::chat::tools::{
     ProgressiveToolRegistry, ToolSpec, extract_image_from_tool_output, summarize_tool_result,
 };
 use crate::chat::{
-    AgentBackend, ChatEvent, ChatImage, LocalCommandExecutor, PermissionDecision, UserPrompt,
+    AgentBackend, ChatEvent, ChatImage, LocalCommandExecutor, PermissionDecision,
+    SEISTECT_GEOSCIENCE_PLAYBOOK, UserPrompt,
 };
+use crate::kernel::SafetyTier;
 use crate::mcp::McpServer;
 
 const MAX_TOOL_ROUNDS: usize = 16;
 
-const SEISTECT_SYSTEM_PROMPT: &str = "\
-You are the embedded geoscience AI copilot inside SeisTect (a live 3D seismic interpretation workstation).
-You can inspect the live workspace, navigate slices/windows, compute seismic attributes, track horizons, \
-verify well ties and horizon integrity, run discovery scans, and render visual probes for QC.
-
-Guidelines:
-- Prefer concise, quantitative answers grounded in actual tool outputs (inline/crossline/Z indices, \
-correlation scores, frequencies in Hz, GRV, etc.).
-- You start with a compact core toolset plus `seistect_discover_tools`. Whenever you need attribute, \
-interpretation, well, RGT, visualization, discovery, export, or external MCP tools that are not yet \
-loaded, call `seistect_discover_tools` first.
-- When the user asks you to inspect or verify seismic/horizon quality visually, call \
-`seistect_capture_live_viewport` or `seistect_render_visual_probe` to examine the image directly.
-- Respect Read-Only Lock errors gracefully and inform the user if they need to unlock live mutations.";
+const SEISTECT_SYSTEM_PROMPT: &str = SEISTECT_GEOSCIENCE_PLAYBOOK;
 
 #[derive(Debug, Clone)]
 struct LlmToolCall {
@@ -515,13 +504,25 @@ async fn run_native_worker(
                             continue;
                         }
 
-                        // Check permission for mutating tools when auto-approve is off.
+                        // Parse once and classify with 4-tier SafetyTier (ReadOnly & UiNavigation
+                        // never prompt; DestructiveOrDisk always prompts unless session-approved).
+                        let parsed_seistect = if tc.name != "seistect_discover_tools"
+                            && !source.starts_with("mcp:")
+                        {
+                            Some(McpServer::parse_tool_command(&tc.name, &tc.arguments))
+                        } else {
+                            None
+                        };
                         let needs_perm = if tc.name == "seistect_discover_tools" {
                             false
                         } else if source.starts_with("mcp:") {
                             !session_auto_approve
-                        } else if let Ok(cmd) = McpServer::parse_tool_command(&tc.name, &tc.arguments) {
-                            cmd.is_mutating() && !session_auto_approve
+                        } else if let Some(Ok(ref cmd)) = parsed_seistect {
+                            match cmd.safety_tier() {
+                                SafetyTier::ReadOnly | SafetyTier::UiNavigation => false,
+                                SafetyTier::InterpretationEdit => !session_auto_approve,
+                                SafetyTier::DestructiveOrDisk => !session_auto_approve,
+                            }
                         } else {
                             false
                         };
@@ -588,7 +589,9 @@ async fn run_native_worker(
                                     Err(err) => (false, json!({ "error": err }), None),
                                 }
                             } else {
-                                match McpServer::parse_tool_command(&tc.name, &tc.arguments) {
+                                match parsed_seistect.unwrap_or_else(|| {
+                                    McpServer::parse_tool_command(&tc.name, &tc.arguments)
+                                }) {
                                     Ok(agent_cmd) => {
                                         let exec = local_executor.clone();
                                         let res = tokio::task::spawn_blocking(move || {

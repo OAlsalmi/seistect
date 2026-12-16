@@ -95,6 +95,13 @@ pub struct UiToolCall {
     pub terminal: Option<ToolTerminalOutput>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AgentPaneTab {
+    Chat,
+    Structures,
+    History,
+}
+
 #[derive(Clone)]
 pub enum UiChatMessage {
     User {
@@ -110,6 +117,7 @@ pub enum UiChatMessage {
         tool_calls: Vec<UiToolCall>,
         images: Vec<UiChatImage>,
         error: Option<String>,
+        turn_id: Option<u64>,
     },
 }
 
@@ -317,6 +325,11 @@ pub struct AcpConfigSelectEntry {
 pub struct AgentChatState {
     pub open: bool,
     pub width: f32,
+    pub active_tab: AgentPaneTab,
+    pub auto_vision: bool,
+    pub mention_menu_open: bool,
+    pub next_turn_id: u64,
+    pub active_turn_id: Option<u64>,
     pub config: ChatConfig,
     pub acp_args_buf: String,
     pub settings_open: bool,
@@ -545,8 +558,13 @@ impl AgentChatState {
         ));
 
         Self {
-            open: false,
-            width: 420.0,
+            open: true,
+            width: 390.0,
+            active_tab: AgentPaneTab::Chat,
+            auto_vision: false,
+            mention_menu_open: false,
+            next_turn_id: 1,
+            active_turn_id: None,
             config,
             acp_args_buf,
             settings_open: false,
@@ -686,6 +704,7 @@ impl SeisWorkstation {
                 tool_calls: Vec::new(),
                 images: Vec::new(),
                 error: None,
+                turn_id: self.agent_chat.active_turn_id,
             });
         }
         self.agent_chat.messages.last_mut().unwrap()
@@ -734,10 +753,16 @@ impl SeisWorkstation {
                 }
             }
             BackendKind::AcpHarness => {
-                let bridge_env = self
+                let (bridge_env, mcp_http_url, mcp_http_token) = self
                     .agent_bridge
                     .as_ref()
-                    .map(|b| b.child_env.clone())
+                    .map(|b| {
+                        (
+                            b.child_env.clone(),
+                            b.http_mcp_url.clone(),
+                            b.http_mcp_token.clone(),
+                        )
+                    })
                     .unwrap_or_default();
                 let workspace_root = if !self.project.is_scratch() {
                     self.project.root().to_path_buf()
@@ -752,6 +777,8 @@ impl SeisWorkstation {
                         workspace_root,
                         bridge_env,
                         read_only: ro_flag,
+                        mcp_http_url,
+                        mcp_http_token,
                     },
                 )))
             }
@@ -933,6 +960,9 @@ impl SeisWorkstation {
             ChatEvent::TurnStarted { backend } => {
                 self.agent_chat.is_streaming = true;
                 self.agent_chat.stopping = false;
+                let tid = self.agent_chat.next_turn_id;
+                self.agent_chat.next_turn_id = self.agent_chat.next_turn_id.saturating_add(1);
+                self.agent_chat.active_turn_id = Some(tid);
                 let label = self
                     .agent_chat
                     .agent_display_name
@@ -948,6 +978,7 @@ impl SeisWorkstation {
                     tool_calls: Vec::new(),
                     images: Vec::new(),
                     error: None,
+                    turn_id: Some(tid),
                 });
                 auto_scroll = true;
             }
@@ -1063,6 +1094,7 @@ impl SeisWorkstation {
             ChatEvent::TurnFinished { finish_reason } => {
                 self.agent_chat.is_streaming = false;
                 self.agent_chat.stopping = false;
+                self.agent_chat.active_turn_id = None;
                 self.agent_chat.pending_permission = None;
                 self.agent_chat.status_line = match finish_reason.as_str() {
                     "aborted" | "cancelled" => "Cancelled".to_string(),
@@ -1080,6 +1112,7 @@ impl SeisWorkstation {
             ChatEvent::Error(err) => {
                 self.agent_chat.is_streaming = false;
                 self.agent_chat.stopping = false;
+                self.agent_chat.active_turn_id = None;
                 self.agent_chat.pending_permission = None;
                 self.agent_chat.status_line = "Error".to_string();
                 if let UiChatMessage::Assistant { error, .. } = self.ensure_assistant_message() {
@@ -1175,28 +1208,194 @@ impl SeisWorkstation {
         }
     }
 
-    /// Build a compact live workstation snapshot attached automatically to every user prompt.
+    /// Build a zero-roundtrip structured live workstation snapshot attached automatically to every user prompt.
     fn live_chat_context_summary(&self) -> String {
         let s = self.volume.survey();
-        let active_vol = self.volumes.active().meta.name.clone();
-        let tab_title = self
+        let active_vol_id = self.volumes.active_id();
+        let vols: Vec<String> = self
+            .volumes
+            .entries()
+            .iter()
+            .map(|e| {
+                let mark = if e.meta.id == active_vol_id { "*" } else { "" };
+                format!(
+                    "{mark}#{} '{}' ({})",
+                    e.meta.id.0,
+                    e.meta.name,
+                    e.meta.role.short_badge()
+                )
+            })
+            .collect();
+
+        let tab_desc = self
             .active_viz_window()
-            .map(|t| t.title.clone())
+            .map(|t| format!("'{}' ({:?})", t.title, t.kind))
             .unwrap_or_else(|| "Workspace".into());
-        format!(
-            "Project='{}' ({}), Tab='{tab_title}', Volume='{active_vol}', IL={}/{}, XL={}/{}, Z={}/{}, Horizons={}, Wells={}, ReadOnly={}",
-            self.project.name(),
-            self.project.root().display(),
-            self.il_idx,
-            s.n_il().saturating_sub(1),
-            self.xl_idx,
-            s.n_xl().saturating_sub(1),
-            self.z_idx,
-            s.n_z().saturating_sub(1),
-            self.horizons.len(),
-            self.wells.len(),
-            self.agent_read_only
-        )
+
+        let selected_desc = match self.selected_node {
+            crate::state::TreeSelection::Survey => "Survey".to_string(),
+            crate::state::TreeSelection::Slice(ax) => format!("Slice({ax:?})"),
+            crate::state::TreeSelection::ExtraSlice(id) => format!("ExtraSlice({id})"),
+            crate::state::TreeSelection::VolumeCloud => "VolumeCloud".to_string(),
+            crate::state::TreeSelection::Horizon(i) => self
+                .horizons
+                .get(i)
+                .map(|h| format!("Horizon[{i}] '{}'", h.name))
+                .unwrap_or_else(|| format!("Horizon[{i}]")),
+            crate::state::TreeSelection::Fault(i) => self
+                .faults
+                .get(i)
+                .map(|f| format!("Fault[{i}] '{}'", f.name))
+                .unwrap_or_else(|| format!("Fault[{i}]")),
+            crate::state::TreeSelection::PointSet(i) => self
+                .point_sets
+                .get(i)
+                .map(|p| format!("PointSet[{i}] '{}'", p.name))
+                .unwrap_or_else(|| format!("PointSet[{i}]")),
+            crate::state::TreeSelection::Polygon(i) => self
+                .polygons
+                .get(i)
+                .map(|p| format!("Polygon[{i}] '{}' ({} pts)", p.name, p.vertices.len()))
+                .unwrap_or_else(|| format!("Polygon[{i}]")),
+            crate::state::TreeSelection::Well(i) => self
+                .wells
+                .get(i)
+                .map(|w| format!("Well[{i}] '{}'", w.name))
+                .unwrap_or_else(|| format!("Well[{i}]")),
+            crate::state::TreeSelection::WellLog(wi, ci) => format!("WellLog[{wi},{ci}]"),
+            crate::state::TreeSelection::Geobody(i) => self
+                .geobodies
+                .get(i)
+                .map(|g| format!("Geobody[{i}] '{}'", g.name))
+                .unwrap_or_else(|| format!("Geobody[{i}]")),
+            crate::state::TreeSelection::Structure(i) => self
+                .structures
+                .get(i)
+                .map(|st| format!("Structure#{} '{}' ({})", st.id, st.name, st.kind))
+                .unwrap_or_else(|| format!("Structure[{i}]")),
+        };
+
+        let hor_list: Vec<String> = self
+            .horizons
+            .iter()
+            .enumerate()
+            .take(8)
+            .map(|(i, h)| {
+                let act = if i == self.active_horizon { "*" } else { "" };
+                format!("{act}{i}:'{}'({}pts)", h.name, h.pick_count())
+            })
+            .collect();
+
+        let flt_list: Vec<String> = self
+            .faults
+            .iter()
+            .enumerate()
+            .take(6)
+            .map(|(i, f)| format!("{i}:'{}'({}st)", f.name, f.sticks.len()))
+            .collect();
+
+        let poly_list: Vec<String> = self
+            .polygons
+            .iter()
+            .enumerate()
+            .take(6)
+            .map(|(i, p)| {
+                let act = if i == self.active_polygon { "*" } else { "" };
+                format!("{act}{i}:'{}'[{}]({}v)", p.name, p.category, p.vertices.len())
+            })
+            .collect();
+
+        let gb_list: Vec<String> = self
+            .geobodies
+            .iter()
+            .enumerate()
+            .take(6)
+            .map(|(i, g)| format!("{i}:'{}'({}vox)", g.name, g.voxel_count()))
+            .collect();
+
+        let struct_list: Vec<String> = self
+            .structures
+            .iter()
+            .take(12)
+            .map(|st| {
+                format!(
+                    "#{}'{}'[{},{},focus={:?}]",
+                    st.id,
+                    st.name,
+                    st.kind,
+                    st.status.label(),
+                    st.focus_grid
+                )
+            })
+            .collect();
+
+        let spotlight = if !self.highlight.active_structure_ids.is_empty() {
+            format!("ids={:?}", self.highlight.active_structure_ids)
+        } else if let Some(ref cat) = self.highlight.category_filter {
+            format!("category='{cat}'")
+        } else {
+            "All".to_string()
+        };
+
+        let mut lines = vec![
+            format!(
+                "Project='{}' ({}) | ReadOnly={} | Tab={} | Camera(yaw={:.2},pitch={:.2},dist={:.2})",
+                self.project.name(),
+                self.project.root().display(),
+                self.agent_read_only,
+                tab_desc,
+                self.camera.yaw,
+                self.camera.pitch,
+                self.camera.distance,
+            ),
+            format!(
+                "Survey='{}' dims={}x{}x{} | Slice idx=({},{},{}) phys=(IL {}, XL {}, Z {:.0}{}) | Selected={}",
+                s.name,
+                s.n_il(),
+                s.n_xl(),
+                s.n_z(),
+                self.il_idx,
+                self.xl_idx,
+                self.z_idx,
+                s.inline.value_at(self.il_idx),
+                s.crossline.value_at(self.xl_idx),
+                s.z.value_at(self.z_idx),
+                s.z_domain.unit_label(),
+                selected_desc,
+            ),
+            format!("Volumes=[{}]", vols.join(", ")),
+            format!(
+                "Horizons=[{}] | Faults=[{}] | Polygons=[{}] | Geobodies=[{}] | Wells={}",
+                hor_list.join(", "),
+                flt_list.join(", "),
+                poly_list.join(", "),
+                gb_list.join(", "),
+                self.wells.len(),
+            ),
+            format!(
+                "Structures({})=[{}] | Spotlight={spotlight}",
+                self.structures.len(),
+                struct_list.join(", ")
+            ),
+        ];
+
+        if self.show_interp_grid_box {
+            let r = self.interp_grid;
+            lines.push(format!(
+                "ActiveInterpGrid=IL {}..{} XL {}..{} Z {}..{} step=({},{})",
+                r.il_min, r.il_max, r.xl_min, r.xl_max, r.z_min, r.z_max, r.il_step, r.xl_step
+            ));
+        }
+        if !self.synthesis.summary.trim().is_empty() {
+            lines.push(format!("Synthesis='{}'", self.synthesis.summary.trim()));
+        }
+        if !self.recent_canvas_pins.is_empty() {
+            lines.push(format!(
+                "RecentCanvasPins=[{}]",
+                self.recent_canvas_pins.join("; ")
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Capture the currently focused tab's rendered viewport into a PNG and attach it to the next prompt.
@@ -1263,6 +1462,36 @@ impl SeisWorkstation {
             .push(UiChatImage::from_chat_image(raw));
     }
 
+    /// Open the Agent Chat dock (if closed), switch to the Chat tab, append/insert `text` into the composer, and focus it.
+    pub fn insert_text_into_chat_composer(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_chat.open = true;
+        self.agent_chat.active_tab = AgentPaneTab::Chat;
+        let current = self
+            .agent_chat
+            .composer_input
+            .read(cx)
+            .value()
+            .to_string();
+        let next = if current.trim().is_empty() {
+            text.to_string()
+        } else if current.ends_with(' ') || current.ends_with('\n') {
+            format!("{current}{text}")
+        } else {
+            format!("{current} {text}")
+        };
+        self.agent_chat.input_text = next.clone();
+        self.agent_chat.composer_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Submit a prompt (either from the composer or from a quick starter pill / slash command).
     pub fn submit_agent_chat_prompt(
         &mut self,
@@ -1278,6 +1507,14 @@ impl SeisWorkstation {
             return;
         }
         self.agent_chat.slash_menu_open = false;
+        self.agent_chat.mention_menu_open = false;
+        self.agent_chat.active_tab = AgentPaneTab::Chat;
+        if self.agent_chat.auto_vision
+            && self.agent_chat.pending_images.is_empty()
+            && !trimmed.starts_with('/')
+        {
+            self.attach_live_viewport_to_chat();
+        }
         if self.agent_chat.backend.is_none() {
             self.restart_agent_chat_backend(window, cx);
         }
@@ -1512,48 +1749,879 @@ impl SeisWorkstation {
             root = root.child(session_bar);
         }
 
+        // Unified Agent Co-Pilot Sub-Tab Bar: Chat | Structures (N) | History (M)
+        let active_tab = self.agent_chat.active_tab;
+        let sub_tabs = [
+            ("copilot-tab-chat", "Chat".to_string(), AgentPaneTab::Chat),
+            (
+                "copilot-tab-struct",
+                format!("Structures ({})", self.structures.len()),
+                AgentPaneTab::Structures,
+            ),
+            (
+                "copilot-tab-hist",
+                format!("History ({})", self.agent_provenance.len()),
+                AgentPaneTab::History,
+            ),
+        ];
+        let mut tab_bar = div()
+            .px(px(8.))
+            .py(px(4.))
+            .bg(c(0x0d121b))
+            .border_b_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        for (id, label, target_tab) in sub_tabs {
+            let active = active_tab == target_tab;
+            tab_bar = tab_bar.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(c(ACCENT_BLUE))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(9.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.agent_chat.active_tab = target_tab;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+        root = root.child(tab_bar);
+
         if self.agent_chat.settings_open {
             root = root.child(self.render_chat_settings_panel(cx));
         }
 
-        // Scrollable message timeline with gpui-component vertical scrollbar & auto-scroll
-        let mut feed = div()
-            .id("agent-chat-feed")
-            .size_full()
+        match active_tab {
+            AgentPaneTab::Chat => {
+                // Scrollable message timeline with gpui-component vertical scrollbar & auto-scroll
+                let mut feed = div()
+                    .id("agent-chat-feed")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agent_chat.feed_scroll)
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.));
+
+                if self.agent_chat.messages.is_empty() {
+                    feed = feed.child(self.render_chat_empty_state(cx));
+                } else {
+                    for (mi, msg) in self.agent_chat.messages.iter().enumerate() {
+                        feed = feed.child(self.render_chat_message(mi, msg, window, cx));
+                    }
+                }
+
+                root = root.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(feed)
+                        .vertical_scrollbar(&self.agent_chat.feed_scroll),
+                );
+
+                if let Some(perm) = &self.agent_chat.pending_permission {
+                    root = root.child(self.render_permission_banner(perm, cx));
+                }
+
+                if let Some(slash_bar) = self.render_slash_commands_bar(cx) {
+                    root = root.child(slash_bar);
+                }
+
+                root = root.child(self.render_chat_composer(cx));
+            }
+            AgentPaneTab::Structures => {
+                root = root.child(self.render_structures_copilot_tab(cx));
+            }
+            AgentPaneTab::History => {
+                root = root.child(self.render_history_copilot_tab(cx));
+            }
+        }
+        root.into_any_element()
+    }
+
+    /// Unified `Structures` Co-Pilot sub-tab: Geological Synthesis card + dynamic category filters
+    /// + full structure review/highlight/confirm/refine list + legacy hypothesis promotion.
+    fn render_structures_copilot_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div()
+            .id("copilot-structures-scroll")
+            .flex_1()
             .overflow_y_scroll()
-            .track_scroll(&self.agent_chat.feed_scroll)
             .p(px(10.))
             .flex()
             .flex_col()
             .gap(px(8.));
 
-        if self.agent_chat.messages.is_empty() {
-            feed = feed.child(self.render_chat_empty_state(cx));
+        // 1. Geological Synthesis Card
+        let synth_summary = if self.synthesis.summary.trim().is_empty() {
+            "Ask the Agent to synthesize all interpreted faults, salt diapirs, gas shows & horizons into a cohesive basin conclusion.".to_string()
         } else {
-            for (mi, msg) in self.agent_chat.messages.iter().enumerate() {
-                feed = feed.child(self.render_chat_message(mi, msg, window, cx));
+            self.synthesis.summary.clone()
+        };
+        let mut synth_card = div()
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(c(0x3b2f63))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(0xa78bfa))
+                            .child("SEISMIC GEOLOGICAL SYNTHESIS"),
+                    )
+                    .child(
+                        div()
+                            .id("copilot-refresh-synth")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x2d234a))
+                            .hover(|s| s.bg(c(ACCENT_BLUE)))
+                            .cursor_pointer()
+                            .text_size(px(9.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xe9d5ff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_agent_chat_prompt(
+                                        "Review all interpreted geological structures from seismic, update the workspace GeologicalSynthesis (summary, structural style, fluid/DHI notes, uncertainties, next steps) via manage_structures, and summarize key conclusions.".to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("✦ Synthesize"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(synth_summary),
+            );
+        if !self.synthesis.structural_style.is_empty() {
+            synth_card = synth_card.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!("Style: {}", self.synthesis.structural_style)),
+            );
+        }
+        if !self.synthesis.fluid_and_dhi_notes.is_empty() {
+            synth_card = synth_card.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(0xfbbf24))
+                    .child(format!("Fluids / DHI: {}", self.synthesis.fluid_and_dhi_notes)),
+            );
+        }
+        if !self.synthesis.recommended_next_steps.is_empty() {
+            for step in self.synthesis.recommended_next_steps.iter().take(3) {
+                synth_card = synth_card.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!("→ {step}")),
+                );
+            }
+        }
+        body = body.child(synth_card);
+
+        // 2. Category Spotlight Filter Bar
+        let cats = seis_interp::summarize_structure_categories(&self.structures);
+        if !cats.is_empty() {
+            let is_all = !self.highlight.is_spotlight_active();
+            let mut cat_row = div().flex().flex_wrap().gap(px(4.)).child(
+                div()
+                    .id("copilot-cat-all")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if is_all { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                    .cursor_pointer()
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if is_all { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.highlight.clear();
+                            this.dirty_interp = true;
+                            this.dirty_section_2d = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("All ({})", self.structures.len())),
+            );
+            for (ci, (kind_lbl, count, accent)) in cats.into_iter().enumerate() {
+                let active = self
+                    .highlight
+                    .category_filter
+                    .as_deref()
+                    .is_some_and(|c_str| c_str.eq_ignore_ascii_case(&kind_lbl));
+                let kind_click = kind_lbl.clone();
+                cat_row = cat_row.child(
+                    div()
+                        .id(("copilot-cat", ci))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(if active { c(accent) } else { c(BG_CONTROL) })
+                        .border_1()
+                        .border_color(if active { c(accent) } else { c(BORDER_SUBTLE) })
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if active { rgb(0x0b0e14) } else { c(TEXT_PRIMARY) })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if active {
+                                    this.spotlight_category(None);
+                                } else {
+                                    this.spotlight_category(Some(kind_click.clone()));
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("{kind_lbl} ({count})")),
+                );
+            }
+            body = body.child(cat_row);
+        }
+
+        // 3. Structure Cards
+        if self.structures.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(c(BG_CARD))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("No geological structures registered yet."),
+                    )
+                    .child(
+                        div()
+                            .id("copilot-struct-empty-scan")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(c(ACCENT_BLUE))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_agent_chat_prompt(
+                                        "Interpret faults, salt diapirs, bright spots/gas shows, and major horizons directly from the seismic volume, register them as GeologicalStructures, and spotlight them on the canvas.".to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("✦ Interpret Structures from Seismic"),
+                    ),
+            );
+        } else {
+            for (si, st) in self.structures.iter().enumerate() {
+                let st_id = st.id;
+                let col_hex = st.color_hex();
+                let is_spot = self.highlight.is_structure_highlighted(st);
+                let kind_lbl = seis_interp::canonical_kind_label(&st.kind);
+                let st_name = st.name.clone();
+                let st_name_ask = st.name.clone();
+                let kind_ask = kind_lbl.clone();
+                let status_lbl = st.status.label();
+                let status_col = st.status.accent_hex();
+                let is_confirmed = st.status == seis_interp::StructureStatus::Confirmed;
+
+                let mut card = div()
+                    .id(("copilot-st-card", si))
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(if is_spot { c(BG_ACTIVE_TINT) } else { c(BG_CARD) })
+                    .border_1()
+                    .border_color(if is_spot { c(col_hex) } else { c(BORDER_SUBTLE) })
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(8.))
+                                            .h(px(8.))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.))
+                                            .bg(c(col_hex)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(st_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(c(0x162235))
+                                            .text_size(px(8.5))
+                                            .text_color(c(col_hex))
+                                            .child(kind_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(rgba((status_col << 8) | 0x26))
+                                            .text_size(px(8.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(c(status_col))
+                                            .child(format!(
+                                                "{status_lbl} {:.0}%",
+                                                st.confidence * 100.0
+                                            )),
+                                    ),
+                            ),
+                    );
+
+                let desc = if !st.conclusion.is_empty() {
+                    st.conclusion.clone()
+                } else {
+                    st.summary.clone()
+                };
+                if !desc.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(desc),
+                    );
+                }
+
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(("cp-st-spot", si))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(if is_spot { c(col_hex) } else { c(BG_CONTROL) })
+                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_spot {
+                                    rgb(0x0b0e14)
+                                } else {
+                                    c(TEXT_PRIMARY)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        let multi = ev.modifiers.shift || ev.modifiers.control;
+                                        this.spotlight_structure(st_id, multi, true);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if is_spot { "★ Spotlighted" } else { "Spotlight" }),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-st-conf", si))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .text_color(if is_confirmed {
+                                    c(TEXT_MUTED)
+                                } else {
+                                    c(0x34d399)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this.structures.get_mut(si) {
+                                            s.status = if s.status
+                                                == seis_interp::StructureStatus::Confirmed
+                                            {
+                                                seis_interp::StructureStatus::Archived
+                                            } else {
+                                                seis_interp::StructureStatus::Confirmed
+                                            };
+                                            this.has_unsaved_changes = true;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if is_confirmed { "Archive" } else { "Confirm ✓" }),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-st-ask", si))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(0x1f1938))
+                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .text_color(c(0xc4b5fd))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.insert_text_into_chat_composer(
+                                            &format!(
+                                                "Refine structure \"{st_name_ask}\" ({kind_ask}) from seismic attributes and update its conclusion:"
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("✦ Refine"),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-st-props", si))
+                                .px(px(5.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .text_color(c(TEXT_MUTED))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected_node =
+                                            crate::state::TreeSelection::Structure(si);
+                                        this.inspector_view = crate::state::InspectorView::Object;
+                                        this.inspector_open = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Props"),
+                        ),
+                );
+                body = body.child(card);
             }
         }
 
-        root = root.child(
-            div()
-                .relative()
-                .flex_1()
-                .overflow_hidden()
-                .child(feed)
-                .vertical_scrollbar(&self.agent_chat.feed_scroll),
-        );
-
-        if let Some(perm) = &self.agent_chat.pending_permission {
-            root = root.child(self.render_permission_banner(perm, cx));
+        // 4. Pending Autonomous Discovery Hypotheses (1-click Promote to Structure)
+        let pending_hyps: Vec<(usize, &seis_interp::GeologicalHypothesis)> = self
+            .hypotheses
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.status == seis_interp::FindingStatus::Proposed)
+            .collect();
+        if !pending_hyps.is_empty() {
+            body = body.child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!("DISCOVERY PROPOSALS ({})", pending_hyps.len())),
+            );
+            for (hi, hyp) in pending_hyps {
+                let h_title = hyp.title.clone();
+                let h_cls = hyp.classification.clone();
+                let h_claim = hyp.claim.clone();
+                let h_focus = hyp.focus_grid;
+                body = body.child(
+                    div()
+                        .id(("cp-hyp-card", hi))
+                        .p(px(7.))
+                        .rounded(px(6.))
+                        .bg(c(0x111723))
+                        .border_1()
+                        .border_color(c(0x283548))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(h_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(c(0xfbbf24))
+                                        .child(h_cls),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(h_claim),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id(("cp-hyp-promote", hi))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(c(0x16a34a))
+                                        .cursor_pointer()
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(h) = this.hypotheses.get_mut(hi) {
+                                                    h.status = seis_interp::FindingStatus::Accepted;
+                                                    let mut st =
+                                                        seis_interp::GeologicalStructure::from_hypothesis(h);
+                                                    let next_id = this
+                                                        .structures
+                                                        .iter()
+                                                        .map(|s| s.id)
+                                                        .max()
+                                                        .unwrap_or(0)
+                                                        + 1;
+                                                    st.id = next_id;
+                                                    st.status =
+                                                        seis_interp::StructureStatus::Confirmed;
+                                                    let sid = st.id;
+                                                    this.structures.push(st);
+                                                    this.has_unsaved_changes = true;
+                                                    this.spotlight_structure(sid, false, true);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Promote to Structure"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cp-hyp-focus", hi))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(c(BG_CONTROL))
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .cursor_pointer()
+                                        .text_size(px(9.))
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.focus_grid_point(h_focus);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Focus"),
+                                ),
+                        ),
+                );
+            }
         }
 
-        if let Some(slash_bar) = self.render_slash_commands_bar(cx) {
-            root = root.child(slash_bar);
+        body.into_any_element()
+    }
+
+    /// Unified `History` Co-Pilot sub-tab: Workspace Undo/Redo controls + replayable Provenance timeline.
+    fn render_history_copilot_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let can_undo = self.undo_stack.can_undo();
+        let can_redo = self.undo_stack.can_redo();
+        let last_lbl = self
+            .undo_stack
+            .last_undo_label()
+            .unwrap_or("No reversible edits yet")
+            .to_string();
+
+        let undo_bar = div()
+            .p(px(8.))
+            .rounded(px(7.))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(format!(
+                                "UNIFIED UNDO ({} undo · {} redo)",
+                                self.undo_stack.undo_len(),
+                                self.undo_stack.redo_len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("hist-undo-btn")
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(if can_undo {
+                                        c(ACCENT_BLUE)
+                                    } else {
+                                        c(BG_CONTROL)
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if can_undo {
+                                        rgb(0xffffff)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.undo_workspace_action();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("↶ Undo"),
+                            )
+                            .child(
+                                div()
+                                    .id("hist-redo-btn")
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(if can_redo {
+                                        c(BG_ACTIVE_TINT)
+                                    } else {
+                                        c(BG_CONTROL)
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(if can_redo {
+                                        c(TEXT_PRIMARY)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.redo_workspace_action();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("↷ Redo"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!("Latest checkpoint: {last_lbl}")),
+            );
+
+        let mut list = div()
+            .id("copilot-history-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(undo_bar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child(format!(
+                                "AGENT PROVENANCE ({} ops)",
+                                self.agent_provenance.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("hist-clear-prov")
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(TEXT_MUTED))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.agent_provenance.clear();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Clear Log"),
+                    ),
+            );
+
+        if self.agent_provenance.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(c(BG_CARD))
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_MUTED))
+                    .child("No agent operations recorded yet."),
+            );
+        } else {
+            for (pi, entry) in self.agent_provenance.iter().rev().take(60).enumerate() {
+                list = list.child(
+                    div()
+                        .id(("hist-prov-row", pi))
+                        .p(px(7.))
+                        .rounded(px(6.))
+                        .bg(c(0x0d121b))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(ACCENT_HORIZON))
+                                        .child(format!("#{} {}", entry.seq, entry.command_name)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(format!(
+                                            "{} · {:.0} ms",
+                                            entry.actor, entry.elapsed_ms
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(entry.summary.clone()),
+                        ),
+                );
+            }
         }
 
-        root = root.child(self.render_chat_composer(cx));
-        root.into_any_element()
+        list.into_any_element()
     }
 
     /// Render the live ACP session toolbar (Modes, Searchable Models, Config Options, and Context/Cost meter).
@@ -1998,7 +3066,53 @@ impl SeisWorkstation {
                 tool_calls,
                 images,
                 error,
+                turn_id,
             } => {
+                let can_undo_turn = turn_id.is_some_and(|tid| self.undo_stack.has_turn(tid));
+                let mut hdr = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(ACCENT_ZSLICE))
+                            .child(backend.to_uppercase()),
+                    );
+                if let Some(tid) = *turn_id
+                    && can_undo_turn
+                {
+                    hdr = hdr.child(
+                        div()
+                            .id(("chat-undo-turn", mi))
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(c(0x2a1f14))
+                            .hover(|s| s.bg(c(0xf59e0b)))
+                            .border_1()
+                            .border_color(c(0xb45309))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xfbbf24))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.undo_agent_turn(tid) {
+                                        this.push_toast(
+                                            ToastLevel::Info,
+                                            format!("Undid agent turn #{tid}"),
+                                        );
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("↶ Undo Turn"),
+                    );
+                }
+
                 let mut card = div()
                     .p(px(9.))
                     .rounded(px(8.))
@@ -2008,13 +3122,7 @@ impl SeisWorkstation {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(c(ACCENT_ZSLICE))
-                            .child(backend.to_uppercase()),
-                    );
+                    .child(hdr);
 
                 if !plan.is_empty() {
                     let mut plan_box = div()
@@ -2292,6 +3400,79 @@ impl SeisWorkstation {
                         window,
                         cx,
                     ));
+                }
+
+                // Interactive inline Structure Spotlight Pills for any structure mentioned in this turn
+                if !self.structures.is_empty() {
+                    let mut haystack = text.to_ascii_lowercase();
+                    for tc in tool_calls {
+                        haystack.push(' ');
+                        haystack.push_str(&tc.summary.to_ascii_lowercase());
+                        haystack.push(' ');
+                        haystack.push_str(&tc.output_pretty.to_ascii_lowercase());
+                    }
+                    let mentioned: Vec<(usize, String, String, u32, bool)> = self
+                        .structures
+                        .iter()
+                        .filter(|st| {
+                            let n = st.name.trim().to_ascii_lowercase();
+                            n.len() >= 3 && haystack.contains(&n)
+                        })
+                        .take(6)
+                        .map(|st| {
+                            (
+                                st.id,
+                                st.name.clone(),
+                                seis_interp::canonical_kind_label(&st.kind),
+                                st.color_hex(),
+                                self.highlight.is_structure_highlighted(st),
+                            )
+                        })
+                        .collect();
+
+                    if !mentioned.is_empty() {
+                        let mut pill_row = div().flex().flex_wrap().gap(px(4.)).pt(px(2.));
+                        for (pi, (sid, sname, skind, scol, is_spot)) in
+                            mentioned.into_iter().enumerate()
+                        {
+                            pill_row = pill_row.child(
+                                div()
+                                    .id(("chat-st-pill", mi * 100 + pi))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(999.))
+                                    .bg(if is_spot {
+                                        c(scol)
+                                    } else {
+                                        rgba((scol << 8) | 0x22)
+                                    })
+                                    .border_1()
+                                    .border_color(c(scol))
+                                    .hover(|s| s.bg(c(scol)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_spot {
+                                        rgb(0x0b0e14)
+                                    } else {
+                                        c(TEXT_PRIMARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            let multi = ev.modifiers.shift || ev.modifiers.control;
+                                            this.spotlight_structure(sid, multi, true);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("★ {sname} · {skind}")),
+                            );
+                        }
+                        card = card.child(pill_row);
+                    }
                 }
 
                 if let Some(err) = error {
@@ -2655,7 +3836,7 @@ impl SeisWorkstation {
                                         }),
                                     )
                                     .child(if cfg.load_all_tools {
-                                        "All 38 Tools"
+                                        "All Tools"
                                     } else {
                                         "Progressive Tools"
                                     }),
@@ -2919,6 +4100,35 @@ impl SeisWorkstation {
         controls = controls
             .child(
                 div()
+                    .id("chat-mention-toggle")
+                    .px(px(5.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if self.agent_chat.mention_menu_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(if self.agent_chat.mention_menu_open {
+                        rgb(0xffffff)
+                    } else {
+                        c(0xa78bfa)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.agent_chat.mention_menu_open = !this.agent_chat.mention_menu_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child("@"),
+            )
+            .child(
+                div()
                     .id("chat-attach-view")
                     .px(px(6.))
                     .py(px(2.))
@@ -2940,6 +4150,45 @@ impl SeisWorkstation {
                     )
                     .child(icon(Icon::Camera, 10.0, ACCENT_ZSLICE))
                     .child("View"),
+            )
+            .child(
+                div()
+                    .id("chat-autovision-toggle")
+                    .px(px(5.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if self.agent_chat.auto_vision {
+                        c(0x0f3b2e)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if self.agent_chat.auto_vision {
+                        c(0x34d399)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(8.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if self.agent_chat.auto_vision {
+                        c(0x34d399)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.agent_chat.auto_vision = !this.agent_chat.auto_vision;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if self.agent_chat.auto_vision {
+                        "👁 Auto"
+                    } else {
+                        "👁"
+                    }),
             )
             .child(
                 div()
@@ -2993,6 +4242,153 @@ impl SeisWorkstation {
 
         if !self.agent_chat.pending_images.is_empty() {
             composer = composer.child(pending_row);
+        }
+
+        // Compact `@` Object Quick-Mention Strip (click to insert object/viewport reference into prompt)
+        if self.agent_chat.mention_menu_open {
+            let mut mrow = div()
+                .p(px(5.))
+                .rounded(px(6.))
+                .bg(c(0x0d121b))
+                .border_1()
+                .border_color(c(BORDER_STRONG))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.));
+            let mut mentions: Vec<(String, String, u32)> = vec![(
+                "@viewport".into(),
+                "@viewport".into(),
+                ACCENT_ZSLICE,
+            )];
+            let vol_name = self.volumes.active().meta.name.clone();
+            mentions.push((
+                format!("@vol:{vol_name}"),
+                format!("@volume:\"{vol_name}\""),
+                ACCENT_BLUE,
+            ));
+            for st in self.structures.iter().take(5) {
+                mentions.push((
+                    format!("★ {}", st.name),
+                    format!("@structure:\"{}\" ({})", st.name, st.kind),
+                    st.color_hex(),
+                ));
+            }
+            for h in self.horizons.iter().take(3) {
+                mentions.push((
+                    format!("Hor: {}", h.name),
+                    format!("@horizon:\"{}\"", h.name),
+                    ACCENT_HORIZON,
+                ));
+            }
+            for p in self.polygons.iter().filter(|p| p.vertices.len() >= 3).take(3) {
+                mentions.push((
+                    format!("Poly: {}", p.name),
+                    format!("@polygon:\"{}\"", p.name),
+                    0x38bdf8,
+                ));
+            }
+            for (mi, (lbl, insert_val, accent)) in mentions.into_iter().enumerate() {
+                let is_vp = insert_val == "@viewport";
+                mrow = mrow.child(
+                    div()
+                        .id(("chat-mention-chip", mi))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .border_1()
+                        .border_color(rgba((accent << 8) | 0x66))
+                        .cursor_pointer()
+                        .text_size(px(8.5))
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.agent_chat.mention_menu_open = false;
+                                if is_vp {
+                                    this.attach_live_viewport_to_chat();
+                                    this.insert_text_into_chat_composer("@viewport ", window, cx);
+                                } else {
+                                    this.insert_text_into_chat_composer(
+                                        &format!("{insert_val} "),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(lbl),
+                );
+            }
+            composer = composer.child(mrow);
+        }
+
+        // Dynamic Context-Aware Quick-Action Chips adapting to live canvas state
+        if !streaming {
+            let mut quick_chips: Vec<(String, String)> = Vec::new();
+            if let Some(poly) = self.polygons.get(self.active_polygon)
+                && poly.vertices.len() >= 3
+            {
+                quick_chips.push((
+                    format!("✦ Extend '{}'", poly.name),
+                    format!(
+                        "Use polygon \"{}\" (index={}) as ROI mask: run seismic_structure_scan to extract its 3D body, register it as a geological structure, and spotlight it on the canvas.",
+                        poly.name, self.active_polygon
+                    ),
+                ));
+                quick_chips.push((
+                    format!("✦ Horizon in '{}'", poly.name),
+                    format!(
+                        "Interpret the primary horizon inside polygon \"{}\" (index={}) using grid interpolation and verify continuity.",
+                        poly.name, self.active_polygon
+                    ),
+                ));
+            } else if !self.structures.is_empty() {
+                quick_chips.push((
+                    "✦ Synthesize Structures".into(),
+                    "Synthesize all interpreted geological structures from seismic, highlight key trap/DHI relationships on the canvas, and summarize conclusions.".into(),
+                ));
+                quick_chips.push((
+                    "✦ Scan Bright Spots / Salt".into(),
+                    "Compute coherence/envelope if needed and run seismic_structure_scan for unmapped salt diapirs, faults, or gas shows, registering & spotlighting new structures.".into(),
+                ));
+            } else {
+                quick_chips.push((
+                    "✦ Interpret Seismic Structures".into(),
+                    "Interpret faults, salt diapirs, gas shows, and horizons directly from the seismic volume, register them as GeologicalStructures, and spotlight them on the canvas.".into(),
+                ));
+                quick_chips.push((
+                    "✦ Spectrum QC & RGB".into(),
+                    "Run spectrum QC on the active seismic volume and configure a balanced GSD RGB blend.".into(),
+                ));
+            }
+
+            let mut chip_row = div().flex().flex_wrap().gap(px(4.));
+            for (qi, (lbl, prompt)) in quick_chips.into_iter().enumerate() {
+                chip_row = chip_row.child(
+                    div()
+                        .id(("chat-ctx-chip", qi))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(c(0x131b29))
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .border_1()
+                        .border_color(c(0x26354d))
+                        .cursor_pointer()
+                        .text_size(px(8.5))
+                        .text_color(c(0x93c5fd))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.submit_agent_chat_prompt(prompt.clone(), window, cx);
+                            }),
+                        )
+                        .child(lbl),
+                );
+            }
+            composer = composer.child(chip_row);
         }
 
         // Real gpui-component multi-line Input with cursor, selection, undo/redo, copy/paste, IME.
@@ -3183,14 +4579,23 @@ fn render_chat_thumbnail(img: &UiChatImage) -> AnyElement {
 /// Extract `[il, xl, z]` grid coordinates from tool arguments or outputs when present so the
 /// chat card can render a one-click `Focus` jump button.
 fn extract_focus_grid(val: &Value) -> Option<[usize; 3]> {
-    if let Some(arr) = val.get("focus_grid").and_then(|v| v.as_array())
-        && arr.len() >= 3
-    {
-        return Some([
-            arr[0].as_u64()? as usize,
-            arr[1].as_u64()? as usize,
-            arr[2].as_u64()? as usize,
-        ]);
+    let parse_vec3 = |arr: &[Value]| -> Option<[usize; 3]> {
+        if arr.len() < 3 {
+            return None;
+        }
+        Some([
+            arr[0].as_f64()?.max(0.0).round() as usize,
+            arr[1].as_f64()?.max(0.0).round() as usize,
+            arr[2].as_f64()?.max(0.0).round() as usize,
+        ])
+    };
+
+    for key in ["focus_grid", "centroid_grid"] {
+        if let Some(arr) = val.get(key).and_then(|v| v.as_array())
+            && let Some(pt) = parse_vec3(arr)
+        {
+            return Some(pt);
+        }
     }
     if let (Some(il), Some(xl), Some(z)) = (
         val.get("il_idx").and_then(|v| v.as_u64()),
@@ -3200,11 +4605,54 @@ fn extract_focus_grid(val: &Value) -> Option<[usize; 3]> {
         return Some([il as usize, xl as usize, z as usize]);
     }
     if let (Some(il), Some(xl), Some(z)) = (
+        val.get("il").and_then(|v| v.as_f64()),
+        val.get("xl").and_then(|v| v.as_f64()),
+        val.get("z").and_then(|v| v.as_f64()),
+    ) {
+        return Some([
+            il.max(0.0).round() as usize,
+            xl.max(0.0).round() as usize,
+            z.max(0.0).round() as usize,
+        ]);
+    }
+    if let (Some(il), Some(xl), Some(z)) = (
         val.get("seed_il").and_then(|v| v.as_u64()),
         val.get("seed_xl").and_then(|v| v.as_u64()),
         val.get("seed_z").and_then(|v| v.as_f64()),
     ) {
         return Some([il as usize, xl as usize, z.max(0.0).round() as usize]);
+    }
+    if let (Some(ir), Some(xr), Some(zr)) = (
+        val.get("il_range").and_then(|v| v.as_array()),
+        val.get("xl_range").and_then(|v| v.as_array()),
+        val.get("z_range").and_then(|v| v.as_array()),
+    ) && ir.len() == 2
+        && xr.len() == 2
+        && zr.len() == 2
+    {
+        let mid = |a: &Value, b: &Value| -> Option<usize> {
+            Some(((a.as_f64()? + b.as_f64()?) * 0.5).max(0.0).round() as usize)
+        };
+        if let (Some(il), Some(xl), Some(z)) =
+            (mid(&ir[0], &ir[1]), mid(&xr[0], &xr[1]), mid(&zr[0], &zr[1]))
+        {
+            return Some([il, xl, z]);
+        }
+    }
+    if let Some(st) = val.get("structure")
+        && let Some(pt) = extract_focus_grid(st)
+    {
+        return Some(pt);
+    }
+    for list_key in ["structures", "geobodies", "hypotheses"] {
+        if let Some(first) = val
+            .get(list_key)
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            && let Some(pt) = extract_focus_grid(first)
+        {
+            return Some(pt);
+        }
     }
     None
 }
@@ -3258,5 +4706,31 @@ mod tests {
         // Clearing query restores full list
         del.filter("");
         assert_eq!(del.items_count(0), 3);
+    }
+
+    #[test]
+    fn extract_focus_grid_recognizes_structure_centroid_and_roi_ranges() {
+        assert_eq!(
+            extract_focus_grid(&serde_json::json!({ "centroid_grid": [12.4, 24.6, 39.8] })),
+            Some([12, 25, 40])
+        );
+        assert_eq!(
+            extract_focus_grid(&serde_json::json!({ "il": 10, "xl": 20, "z": 30 })),
+            Some([10, 20, 30])
+        );
+        assert_eq!(
+            extract_focus_grid(&serde_json::json!({
+                "il_range": [10, 20],
+                "xl_range": [30, 50],
+                "z_range": [100, 120]
+            })),
+            Some([15, 40, 110])
+        );
+        assert_eq!(
+            extract_focus_grid(&serde_json::json!({
+                "structures": [{ "name": "Salt Diapir", "focus_grid": [44, 55, 66] }]
+            })),
+            Some([44, 55, 66])
+        );
     }
 }

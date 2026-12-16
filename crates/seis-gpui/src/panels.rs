@@ -8,7 +8,9 @@ use seis_interp::TrackEvent;
 
 use crate::attribute_dialog::AttributeDialogOp;
 use crate::icons::{Icon, icon};
-use crate::state::{DrawerTab, InteractionMode, RibbonTab, SeisWorkstation};
+use crate::state::{
+    DrawerTab, InspectorView, InteractionMode, RibbonTab, SeisWorkstation, TreeSelection,
+};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
     ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BG_SIDEBAR, BORDER_SUBTLE,
@@ -53,7 +55,7 @@ impl SeisWorkstation {
                                     .text_size(px(10.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child("INPUT TREE"),
+                                    .child("LAYERS & STRUCTURES"),
                             ),
                     )
                     .child(
@@ -91,19 +93,151 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    /// Contextual Right-Docked **Process / Inspector** pane reflecting the active Ribbon Module.
-    /// Closed by default for maximum viewport focus; toggled from the ribbon's `Process` or settings buttons.
+    /// Contextual Right-Docked **Object Properties & Quick Tools** pane.
+    /// Closed by default for maximum viewport + Agent focus; follows `self.selected_node` in `Object` view.
     pub fn render_inspector_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = self.ribbon_tab.inspector_title();
-        let body = match self.ribbon_tab {
-            RibbonTab::Home => self.render_tab_data(cx),
-            RibbonTab::SeismicInterp => self.render_tab_interpret(cx),
-            RibbonTab::WellsLogs => self.render_tab_wells(cx),
-            RibbonTab::Attributes => self.render_tab_attributes(cx),
-            RibbonTab::Flattening => self.render_flattener_panel(cx),
-            RibbonTab::MojoKernels => self.render_tab_mojo(cx),
-            RibbonTab::AgentDiscovery => self.render_tab_agent(cx),
+        let view = self.inspector_view;
+        let title = match view {
+            InspectorView::Object => "OBJECT PROPERTIES",
+            InspectorView::Interp => "INTERPRETATION",
+            InspectorView::Display => "DISPLAY & ATTRIBUTES",
+            InspectorView::Project => "PROJECT & DATA",
+            InspectorView::Advanced => self.ribbon_tab.inspector_title(),
         };
+
+        let body = match view {
+            InspectorView::Object => self.render_selected_object_inspector(cx),
+            InspectorView::Interp => self.render_tab_interpret(cx),
+            InspectorView::Display => self.render_tab_attributes(cx),
+            InspectorView::Project => self.render_tab_data(cx),
+            InspectorView::Advanced => {
+                let mut adv_bar = div().flex().flex_wrap().gap(px(4.));
+                for (id, lbl, tab) in [
+                    ("adv-flat", "Flattening", RibbonTab::Flattening),
+                    ("adv-wells", "Wells", RibbonTab::WellsLogs),
+                    ("adv-mojo", "Mojo", RibbonTab::MojoKernels),
+                    ("adv-disc", "Discovery", RibbonTab::AgentDiscovery),
+                ] {
+                    let active = self.ribbon_tab == tab;
+                    adv_bar = adv_bar.child(
+                        div()
+                            .id(id)
+                            .px(px(7.))
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(c(ACCENT_BLUE))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ribbon_tab = tab;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lbl),
+                    );
+                }
+                let inner = match self.ribbon_tab {
+                    RibbonTab::Flattening => self.render_flattener_panel(cx),
+                    RibbonTab::WellsLogs => self.render_tab_wells(cx),
+                    RibbonTab::MojoKernels => self.render_tab_mojo(cx),
+                    _ => self.render_tab_agent(cx),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(adv_bar)
+                    .child(inner)
+                    .into_any_element()
+            }
+        };
+
+        let mut view_bar = div()
+            .px(px(8.))
+            .py(px(5.))
+            .bg(c(0x0d1320))
+            .border_b_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .gap(px(3.));
+
+        for (id, lbl, target_view) in [
+            ("insp-v-obj", "Object", InspectorView::Object),
+            ("insp-v-int", "Interp", InspectorView::Interp),
+            ("insp-v-dsp", "Display", InspectorView::Display),
+            ("insp-v-prj", "Project", InspectorView::Project),
+            ("insp-v-adv", "More", InspectorView::Advanced),
+        ] {
+            let active = view == target_view;
+            view_bar = view_bar.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(c(ACCENT_BLUE))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(9.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.inspector_view = target_view;
+                            if target_view == InspectorView::Advanced
+                                && !matches!(
+                                    this.ribbon_tab,
+                                    RibbonTab::Flattening
+                                        | RibbonTab::WellsLogs
+                                        | RibbonTab::MojoKernels
+                                        | RibbonTab::AgentDiscovery
+                                )
+                            {
+                                this.ribbon_tab = RibbonTab::Flattening;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(lbl),
+            );
+        }
 
         div()
             .w(px(self.inspector_width))
@@ -159,6 +293,7 @@ impl SeisWorkstation {
                             .child("✕"),
                     ),
             )
+            .child(view_bar)
             .child(
                 div()
                     .id("inspector-scroll")
@@ -171,6 +306,532 @@ impl SeisWorkstation {
                     .child(body),
             )
             .into_any_element()
+    }
+
+    /// Object-centric property inspector following `self.selected_node` (and spotlighted structures).
+    fn render_selected_object_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = div().flex().flex_col().gap(px(10.));
+
+        // If a structure is explicitly selected — or if Survey is selected and a single structure is spotlighted
+        let structure_idx = match self.selected_node {
+            TreeSelection::Structure(si) if si < self.structures.len() => Some(si),
+            TreeSelection::Survey if self.highlight.active_structure_ids.len() == 1 => {
+                let target_id = self.highlight.active_structure_ids[0];
+                self.structures.iter().position(|s| s.id == target_id)
+            }
+            _ => None,
+        };
+
+        if let Some(si) = structure_idx
+            && let Some(st) = self.structures.get(si)
+        {
+            let col_hex = st.color_hex();
+            let st_id = st.id;
+            let st_name = st.name.clone();
+            let st_kind = seis_interp::canonical_kind_label(&st.kind);
+            let st_name_ask = st.name.clone();
+            let st_kind_ask = st_kind.clone();
+            let is_spot = self.highlight.is_structure_highlighted(st);
+
+            let mut status_row = div().flex().gap(px(4.));
+            for (sid, slbl, target_st, col) in [
+                ("st-s-prop", "Proposed", seis_interp::StructureStatus::Proposed, 0xfbbf24),
+                ("st-s-conf", "Confirmed", seis_interp::StructureStatus::Confirmed, 0x34d399),
+                ("st-s-arch", "Archived", seis_interp::StructureStatus::Archived, TEXT_MUTED),
+            ] {
+                let active = st.status == target_st;
+                status_row = status_row.child(
+                    div()
+                        .id(sid)
+                        .flex_1()
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(if active { c(col) } else { c(BG_CONTROL) })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(if active {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            rgb(0x0b0e14)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.structures.get_mut(si) {
+                                    s.status = target_st;
+                                    this.has_unsaved_changes = true;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(slbl),
+                );
+            }
+
+            let mut geom_chips = div().flex().flex_wrap().gap(px(4.));
+            for gref in &st.members {
+                let lbl = match gref {
+                    seis_interp::GeometryRef::Horizon(name) => format!("Horizon: {name}"),
+                    seis_interp::GeometryRef::Fault(name) => format!("Fault: {name}"),
+                    seis_interp::GeometryRef::Geobody(name) => format!("Geobody: {name}"),
+                    seis_interp::GeometryRef::Polygon(name) => format!("Polygon: {name}"),
+                    seis_interp::GeometryRef::PointSet(name) => format!("Points: {name}"),
+                    seis_interp::GeometryRef::RoiBox { min, max } => format!(
+                        "ROI IL {}-{} XL {}-{} Z {}-{}",
+                        min[0], max[0], min[1], max[1], min[2], max[2]
+                    ),
+                };
+                geom_chips = geom_chips.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .bg(c(0x131b29))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .text_size(px(9.))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(lbl),
+                );
+            }
+
+            let mut st_card = card("GEOLOGICAL STRUCTURE")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().w(px(9.)).h(px(9.)).rounded(px(5.)).bg(c(col_hex)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(st_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.5))
+                                .rounded(px(4.))
+                                .bg(c(0x162235))
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(col_hex))
+                                .child(format!("{st_kind} · {:.0}%", st.confidence * 100.0)),
+                        ),
+                )
+                .child(status_row)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.))
+                        .child(icon_action_button(
+                            "obj-st-spot",
+                            Icon::TargetPin,
+                            col_hex,
+                            if is_spot { "Clear Spotlight" } else { "Spotlight & Focus" },
+                            is_spot,
+                            cx.listener(move |this, _, _, cx| {
+                                if is_spot {
+                                    this.highlight.clear();
+                                    this.dirty_interp = true;
+                                    this.dirty_section_2d = true;
+                                    this.mark_frame_dirty();
+                                } else {
+                                    this.spotlight_structure(st_id, false, true);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(icon_action_button(
+                            "obj-st-ask",
+                            Icon::Bolt,
+                            0xa78bfa,
+                            "✦ Ask Agent",
+                            false,
+                            cx.listener(move |this, _, window, cx| {
+                                this.insert_text_into_chat_composer(
+                                    &format!(
+                                        "Verify and refine geological structure \"{st_name_ask}\" ({st_kind_ask}) from seismic:"
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )),
+                );
+
+            if !st.summary.is_empty() || !st.conclusion.is_empty() {
+                let body_txt = if !st.conclusion.is_empty() {
+                    st.conclusion.clone()
+                } else {
+                    st.summary.clone()
+                };
+                st_card = st_card.child(
+                    div()
+                        .p(px(7.))
+                        .rounded(px(6.))
+                        .bg(c(0x0d1320))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(c(TEXT_MUTED))
+                                .child("SEISMIC CONCLUSION"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(body_txt),
+                        ),
+                );
+            }
+            if !st.evidence.is_empty() {
+                let mut ev_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("SEISMIC EVIDENCE"),
+                    );
+                for ev in &st.evidence {
+                    let metric_part = ev
+                        .metric_value
+                        .map(|v| format!(" [{v:.2}]"))
+                        .unwrap_or_default();
+                    ev_box = ev_box.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(format!("• {}: {}{metric_part}", ev.kind, ev.summary)),
+                    );
+                }
+                st_card = st_card.child(ev_box);
+            }
+            if !st.members.is_empty() {
+                st_card = st_card.child(geom_chips);
+            }
+            root = root.child(st_card);
+        } else {
+            match self.selected_node {
+                TreeSelection::Horizon(hi) => {
+                    if let Some(h) = self.horizons.get(hi) {
+                        let hname = h.name.clone();
+                        let hname_ask = h.name.clone();
+                        let picks = h.pick_count();
+                        let h_card = card("SELECTED HORIZON")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(hname),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(c(ACCENT_HORIZON))
+                                            .child(format!("{picks} traces")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.))
+                                    .child(icon_action_button(
+                                        "obj-hor-map",
+                                        Icon::Map2D,
+                                        ACCENT_HORIZON,
+                                        "RMS Map",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.active_horizon = hi;
+                                            this.add_map_tab();
+                                            if let Some(tab) = this.active_viz_window_mut() {
+                                                tab.map_mode =
+                                                    crate::viz_tabs::Map2DMode::HorizonRms;
+                                            }
+                                            this.map_attr_cache_key = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
+                                        "obj-hor-ask",
+                                        Icon::Bolt,
+                                        0xa78bfa,
+                                        "✦ Ask Agent",
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.insert_text_into_chat_composer(
+                                                &format!(
+                                                    "Analyze horizon \"{hname_ask}\" (index={hi}) continuity, closures, and bright spots:"
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            );
+                        root = root.child(h_card);
+                    }
+                }
+                TreeSelection::Polygon(pi) => {
+                    if let Some(p) = self.polygons.get(pi) {
+                        let pname = p.name.clone();
+                        let pname_ask = p.name.clone();
+                        let pcat = p.category.clone();
+                        let npts = p.vertices.len();
+                        let p_card = card("SELECTED POLYGON / SKETCH")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(pname),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(c(0x38bdf8))
+                                            .child(format!("{npts} pts · {pcat}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.))
+                                    .child(icon_action_button(
+                                        "obj-poly-promote",
+                                        Icon::Layers,
+                                        0x34d399,
+                                        "Promote to Structure",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let cat = this
+                                                .polygons
+                                                .get(pi)
+                                                .map(|p| p.category.clone())
+                                                .unwrap_or_else(|| "custom".into());
+                                            this.promote_polygon_to_structure(pi, &cat);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
+                                        "obj-poly-ask",
+                                        Icon::Bolt,
+                                        0xa78bfa,
+                                        "✦ Extend 3D",
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.insert_text_into_chat_composer(
+                                                &format!(
+                                                    "Use polygon \"{pname_ask}\" (index={pi}) as an ROI mask: run seismic_structure_scan to extract its 3D body, register it as a geological structure, and spotlight it."
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            );
+                        root = root.child(p_card);
+                    }
+                }
+                TreeSelection::Fault(fi) => {
+                    if let Some(f) = self.faults.get(fi) {
+                        let fname = f.name.clone();
+                        let fname_ask = f.name.clone();
+                        let sticks = f.sticks.len();
+                        let pts = f.total_points();
+                        let f_card = card("SELECTED FAULT")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(fname),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(c(ACCENT_FAULT))
+                                            .child(format!("{sticks} sticks · {pts} pts")),
+                                    ),
+                            )
+                            .child(icon_action_button(
+                                "obj-flt-ask",
+                                Icon::Bolt,
+                                0xa78bfa,
+                                "✦ Ask Agent about Fault",
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.insert_text_into_chat_composer(
+                                        &format!(
+                                            "Evaluate fault \"{fname_ask}\" (index={fi}) throw, dip, and trap sealing from seismic:"
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ));
+                        root = root.child(f_card);
+                    }
+                }
+                TreeSelection::Geobody(gi) => {
+                    if let Some(g) = self.geobodies.get(gi) {
+                        let gname = g.name.clone();
+                        let gname_ask = g.name.clone();
+                        let vox = g.voxel_count();
+                        let g_card = card("SELECTED GEOBODY")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(gname),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(c(0x34d399))
+                                            .child(format!("{vox} voxels")),
+                                    ),
+                            )
+                            .child(icon_action_button(
+                                "obj-gb-ask",
+                                Icon::Bolt,
+                                0xa78bfa,
+                                "✦ Classify Geobody",
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.insert_text_into_chat_composer(
+                                        &format!(
+                                            "Inspect geobody \"{gname_ask}\" (index={gi}) seismic signature and classify it into a geological structure:"
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ));
+                        root = root.child(g_card);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Always show concise Geological Synthesis + Active Volume context below
+        let synth_headline = if self.synthesis.summary.trim().is_empty() {
+            "No seismic synthesis recorded yet. Ask the Agent to interpret structures & summarize the basin.".to_string()
+        } else {
+            self.synthesis.summary.clone()
+        };
+        let mut synth_card = card("GEOLOGICAL SYNTHESIS")
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(synth_headline),
+            );
+        if !self.synthesis.structural_style.is_empty() {
+            synth_card = synth_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!("Style: {}", self.synthesis.structural_style)),
+            );
+        }
+        if !self.synthesis.fluid_and_dhi_notes.is_empty() {
+            synth_card = synth_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(0xfbbf24))
+                    .child(format!("Fluids/DHI: {}", self.synthesis.fluid_and_dhi_notes)),
+            );
+        }
+        if !self.synthesis.recommended_next_steps.is_empty() {
+            for (ci, c_txt) in self.synthesis.recommended_next_steps.iter().take(4).enumerate() {
+                synth_card = synth_card.child(
+                    div()
+                        .id(("obj-synth-c", ci))
+                        .text_size(px(9.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("• {c_txt}")),
+                );
+            }
+        }
+        root = root.child(synth_card);
+
+        let vol = self.volumes.active();
+        let s = self.volume.survey();
+        let vol_card = card("ACTIVE VOLUME & SLICE")
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(vol.meta.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!(
+                        "IL {} · XL {} · Z {:.0} {} · {} structures",
+                        s.inline.value_at(self.il_idx),
+                        s.crossline.value_at(self.xl_idx),
+                        s.z.value_at(self.z_idx),
+                        s.z_domain.unit_label(),
+                        self.structures.len()
+                    )),
+            );
+        root = root.child(vol_card);
+
+        root.into_any_element()
     }
 
     fn render_tab_attributes(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1839,7 +2500,7 @@ impl SeisWorkstation {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.agent_read_only = !this.agent_read_only;
+                                    this.set_agent_read_only(!this.agent_read_only);
                                     cx.notify();
                                 }),
                             )

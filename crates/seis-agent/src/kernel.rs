@@ -1,41 +1,69 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use seis_attrib::{
-    AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode, compute_amplitude_spectrum,
-    compute_gsd_rgb, compute_structure_tensor_dip, dip_steered_median_filter, tuning_thickness_ms,
+    AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode, VolumeOpParams,
+    compute_amplitude_spectrum, compute_gsd_rgb, compute_structure_tensor_dip, execute_volume_op,
+    resolve_volume_op, tuning_thickness_ms,
 };
 use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
-    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GridInterpMode, Horizon3D,
-    HorizonAttrMode, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint,
-    TrackEvent, TrackerConfig, WellBore, compute_isopach, compute_polygon_roi_stats,
-    compute_well_tie_oracle, evaluate_attribute_qc_stop_gate, extract_geobodies,
+    EvidenceItem, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
+    GeologicalStructure, GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState,
+    Horizon3D, HorizonAttrMode, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint,
+    StructureScanMode, StructureScanParams, StructureStatus, TrackEvent, TrackerConfig, WellBore,
+    canonical_kind_label, compute_isopach, compute_polygon_roi_stats, compute_well_tie_oracle,
+    default_color_for_structure_kind, evaluate_attribute_qc_stop_gate, extract_geobodies,
     extract_horizon_attribute, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
-    generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt,
-    run_autonomous_discovery_scan, run_frequency_sweep_forward_model, verify_horizon_oracle,
+    generate_synthetic_pointsets, generate_synthetic_wells, run_autonomous_discovery_scan,
+    run_frequency_sweep_forward_model, seismic_structure_scan, verify_horizon_oracle,
     verify_rgt_oracle, verify_slice_parameter_stability,
 };
 use seis_io::{
-    BrickedVolume, InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole,
-    VolumeStore, generate_synthetic_volume, write_segy_file,
+    InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
+    generate_synthetic_volume, write_segy_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::datasets::try_load_f3_dataset_from;
 use crate::probes::{
     render_crossplot_probe_png, render_horizon_map_probe_png, render_section_probe_png,
     render_well_composite_probe_png,
 };
+use crate::undo::{WorkspaceSnapshot, WorkspaceUndoStack};
+
+/// 4-tier safety classification so Read-Only (`Ask`) mode allows harmless UI navigation &
+/// visual spotlighting while protecting interpretation data and disk/shell actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyTier {
+    /// Pure read / stats / query / oracle verification.
+    ReadOnly,
+    /// Visual navigation, camera, slice focus, spotlighting, display toggles (safe in Ask/RO mode).
+    UiNavigation,
+    /// Reversible interpretation or derived-attribute mutation (checkpointed in Undo stack).
+    InterpretationEdit,
+    /// Object deletion, disk export/save, or external side effects.
+    DestructiveOrDisk,
+}
 
 /// Replayable provenance entry recording every human or autonomous-agent action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceEntry {
     pub seq: u64,
+    #[serde(default)]
+    pub timestamp_unix_ms: u64,
+    #[serde(default)]
+    pub turn_id: Option<u64>,
     pub actor: String,
     pub command_name: String,
+    #[serde(default)]
+    pub command_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub affected_objects: Vec<String>,
     pub summary: String,
     pub elapsed_ms: f32,
 }
@@ -343,40 +371,181 @@ pub enum AgentCommand {
     SaveProject {
         directory: Option<String>,
     },
+    /// Create, update, link geometries, review, delete, or synthesize ANY geological structure
+    /// (fault, salt diapir, gas show, horizon, channel, closure, reef, custom tag) on one canvas.
+    ManageStructures {
+        action: String,
+        id: Option<usize>,
+        name: Option<String>,
+        kind: Option<String>,
+        color_hex: Option<String>,
+        status: Option<String>,
+        visible: Option<bool>,
+        confidence: Option<f32>,
+        summary: Option<String>,
+        conclusion: Option<String>,
+        roi_min: Option<[usize; 3]>,
+        roi_max: Option<[usize; 3]>,
+        focus_grid: Option<[usize; 3]>,
+        horizon_name: Option<String>,
+        fault_name: Option<String>,
+        geobody_name: Option<String>,
+        polygon_name: Option<String>,
+        pointset_name: Option<String>,
+        related_structures: Option<Vec<String>>,
+        evidence_summary: Option<String>,
+        evidence_metric: Option<f32>,
+        structural_style: Option<String>,
+        fluid_and_dhi_notes: Option<String>,
+        uncertainties: Option<Vec<String>>,
+        recommended_next_steps: Option<Vec<String>>,
+    },
+    /// Spotlight 1+ geological structures or an entire category on the unified 3D/2D canvas
+    /// (dimming non-spotlighted objects) and optionally fly slices/camera to its centroid.
+    HighlightStructures {
+        structure_ids: Option<Vec<usize>>,
+        structure_names: Option<Vec<String>>,
+        category: Option<String>,
+        clear: Option<bool>,
+        show_labels: Option<bool>,
+        focus: Option<bool>,
+    },
+    /// Multi-attribute 3D seismic-only structure scanner extracting ranked 3D bodies & structures
+    /// (bright spots, low-coherence salt diapirs/chimneys, high-sweetness gas shows, fault zones)
+    /// optionally constrained to an ROI box and/or a user-sketched 2D polygon footprint.
+    SeismicStructureScan {
+        volume_id: Option<usize>,
+        structure_kind: String,
+        name_prefix: Option<String>,
+        mode: String,
+        sigma: Option<f32>,
+        min_val: Option<f32>,
+        max_val: Option<f32>,
+        min_voxels: Option<usize>,
+        max_bodies: Option<usize>,
+        roi_min: Option<[usize; 3]>,
+        roi_max: Option<[usize; 3]>,
+        polygon_name: Option<String>,
+        replace_existing: Option<bool>,
+    },
+    /// Quantitative data queries: trace samples, 2D amplitude patch, horizon Z grid/transect,
+    /// or LAS well-log curves so agents reason over real numbers instead of guessing from PNGs.
+    QuerySeismic {
+        mode: String,
+        volume_id: Option<usize>,
+        il_idx: Option<usize>,
+        xl_idx: Option<usize>,
+        z_min: Option<usize>,
+        z_max: Option<usize>,
+        axis: Option<String>,
+        slice_idx: Option<usize>,
+        u_min: Option<usize>,
+        u_max: Option<usize>,
+        v_min: Option<usize>,
+        v_max: Option<usize>,
+        stride: Option<usize>,
+        horizon_name: Option<String>,
+        well_name: Option<String>,
+        curves: Option<Vec<String>>,
+    },
+    /// Undo or redo reversible interpretation/structure transactions (including entire agent turns).
+    UndoTurn {
+        action: String,
+        turn_id: Option<u64>,
+    },
 }
 
 impl AgentCommand {
-    /// Returns `true` for commands that mutate workspace state or drive the live desktop UI.
-    /// Read-only queries, statistical probes, oracles, and visual captures return `false`.
-    pub fn is_mutating(&self) -> bool {
+    /// 4-tier safety classification distinguishing pure reads, harmless UI navigation/spotlighting,
+    /// reversible interpretation edits, and destructive/disk operations.
+    pub fn safety_tier(&self) -> SafetyTier {
         match self {
-            Self::ManageSlices { action, .. } => !action.eq_ignore_ascii_case("list"),
-            Self::ManageHorizon { action, .. } => !action.eq_ignore_ascii_case("isopach"),
-            Self::ManagePolygon { action, .. } => !action.eq_ignore_ascii_case("list"),
+            Self::ListWorkspace
+            | Self::StatsRoi { .. }
+            | Self::StatsPolygon { .. }
+            | Self::SampleAlongWell { .. }
+            | Self::ExtractHorizonAttribute { .. }
+            | Self::VerifyHorizonOracle { .. }
+            | Self::VerifyWellTieOracle { .. }
+            | Self::VerifyRgtOracle
+            | Self::RunSpectrumQc
+            | Self::RunGsdRgbProbe { .. }
+            | Self::RunFrequencyForwardModel { .. }
+            | Self::CheckAttributeQcGate { .. }
+            | Self::RenderVisualProbe { .. }
+            | Self::ListHypotheses
+            | Self::GetProvenanceLog
+            | Self::CaptureLiveViewport { .. }
+            | Self::GetLiveUiState
+            | Self::QuerySeismic { .. } => SafetyTier::ReadOnly,
+
+            Self::FocusGrid { .. }
+            | Self::SetCamera { .. }
+            | Self::OpenVizWindow { .. }
+            | Self::SelectVolume { .. }
+            | Self::ConfigureRgbBlend { .. }
+            | Self::ManageTabs { .. }
+            | Self::SetDisplay { .. }
+            | Self::SetObjectVisibility { .. }
+            | Self::SetCrossplot { .. }
+            | Self::HighlightStructures { .. } => SafetyTier::UiNavigation,
+
+            Self::ManageSlices { action, .. } => {
+                if action.eq_ignore_ascii_case("list") {
+                    SafetyTier::ReadOnly
+                } else {
+                    SafetyTier::UiNavigation
+                }
+            }
+            Self::ManageHorizon { action, .. } => match action.to_ascii_lowercase().as_str() {
+                "isopach" => SafetyTier::ReadOnly,
+                "select" => SafetyTier::UiNavigation,
+                "delete" => SafetyTier::DestructiveOrDisk,
+                _ => SafetyTier::InterpretationEdit,
+            },
+            Self::ManagePolygon { action, .. } => match action.to_ascii_lowercase().as_str() {
+                "list" => SafetyTier::ReadOnly,
+                "delete" => SafetyTier::DestructiveOrDisk,
+                _ => SafetyTier::InterpretationEdit,
+            },
+            Self::ManageStructures { action, .. } => match action.to_ascii_lowercase().as_str() {
+                "list" => SafetyTier::ReadOnly,
+                "delete" => SafetyTier::DestructiveOrDisk,
+                _ => SafetyTier::InterpretationEdit,
+            },
+            Self::UndoTurn { action, .. } => {
+                if action.eq_ignore_ascii_case("status") {
+                    SafetyTier::ReadOnly
+                } else {
+                    SafetyTier::InterpretationEdit
+                }
+            }
+
+            Self::ExportArtifact { .. } | Self::SaveProject { .. } => SafetyTier::DestructiveOrDisk,
+
             Self::ComputeDipVolumes
             | Self::ComputeSweetnessDag
+            | Self::ComputeAttributeVolume { .. }
             | Self::SeedAndTrackHorizon { .. }
             | Self::InterpretGrid { .. }
             | Self::ExtractGeobodies { .. }
             | Self::RunDiscoveryScan
             | Self::ReviewHypothesis { .. }
-            | Self::FocusGrid { .. }
-            | Self::SetCamera { .. }
-            | Self::OpenVizWindow { .. }
-            | Self::SelectVolume { .. }
-            | Self::ComputeAttributeVolume { .. }
-            | Self::ConfigureRgbBlend { .. }
-            | Self::ManageTabs { .. }
-            | Self::SetDisplay { .. }
-            | Self::SetObjectVisibility { .. }
             | Self::AddFaultStick { .. }
             | Self::AddPointPick { .. }
-            | Self::SetCrossplot { .. }
             | Self::BuildHorizonRgt { .. }
-            | Self::ExportArtifact { .. }
-            | Self::SaveProject { .. } => true,
-            _ => false,
+            | Self::SeismicStructureScan { .. } => SafetyTier::InterpretationEdit,
         }
+    }
+
+    /// Returns `true` for commands that mutate domain data or write to disk (blocked under RO Lock).
+    /// Read-only queries AND harmless `UiNavigation` (camera, slice focus, visual spotlighting)
+    /// return `false` so an agent in Ask/RO mode can still visually show findings on the canvas.
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self.safety_tier(),
+            SafetyTier::InterpretationEdit | SafetyTier::DestructiveOrDisk
+        )
     }
 
     pub fn name(&self) -> &'static str {
@@ -423,6 +592,11 @@ impl AgentCommand {
             Self::CaptureLiveViewport { .. } => "capture_live_viewport",
             Self::GetLiveUiState => "get_live_ui_state",
             Self::SaveProject { .. } => "save_project",
+            Self::ManageStructures { .. } => "manage_structures",
+            Self::HighlightStructures { .. } => "highlight_structures",
+            Self::SeismicStructureScan { .. } => "seismic_structure_scan",
+            Self::QuerySeismic { .. } => "query_seismic",
+            Self::UndoTurn { .. } => "undo_turn",
         }
     }
 }
@@ -435,6 +609,8 @@ pub struct MutationFlags {
     pub interp_changed: bool,
     pub geobodies_changed: bool,
     pub hypotheses_changed: bool,
+    pub structures_changed: bool,
+    pub highlight_changed: bool,
 }
 
 /// Borrowed mutable view over the core geophysical workspace state shared by both
@@ -449,6 +625,10 @@ pub struct DomainViewMut<'a> {
     pub wells: &'a mut Vec<WellBore>,
     pub geobodies: &'a mut Vec<Geobody3D>,
     pub hypotheses: &'a mut Vec<GeologicalHypothesis>,
+    pub structures: &'a mut Vec<GeologicalStructure>,
+    pub synthesis: &'a mut GeologicalSynthesis,
+    pub highlight: &'a mut HighlightState,
+    pub undo: &'a mut WorkspaceUndoStack,
     pub provenance: &'a mut Vec<ProvenanceEntry>,
     pub next_seq: &'a mut u64,
 }
@@ -465,6 +645,10 @@ pub struct WorkspaceKernel {
     pub wells: Vec<WellBore>,
     pub geobodies: Vec<Geobody3D>,
     pub hypotheses: Vec<GeologicalHypothesis>,
+    pub structures: Vec<GeologicalStructure>,
+    pub synthesis: GeologicalSynthesis,
+    pub highlight: HighlightState,
+    pub undo: WorkspaceUndoStack,
     pub provenance: Vec<ProvenanceEntry>,
     next_seq: u64,
 }
@@ -494,6 +678,21 @@ impl WorkspaceKernel {
         let wells = generate_synthetic_wells(&survey);
         let point_sets = generate_synthetic_pointsets(&survey);
         let faults = vec![FaultSurface::new("Normal Fault-1", [0.95, 0.28, 0.72, 0.85])];
+        let mut st_hor = GeologicalStructure::new(
+            1,
+            "Reservoir Top (MPE)",
+            "Horizon",
+            [si, sx, sz.round() as usize],
+        );
+        st_hor.color = hor.color;
+        st_hor.roi_min = [0, 0, (sz.round() as usize).saturating_sub(8)];
+        st_hor.roi_max = [
+            survey.n_il().saturating_sub(1),
+            survey.n_xl().saturating_sub(1),
+            ((sz.round() as usize) + 8).min(survey.n_z().saturating_sub(1)),
+        ];
+        st_hor.attach_member(GeometryRef::Horizon(hor.name.clone()));
+
         let raw_arc: Arc<dyn VolumeStore> = Arc::new(vol);
         let volumes = VolumeRegistry::new(
             format!("{} (Raw)", survey.name),
@@ -512,76 +711,45 @@ impl WorkspaceKernel {
             wells,
             geobodies: Vec::new(),
             hypotheses: Vec::new(),
+            structures: vec![st_hor],
+            synthesis: GeologicalSynthesis::default(),
+            highlight: HighlightState::default(),
+            undo: WorkspaceUndoStack::new(32),
             provenance: Vec::new(),
             next_seq: 1,
         }
     }
 
-    /// Load real Netherlands Offshore F3 Block 3D + 4 LAS wells if present under `data/f3`,
-    /// otherwise fall back to Synthetic Basin 3D.
+    /// Load real Netherlands Offshore F3 Block 3D + 4 LAS wells + starter geological structures
+    /// using the exact same unified loader as `seistect-gpui`, falling back to Synthetic Basin 3D.
     pub fn load_f3_or_synthetic(workspace_root: &Path) -> Self {
-        let sbrk = workspace_root.join("data/f3/f3_netherlands_3d.sbrk");
-        if let Ok(bv) = BrickedVolume::open(&sbrk) {
-            let survey = bv.survey().clone();
-            let raw_arc: Arc<dyn VolumeStore> = Arc::new(bv);
-            let mut wells = Vec::new();
-            let well_specs = [
-                ("F02-1", "F02-1_logs.las", "F02-1_markers.txt", 362.0f32, 336.0f32, [1.0, 0.90, 0.22, 1.0]),
-                ("F06-1", "F06-1_logs.las", "F06-1_markers.txt", 244.0, 387.0, [0.30, 0.92, 0.82, 1.0]),
-                ("F03-4", "F03-4_logs.las", "F03-4_markers.txt", 442.0, 1007.0, [0.98, 0.54, 0.30, 1.0]),
-                ("F03-2", "F03-2_logs.las", "F03-2_markers.txt", 648.0, 811.0, [0.78, 0.56, 1.0, 1.0]),
-            ];
-            let raw_dir = workspace_root.join("data/f3/raw_wells");
-            for (name, las_f, mk_f, il_num, xl_num, col) in well_specs {
-                let las_p = raw_dir.join(las_f);
-                if let Ok(las_txt) = std::fs::read_to_string(&las_p) {
-                    let il_f = ((il_num - survey.inline.start as f32) / survey.inline.step as f32)
-                        .clamp(0.0, (survey.n_il() - 1) as f32);
-                    let xl_f = ((xl_num - survey.crossline.start as f32)
-                        / survey.crossline.step as f32)
-                        .clamp(0.0, (survey.n_xl() - 1) as f32);
-                    if let Ok(mut wb) = parse_las_2_0(&las_txt, name, il_f, xl_f, &survey) {
-                        wb.name = name.to_string();
-                        wb.color = col;
-                        if let Ok(mk_txt) = std::fs::read_to_string(raw_dir.join(mk_f)) {
-                            wb.markers = parse_well_markers_txt(&mk_txt, &survey);
-                        }
-                        wells.push(wb);
-                    }
-                }
-            }
+        if let Some(loaded) = try_load_f3_dataset_from(Some(workspace_root)) {
+            let survey = loaded.volume.survey().clone();
+            let raw_arc: Arc<dyn VolumeStore> = Arc::from(loaded.volume);
             let volumes = VolumeRegistry::new(
                 format!("{} (Raw)", survey.name),
                 VolumeRole::SeismicRaw,
-                "MMAP 64^3",
+                loaded.storage_label,
                 "Netherlands Offshore F3 Block 3D",
                 raw_arc,
             );
-            let mut k = Self {
+            return Self {
                 volumes,
                 engine: AttributeEngine::default(),
-                horizons: Vec::new(),
-                faults: Vec::new(),
-                point_sets: Vec::new(),
+                horizons: loaded.horizons,
+                faults: loaded.faults,
+                point_sets: loaded.point_sets,
                 polygons: Vec::new(),
-                wells,
+                wells: loaded.wells,
                 geobodies: Vec::new(),
                 hypotheses: Vec::new(),
+                structures: loaded.structures,
+                synthesis: loaded.synthesis,
+                highlight: HighlightState::default(),
+                undo: WorkspaceUndoStack::new(32),
                 provenance: Vec::new(),
                 next_seq: 1,
             };
-            // Auto-track one clean initial horizon on F3 so oracles work immediately
-            let _ = k.execute(
-                "System",
-                AgentCommand::SeedAndTrackHorizon {
-                    name: "FS8 Top Foreset".into(),
-                    seed_il: survey.n_il() / 2,
-                    seed_xl: survey.n_xl() / 2,
-                    seed_z: (survey.n_z() as f32) * 0.45,
-                    min_correlation: 0.65,
-                },
-            );
-            return k;
         }
         Self::new_synthetic(&SyntheticConfig::default())
     }
@@ -598,6 +766,10 @@ impl WorkspaceKernel {
             wells: &mut self.wells,
             geobodies: &mut self.geobodies,
             hypotheses: &mut self.hypotheses,
+            structures: &mut self.structures,
+            synthesis: &mut self.synthesis,
+            highlight: &mut self.highlight,
+            undo: &mut self.undo,
             provenance: &mut self.provenance,
             next_seq: &mut self.next_seq,
         };
@@ -607,6 +779,30 @@ impl WorkspaceKernel {
 }
 
 impl<'a> DomainViewMut<'a> {
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            horizons: self.horizons.clone(),
+            faults: self.faults.clone(),
+            point_sets: self.point_sets.clone(),
+            polygons: self.polygons.clone(),
+            geobodies: self.geobodies.clone(),
+            hypotheses: self.hypotheses.clone(),
+            structures: self.structures.clone(),
+            synthesis: self.synthesis.clone(),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: WorkspaceSnapshot) {
+        *self.horizons = snap.horizons;
+        *self.faults = snap.faults;
+        *self.point_sets = snap.point_sets;
+        *self.polygons = snap.polygons;
+        *self.geobodies = snap.geobodies;
+        *self.hypotheses = snap.hypotheses;
+        *self.structures = snap.structures;
+        *self.synthesis = snap.synthesis;
+    }
+
     pub fn record_provenance(
         &mut self,
         actor: &str,
@@ -616,10 +812,18 @@ impl<'a> DomainViewMut<'a> {
     ) {
         let seq = *self.next_seq;
         *self.next_seq += 1;
+        let timestamp_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         self.provenance.push(ProvenanceEntry {
             seq,
+            timestamp_unix_ms,
+            turn_id: None,
             actor: actor.to_string(),
             command_name: cmd_name.to_string(),
+            command_json: None,
+            affected_objects: Vec::new(),
             summary,
             elapsed_ms,
         });
@@ -634,6 +838,25 @@ impl<'a> DomainViewMut<'a> {
     ) -> Result<(serde_json::Value, MutationFlags), String> {
         let t0 = Instant::now();
         let mut flags = MutationFlags::default();
+        // Automatically record a reversible Undo checkpoint before every interpretation-mutating
+        // command (except ManageStructures/SeismicStructureScan which push richer checkpoints, and UndoTurn).
+        if matches!(
+            &cmd,
+            AgentCommand::SeedAndTrackHorizon { .. }
+                | AgentCommand::InterpretGrid { .. }
+                | AgentCommand::ManageHorizon { .. }
+                | AgentCommand::AddFaultStick { .. }
+                | AgentCommand::AddPointPick { .. }
+                | AgentCommand::ManagePolygon { .. }
+                | AgentCommand::ExtractGeobodies { .. }
+                | AgentCommand::RunDiscoveryScan
+                | AgentCommand::ReviewHypothesis { .. }
+        ) && cmd.is_mutating()
+        {
+            let before = self.snapshot();
+            self.undo
+                .push(format!("{actor}: {}", cmd.name()), None, before);
+        }
         let val = match cmd {
             AgentCommand::ListWorkspace => {
                 let s = self.volumes.active_store().survey();
@@ -655,7 +878,19 @@ impl<'a> DomainViewMut<'a> {
                     "horizons": self.horizons.iter().map(|h| json!({
                         "name": h.name,
                         "pick_count": h.pick_count(),
+                        "visible": h.visible,
                         "z_bounds": h.z_bounds(),
+                    })).collect::<Vec<_>>(),
+                    "faults": self.faults.iter().map(|f| json!({
+                        "name": f.name,
+                        "stick_count": f.sticks.len(),
+                        "total_picks": f.total_points(),
+                        "visible": f.visible,
+                    })).collect::<Vec<_>>(),
+                    "point_sets": self.point_sets.iter().map(|ps| json!({
+                        "name": ps.name,
+                        "point_count": ps.points.len(),
+                        "visible": ps.visible,
                     })).collect::<Vec<_>>(),
                     "polygons": self.polygons.iter().map(|p| {
                         let m = p.metrics(s);
@@ -687,7 +922,24 @@ impl<'a> DomainViewMut<'a> {
                         "bbox_min": g.bbox_min,
                         "bbox_max": g.bbox_max,
                     })).collect::<Vec<_>>(),
+                    "structures": self.structures.iter().map(|st| json!({
+                        "id": st.id,
+                        "name": st.name,
+                        "kind": st.kind,
+                        "status": st.status.label(),
+                        "visible": st.visible,
+                        "confidence": st.confidence,
+                        "focus_grid": st.focus_grid,
+                        "roi_min": st.roi_min,
+                        "roi_max": st.roi_max,
+                        "members": st.members,
+                        "summary": st.summary,
+                        "conclusion": st.conclusion,
+                    })).collect::<Vec<_>>(),
+                    "synthesis": self.synthesis,
+                    "highlight": self.highlight,
                     "hypotheses_count": self.hypotheses.len(),
+                    "undo_depth": self.undo.undo_len(),
                     "provenance_count": self.provenance.len(),
                 })
             }
@@ -1604,223 +1856,90 @@ impl<'a> DomainViewMut<'a> {
                         .clone(),
                     None => self.volumes.active().clone(),
                 };
-                let s = in_entry.store.survey().clone();
-                let dt_ms = s.z.step.max(1.0);
-                let in_brick = in_entry.store.read_brick(TrcKeyZSampling::full(&s));
-                let op_lc = operator.to_ascii_lowercase();
-                let pfx = if in_entry.meta.name.contains("F3") {
-                    "F3".to_string()
-                } else {
-                    in_entry
-                        .meta
-                        .name
-                        .split('(')
-                        .next()
-                        .unwrap_or("Seis")
-                        .trim()
-                        .replace(' ', "_")
+                let op_params = VolumeOpParams {
+                    operator,
+                    output_name,
+                    half_window,
+                    low_hz,
+                    high_hz,
+                    freq_hz,
+                    cycles,
+                    phase_deg,
+                    correlation,
+                    max_filter_len,
+                    il_stepout,
+                    xl_stepout,
+                    radius_xy,
+                    smooth_xy,
+                    smooth_z,
+                    max_dip,
                 };
-
-                if op_lc == "gst_dip_set" || op_lc == "dip_set" {
-                    let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                    let sz = smooth_z.unwrap_or(4).clamp(1, 16);
-                    let md = max_dip.unwrap_or(3.0).clamp(0.5, 10.0);
-                    let base = output_name.unwrap_or_else(|| format!("{pfx}_GST_{sxy}x{sz}"));
-                    let dip = compute_structure_tensor_dip(
-                        &in_brick,
-                        &DipConfig {
-                            smooth_xy: sxy,
-                            smooth_z: sz,
-                            max_dip: md,
-                        },
+                let resolved = resolve_volume_op(&op_params, &in_entry.meta.name)?;
+                let res = execute_volume_op(
+                    in_entry.store.as_ref(),
+                    &in_entry.meta.name,
+                    &resolved,
+                    Some(self.engine.backend_arc()),
+                    None,
+                    64,
+                    None,
+                    None,
+                )?;
+                let mut registered_ids = Vec::with_capacity(res.outputs.len());
+                let mut registered_names = Vec::with_capacity(res.outputs.len());
+                let mut primary_meta = None;
+                for out in res.outputs {
+                    let id = self.volumes.upsert(
+                        out.name.clone(),
+                        out.role,
+                        out.storage_label,
+                        out.provenance,
+                        out.store,
                     );
-                    let prov = format!("GST ({sxy}x{sz}) from {}", in_entry.meta.name);
-                    let id_il = self.volumes.upsert(
-                        format!("{base}_DipIL"),
-                        VolumeRole::DipInline,
-                        "RAM GST",
-                        &prov,
-                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_il)),
-                    );
-                    let id_xl = self.volumes.upsert(
-                        format!("{base}_DipXL"),
-                        VolumeRole::DipCrossline,
-                        "RAM GST",
-                        &prov,
-                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_xl)),
-                    );
-                    let id_mag = self.volumes.upsert(
-                        format!("{base}_DipMag"),
-                        VolumeRole::DipMagnitude,
-                        "RAM GST",
-                        &prov,
-                        Arc::new(InMemoryVolume::new(s.clone(), dip.dip_magnitude)),
-                    );
-                    let id_coh = self.volumes.upsert(
-                        format!("{base}_Coherence"),
-                        VolumeRole::StructureCoherence,
-                        "RAM GST",
-                        &prov,
-                        Arc::new(InMemoryVolume::new(s.clone(), dip.coherence)),
-                    );
-                    let id_ch = self.volumes.upsert(
-                        format!("{base}_Chaos"),
-                        VolumeRole::Attribute,
-                        "RAM GST",
-                        &prov,
-                        Arc::new(InMemoryVolume::new(s, dip.chaos)),
-                    );
-                    if activate {
-                        self.volumes.set_active(id_mag);
+                    if primary_meta.is_none() || out.role == VolumeRole::DipMagnitude {
+                        primary_meta = Some((id, out.name.clone(), out.default_colormap, out.symmetric));
                     }
-                    flags.volumes_changed = true;
-                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    self.record_provenance(
-                        actor,
-                        "compute_attribute",
-                        format!("Created 5 GST volumes '{base}_*'"),
-                        ms,
-                    );
+                    registered_ids.push(id.0);
+                    registered_names.push(out.name);
+                }
+                if activate {
+                    if let Some((pid, _, _, _)) = &primary_meta {
+                        self.volumes.set_active(*pid);
+                    }
+                }
+                flags.volumes_changed = true;
+                self.record_provenance(
+                    actor,
+                    "compute_attribute",
+                    format!(
+                        "Created {} ({})",
+                        registered_names.join(", "),
+                        res.operator_label
+                    ),
+                    res.elapsed_ms,
+                );
+                if res.operator_label == "gst_dip_set" && registered_ids.len() >= 5 {
                     json!({
                         "operator": "gst_dip_set",
-                        "dip_il_id": id_il.0,
-                        "dip_xl_id": id_xl.0,
-                        "dip_mag_id": id_mag.0,
-                        "coherence_id": id_coh.0,
-                        "chaos_id": id_ch.0,
+                        "dip_il_id": registered_ids[0],
+                        "dip_xl_id": registered_ids[1],
+                        "dip_mag_id": registered_ids[2],
+                        "coherence_id": registered_ids[3],
+                        "chaos_id": registered_ids[4],
+                        "names": registered_names,
                         "activated": activate,
-                        "elapsed_ms": ms,
-                    })
-                } else if op_lc == "dip_steered_median" || op_lc == "dip_filter" {
-                    let r = radius_xy.unwrap_or(1).clamp(1, 3);
-                    let out_name = output_name.unwrap_or_else(|| format!("{pfx}_DipMedian_r{r}"));
-                    let dip = compute_structure_tensor_dip(&in_brick, &DipConfig::default());
-                    let filtered = dip_steered_median_filter(&in_brick, &dip.dip_il, &dip.dip_xl, r);
-                    let id = self.volumes.upsert(
-                        out_name.clone(),
-                        VolumeRole::Attribute,
-                        "RAM DSM",
-                        format!("Dip-Steered Median (r={r}) from {}", in_entry.meta.name),
-                        Arc::new(InMemoryVolume::new(s, filtered)),
-                    );
-                    if activate {
-                        self.volumes.set_active(id);
-                    }
-                    flags.volumes_changed = true;
-                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    self.record_provenance(
-                        actor,
-                        "compute_attribute",
-                        format!("Created '{out_name}' (Dip-Steered Median)"),
-                        ms,
-                    );
-                    json!({
-                        "volume_id": id.0,
-                        "name": out_name,
-                        "operator": "dip_steered_median",
-                        "activated": activate,
-                        "elapsed_ms": ms,
+                        "elapsed_ms": res.elapsed_ms,
                     })
                 } else {
-                    let (kind, default_suffix, role) = match op_lc.as_str() {
-                        "envelope" => (AttributeKind::Envelope, "Envelope".to_string(), VolumeRole::Attribute),
-                        "rms" | "rms_energy" => {
-                            let hw = half_window.unwrap_or(6).clamp(1, 64);
-                            (AttributeKind::RmsEnergy { half_window: hw }, format!("RMS_w{hw}"), VolumeRole::Attribute)
-                        }
-                        "sweetness" => (AttributeKind::Sweetness, "Sweetness".to_string(), VolumeRole::Attribute),
-                        "rai" | "relative_acoustic_impedance" => {
-                            let lc = low_hz.unwrap_or(6.0).clamp(2.0, 25.0);
-                            (AttributeKind::RelativeAcousticImpedance { low_cut_hz: lc }, format!("RAI_{lc:.0}Hz"), VolumeRole::Attribute)
-                        }
-                        "gsd" | "spectral" => {
-                            let f = freq_hz.unwrap_or(20.0).clamp(2.0, 125.0);
-                            let c = cycles.unwrap_or(3.0).clamp(1.0, 20.0);
-                            let ph = phase_deg.unwrap_or(0.0).clamp(-180.0, 180.0);
-                            let corr = correlation.unwrap_or(false);
-                            let m = if corr { GsdMode::Correlation } else { GsdMode::Convolution };
-                            let mf = max_filter_len.unwrap_or(0.5).clamp(0.0, 2.0);
-                            let tag = if corr { "Corr" } else { "Conv" };
-                            (
-                                AttributeKind::Gsd { freq_hz: f, cycles: c, phase_deg: ph, mode: m, max_filter_len: mf },
-                                format!("GSD_{f:.0}Hz_{c:.0}c_{tag}"),
-                                VolumeRole::Attribute,
-                            )
-                        }
-                        "bandpass" | "bp" => {
-                            let lo = low_hz.unwrap_or(10.0).clamp(1.0, 120.0);
-                            let hi = high_hz.unwrap_or(45.0).clamp(lo + 2.0, 125.0);
-                            (AttributeKind::Bandpass { low_hz: lo, high_hz: hi }, format!("BP_{lo:.0}_{hi:.0}Hz"), VolumeRole::Attribute)
-                        }
-                        "inst_freq" | "instantaneous_frequency" => (AttributeKind::InstantaneousFrequency, "InstFreq".to_string(), VolumeRole::Attribute),
-                        "inst_phase" | "instantaneous_phase" => (AttributeKind::InstantaneousPhase, "InstPhase".to_string(), VolumeRole::Attribute),
-                        "apparent_polarity" | "polarity" => (AttributeKind::ApparentPolarity, "AppPolarity".to_string(), VolumeRole::Attribute),
-                        "deriv1" | "first_derivative" => (AttributeKind::FirstDerivative, "Deriv1".to_string(), VolumeRole::Attribute),
-                        "deriv2" | "second_derivative" => (AttributeKind::SecondDerivative, "Deriv2".to_string(), VolumeRole::Attribute),
-                        "similarity" | "coherence" => {
-                            let il = il_stepout.unwrap_or(1).clamp(1, 4);
-                            let xl = xl_stepout.unwrap_or(1).clamp(1, 4);
-                            let zw = half_window.unwrap_or(6).clamp(1, 32);
-                            (AttributeKind::Similarity { il_stepout: il, xl_stepout: xl, z_half_window: zw }, format!("Sim_{il}x{xl}x{zw}"), VolumeRole::StructureCoherence)
-                        }
-                        "dip_guided_variance" | "dip_var" => {
-                            let r = radius_xy.unwrap_or(1).clamp(1, 2);
-                            let zw = half_window.unwrap_or(4).clamp(1, 24);
-                            (AttributeKind::DipGuidedVariance { radius_xy: r, z_half_window: zw }, format!("DipVar_r{r}_w{zw}"), VolumeRole::StructureCoherence)
-                        }
-                        "sobel" | "sobel_3d" => {
-                            let zw = half_window.unwrap_or(2).clamp(0, 16);
-                            (AttributeKind::Sobel { z_half_window: zw }, format!("Sobel_w{zw}"), VolumeRole::StructureCoherence)
-                        }
-                        "chaos" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(4).clamp(1, 16);
-                            (AttributeKind::Chaos { smooth_xy: sxy, smooth_z: sz }, format!("Chaos_{sxy}x{sz}"), VolumeRole::Attribute)
-                        }
-                        "curv_pos" | "curvature_pos" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
-                            (AttributeKind::CurvatureMostPos { smooth_xy: sxy, smooth_z: sz }, format!("CurvPos_{sxy}x{sz}"), VolumeRole::Attribute)
-                        }
-                        "curv_neg" | "curvature_neg" => {
-                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
-                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
-                            (AttributeKind::CurvatureMostNeg { smooth_xy: sxy, smooth_z: sz }, format!("CurvNeg_{sxy}x{sz}"), VolumeRole::Attribute)
-                        }
-                        other => {
-                            return Err(format!(
-                                "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, sobel, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
-                            ));
-                        }
-                    };
-
-                    let out_name = output_name.unwrap_or_else(|| format!("{pfx}_{default_suffix}"));
-                    let (out_brick, ms) = self.engine.compute_full_brick(&in_brick, &kind, dt_ms);
-                    let id = self.volumes.upsert(
-                        out_name.clone(),
-                        role,
-                        "RAM ATTR",
-                        format!("{} from {}", kind.display_name(), in_entry.meta.name),
-                        Arc::new(InMemoryVolume::new(s, out_brick)),
-                    );
-                    if activate {
-                        self.volumes.set_active(id);
-                    }
-                    flags.volumes_changed = true;
-                    self.record_provenance(
-                        actor,
-                        "compute_attribute",
-                        format!("Created '{out_name}' ({})", kind.display_name()),
-                        ms,
-                    );
+                    let (vid, vname, cmap, sym) = primary_meta.unwrap_or((VolumeId(0), String::new(), "Viridis", false));
                     json!({
-                        "volume_id": id.0,
-                        "name": out_name,
-                        "operator": kind.display_name(),
-                        "default_colormap": kind.default_colormap().name(),
-                        "symmetric": kind.is_symmetric(),
+                        "volume_id": vid.0,
+                        "name": vname,
+                        "operator": res.operator_label,
+                        "default_colormap": cmap,
+                        "symmetric": sym,
                         "activated": activate,
-                        "elapsed_ms": ms,
+                        "elapsed_ms": res.elapsed_ms,
                     })
                 }
             }
@@ -2682,6 +2801,735 @@ impl<'a> DomainViewMut<'a> {
                 "directory": directory,
                 "note": "Project directory saving requires a live SeisTect desktop window.",
             }),
+
+            AgentCommand::ManageStructures {
+                action,
+                id,
+                name,
+                kind,
+                color_hex,
+                status,
+                visible,
+                confidence,
+                summary,
+                conclusion,
+                roi_min,
+                roi_max,
+                focus_grid,
+                horizon_name,
+                fault_name,
+                geobody_name,
+                polygon_name,
+                pointset_name,
+                related_structures,
+                evidence_summary,
+                evidence_metric,
+                structural_style,
+                fluid_and_dhi_notes,
+                uncertainties,
+                recommended_next_steps,
+            } => {
+                let act = action.trim().to_ascii_lowercase();
+                let s = self.volumes.active_store().survey().clone();
+                let max_il = s.n_il().saturating_sub(1);
+                let max_xl = s.n_xl().saturating_sub(1);
+                let max_z = s.n_z().saturating_sub(1);
+                let clamp_pt = |p: [usize; 3]| [p[0].min(max_il), p[1].min(max_xl), p[2].min(max_z)];
+
+                match act.as_str() {
+                    "list" => json!({
+                        "execution_mode": execution_mode,
+                        "structures": self.structures,
+                        "synthesis": self.synthesis,
+                        "highlight": self.highlight,
+                    }),
+                    "set_synthesis" => {
+                        let before = self.snapshot();
+                        self.undo.push("Update geological synthesis", None, before);
+                        if let Some(sum) = summary {
+                            self.synthesis.summary = sum;
+                        }
+                        if let Some(style) = structural_style {
+                            self.synthesis.structural_style = style;
+                        }
+                        if let Some(fluid) = fluid_and_dhi_notes {
+                            self.synthesis.fluid_and_dhi_notes = fluid;
+                        }
+                        if let Some(u) = uncertainties {
+                            self.synthesis.uncertainties = u;
+                        }
+                        if let Some(steps) = recommended_next_steps {
+                            self.synthesis.recommended_next_steps = steps;
+                        }
+                        self.synthesis.updated_by = actor.to_string();
+                        flags.structures_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(
+                            actor,
+                            "manage_structures",
+                            "Updated workspace geological synthesis".to_string(),
+                            ms,
+                        );
+                        json!({
+                            "execution_mode": execution_mode,
+                            "synthesis": self.synthesis,
+                        })
+                    }
+                    "delete" => {
+                        let target_idx = id
+                            .and_then(|tid| self.structures.iter().position(|st| st.id == tid))
+                            .or_else(|| {
+                                name.as_deref().and_then(|nm| {
+                                    self.structures
+                                        .iter()
+                                        .position(|st| st.name.eq_ignore_ascii_case(nm))
+                                })
+                            })
+                            .ok_or_else(|| "Target geological structure not found".to_string())?;
+                        let before = self.snapshot();
+                        let removed = self.structures.remove(target_idx);
+                        self.undo
+                            .push(format!("Delete structure '{}'", removed.name), None, before);
+                        self.highlight
+                            .active_structure_ids
+                            .retain(|&sid| sid != removed.id);
+                        flags.structures_changed = true;
+                        flags.highlight_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(
+                            actor,
+                            "manage_structures",
+                            format!("Deleted structure '{}' ({})", removed.name, removed.kind),
+                            ms,
+                        );
+                        json!({
+                            "execution_mode": execution_mode,
+                            "deleted_id": removed.id,
+                            "deleted_name": removed.name,
+                            "remaining": self.structures.len(),
+                        })
+                    }
+                    "create" | "update" | "attach_geometry" | "review" => {
+                        let before = self.snapshot();
+                        let existing_idx = id
+                            .and_then(|tid| self.structures.iter().position(|st| st.id == tid))
+                            .or_else(|| {
+                                name.as_deref().and_then(|nm| {
+                                    self.structures
+                                        .iter()
+                                        .position(|st| st.name.eq_ignore_ascii_case(nm))
+                                })
+                            });
+
+                        let idx = if let Some(i) = existing_idx {
+                            i
+                        } else if act == "create" || act == "update" {
+                            let next_id = self
+                                .structures
+                                .iter()
+                                .map(|st| st.id)
+                                .max()
+                                .unwrap_or(0)
+                                + 1;
+                            let st_kind = kind.clone().unwrap_or_else(|| "Structure".into());
+                            let st_name = name
+                                .clone()
+                                .filter(|n| !n.trim().is_empty())
+                                .unwrap_or_else(|| format!("{} #{next_id}", canonical_kind_label(&st_kind)));
+                            let focus = focus_grid
+                                .map(clamp_pt)
+                                .or_else(|| {
+                                    roi_min.zip(roi_max).map(|(lo, hi)| {
+                                        clamp_pt([
+                                            (lo[0] + hi[0]) / 2,
+                                            (lo[1] + hi[1]) / 2,
+                                            (lo[2] + hi[2]) / 2,
+                                        ])
+                                    })
+                                })
+                                .unwrap_or([max_il / 2, max_xl / 2, max_z / 2]);
+                            let mut st = GeologicalStructure::new(next_id, st_name, st_kind, focus);
+                            st.provenance = format!("Interpreted by {actor}");
+                            self.structures.push(st);
+                            self.structures.len() - 1
+                        } else {
+                            return Err("Target geological structure not found".to_string());
+                        };
+
+                        let st = &mut self.structures[idx];
+                        if let Some(ref k) = kind {
+                            if !k.trim().is_empty() {
+                                st.kind = canonical_kind_label(k);
+                                if color_hex.is_none() {
+                                    st.color = default_color_for_structure_kind(&st.kind);
+                                }
+                            }
+                        }
+                        if let Some(ref hex) = color_hex {
+                            if let Some(rgba) = parse_hex_rgba(hex) {
+                                st.color = rgba;
+                            }
+                        }
+                        if let Some(ref st_str) = status {
+                            st.status = match st_str.trim().to_ascii_lowercase().as_str() {
+                                "proposed" => StructureStatus::Proposed,
+                                "archived" | "rejected" | "reject" => StructureStatus::Archived,
+                                _ => StructureStatus::Confirmed,
+                            };
+                            if st.status == StructureStatus::Archived {
+                                st.visible = false;
+                            }
+                        }
+                        if let Some(vis) = visible {
+                            st.visible = vis;
+                        }
+                        if let Some(conf) = confidence {
+                            st.confidence = conf.clamp(0.0, 1.0);
+                        }
+                        if let Some(sum) = summary {
+                            st.summary = sum;
+                        }
+                        if let Some(conc) = conclusion {
+                            st.conclusion = conc;
+                        }
+                        if let Some(lo) = roi_min {
+                            st.roi_min = clamp_pt(lo);
+                        }
+                        if let Some(hi) = roi_max {
+                            st.roi_max = clamp_pt(hi);
+                        }
+                        if let Some(fg) = focus_grid {
+                            st.focus_grid = clamp_pt(fg);
+                        } else if roi_min.is_some() && roi_max.is_some() {
+                            st.focus_grid = [
+                                (st.roi_min[0] + st.roi_max[0]) / 2,
+                                (st.roi_min[1] + st.roi_max[1]) / 2,
+                                (st.roi_min[2] + st.roi_max[2]) / 2,
+                            ];
+                        }
+                        if let Some(h) = horizon_name {
+                            st.attach_member(GeometryRef::Horizon(h));
+                        }
+                        if let Some(f) = fault_name {
+                            st.attach_member(GeometryRef::Fault(f));
+                        }
+                        if let Some(g) = geobody_name {
+                            st.attach_member(GeometryRef::Geobody(g));
+                        }
+                        if let Some(p) = polygon_name {
+                            st.attach_member(GeometryRef::Polygon(p));
+                        }
+                        if let Some(ps) = pointset_name {
+                            st.attach_member(GeometryRef::PointSet(ps));
+                        }
+                        if roi_min.is_some() && roi_max.is_some() {
+                            let lo = st.roi_min;
+                            let hi = st.roi_max;
+                            st.attach_member(GeometryRef::RoiBox { min: lo, max: hi });
+                        }
+                        if let Some(rel) = related_structures {
+                            st.related_structures = rel;
+                        }
+                        if let Some(ev_sum) = evidence_summary {
+                            st.evidence.push(EvidenceItem {
+                                kind: format!("Seismic ({})", st.kind),
+                                summary: ev_sum,
+                                metric_value: evidence_metric,
+                                artifact_path: None,
+                            });
+                        }
+                        let st_clone = st.clone();
+                        self.undo.push(
+                            format!("{} structure '{}'", act, st_clone.name),
+                            None,
+                            before,
+                        );
+                        flags.structures_changed = true;
+                        flags.interp_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(
+                            actor,
+                            "manage_structures",
+                            format!("{} structure '{}' ({})", act, st_clone.name, st_clone.kind),
+                            ms,
+                        );
+                        json!({
+                            "execution_mode": execution_mode,
+                            "structure": st_clone,
+                            "total_structures": self.structures.len(),
+                        })
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown manage_structures action '{other}'. Use: list, create, update, attach_geometry, review, delete, set_synthesis"
+                        ));
+                    }
+                }
+            }
+
+            AgentCommand::HighlightStructures {
+                structure_ids,
+                structure_names,
+                category,
+                clear,
+                show_labels,
+                focus,
+            } => {
+                if clear.unwrap_or(false) {
+                    self.highlight.clear();
+                } else {
+                    if let Some(cat) = category.filter(|c| !c.trim().is_empty()) {
+                        self.highlight.set_category(Some(cat));
+                    }
+                    let mut ids: Vec<usize> = structure_ids.unwrap_or_default();
+                    if let Some(names) = structure_names {
+                        for nm in names {
+                            let nm_lc = nm.trim().to_ascii_lowercase();
+                            if let Some(st) = self.structures.iter().find(|s| {
+                                s.name.to_ascii_lowercase() == nm_lc
+                                    || s.name.to_ascii_lowercase().contains(&nm_lc)
+                            }) {
+                                if !ids.contains(&st.id) {
+                                    ids.push(st.id);
+                                }
+                            }
+                        }
+                    }
+                    if !ids.is_empty() {
+                        self.highlight.category_filter = None;
+                        self.highlight.active_structure_ids = ids;
+                    }
+                }
+                if let Some(sl) = show_labels {
+                    self.highlight.show_labels = sl;
+                }
+                flags.highlight_changed = true;
+
+                let highlighted: Vec<serde_json::Value> = self
+                    .structures
+                    .iter()
+                    .filter(|s| s.visible && self.highlight.is_structure_highlighted(s))
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "name": s.name,
+                            "kind": s.kind,
+                            "focus_grid": s.focus_grid,
+                        })
+                    })
+                    .collect();
+                let focus_target = self
+                    .structures
+                    .iter()
+                    .find(|s| s.visible && self.highlight.is_structure_highlighted(s))
+                    .map(|s| s.focus_grid);
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "highlight_structures",
+                    if self.highlight.is_spotlight_active() {
+                        format!("Spotlighted {} geological structure(s)", highlighted.len())
+                    } else {
+                        "Cleared canvas structure spotlight".to_string()
+                    },
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "spotlight_active": self.highlight.is_spotlight_active(),
+                    "highlighted": highlighted,
+                    "focus_grid": focus_target,
+                    "focus_requested": focus.unwrap_or(true),
+                    "show_labels": self.highlight.show_labels,
+                })
+            }
+
+            AgentCommand::SeismicStructureScan {
+                volume_id,
+                structure_kind,
+                name_prefix,
+                mode,
+                sigma,
+                min_val,
+                max_val,
+                min_voxels,
+                max_bodies,
+                roi_min,
+                roi_max,
+                polygon_name,
+                replace_existing,
+            } => {
+                let entry = match volume_id {
+                    Some(id) => self
+                        .volumes
+                        .get(VolumeId(id))
+                        .ok_or_else(|| format!("VolumeId({id}) not found"))?
+                        .clone(),
+                    None => self.volumes.active().clone(),
+                };
+                let s = entry.store.survey().clone();
+                let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+                let sig = sigma.unwrap_or(2.2).clamp(0.25, 10.0);
+                let scan_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                    "negative_bright_spot" | "trough" | "soft_gas" => {
+                        StructureScanMode::NegativeBrightSpot { sigma: sig }
+                    }
+                    "positive_bright_spot" | "peak" | "hard_event" => {
+                        StructureScanMode::PositiveBrightSpot { sigma: sig }
+                    }
+                    "high_value" | "high" | "sweetness" | "chaos" | "dip_variance" => {
+                        StructureScanMode::HighValue { sigma: sig }
+                    }
+                    "low_value" | "low" | "low_coherence" | "salt" | "chimney" => {
+                        StructureScanMode::LowValue { sigma: sig }
+                    }
+                    "range" => StructureScanMode::Range {
+                        min: min_val.unwrap_or(0.0),
+                        max: max_val.unwrap_or(1.0),
+                    },
+                    _ => StructureScanMode::BrightSpot { sigma: sig },
+                };
+
+                let mask_poly = polygon_name.as_deref().and_then(|pn| {
+                    self.polygons
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(pn))
+                        .cloned()
+                });
+                if polygon_name.is_some() && mask_poly.is_none() {
+                    return Err(format!(
+                        "Mask polygon '{}' not found",
+                        polygon_name.unwrap_or_default()
+                    ));
+                }
+
+                let before = self.snapshot();
+                let start_st_id = self.structures.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                let start_gb_id = self.geobodies.len();
+                let params = StructureScanParams {
+                    structure_kind: structure_kind.clone(),
+                    name_prefix,
+                    mode: scan_mode,
+                    min_voxels: min_voxels.unwrap_or(15).max(1),
+                    max_bodies: max_bodies.unwrap_or(5).clamp(1, 20),
+                    roi_min,
+                    roi_max,
+                    start_structure_id: start_st_id,
+                    start_geobody_id: start_gb_id,
+                    volume_label: entry.meta.name.clone(),
+                };
+                let found = seismic_structure_scan(&brick, &s, &params, mask_poly.as_ref());
+
+                if replace_existing.unwrap_or(false) {
+                    let kind_canon = canonical_kind_label(&structure_kind);
+                    self.structures
+                        .retain(|st| !st.kind.eq_ignore_ascii_case(&kind_canon));
+                }
+
+                let mut summary_items = Vec::with_capacity(found.len());
+                let mut new_ids = Vec::with_capacity(found.len());
+                for (gb, st) in found {
+                    new_ids.push(st.id);
+                    summary_items.push(json!({
+                        "structure_id": st.id,
+                        "name": st.name,
+                        "kind": st.kind,
+                        "geobody_name": gb.name,
+                        "voxels": gb.voxel_count(),
+                        "grv_m3": gb.gross_rock_volume_m3,
+                        "snr": gb.snr,
+                        "focus_grid": st.focus_grid,
+                        "roi_min": st.roi_min,
+                        "roi_max": st.roi_max,
+                    }));
+                    self.geobodies.push(gb);
+                    self.structures.push(st);
+                }
+                self.undo.push(
+                    format!("Seismic scan ({structure_kind}) on {}", entry.meta.name),
+                    None,
+                    before,
+                );
+                if !new_ids.is_empty() {
+                    self.highlight.category_filter = None;
+                    self.highlight.active_structure_ids = new_ids;
+                    flags.highlight_changed = true;
+                }
+                flags.geobodies_changed = true;
+                flags.structures_changed = true;
+                flags.interp_changed = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "seismic_structure_scan",
+                    format!(
+                        "Scanned '{}' for '{}' ({mode}) -> {} structures",
+                        entry.meta.name,
+                        structure_kind,
+                        summary_items.len()
+                    ),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "volume": entry.meta.name,
+                    "structure_kind": canonical_kind_label(&structure_kind),
+                    "extracted_count": summary_items.len(),
+                    "structures": summary_items,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::QuerySeismic {
+                mode,
+                volume_id,
+                il_idx,
+                xl_idx,
+                z_min,
+                z_max,
+                axis,
+                slice_idx,
+                u_min,
+                u_max,
+                v_min,
+                v_max,
+                stride,
+                horizon_name,
+                well_name,
+                curves,
+            } => {
+                let entry = match volume_id {
+                    Some(id) => self
+                        .volumes
+                        .get(VolumeId(id))
+                        .ok_or_else(|| format!("VolumeId({id}) not found"))?
+                        .clone(),
+                    None => self.volumes.active().clone(),
+                };
+                let s = entry.store.survey().clone();
+                let stp = stride.unwrap_or(1).max(1);
+                match mode.trim().to_ascii_lowercase().as_str() {
+                    "trace" => {
+                        let il = il_idx.unwrap_or(s.n_il() / 2).min(s.n_il().saturating_sub(1));
+                        let xl = xl_idx.unwrap_or(s.n_xl() / 2).min(s.n_xl().saturating_sub(1));
+                        let z0 = z_min.unwrap_or(0).min(s.n_z().saturating_sub(1));
+                        let z1 = z_max.unwrap_or(s.n_z().saturating_sub(1)).min(s.n_z().saturating_sub(1)).max(z0);
+                        let brick = entry.store.read_brick(TrcKeyZSampling {
+                            il_start: il,
+                            il_end: il + 1,
+                            xl_start: xl,
+                            xl_end: xl + 1,
+                            z_start: z0,
+                            z_end: z1 + 1,
+                        });
+                        let trc = brick.trace(0, 0);
+                        let mut samples = Vec::new();
+                        let mut min_v = f32::INFINITY;
+                        let mut max_v = f32::NEG_INFINITY;
+                        let mut ss = 0.0f64;
+                        let mut n = 0usize;
+                        for off in (0..trc.len()).step_by(stp).take(512) {
+                            let v = trc[off];
+                            let zi = z0 + off;
+                            if v.is_finite() {
+                                min_v = min_v.min(v);
+                                max_v = max_v.max(v);
+                                ss += (v as f64) * (v as f64);
+                                n += 1;
+                            }
+                            samples.push(json!([zi, s.z.value_at(zi), v]));
+                        }
+                        json!({
+                            "mode": "trace",
+                            "volume": entry.meta.name,
+                            "il_idx": il,
+                            "xl_idx": xl,
+                            "inline_num": s.inline.value_at(il),
+                            "crossline_num": s.crossline.value_at(xl),
+                            "z_unit": s.z_domain.unit_label(),
+                            "min": min_v,
+                            "max": max_v,
+                            "rms": (ss / n.max(1) as f64).sqrt(),
+                            "samples": samples,
+                        })
+                    }
+                    "patch" => {
+                        let ax = match axis.as_deref().unwrap_or("inline").to_ascii_lowercase().as_str() {
+                            "crossline" | "xl" => SliceAxis::Crossline,
+                            "zslice" | "z" | "map" => SliceAxis::ZSlice,
+                            _ => SliceAxis::Inline,
+                        };
+                        let idx = match ax {
+                            SliceAxis::Inline => slice_idx.unwrap_or(s.n_il() / 2).min(s.n_il().saturating_sub(1)),
+                            SliceAxis::Crossline => slice_idx.unwrap_or(s.n_xl() / 2).min(s.n_xl().saturating_sub(1)),
+                            SliceAxis::ZSlice => slice_idx.unwrap_or(s.n_z() / 2).min(s.n_z().saturating_sub(1)),
+                        };
+                        let sd = entry.store.read_slice(ax, idx);
+                        let u0 = u_min.unwrap_or(0).min(sd.width.saturating_sub(1));
+                        let u1 = u_max.unwrap_or(sd.width.saturating_sub(1)).min(sd.width.saturating_sub(1)).max(u0);
+                        let v0 = v_min.unwrap_or(0).min(sd.height.saturating_sub(1));
+                        let v1 = v_max.unwrap_or(sd.height.saturating_sub(1)).min(sd.height.saturating_sub(1)).max(v0);
+                        let eff_stride = stp.max((((u1 - u0 + 1) * (v1 - v0 + 1)) as f32 / 1024.0).sqrt().ceil() as usize);
+                        let mut rows = Vec::new();
+                        let mut v_coords = Vec::new();
+                        let u_coords: Vec<usize> = (u0..=u1).step_by(eff_stride).collect();
+                        for v in (v0..=v1).step_by(eff_stride) {
+                            v_coords.push(v);
+                            let row: Vec<f32> = u_coords
+                                .iter()
+                                .map(|&u| sd.values.get(v * sd.width + u).copied().unwrap_or(0.0))
+                                .collect();
+                            rows.push(row);
+                        }
+                        json!({
+                            "mode": "patch",
+                            "volume": entry.meta.name,
+                            "axis": ax.label(),
+                            "slice_idx": idx,
+                            "stride": eff_stride,
+                            "u_coords": u_coords,
+                            "v_coords": v_coords,
+                            "values": rows,
+                        })
+                    }
+                    "horizon_z" => {
+                        let hn = horizon_name.as_deref().unwrap_or("");
+                        let hor = if hn.is_empty() {
+                            self.horizons.first()
+                        } else {
+                            self.horizons.iter().find(|h| h.name.eq_ignore_ascii_case(hn))
+                        }
+                        .ok_or_else(|| format!("Horizon '{hn}' not found"))?;
+                        let il0 = u_min.unwrap_or(0).min(hor.n_il.saturating_sub(1));
+                        let il1 = u_max.unwrap_or(hor.n_il.saturating_sub(1)).min(hor.n_il.saturating_sub(1)).max(il0);
+                        let xl0 = v_min.unwrap_or(0).min(hor.n_xl.saturating_sub(1));
+                        let xl1 = v_max.unwrap_or(hor.n_xl.saturating_sub(1)).min(hor.n_xl.saturating_sub(1)).max(xl0);
+                        let eff_stride = stp.max((((il1 - il0 + 1) * (xl1 - xl0 + 1)) as f32 / 1024.0).sqrt().ceil() as usize);
+                        let mut picks = Vec::new();
+                        for il in (il0..=il1).step_by(eff_stride) {
+                            for xl in (xl0..=xl1).step_by(eff_stride) {
+                                if let Some(zf) = hor.get(il, xl) {
+                                    let z_phys = s.z.start + zf * s.z.step;
+                                    picks.push(json!([il, xl, zf, z_phys]));
+                                }
+                            }
+                        }
+                        json!({
+                            "mode": "horizon_z",
+                            "horizon_name": hor.name,
+                            "z_unit": s.z_domain.unit_label(),
+                            "stride": eff_stride,
+                            "total_picks": hor.pick_count(),
+                            "z_bounds_idx": hor.z_bounds(),
+                            "samples": picks,
+                        })
+                    }
+                    "well_curves" => {
+                        let wn = well_name.as_deref().unwrap_or("");
+                        let well = if wn.is_empty() {
+                            self.wells.first()
+                        } else {
+                            self.wells.iter().find(|w| {
+                                w.name.eq_ignore_ascii_case(wn)
+                                    || w.name.to_ascii_lowercase().contains(&wn.to_ascii_lowercase())
+                            })
+                        }
+                        .ok_or_else(|| format!("Well '{wn}' not found"))?;
+                        let wanted: Vec<String> = curves.unwrap_or_default();
+                        let mut out_curves = serde_json::Map::new();
+                        for lg in &well.logs {
+                            if !wanted.is_empty()
+                                && !wanted.iter().any(|c| c.eq_ignore_ascii_case(&lg.name))
+                            {
+                                continue;
+                            }
+                            let mut pts = Vec::new();
+                            let eff_s = stp.max((lg.values.len() / 256).max(1));
+                            for i in (0..lg.values.len()).step_by(eff_s) {
+                                let v = lg.values[i];
+                                if v.is_finite() {
+                                    let zv = well.z_values.get(i).copied().unwrap_or(i as f32);
+                                    pts.push(json!([zv, v]));
+                                }
+                            }
+                            out_curves.insert(
+                                lg.name.clone(),
+                                json!({ "unit": lg.unit, "samples": pts }),
+                            );
+                        }
+                        json!({
+                            "mode": "well_curves",
+                            "well_name": well.name,
+                            "markers": well.markers.iter().map(|m| json!({"name": m.name, "z_value": m.z_value})).collect::<Vec<_>>(),
+                            "curves": out_curves,
+                        })
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown query_seismic mode '{other}'. Use: trace, patch, horizon_z, well_curves"
+                        ));
+                    }
+                }
+            }
+
+            AgentCommand::UndoTurn { action, turn_id } => {
+                let act = action.trim().to_ascii_lowercase();
+                match act.as_str() {
+                    "status" => json!({
+                        "execution_mode": execution_mode,
+                        "can_undo": self.undo.can_undo(),
+                        "can_redo": self.undo.can_redo(),
+                        "undo_depth": self.undo.undo_len(),
+                        "redo_depth": self.undo.redo_len(),
+                        "last_undo_label": self.undo.last_undo_label(),
+                    }),
+                    "redo" => {
+                        let cur = self.snapshot();
+                        let (lbl, restored) = self
+                            .undo
+                            .redo(cur)
+                            .ok_or_else(|| "Nothing to redo".to_string())?;
+                        self.restore_snapshot(restored);
+                        flags.interp_changed = true;
+                        flags.geobodies_changed = true;
+                        flags.structures_changed = true;
+                        flags.hypotheses_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(actor, "undo_turn", format!("Redid: {lbl}"), ms);
+                        json!({
+                            "execution_mode": execution_mode,
+                            "action": "redo",
+                            "label": lbl,
+                            "undo_depth": self.undo.undo_len(),
+                            "redo_depth": self.undo.redo_len(),
+                        })
+                    }
+                    _ => {
+                        let cur = self.snapshot();
+                        let undone = if let Some(tid) = turn_id {
+                            self.undo.undo_turn(tid, cur)
+                        } else {
+                            self.undo.undo(cur)
+                        };
+                        let (lbl, restored) =
+                            undone.ok_or_else(|| "Nothing to undo".to_string())?;
+                        self.restore_snapshot(restored);
+                        flags.interp_changed = true;
+                        flags.geobodies_changed = true;
+                        flags.structures_changed = true;
+                        flags.hypotheses_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(actor, "undo_turn", format!("Undid: {lbl}"), ms);
+                        json!({
+                            "execution_mode": execution_mode,
+                            "action": "undo",
+                            "label": lbl,
+                            "undo_depth": self.undo.undo_len(),
+                            "redo_depth": self.undo.redo_len(),
+                        })
+                    }
+                }
+            }
         };
         Ok((val, flags))
     }

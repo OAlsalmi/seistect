@@ -7,8 +7,8 @@ use glam::Vec3;
 use seis_attrib::{AttributeKind, GsdMode};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SurvInfo};
 use seis_interp::{
-    FaultSurface, Geobody3D, GeologicalHypothesis, Horizon3D, InterpGridRegion, PointSet3D,
-    Polygon3D, SeedPoint, TrackerConfig, WellBore,
+    FaultSurface, Geobody3D, GeologicalHypothesis, GeologicalStructure, GeologicalSynthesis,
+    Horizon3D, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint, TrackerConfig, WellBore,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RecentProjectEntry,
@@ -307,6 +307,8 @@ pub enum SavedChatMessage {
         images: Vec<seis_agent::chat::ChatImage>,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default)]
+        turn_id: Option<u64>,
     },
 }
 
@@ -329,6 +331,10 @@ pub struct AutosaveSnapshot {
     #[serde(default)]
     pub polygons: Vec<Polygon3D>,
     pub hypotheses: Vec<GeologicalHypothesis>,
+    #[serde(default)]
+    pub structures: Vec<GeologicalStructure>,
+    #[serde(default)]
+    pub synthesis: GeologicalSynthesis,
 }
 
 /// Save horizons with binary little-endian `.f32` grids inside `interp/horizons/`.
@@ -398,6 +404,7 @@ pub fn save_chat_history(ws: &ProjectWorkspace, messages: &[UiChatMessage]) -> R
                 tool_calls,
                 images,
                 error,
+                turn_id,
                 ..
             } => SavedChatMessage::Assistant {
                 backend: backend.clone(),
@@ -423,6 +430,7 @@ pub fn save_chat_history(ws: &ProjectWorkspace, messages: &[UiChatMessage]) -> R
                     .collect(),
                 images: images.iter().map(|i| i.raw.clone()).collect(),
                 error: error.clone(),
+                turn_id: *turn_id,
             },
         })
         .collect();
@@ -460,6 +468,7 @@ pub fn load_chat_history(ws: &ProjectWorkspace) -> Vec<UiChatMessage> {
                 tool_calls,
                 images,
                 error,
+                turn_id,
             } => UiChatMessage::Assistant {
                 backend,
                 text,
@@ -489,6 +498,7 @@ pub fn load_chat_history(ws: &ProjectWorkspace) -> Vec<UiChatMessage> {
                     .map(UiChatImage::from_chat_image)
                     .collect(),
                 error,
+                turn_id,
             },
         })
         .collect()
@@ -876,6 +886,16 @@ impl SeisWorkstation {
             &self.hypotheses,
         )
         .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("structures.json"),
+            &self.structures,
+        )
+        .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("synthesis.json"),
+            &self.synthesis,
+        )
+        .map_err(|e| e.to_string())?;
 
         // 3. Write Agent Chat history + provenance log
         save_chat_history(&self.project, &self.agent_chat.messages)?;
@@ -1056,6 +1076,10 @@ impl SeisWorkstation {
             read_json_or_default(&ws.interp_dir().join("geobodies.json"));
         let hypotheses: Vec<GeologicalHypothesis> =
             read_json_or_default(&ws.interp_dir().join("hypotheses.json"));
+        let structures: Vec<GeologicalStructure> =
+            read_json_or_default(&ws.interp_dir().join("structures.json"));
+        let synthesis: GeologicalSynthesis =
+            read_json_or_default(&ws.interp_dir().join("synthesis.json"));
 
         // 3. Load layout state
         let layout: Option<WorkspaceLayoutState> = fs::read_to_string(ws.layout_path())
@@ -1142,6 +1166,10 @@ impl SeisWorkstation {
         self.wells = wells;
         self.geobodies = geobodies;
         self.hypotheses = hypotheses;
+        self.structures = structures;
+        self.synthesis = synthesis;
+        self.highlight.clear();
+        self.undo_stack.clear();
         self.active_horizon = manifest
             .active_horizon
             .min(self.horizons.len().saturating_sub(1));
@@ -1328,9 +1356,12 @@ impl SeisWorkstation {
             point_sets: self.point_sets.clone(),
             polygons: self.polygons.clone(),
             hypotheses: self.hypotheses.clone(),
+            structures: self.structures.clone(),
+            synthesis: self.synthesis.clone(),
         };
         let _ = write_json_atomic(&self.project.autosave_path(), &snap);
         let _ = save_chat_history(&self.project, &self.agent_chat.messages);
+        let _ = save_provenance_jsonl(&self.project, &self.agent_provenance);
         self.last_autosave_at = Some(std::time::Instant::now());
     }
 
@@ -1358,6 +1389,12 @@ impl SeisWorkstation {
             }
             self.show_interp_grid_box = snap.layout.show_interp_grid_box;
             self.hypotheses = snap.hypotheses;
+            if !snap.structures.is_empty() {
+                self.structures = snap.structures;
+            }
+            if !snap.synthesis.summary.is_empty() {
+                self.synthesis = snap.synthesis;
+            }
             if !snap.layout.viz_tabs.is_empty() {
                 self.viz_tabs = snap.layout.viz_tabs;
                 self.active_viz_tab = snap
@@ -1547,6 +1584,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 images: Vec::new(),
                 error: None,
+                turn_id: Some(1),
             },
         ];
         save_chat_history(&ws, &msgs).unwrap();
@@ -1577,6 +1615,16 @@ mod tests {
         assert_eq!(reloaded_polys[0].name, "Salt Dome Outline");
         assert_eq!(reloaded_polys[0].category, "Salt");
         assert_eq!(reloaded_polys[0].vertices.len(), 4);
+
+        // 3c. GeologicalStructures & Synthesis JSON roundtrip
+        let mut st = GeologicalStructure::new(1, "NE Salt Diapir", "Salt Diapir", [10, 10, 20]);
+        st.summary = "Chaotic core with flanking pull-up".into();
+        st.conclusion = "Forms updip trap for shallow gas shows".into();
+        write_json_atomic(&ws.interp_dir().join("structures.json"), &vec![st.clone()]).unwrap();
+        let reloaded_st: Vec<GeologicalStructure> =
+            read_json_or_default(&ws.interp_dir().join("structures.json"));
+        assert_eq!(reloaded_st.len(), 1);
+        assert_eq!(reloaded_st[0].kind, "Salt Diapir");
 
         drop(ws);
         let _ = fs::remove_dir_all(&tmp);

@@ -698,8 +698,10 @@ impl SeisWorkstation {
 
         // Floating Zed-glass HUD overlays directly on the 3D scene
         container = container
+            .child(self.render_3d_structure_callouts(tab_id, cx))
             .child(self.render_hud_top_left(cx))
             .child(self.render_hud_top_right(cx))
+            .child(self.render_structure_highlight_strip(cx))
             .child(self.render_hud_right_colorbar(cx))
             .child(self.render_hud_orientation_triad())
             .child(self.render_hud_bottom_left())
@@ -1063,23 +1065,27 @@ impl SeisWorkstation {
                     .items_center()
                     .gap(px(4.))
                     .text_size(px(11.))
-                    .text_color(if self.pick_undo_stack.is_empty() {
-                        c(TEXT_MUTED)
-                    } else {
-                        c(TEXT_PRIMARY)
-                    })
+                    .text_color(
+                        if self.pick_undo_stack.is_empty() && !self.undo_stack.can_undo() {
+                            c(TEXT_MUTED)
+                        } else {
+                            c(TEXT_PRIMARY)
+                        },
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.undo_last_pick();
+                            if !this.undo_workspace_action() {
+                                this.undo_last_pick();
+                            }
                             cx.notify();
                         }),
                     )
                     .child(icon(
                         Icon::Undo,
                         12.5,
-                        if self.pick_undo_stack.is_empty() {
+                        if self.pick_undo_stack.is_empty() && !self.undo_stack.can_undo() {
                             TEXT_MUTED
                         } else {
                             ACCENT_HORIZON
@@ -1483,6 +1489,346 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
+    /// Unified On-Canvas Geological Structure Spotlight Strip shared by BOTH 3D and 2D views!
+    /// Displays `[All]` + one pill per structure category present in the survey + `[Labels]`
+    /// plus a 5-second "Sketch & Tag" bar whenever a polygon is active.
+    pub fn render_structure_highlight_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cats = seis_interp::summarize_structure_categories(&self.structures);
+        let active_cat = self.highlight.category_filter.as_deref();
+        let any_hl = self.highlight.is_spotlight_active();
+
+        let mut bar = div()
+            .id("canvas-structure-strip")
+            .absolute()
+            .bottom(px(46.))
+            .left(px(12.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .bg(hud_bg())
+            .border_1()
+            .border_color(hud_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+
+        // [All] chip
+        bar = bar.child(
+            div()
+                .id("hl-cat-all")
+                .px(px(7.))
+                .py(px(2.5))
+                .rounded(px(5.))
+                .bg(if !any_hl {
+                    c(ACCENT_BLUE)
+                } else {
+                    c(BG_CONTROL)
+                })
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(10.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if !any_hl {
+                    rgb(0xffffff)
+                } else {
+                    c(TEXT_SECONDARY)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.spotlight_category(None);
+                        cx.notify();
+                    }),
+                )
+                .child("All"),
+        );
+
+        // Dynamic geological category spotlight pills (Fault, Salt Diapir, Gas Show, Horizon, Custom...)
+        for (idx, (kind, count, accent)) in cats.into_iter().enumerate() {
+            let is_sel = active_cat.is_some_and(|c| c.eq_ignore_ascii_case(&kind));
+            let k_click = kind.clone();
+            bar = bar.child(
+                div()
+                    .id(("hl-cat-pill", idx))
+                    .px(px(7.))
+                    .py(px(2.5))
+                    .rounded(px(5.))
+                    .bg(if is_sel {
+                        rgba((accent << 8) | 0x38)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .border_1()
+                    .border_color(if is_sel {
+                        rgb(accent)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(10.))
+                    .font_weight(if is_sel {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_sel {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_PRIMARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.spotlight_category(Some(k_click.clone()));
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(rgb(accent)))
+                    .child(format!("{kind} · {count}")),
+            );
+        }
+
+        // [Labels] toggle pill
+        bar = bar.child(
+            div()
+                .id("hl-toggle-labels")
+                .px(px(7.))
+                .py(px(2.5))
+                .rounded(px(5.))
+                .bg(if self.highlight.show_labels {
+                    rgba(0x38bdf828)
+                } else {
+                    c(BG_CONTROL)
+                })
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .cursor_pointer()
+                .text_size(px(10.))
+                .text_color(if self.highlight.show_labels {
+                    c(ACCENT_ZSLICE)
+                } else {
+                    c(TEXT_MUTED)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.highlight.show_labels = !this.highlight.show_labels;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }),
+                )
+                .child(if self.highlight.show_labels {
+                    "Labels ON"
+                } else {
+                    "Labels"
+                }),
+        );
+
+        // 5-second "Sketch & Tag" inline bar when user is drawing/selecting a polygon with >= 3 vertices
+        if let Some(poly) = self.polygons.get(self.active_polygon)
+            && poly.vertices.len() >= 3
+            && self.interaction_mode == InteractionMode::PickPolygon
+        {
+            let pi = self.active_polygon;
+            let pname = poly.name.clone();
+            bar = bar.child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_STRONG)).mx(px(2.)));
+            bar = bar.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Tag:"),
+            );
+            for (ti, tag) in ["Salt Diapir", "Gas Show", "Fault", "Channel", "Closure"]
+                .into_iter()
+                .enumerate()
+            {
+                let acc = seis_interp::structure_kind_accent_hex(tag);
+                let pname_c = pname.clone();
+                bar = bar.child(
+                    div()
+                        .id(("sketch-tag-btn", ti))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(rgba((acc << 8) | 0x26))
+                        .hover(|s| s.bg(rgb(acc)))
+                        .cursor_pointer()
+                        .text_size(px(9.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(sid) = this.promote_polygon_to_structure(pi, tag) {
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Success,
+                                        format!("Tagged '{pname_c}' as {tag} (#{sid})"),
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(tag),
+                );
+            }
+            let p_ext = poly.name.clone();
+            let p_cat = poly.category.clone();
+            bar = bar.child(
+                div()
+                    .id("sketch-extend-3d")
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(c(ACCENT_BLUE))
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.agent_chat.open = true;
+                            let prompt = format!(
+                                "Use my sketched polygon '{p_ext}' (category '{p_cat}') as a 3D mask to run seistect_seismic_structure_scan (choose the best attribute—e.g. Coherence/Chaos for Salt Diapir or Sweetness/Amplitude for Gas Show), extract the full 3D structure, register it with seistect_manage_structures, and spotlight it with seistect_highlight_structures."
+                            );
+                            this.submit_agent_chat_prompt(prompt, window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child("✦ Extend 3D"),
+            );
+        }
+
+        bar.into_any_element()
+    }
+
+    /// Projected 3D floating callout badges for every visible `GeologicalStructure`.
+    /// Clicking spotlights & focuses the structure; Shift+Click multi-selects structures together.
+    fn render_3d_structure_callouts(&self, tab_id: u64, cx: &mut Context<Self>) -> AnyElement {
+        if !self.highlight.show_labels || self.structures.is_empty() {
+            return div().into_any_element();
+        }
+        let b = self
+            .tab_caches
+            .get(&tab_id)
+            .map(|c| c.viewport_bounds.get())
+            .unwrap_or_else(|| self.viewport_bounds.get());
+        let vw = f32::from(b.size.width);
+        let vh = f32::from(b.size.height);
+        if vw < 80.0 || vh < 80.0 {
+            return div().into_any_element();
+        }
+        let aspect = vw / vh;
+        let vp = self.camera.view_proj(aspect);
+        let survey = self.volume.survey();
+        let spotlight = self.highlight.is_spotlight_active();
+
+        let mut layer = div().absolute().inset_0();
+        for st in &self.structures {
+            if !st.visible || st.status == seis_interp::StructureStatus::Archived {
+                continue;
+            }
+            let world = seis_interp::grid_to_scene(
+                survey,
+                st.focus_grid[0] as f32,
+                st.focus_grid[1] as f32,
+                st.focus_grid[2] as f32,
+                self.z_exaggeration,
+            );
+            let clip = vp * glam::Vec4::new(world.x, world.y, world.z, 1.0);
+            if clip.w <= 0.05 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x < -0.94 || ndc.x > 0.94 || ndc.y < -0.90 || ndc.y > 0.90 || ndc.z < 0.0 || ndc.z > 1.0 {
+                continue;
+            }
+            let sx = ((ndc.x * 0.5 + 0.5) * vw).clamp(12.0, (vw - 160.0).max(12.0));
+            let sy = ((0.5 - ndc.y * 0.5) * vh).clamp(48.0, (vh - 76.0).max(48.0));
+            let is_hl = self.highlight.is_structure_highlighted(st);
+            let col = st.color_hex();
+            let sid = st.id;
+            let st_name = st.name.clone();
+            let st_kind = st.kind.clone();
+            let alpha_op = if !spotlight || is_hl { 1.0 } else { 0.34 };
+
+            layer = layer.child(
+                div()
+                    .id(("st-3d-badge", sid))
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .opacity(alpha_op)
+                    .px(px(6.))
+                    .py(px(2.5))
+                    .rounded(px(6.))
+                    .bg(if is_hl {
+                        rgba((col << 8) | 0x44)
+                    } else {
+                        rgba(0x0b0e14d6)
+                    })
+                    .border_1()
+                    .border_color(if is_hl { rgb(col) } else { rgba((col << 8) | 0x88) })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.spotlight_structure(sid, ev.modifiers.shift, true);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.agent_chat.open = true;
+                            this.insert_text_into_chat_composer(
+                                &format!("Analyze & verify @{st_name} ({st_kind}): "),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(rgb(col)))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(if is_hl {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(st.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(col))
+                            .child(st.kind.clone()),
+                    ),
+            );
+        }
+        layer.into_any_element()
+    }
+
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pos = self.context_menu_pos?;
         let hit = self.context_menu_hit;
@@ -1525,6 +1871,22 @@ impl SeisWorkstation {
                 SliceAxis::Crossline => h.xl_f.round() as usize,
                 SliceAxis::ZSlice => h.z_f.round() as usize,
             };
+            let phys_il = s.inline.start as f32 + h.il_f * s.inline.step as f32;
+            let phys_xl = s.crossline.start as f32 + h.xl_f * s.crossline.step as f32;
+            let phys_z = s.z.start + h.z_f * s.z.step;
+            let z_unit = s.z_domain.unit_label();
+            let pin_tag = format!(
+                "@[IL {:.0} (idx {}), XL {:.0} (idx {}), Z {:.0}{} (idx {})]",
+                phys_il,
+                h.il_f.round() as usize,
+                phys_xl,
+                h.xl_f.round() as usize,
+                phys_z,
+                z_unit,
+                h.z_f.round() as usize
+            );
+            let ask_pin = pin_tag.clone();
+            let ref_pin = pin_tag.clone();
             menu = menu
                 .child(
                     div()
@@ -1535,17 +1897,66 @@ impl SeisWorkstation {
                         .text_color(c(ACCENT_ZSLICE))
                         .child(format!(
                             "{} · IL {:.0} XL {:.0} Z {:.0}{}",
-                            clicked_title,
-                            s.inline.start as f32 + h.il_f * s.inline.step as f32,
-                            s.crossline.start as f32 + h.xl_f * s.crossline.step as f32,
-                            s.z.start + h.z_f * s.z.step,
-                            s.z_domain.unit_label()
+                            clicked_title, phys_il, phys_xl, phys_z, z_unit
                         )),
+                )
+                .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
+                .child(
+                    div()
+                        .id("ctx-ask-agent-here")
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .bg(rgba(0x2563eb2a))
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                this.record_canvas_pin(ask_pin.clone());
+                                this.agent_chat.open = true;
+                                this.insert_text_into_chat_composer(
+                                    &format!("Inspect & interpret the geological structure at {ask_pin}: "),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child("✦ Ask Agent About This Spot"),
+                )
+                .child(
+                    div()
+                        .id("ctx-pin-agent-here")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                this.record_canvas_pin(ref_pin.clone());
+                                this.agent_chat.open = true;
+                                this.insert_text_into_chat_composer(&format!("{ref_pin} "), window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Pin Coordinate to Chat"),
                 )
                 .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)))
                 .child(ctx_item(
                     "ctx-add-slice-here",
-                    "Add New Slice Here...",
+                    "Add New Slice Here",
                     cx,
                     move |this| {
                         this.open_add_slice_dialog(h.axis, Some(click_idx));

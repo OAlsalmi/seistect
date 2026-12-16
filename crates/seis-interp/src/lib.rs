@@ -7,6 +7,7 @@ pub mod mesh;
 pub mod oracles;
 pub mod pointset;
 pub mod polygon;
+pub mod structure;
 pub mod well;
 
 pub use fault::{FaultStick, FaultSurface};
@@ -34,11 +35,18 @@ pub use oracles::{
 };
 pub use mesh::{
     InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry,
-    build_interp_geometry_full, build_interp_geometry_with_geobodies, grid_to_scene,
+    build_interp_geometry_full, build_interp_geometry_highlighted,
+    build_interp_geometry_with_geobodies, grid_to_scene,
 };
 pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
 pub use polygon::{
     Polygon3D, PolygonMetrics, PolygonRoiStats, compute_polygon_roi_stats, triangulate_polygon_3d,
+};
+pub use structure::{
+    GeologicalStructure, GeologicalSynthesis, GeometryRef, HighlightState, HighlightVisual,
+    StructureScanMode, StructureScanParams, StructureStatus, canonical_kind_label,
+    default_color_for_structure_kind, seismic_structure_scan, structure_kind_accent_hex,
+    summarize_structure_categories,
 };
 pub use well::{
     WellBore, WellLogCurve, WellMarker, generate_synthetic_well, generate_synthetic_wells,

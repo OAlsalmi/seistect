@@ -7,6 +7,7 @@ pub mod mojo;
 pub mod spec;
 pub mod spectral;
 pub mod streaming;
+pub mod volume_op;
 
 pub use backend::{
     CBrickView, CBrickViewMut, ComputeBackend, CustomKernelInfo, CustomKernelParam, RustCpuBackend,
@@ -36,4 +37,8 @@ pub use spectral::{
 pub use streaming::{
     BrickedGstDipSet, compute_attribute_to_sbrk, compute_dip_steered_median_to_sbrk,
     compute_gst_dip_set_to_sbrk,
+};
+pub use volume_op::{
+    ComputedVolumeOutput, ResolvedVolumeOp, VolumeOpParams, VolumeOpResult, derive_volume_prefix,
+    execute_volume_op, resolve_volume_op,
 };

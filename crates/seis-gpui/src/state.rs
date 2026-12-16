@@ -13,11 +13,14 @@ use seis_attrib::{
     RustCpuBackend, SpectralRgbResult, compute_gsd_rgb, compute_structure_tensor_dip,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
+use seis_agent::{WorkspaceSnapshot, WorkspaceUndoStack};
 use seis_interp::{
-    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GridInterpMode, Horizon3D,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GeologicalStructure,
+    GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState, Horizon3D,
     HorizonOracleReport, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, RgtOracleReport,
-    SeedPoint, TrackerConfig, WellBore, WellTieReport, build_interp_geometry_full,
-    compute_polygon_roi_stats, generate_synthetic_pointsets, generate_synthetic_wells,
+    SeedPoint, StructureStatus, TrackerConfig, WellBore, WellTieReport,
+    build_interp_geometry_highlighted, canonical_kind_label, compute_polygon_roi_stats,
+    default_color_for_structure_kind, generate_synthetic_pointsets, generate_synthetic_wells,
     parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
@@ -35,7 +38,6 @@ use smallvec::SmallVec;
 
 use crate::agent_bridge::LiveBridgeHandle;
 use crate::agent_chat::AgentChatState;
-use crate::attribute_dialog::AttributeComputeDialogState;
 use crate::export_hub::PickUndoEntry;
 use crate::rgb_blend_dialog::RgbBlendDialogState;
 use crate::flattener_ui::{
@@ -44,7 +46,7 @@ use crate::flattener_ui::{
 use crate::render_worker::{
     ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker,
 };
-use crate::slice_dialog::{AddSliceDialogState, SceneSliceObject};
+use crate::slice_dialog::SceneSliceObject;
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,7 @@ pub enum TreeSelection {
     Well(usize),
     WellLog(usize, usize),
     Geobody(usize),
+    Structure(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +116,17 @@ pub enum TreeContextTarget {
     Polygon(usize),
     Well(usize),
     Geobody(usize),
+    Structure(usize),
+}
+
+/// Compact object-centric Inspector sub-views (replaces the 7 legacy ribbon modules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorView {
+    Object,
+    Interp,
+    Display,
+    Project,
+    Advanced,
 }
 
 /// Top-level functional modules hosted in the Top Module Ribbon.
@@ -286,7 +300,6 @@ pub struct SeisWorkstation {
     pub extra_slices: Vec<SceneSliceObject>,
     pub next_extra_slice_id: u64,
     pub dirty_extra_slices: bool,
-    pub slice_dialog: AddSliceDialogState,
 
     // GPU sync dirty flags
     pub dirty_luts: bool,
@@ -320,6 +333,15 @@ pub struct SeisWorkstation {
     pub active_well: usize,
     pub geobodies: Vec<Geobody3D>,
     pub hypotheses: Vec<GeologicalHypothesis>,
+    /// Unified first-class geological structures (faults, salt diapirs, gas shows, horizons,
+    /// channels, closures, or any custom geological tag) rendered & spotlighted on one canvas.
+    pub structures: Vec<GeologicalStructure>,
+    pub synthesis: GeologicalSynthesis,
+    pub highlight: HighlightState,
+    /// Unified transaction undo/redo stack covering both manual canvas edits and AI agent turns.
+    pub undo_stack: WorkspaceUndoStack,
+    /// Recent user canvas clicks / pinned spatial references auto-shared with the Agent Co-Pilot.
+    pub recent_canvas_pins: Vec<String>,
     pub last_horizon_oracle: Option<HorizonOracleReport>,
     pub last_well_tie_oracle: Option<WellTieReport>,
     pub last_rgt_oracle: Option<RgtOracleReport>,
@@ -371,6 +393,7 @@ pub struct SeisWorkstation {
     pub pinned_log_tracks: Vec<String>,
 
     // Object Tree expand/selection state
+    pub tree_open_structures: bool,
     pub tree_open_surveys: bool,
     pub tree_open_surfaces: bool,
     pub tree_open_faults: bool,
@@ -394,8 +417,9 @@ pub struct SeisWorkstation {
     pub random_image: Option<Arc<RenderImage>>,
     pub dirty_random_img: bool,
 
-    // Layout & UI state (Top Module Ribbon + Pure Left Input Tree + Contextual Right Process Inspector)
+    // Layout & UI state (Agent-First Top Bar + Left Layers Rail + Object-Centric Inspector + Agent Co-Pilot)
     pub ribbon_tab: RibbonTab,
+    pub inspector_view: InspectorView,
     pub ribbon_collapsed: bool,
     pub sidebar_open: bool,
     pub inspector_open: bool,
@@ -450,10 +474,14 @@ pub struct SeisWorkstation {
     pub original_volume_backup: Option<(Box<dyn VolumeStore>, String)>,
     pub baked_kernel_label: Option<String>,
 
-    // Export Center, Quick-Start Guide & Undo Stack
+    // Export Center, Quick-Start Guide, Command Palette & Undo Stack
     pub export_modal_open: bool,
     pub guide_modal_open: bool,
-    pub attr_dialog: AttributeComputeDialogState,
+    pub cmd_palette_open: bool,
+    pub cmd_palette_query: String,
+    pub cmd_palette_selected: usize,
+    pub project_menu_open: bool,
+    pub display_menu_open: bool,
     pub new_window_menu_open: bool,
     pub palette_menu_open: bool,
     pub pick_undo_stack: Vec<PickUndoEntry>,
@@ -589,6 +617,8 @@ impl SeisWorkstation {
             faults,
             point_sets,
             wells,
+            structures,
+            synthesis,
         ): (
             Box<dyn VolumeStore>,
             VolumeBacking,
@@ -602,6 +632,8 @@ impl SeisWorkstation {
             Vec<FaultSurface>,
             Vec<PointSet3D>,
             Vec<WellBore>,
+            Vec<GeologicalStructure>,
+            GeologicalSynthesis,
         ) = if let Some(f3) = crate::f3_dataset::try_load_f3_dataset() {
             (
                 f3.volume,
@@ -616,6 +648,8 @@ impl SeisWorkstation {
                 f3.faults,
                 f3.point_sets,
                 f3.wells,
+                f3.structures,
+                f3.synthesis,
             )
         } else {
             let volume = generate_synthetic_volume(&SyntheticConfig::default());
@@ -667,6 +701,22 @@ impl SeisWorkstation {
             let wells = generate_synthetic_wells(&survey);
             let faults = vec![FaultSurface::new("Normal Fault-1", [0.95, 0.28, 0.72, 0.85])];
             let point_sets = generate_synthetic_pointsets(&survey);
+            let mut st_hor = GeologicalStructure::new(
+                1,
+                "Reservoir Top (MPE)",
+                "Horizon",
+                [seed_il, seed_xl, snapped_z.round() as usize],
+            );
+            st_hor.color = hor.color;
+            st_hor.roi_min = [0, 0, (snapped_z.round() as usize).saturating_sub(10)];
+            st_hor.roi_max = [
+                survey.n_il().saturating_sub(1),
+                survey.n_xl().saturating_sub(1),
+                ((snapped_z.round() as usize) + 10).min(survey.n_z().saturating_sub(1)),
+            ];
+            st_hor.summary = format!("Anticline reservoir reflector ({initial_picks} MPE traces).");
+            st_hor.attach_member(GeometryRef::Horizon(hor.name.clone()));
+
             let status = format!(
                 "Synthetic Basin 3D · MPE tracked {initial_picks} traces · {} wells · 3D/2D/Log views ready",
                 wells.len()
@@ -684,6 +734,8 @@ impl SeisWorkstation {
                 faults,
                 point_sets,
                 wells,
+                vec![st_hor],
+                GeologicalSynthesis::default(),
             )
         };
 
@@ -740,17 +792,16 @@ impl SeisWorkstation {
         let random_waypoints = default_random_waypoints(&survey);
         let random_section = extract_random_line(volume.as_ref(), &random_waypoints);
 
-        // Start with an empty 3D canvas on application launch (zero surfaces, slices, or overlays ticked
-        // until the user explicitly toggles a seismic volume or object ON in the Object Tree).
+        // Open cleanly with live seismic slices + primary horizon visible immediately (never a blank black box!).
         let mut horizons = horizons;
         let mut faults = faults;
         let mut point_sets = point_sets;
         let mut wells = wells;
-        for h in &mut horizons {
-            h.visible = false;
+        for (i, h) in horizons.iter_mut().enumerate() {
+            h.visible = i == 0;
         }
         for f in &mut faults {
-            f.visible = false;
+            f.visible = true;
         }
         for p in &mut point_sets {
             p.visible = false;
@@ -759,17 +810,24 @@ impl SeisWorkstation {
             w.visible = false;
         }
 
-        // Seed 3 default closable visualization tabs (blank 3D Window 1, 2D Inline #1, explicit Well Logs)
-        // each with independent Object Tree checkbox visibility!
+        // Seed 3 default closable visualization tabs (live 3D Window 1, 2D Inline #1, explicit Well Logs)
         let well_curve_counts: Vec<usize> = wells.iter().map(|w| w.logs.len()).collect();
-        let empty_3d_vis = WindowVisibility::new_empty_3d(
+        let mut init_3d_vis = WindowVisibility::new_empty_3d(
             horizons.len(),
             faults.len(),
             point_sets.len(),
             &well_curve_counts,
         );
-        let mut init_2d_vis = empty_3d_vis.clone();
-        init_2d_vis.show_inline = true;
+        init_3d_vis.show_inline = true;
+        init_3d_vis.show_crossline = true;
+        if let Some(first_h) = init_3d_vis.horizons.first_mut() {
+            *first_h = true;
+        }
+        for fv in &mut init_3d_vis.faults {
+            *fv = true;
+        }
+        let mut init_2d_vis = init_3d_vis.clone();
+        init_2d_vis.show_crossline = false;
         let log_vis = WindowVisibility::new_explicit_logs(
             horizons.len(),
             faults.len(),
@@ -777,7 +835,7 @@ impl SeisWorkstation {
             &well_curve_counts,
         );
         let viz_tabs = vec![
-            VizWindow::new_3d(1, 1, empty_3d_vis),
+            VizWindow::new_3d(1, 1, init_3d_vis),
             VizWindow::new_2d(2, 1, SliceAxis::Inline, init_2d_vis),
             VizWindow::new_logs(3, 1, "Well Logs", log_vis),
         ];
@@ -785,7 +843,7 @@ impl SeisWorkstation {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
-        Self {
+        let mut ws = Self {
             volumes,
             volume,
             storage_label,
@@ -798,8 +856,8 @@ impl SeisWorkstation {
             xl_idx,
             z_idx,
             z_exaggeration: 1.0,
-            show_inline: false,
-            show_crossline: false,
+            show_inline: true,
+            show_crossline: true,
             show_zslice: false,
             show_bbox: true,
             smooth_interp: true,
@@ -818,7 +876,6 @@ impl SeisWorkstation {
             extra_slices: Vec::new(),
             next_extra_slice_id: 1,
             dirty_extra_slices: false,
-            slice_dialog: AddSliceDialogState::default(),
             dirty_luts: true,
             dirty_geom: true,
             dirty_inline: true,
@@ -848,6 +905,11 @@ impl SeisWorkstation {
             active_well: 0,
             geobodies: Vec::new(),
             hypotheses: Vec::new(),
+            structures,
+            synthesis,
+            highlight: HighlightState::default(),
+            undo_stack: WorkspaceUndoStack::new(32),
+            recent_canvas_pins: Vec::new(),
             last_horizon_oracle: None,
             last_well_tie_oracle: None,
             last_rgt_oracle: None,
@@ -893,6 +955,7 @@ impl SeisWorkstation {
             highlighted_log_curve: None,
             pinned_log_wells: Vec::new(),
             pinned_log_tracks: Vec::new(),
+            tree_open_structures: true,
             tree_open_surveys: true,
             tree_open_surfaces: true,
             tree_open_faults: true,
@@ -914,6 +977,7 @@ impl SeisWorkstation {
             random_image: None,
             dirty_random_img: true,
             ribbon_tab: RibbonTab::Home,
+            inspector_view: InspectorView::Object,
             ribbon_collapsed: false,
             sidebar_open: true,
             inspector_open: false,
@@ -964,7 +1028,11 @@ impl SeisWorkstation {
             baked_kernel_label: None,
             export_modal_open: false,
             guide_modal_open: false,
-            attr_dialog: AttributeComputeDialogState::default(),
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_selected: 0,
+            project_menu_open: false,
+            display_menu_open: false,
             new_window_menu_open: false,
             palette_menu_open: false,
             pick_undo_stack: Vec::new(),
@@ -1005,8 +1073,8 @@ impl SeisWorkstation {
             split_right_tab: Some(1),
             tile_split_mode: false,
             next_viz_tab_id: 4,
-            sidebar_width: 286.0,
-            inspector_width: 304.0,
+            sidebar_width: 248.0,
+            inspector_width: 292.0,
             drawer_height: 230.0,
             split_ratio: 0.5,
             active_resize: None,
@@ -1023,7 +1091,11 @@ impl SeisWorkstation {
             agent_ops_count: 0,
             expanded_hypotheses: HashSet::new(),
             agent_chat: AgentChatState::new(window, cx),
+        };
+        if ws.agent_chat.open {
+            ws.restart_agent_chat_backend(window, cx);
         }
+        ws
     }
 
     pub fn set_agent_read_only(&mut self, read_only: bool) {
@@ -1405,7 +1477,7 @@ impl SeisWorkstation {
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {
-            let geom = build_interp_geometry_full(
+            let geom = build_interp_geometry_highlighted(
                 self.volume.survey(),
                 self.z_exaggeration,
                 &self.horizons,
@@ -1416,6 +1488,8 @@ impl SeisWorkstation {
                 &self.geobodies,
                 &self.polygons,
                 self.show_interp_grid_box.then_some(self.interp_grid),
+                &self.structures,
+                &self.highlight,
             );
             let mesh_verts = geom
                 .mesh_vertices
@@ -2742,6 +2816,11 @@ impl SeisWorkstation {
         self.wells = f3.wells;
         self.expanded_wells = vec![true; self.wells.len()];
         self.active_well = 0;
+        self.structures = f3.structures;
+        self.synthesis = f3.synthesis;
+        self.highlight.clear();
+        self.undo_stack.clear();
+        self.recent_canvas_pins.clear();
         self.extra_slices.clear();
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
@@ -3146,6 +3225,344 @@ impl SeisWorkstation {
             s.z.value_at(self.z_idx),
             s.z_domain.unit_label()
         );
+    }
+
+    /// Capture a lightweight interpretation snapshot for the unified Undo/Redo stack.
+    pub fn snapshot_workspace(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            horizons: self.horizons.clone(),
+            faults: self.faults.clone(),
+            point_sets: self.point_sets.clone(),
+            polygons: self.polygons.clone(),
+            geobodies: self.geobodies.clone(),
+            hypotheses: self.hypotheses.clone(),
+            structures: self.structures.clone(),
+            synthesis: self.synthesis.clone(),
+        }
+    }
+
+    /// Restore a snapshot from the unified Undo/Redo stack and refresh all views.
+    pub fn restore_workspace_snapshot(&mut self, snap: WorkspaceSnapshot) {
+        self.horizons = snap.horizons;
+        self.faults = snap.faults;
+        self.point_sets = snap.point_sets;
+        self.polygons = snap.polygons;
+        self.geobodies = snap.geobodies;
+        self.hypotheses = snap.hypotheses;
+        self.structures = snap.structures;
+        self.synthesis = snap.synthesis;
+        self.active_horizon = self.active_horizon.min(self.horizons.len().saturating_sub(1));
+        self.active_fault = self.active_fault.min(self.faults.len().saturating_sub(1));
+        self.active_pointset = self.active_pointset.min(self.point_sets.len().saturating_sub(1));
+        self.active_polygon = self.active_polygon.min(self.polygons.len().saturating_sub(1));
+        self.map_attr_cache_key = None;
+        self.normalize_all_window_vis();
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.mark_frame_dirty();
+    }
+
+    pub fn push_undo_checkpoint(&mut self, label: impl Into<String>, turn_id: Option<u64>) {
+        let snap = self.snapshot_workspace();
+        if let Some(tid) = turn_id {
+            self.undo_stack.push_turn_once(label, tid, snap);
+        } else {
+            self.undo_stack.push(label, None, snap);
+        }
+    }
+
+    /// Undo either the unified transaction stack (including agent turns, grid ops, structure edits)
+    /// or fall back to the fine-grained pick undo stack.
+    pub fn undo_workspace_action(&mut self) -> bool {
+        let cur = self.snapshot_workspace();
+        if let Some((lbl, restored)) = self.undo_stack.undo(cur) {
+            self.restore_workspace_snapshot(restored);
+            self.has_unsaved_changes = true;
+            self.push_toast(ToastLevel::Info, format!("Undid: {lbl}"));
+            return true;
+        }
+        false
+    }
+
+    pub fn redo_workspace_action(&mut self) -> bool {
+        let cur = self.snapshot_workspace();
+        if let Some((lbl, restored)) = self.undo_stack.redo(cur) {
+            self.restore_workspace_snapshot(restored);
+            self.has_unsaved_changes = true;
+            self.push_toast(ToastLevel::Info, format!("Redid: {lbl}"));
+            return true;
+        }
+        false
+    }
+
+    /// Revert an entire AI agent turn by `turn_id` in one click.
+    pub fn undo_agent_turn(&mut self, turn_id: u64) -> bool {
+        let cur = self.snapshot_workspace();
+        if let Some((lbl, restored)) = self.undo_stack.undo_turn(turn_id, cur) {
+            self.restore_workspace_snapshot(restored);
+            self.has_unsaved_changes = true;
+            self.push_toast(ToastLevel::Info, format!("Reverted agent turn: {lbl}"));
+            return true;
+        }
+        false
+    }
+
+    /// Record a recent user canvas click/pin so the Agent Co-Pilot automatically sees where the user pointed.
+    pub fn record_canvas_pin(&mut self, pin: String) {
+        self.recent_canvas_pins.retain(|p| p != &pin);
+        self.recent_canvas_pins.push(pin);
+        if self.recent_canvas_pins.len() > 5 {
+            self.recent_canvas_pins.remove(0);
+        }
+    }
+
+    /// Toggle canvas spotlight on a specific [`GeologicalStructure`] and optionally jump slices to it.
+    pub fn spotlight_structure(&mut self, id: usize, multi: bool, focus: bool) {
+        self.highlight.toggle_structure(id, multi);
+        if focus
+            && let Some(st) = self.structures.iter().find(|s| s.id == id).cloned()
+            && self.highlight.is_structure_highlighted(&st)
+        {
+            self.focus_grid_point(st.focus_grid);
+            self.camera.target = seis_interp::grid_to_scene(
+                self.volume.survey(),
+                st.focus_grid[0] as f32,
+                st.focus_grid[1] as f32,
+                st.focus_grid[2] as f32,
+                self.z_exaggeration,
+            );
+            self.status_msg = format!("Spotlight: {} [{}]", st.name, st.kind);
+        }
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.mark_frame_dirty();
+    }
+
+    /// Toggle canvas spotlight on an entire geological category (e.g. `"Salt Diapir"`, `"Fault"`, `"Gas Show"`).
+    pub fn spotlight_category(&mut self, category: Option<String>) {
+        let same = self
+            .highlight
+            .category_filter
+            .as_deref()
+            .zip(category.as_deref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if same {
+            self.highlight.set_category(None);
+            self.status_msg = "Showing all geological structures".into();
+        } else {
+            let label = category.clone().unwrap_or_default();
+            self.highlight.set_category(category);
+            if label.is_empty() {
+                self.status_msg = "Showing all geological structures".into();
+            } else {
+                self.status_msg = format!("Spotlight category: {label}");
+            }
+        }
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.mark_frame_dirty();
+    }
+
+    /// Wrap a manually sketched polygon into a first-class [`GeologicalStructure`] ("Sketch & Tag")
+    /// so it immediately joins the unified canvas highlight legend & Agent Co-Pilot.
+    pub fn promote_polygon_to_structure(&mut self, poly_idx: usize, kind: &str) -> Option<usize> {
+        let poly = self.polygons.get_mut(poly_idx)?;
+        let kind_clean = canonical_kind_label(kind);
+        poly.category = kind_clean.clone();
+        poly.color = default_color_for_structure_kind(&kind_clean);
+        let m = poly.metrics(self.volume.survey());
+        let poly_name = poly.name.clone();
+        let poly_color = poly.color;
+        let roi_min = [
+            m.il_bounds[0].floor().max(0.0) as usize,
+            m.xl_bounds[0].floor().max(0.0) as usize,
+            m.z_bounds[0].floor().max(0.0) as usize,
+        ];
+        let roi_max = [
+            m.il_bounds[1].ceil().max(0.0) as usize,
+            m.xl_bounds[1].ceil().max(0.0) as usize,
+            m.z_bounds[1].ceil().max(0.0) as usize,
+        ];
+        let focus = [
+            m.centroid_grid[0].round().max(0.0) as usize,
+            m.centroid_grid[1].round().max(0.0) as usize,
+            m.centroid_grid[2].round().max(0.0) as usize,
+        ];
+
+        self.push_undo_checkpoint(format!("Tag '{poly_name}' as {kind_clean}"), None);
+        let next_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let mut st = GeologicalStructure::new(next_id, poly_name.clone(), kind_clean.clone(), focus);
+        st.color = poly_color;
+        st.status = StructureStatus::Confirmed;
+        st.roi_min = roi_min;
+        st.roi_max = roi_max;
+        st.summary = format!(
+            "Manually sketched {kind_clean} ({} vertices, {:.3} km²).",
+            m.vertex_count, m.area_km2
+        );
+        st.attach_member(GeometryRef::Polygon(poly_name));
+        st.attach_member(GeometryRef::RoiBox {
+            min: roi_min,
+            max: roi_max,
+        });
+        self.structures.push(st);
+        self.highlight.toggle_structure(next_id, false);
+        self.has_unsaved_changes = true;
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.mark_frame_dirty();
+        Some(next_id)
+    }
+
+    /// Synchronously flush pending GPU uploads and render a crisp RGBA frame of the active 3D tab
+    /// so `seistect_capture_live_viewport` never captures a stale framebuffer.
+    pub fn render_active_3d_rgba_sync(&mut self) -> Option<RgbaImage> {
+        if self.renderer_err.is_some() {
+            return None;
+        }
+        let tab_idx = self.active_viz_tab;
+        let tab = self.viz_tabs.get(tab_idx)?.clone();
+        if tab.kind != VizWindowKind::Scene3D {
+            return None;
+        }
+        let tab_id = tab.id;
+        let (lw, lh) = self
+            .tab_caches
+            .get(&tab_id)
+            .map(|c| c.last_logical_px)
+            .filter(|&(w, h)| w >= 64 && h >= 64)
+            .unwrap_or_else(|| {
+                if self.last_logical_px.0 >= 64 && self.last_logical_px.1 >= 64 {
+                    self.last_logical_px
+                } else {
+                    (960, 640)
+                }
+            });
+
+        let mut delta = GpuSyncDelta::default();
+        if self.dirty_luts {
+            delta.luts = Some((self.primary_mapper.clone(), self.overlay_mapper.clone()));
+            self.dirty_luts = false;
+        }
+        if self.dirty_inline {
+            delta.inline = Some((self.inline_prim.clone(), self.inline_ovl.clone()));
+            self.dirty_inline = false;
+        }
+        if self.dirty_crossline {
+            delta.crossline = Some((self.crossline_prim.clone(), self.crossline_ovl.clone()));
+            self.dirty_crossline = false;
+        }
+        if self.dirty_zslice {
+            delta.zslice = Some((self.zslice_prim.clone(), self.zslice_ovl.clone()));
+            self.dirty_zslice = false;
+        }
+        if self.dirty_extra_slices {
+            let uploads = self
+                .extra_slices
+                .iter()
+                .map(|sl| ExtraSliceUpload {
+                    id: sl.id,
+                    axis: sl.axis,
+                    index: sl.index,
+                    data: sl.data.clone(),
+                    mapper: sl.mapper.clone(),
+                    border_color: sl.border_color,
+                    visible: sl.visible,
+                })
+                .collect();
+            delta.extra_slices = Some(ExtraSlicesUpload {
+                survey: self.volume.survey().clone(),
+                z_exaggeration: self.z_exaggeration,
+                slices: uploads,
+            });
+            self.dirty_extra_slices = false;
+        }
+        if self.dirty_volume_3d && self.vol_render.enabled {
+            let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(16_777_216));
+            delta.volume_3d = Some(brick);
+            self.dirty_volume_3d = false;
+        }
+        if self.dirty_interp {
+            let geom = build_interp_geometry_highlighted(
+                self.volume.survey(),
+                self.z_exaggeration,
+                &self.horizons,
+                self.tracker_cfg.max_fault_tear_samples,
+                &self.faults,
+                &self.wells,
+                &self.point_sets,
+                &self.geobodies,
+                &self.polygons,
+                self.show_interp_grid_box.then_some(self.interp_grid),
+                &self.structures,
+                &self.highlight,
+            );
+            delta.interp = Some(InterpUpload {
+                mesh_verts: geom
+                    .mesh_vertices
+                    .into_iter()
+                    .map(|v| MeshVertex {
+                        pos: v.pos,
+                        normal: v.normal,
+                        color: v.color,
+                    })
+                    .collect(),
+                mesh_indices: geom.mesh_indices,
+                line_verts: geom
+                    .line_vertices
+                    .into_iter()
+                    .map(|v| LineVertex {
+                        pos: v.pos,
+                        color: v.color,
+                    })
+                    .collect(),
+            });
+            self.dirty_interp = false;
+        }
+        if self.dirty_geom {
+            delta.geometry = Some(GeometryUpload {
+                survey: self.volume.survey().clone(),
+                il_idx: self.il_idx,
+                xl_idx: self.xl_idx,
+                z_idx: self.z_idx,
+                z_exaggeration: self.z_exaggeration,
+            });
+            self.dirty_geom = false;
+        }
+
+        let mut vol_params = self.vol_render.clone();
+        vol_params.survey_half = self.volume.survey().scene_half_extents(self.z_exaggeration);
+        let params = RenderFrameParams {
+            camera: self.camera.clone(),
+            show_inline: self.show_inline,
+            show_crossline: self.show_crossline,
+            show_zslice: self.show_zslice,
+            show_bbox: self.show_bbox,
+            smooth_interp: self.smooth_interp,
+            highlighted_slice: None,
+            highlighted_extra_slice: None,
+            primary_mapper: self.primary_mapper.clone(),
+            overlay_mapper: self.overlay_mapper.clone(),
+            overlay_enabled: self.overlay_enabled,
+            volume: vol_params,
+            background: [0.04, 0.05, 0.07],
+        };
+        self.worker.render_rgba_sync(
+            delta,
+            RenderJob {
+                tab_id,
+                width: lw.clamp(256, 1600),
+                height: lh.clamp(256, 1200),
+                scale_pct: 100,
+                is_preview: false,
+                resize_gen: self.resize_gen,
+                params,
+            },
+            Duration::from_secs(4),
+        )
     }
 }
 

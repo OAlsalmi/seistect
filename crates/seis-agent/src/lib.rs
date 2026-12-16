@@ -1,19 +1,26 @@
 pub mod chat;
+pub mod datasets;
+pub mod http_mcp;
 pub mod ipc;
 pub mod kernel;
 pub mod mcp;
 pub mod probes;
 pub mod process;
+pub mod undo;
 
+pub use datasets::{LoadedF3Dataset, try_load_f3_dataset, try_load_f3_dataset_from};
+pub use http_mcp::{HttpMcpExecutor, LoopbackHttpMcpServer};
 pub use ipc::{
     BridgeClientError, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
     LiveBridgeShutdown, default_socket_path, send_request, serve_connection,
 };
 pub use kernel::{
-    AgentCommand, DomainViewMut, MutationFlags, ProvenanceEntry, RoiStats, WorkspaceKernel,
+    AgentCommand, DomainViewMut, MutationFlags, ProvenanceEntry, RoiStats, SafetyTier,
+    WorkspaceKernel,
 };
 pub use mcp::{McpDispatchMode, McpServer};
 pub use probes::{
     VisualProbeMeta, render_crossplot_probe_png, render_horizon_map_probe_png,
     render_section_probe_png, render_well_composite_probe_png,
 };
+pub use undo::{WorkspaceSnapshot, WorkspaceTransaction, WorkspaceUndoStack};

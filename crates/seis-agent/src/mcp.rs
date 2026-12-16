@@ -739,6 +739,180 @@ impl McpServer {
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.to_string()),
             },
+            "seistect_manage_structures" => {
+                let parse_pt = |key: &str| -> Option<[usize; 3]> {
+                    let arr = args.get(key)?.as_array()?;
+                    if arr.len() < 3 {
+                        return None;
+                    }
+                    Some([
+                        arr[0].as_u64()? as usize,
+                        arr[1].as_u64()? as usize,
+                        arr[2].as_u64()? as usize,
+                    ])
+                };
+                let parse_str_vec = |key: &str| -> Option<Vec<String>> {
+                    Some(
+                        args.get(key)?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect(),
+                    )
+                };
+                AgentCommand::ManageStructures {
+                    action: args["action"].as_str().unwrap_or("list").to_string(),
+                    id: args.get("id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    name: args.get("name").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    kind: args.get("kind").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    color_hex: args
+                        .get("color")
+                        .or_else(|| args.get("color_hex"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    status: args.get("status").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    visible: args.get("visible").and_then(|v| v.as_bool()),
+                    confidence: args.get("confidence").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    summary: args.get("summary").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    conclusion: args
+                        .get("conclusion")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    roi_min: parse_pt("roi_min"),
+                    roi_max: parse_pt("roi_max"),
+                    focus_grid: parse_pt("focus_grid"),
+                    horizon_name: args
+                        .get("horizon_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    fault_name: args
+                        .get("fault_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    geobody_name: args
+                        .get("geobody_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    polygon_name: args
+                        .get("polygon_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    pointset_name: args
+                        .get("pointset_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    related_structures: parse_str_vec("related_structures"),
+                    evidence_summary: args
+                        .get("evidence_summary")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    evidence_metric: args
+                        .get("evidence_metric")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    structural_style: args
+                        .get("structural_style")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    fluid_and_dhi_notes: args
+                        .get("fluid_and_dhi_notes")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    uncertainties: parse_str_vec("uncertainties"),
+                    recommended_next_steps: parse_str_vec("recommended_next_steps"),
+                }
+            }
+            "seistect_highlight_structures" => AgentCommand::HighlightStructures {
+                structure_ids: args.get("structure_ids").and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as usize))
+                            .collect()
+                    })
+                }),
+                structure_names: args.get("structure_names").and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                }),
+                category: args.get("category").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                clear: args.get("clear").and_then(|v| v.as_bool()),
+                show_labels: args.get("show_labels").and_then(|v| v.as_bool()),
+                focus: args.get("focus").and_then(|v| v.as_bool()),
+            },
+            "seistect_seismic_structure_scan" => {
+                let parse_pt = |key: &str| -> Option<[usize; 3]> {
+                    let arr = args.get(key)?.as_array()?;
+                    if arr.len() < 3 {
+                        return None;
+                    }
+                    Some([
+                        arr[0].as_u64()? as usize,
+                        arr[1].as_u64()? as usize,
+                        arr[2].as_u64()? as usize,
+                    ])
+                };
+                AgentCommand::SeismicStructureScan {
+                    volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    structure_kind: args["structure_kind"]
+                        .as_str()
+                        .unwrap_or("Gas Show")
+                        .to_string(),
+                    name_prefix: args
+                        .get("name_prefix")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    mode: args["mode"].as_str().unwrap_or("bright_spot").to_string(),
+                    sigma: args.get("sigma").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    min_val: args.get("min_val").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    max_val: args.get("max_val").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    min_voxels: args.get("min_voxels").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    max_bodies: args.get("max_bodies").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    roi_min: parse_pt("roi_min"),
+                    roi_max: parse_pt("roi_max"),
+                    polygon_name: args
+                        .get("polygon_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    replace_existing: args.get("replace_existing").and_then(|v| v.as_bool()),
+                }
+            }
+            "seistect_query_seismic" => AgentCommand::QuerySeismic {
+                mode: args["mode"].as_str().unwrap_or("trace").to_string(),
+                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                il_idx: args.get("il_idx").and_then(|v| v.as_u64()).map(|v| v as usize),
+                xl_idx: args.get("xl_idx").and_then(|v| v.as_u64()).map(|v| v as usize),
+                z_min: args.get("z_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                z_max: args.get("z_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                axis: args.get("axis").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                slice_idx: args.get("slice_idx").and_then(|v| v.as_u64()).map(|v| v as usize),
+                u_min: args.get("u_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                u_max: args.get("u_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                v_min: args.get("v_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                v_max: args.get("v_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                stride: args.get("stride").and_then(|v| v.as_u64()).map(|v| v as usize),
+                horizon_name: args
+                    .get("horizon_name")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                well_name: args
+                    .get("well_name")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                curves: args.get("curves").and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                }),
+            },
+            "seistect_undo_turn" => AgentCommand::UndoTurn {
+                action: args["action"].as_str().unwrap_or("undo").to_string(),
+                turn_id: args.get("turn_id").and_then(|v| v.as_u64()),
+            },
             other => return Err(format!("Unknown tool: {other}")),
         };
         Ok(cmd)
@@ -891,16 +1065,6 @@ impl McpServer {
                 }
             }),
             json!({
-                "name": "seistect_compute_dip_volumes",
-                "description": "Compute 3D Gradient Structure Tensor Inline Dip, Crossline Dip, Dip Magnitude, and Coherence cubes.",
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-            json!({
-                "name": "seistect_compute_sweetness",
-                "description": "Run the Sweetness Attribute DAG (Envelope / sqrt|InstFreq|) to highlight gas bright spots & sand channels.",
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-            json!({
                 "name": "seistect_track_horizon",
                 "description": "Seed and 3D MPE auto-track a seismic horizon and immediately return its Horizon Integrity Oracle report.",
                 "inputSchema": {
@@ -917,12 +1081,12 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_extract_horizon_attribute",
-                "description": "Extract amplitude, RMS window, or max-abs attribute along an interpreted 3D horizon.",
+                "description": "Extract amplitude, RMS window, max-abs, max-pos, min-neg, or reflection-intensity attribute along an interpreted 3D horizon.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "horizon_name": { "type": "string" },
-                        "mode": { "type": "string", "enum": ["amplitude", "rms", "max_abs", "mean_pos"] },
+                        "mode": { "type": "string", "enum": ["amplitude", "rms", "max_abs", "mean_pos", "max_pos", "min_neg", "reflection_intensity"] },
                         "half_window": { "type": "integer" }
                     },
                     "required": ["horizon_name"]
@@ -1092,7 +1256,7 @@ impl McpServer {
                         "kind": { "type": "string", "enum": ["3d", "2d", "map", "log", "wheeler", "crossplot"] },
                         "tile_2up": { "type": "boolean" },
                         "axis": { "type": "string", "enum": ["inline", "crossline", "well_composite"] },
-                        "map_mode": { "type": "string", "enum": ["zslice", "horizon_rms", "horizon_amp", "isopach", "stratal"] }
+                        "map_mode": { "type": "string", "enum": ["zslice", "horizon_rms", "horizon_amp", "isopach", "stratal", "spectral_rgb", "probe_rgb"] }
                     },
                     "required": ["kind"]
                 }
@@ -1421,12 +1585,123 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_save_project",
-                "description": "Save the active SeisTect project working directory (.seistect bundle: .sbrk volumes, binary horizons, faults, wells, open window/tab layout, Agent Chat history, and provenance). Pass `directory` when saving a scratch session to a new folder.",
+                "description": "Save the active SeisTect project working directory (.seistect bundle: .sbrk volumes, binary horizons, faults, structures, wells, open window/tab layout, Agent Chat history, and provenance). Pass `directory` when saving a scratch session to a new folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "directory": { "type": "string", "description": "Optional destination .seistect folder path (required if current session is scratch/unsaved)." }
                     }
+                }
+            }),
+            json!({
+                "name": "seistect_manage_structures",
+                "description": "Create, update, link geometries (horizon/fault/geobody/polygon/pointset/ROI), review, delete, list, or synthesize ANY geological structure (Fault, Salt Diapir, Gas Show, Horizon, Channel, Closure, Reef, Gas Chimney, or any custom geological tag) on the unified 3D/2D canvas.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "create", "update", "attach_geometry", "review", "delete", "set_synthesis"] },
+                        "id": { "type": "integer" },
+                        "name": { "type": "string" },
+                        "kind": { "type": "string", "description": "Open geological structure tag (e.g. Fault, Salt Diapir, Gas Show, Horizon, Channel, Closure, Gas Chimney, Unconformity, Reef, MTC, or any custom tag)" },
+                        "color": { "type": "string", "description": "Optional hex color like '#d946ef'" },
+                        "status": { "type": "string", "enum": ["proposed", "confirmed", "archived"] },
+                        "visible": { "type": "boolean" },
+                        "confidence": { "type": "number" },
+                        "summary": { "type": "string" },
+                        "conclusion": { "type": "string" },
+                        "roi_min": { "type": "array", "items": { "type": "integer" } },
+                        "roi_max": { "type": "array", "items": { "type": "integer" } },
+                        "focus_grid": { "type": "array", "items": { "type": "integer" } },
+                        "horizon_name": { "type": "string" },
+                        "fault_name": { "type": "string" },
+                        "geobody_name": { "type": "string" },
+                        "polygon_name": { "type": "string" },
+                        "pointset_name": { "type": "string" },
+                        "related_structures": { "type": "array", "items": { "type": "string" } },
+                        "evidence_summary": { "type": "string" },
+                        "evidence_metric": { "type": "number" },
+                        "structural_style": { "type": "string" },
+                        "fluid_and_dhi_notes": { "type": "string" },
+                        "uncertainties": { "type": "array", "items": { "type": "string" } },
+                        "recommended_next_steps": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_highlight_structures",
+                "description": "Visually spotlight 1 or more geological structures (or an entire category such as 'Salt Diapir', 'Fault', 'Gas Show', 'Horizon') on the live 3D & 2D canvas by brightening them with callout halos while dimming non-spotlighted structures, and optionally flying slices to focus on them.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "structure_ids": { "type": "array", "items": { "type": "integer" } },
+                        "structure_names": { "type": "array", "items": { "type": "string" } },
+                        "category": { "type": "string", "description": "Spotlight all structures matching this category (e.g. 'Salt Diapir', 'Fault', 'Gas Show', 'Horizon')" },
+                        "clear": { "type": "boolean", "description": "Clear spotlight and return all structures to normal brightness" },
+                        "show_labels": { "type": "boolean", "description": "Show or hide on-canvas structure callout badges" },
+                        "focus": { "type": "boolean", "description": "Move slices/camera to the spotlighted structure centroid (default true)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_seismic_structure_scan",
+                "description": "Multi-attribute seismic-only 3D structure scanner that extracts connected 3D bodies and wraps them into GeologicalStructures (bright_spot/negative_bright_spot/positive_bright_spot for gas shows & tuning; low_value on Coherence for salt diapirs, gas chimneys & fault zones; high_value on Sweetness/Chaos/DipVariance; optionally masked by a user-sketched 2D polygon to extend a sketch into 3D).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer" },
+                        "structure_kind": { "type": "string", "description": "Open geological tag applied to extracted structures (e.g. 'Salt Diapir', 'Gas Show', 'Gas Chimney', 'Channel', 'Fault Zone')" },
+                        "name_prefix": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["bright_spot", "negative_bright_spot", "positive_bright_spot", "high_value", "low_value", "range"] },
+                        "sigma": { "type": "number", "description": "Threshold multiplier in std/RMS (default 2.2)" },
+                        "min_val": { "type": "number" },
+                        "max_val": { "type": "number" },
+                        "min_voxels": { "type": "integer" },
+                        "max_bodies": { "type": "integer" },
+                        "roi_min": { "type": "array", "items": { "type": "integer" } },
+                        "roi_max": { "type": "array", "items": { "type": "integer" } },
+                        "polygon_name": { "type": "string", "description": "Optional polygon footprint constraining 3D extraction (extends a 2D sketch into 3D)" },
+                        "replace_existing": { "type": "boolean" }
+                    },
+                    "required": ["structure_kind", "mode"]
+                }
+            }),
+            json!({
+                "name": "seistect_query_seismic",
+                "description": "Read quantitative subsurface numbers directly: 'trace' (1D seismic amplitude trace), 'patch' (decimated 2D slice amplitude window), 'horizon_z' (interpreted horizon depth/time grid samples), or 'well_curves' (LAS wireline log values).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["trace", "patch", "horizon_z", "well_curves"] },
+                        "volume_id": { "type": "integer" },
+                        "il_idx": { "type": "integer" },
+                        "xl_idx": { "type": "integer" },
+                        "z_min": { "type": "integer" },
+                        "z_max": { "type": "integer" },
+                        "axis": { "type": "string", "enum": ["inline", "crossline", "zslice"] },
+                        "slice_idx": { "type": "integer" },
+                        "u_min": { "type": "integer" },
+                        "u_max": { "type": "integer" },
+                        "v_min": { "type": "integer" },
+                        "v_max": { "type": "integer" },
+                        "stride": { "type": "integer" },
+                        "horizon_name": { "type": "string" },
+                        "well_name": { "type": "string" },
+                        "curves": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["mode"]
+                }
+            }),
+            json!({
+                "name": "seistect_undo_turn",
+                "description": "Undo or redo the most recent interpretation/structure mutation (or revert an entire agent turn by turn_id), or query undo stack status.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["undo", "redo", "status"] },
+                        "turn_id": { "type": "integer" }
+                    },
+                    "required": ["action"]
                 }
             }),
         ]
@@ -1634,8 +1909,46 @@ mod tests {
         assert!(grid_interp.contains("Salt-Pod"));
         assert!(grid_interp.contains("coverage_pct"));
 
+        // 8c. Exercise unified GeologicalStructures, Spotlight Highlighting, Multi-Attribute Structure Scan, Quantitative Seismic Query & Undo!
+        let st_resp = srv
+            .handle_line(
+                r##"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"seistect_manage_structures","arguments":{"action":"create","name":"Salt Diapir Alpha","kind":"Salt Diapir","polygon_name":"Salt-Pod","summary":"Chaotic salt core","conclusion":"Pierces reservoir & traps flanking gas","roi_min":[4,4,12],"roi_max":[18,18,28]}}}"##,
+            )
+            .unwrap();
+        assert!(st_resp.contains("Salt Diapir Alpha"));
+
+        let hl_resp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"seistect_highlight_structures","arguments":{"category":"Salt Diapir","show_labels":true}}}"#,
+            )
+            .unwrap();
+        assert!(hl_resp.contains("Salt Diapir Alpha"));
+        assert!(hl_resp.contains("spotlight_active"));
+
+        let scan_st = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"seistect_seismic_structure_scan","arguments":{"structure_kind":"Gas Show","mode":"bright_spot","sigma":1.8,"min_voxels":4,"max_bodies":3,"polygon_name":"Salt-Pod"}}}"#,
+            )
+            .unwrap();
+        assert!(scan_st.contains("extracted_count"));
+
+        let q_trc = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"seistect_query_seismic","arguments":{"mode":"trace","il_idx":12,"xl_idx":12,"z_min":8,"z_max":32}}}"#,
+            )
+            .unwrap();
+        assert!(q_trc.contains("trace"));
+        assert!(q_trc.contains("samples"));
+
+        let undo_r = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"seistect_undo_turn","arguments":{"action":"undo"}}}"#,
+            )
+            .unwrap();
+        assert!(undo_r.contains("undo_depth"));
+
         // 9. Verify provenance log captured all autonomous steps
-        assert!(srv.headless_kernel().unwrap().provenance.len() >= 18);
+        assert!(srv.headless_kernel().unwrap().provenance.len() >= 20);
     }
 
     #[test]
@@ -1675,6 +1988,10 @@ mod tests {
                             wells: &mut g.wells,
                             geobodies: &mut g.geobodies,
                             hypotheses: &mut g.hypotheses,
+                            structures: &mut g.structures,
+                            synthesis: &mut g.synthesis,
+                            highlight: &mut g.highlight,
+                            undo: &mut g.undo,
                             provenance: &mut g.provenance,
                             next_seq: &mut seq,
                         };
@@ -1704,17 +2021,27 @@ mod tests {
         srv_thread.join().expect("live server thread joined");
         assert!(!live_kernel.lock().unwrap().hypotheses.is_empty());
 
-        // Now verify read-only classification helper
+        // Now verify 4-tier safety classification (UiNavigation is safe in Ask/RO mode!)
         assert!(!AgentCommand::ListWorkspace.is_mutating());
         assert!(!AgentCommand::GetLiveUiState.is_mutating());
         assert!(AgentCommand::RunDiscoveryScan.is_mutating());
-        assert!(AgentCommand::OpenVizWindow {
+        assert!(!AgentCommand::OpenVizWindow {
             kind: "crossplot".into(),
             tile_2up: Some(true),
             axis: None,
             map_mode: None,
         }
         .is_mutating());
+        assert_eq!(
+            AgentCommand::OpenVizWindow {
+                kind: "crossplot".into(),
+                tile_2up: Some(true),
+                axis: None,
+                map_mode: None,
+            }
+            .safety_tier(),
+            crate::kernel::SafetyTier::UiNavigation
+        );
 
         // Fallback test: non-existent socket path falls back to headless seamlessly
         let absent = std::env::temp_dir().join("seistect_definitely_not_running_99999.sock");
