@@ -1,5 +1,7 @@
 mod agent_bridge;
+mod agent_chat;
 mod attribute_dialog;
+mod chat_markdown;
 mod crossplot_view;
 mod export_hub;
 mod f3_dataset;
@@ -9,6 +11,7 @@ mod log_view;
 mod mojo_studio;
 mod object_tree;
 mod panels;
+mod project_io;
 mod render_worker;
 mod rgb_blend_dialog;
 mod ribbon;
@@ -26,12 +29,87 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
+use gpui_component::WindowExt as _;
 
 use state::{InteractionMode, PaneResizeHandle, SeisWorkstation};
 use theme::{ACCENT_BLUE, BG_APP, TEXT_PRIMARY, c};
 
 impl Render for SeisWorkstation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep OS window title synchronized with active project name & unsaved indicator.
+        let desired_title = format!(
+            "SeisTect — {}{}",
+            self.project.name(),
+            if self.has_unsaved_changes { " *" } else { "" }
+        );
+        if self.last_window_title != desired_title {
+            window.set_window_title(&desired_title);
+            self.last_window_title = desired_title;
+        }
+
+        // Lightweight debounced 60 s metadata/layout autosave for saved projects when dirty.
+        if self.has_unsaved_changes
+            && !self.project.is_scratch()
+            && self
+                .last_autosave_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+        {
+            self.write_autosave_snapshot();
+        }
+
+        // Schedule automatic toast dismissal so expired banners vanish even while the app is idle.
+        if let Some(ref toast) = self.toast {
+            let created_at = toast.created_at;
+            if self.toast_timer_scheduled_at != Some(created_at) {
+                self.toast_timer_scheduled_at = Some(created_at);
+                let remaining = std::time::Duration::from_secs_f32(
+                    (6.05 - created_at.elapsed().as_secs_f32()).max(0.05),
+                );
+                self.toast_dismiss_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(remaining).await;
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if this
+                            .toast
+                            .as_ref()
+                            .is_some_and(|t| t.created_at == created_at)
+                        {
+                            this.toast = None;
+                            this.toast_timer_scheduled_at = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        } else {
+            self.toast_timer_scheduled_at = None;
+            self.toast_dismiss_task = None;
+        }
+
+        // Clamp open side panes against the current viewport width so the central stage always
+        // keeps at least 320 px of usable width even on narrow screens.
+        let vw = f32::from(window.viewport_size().width).max(320.0);
+        let min_stage = 320.0f32;
+        let open_sashes = (self.sidebar_open as usize
+            + self.inspector_open as usize
+            + self.agent_chat.open as usize) as f32
+            * 4.0;
+        let avail_side = (vw - min_stage - open_sashes).max(0.0);
+        let sum_side = (if self.sidebar_open { self.sidebar_width } else { 0.0 })
+            + (if self.inspector_open { self.inspector_width } else { 0.0 })
+            + (if self.agent_chat.open { self.agent_chat.width } else { 0.0 });
+        if sum_side > avail_side && sum_side > 1.0 {
+            let scale = avail_side / sum_side;
+            if self.sidebar_open {
+                self.sidebar_width = (self.sidebar_width * scale).max(140.0);
+            }
+            if self.inspector_open {
+                self.inspector_width = (self.inspector_width * scale).max(160.0);
+            }
+            if self.agent_chat.open {
+                self.agent_chat.width = (self.agent_chat.width * scale).max(200.0);
+            }
+        }
+
         let tab_bar = self.render_viz_tab_bar(cx);
         let stage = self.render_viz_stage(window, cx);
 
@@ -41,6 +119,16 @@ impl Render for SeisWorkstation {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    if this.tree_search_focused {
+                        this.tree_search_focused = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(tab_bar)
             .child(stage);
 
@@ -81,7 +169,22 @@ impl Render for SeisWorkstation {
         if self.sidebar_open {
             let sb_active = self.active_resize == Some(PaneResizeHandle::Sidebar);
             body = body
-                .child(self.render_input_tree_pane(cx))
+                .child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                if this.tree_search_focused {
+                                    this.tree_search_focused = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(self.render_input_tree_pane(cx)),
+                )
                 .child(
                     div()
                         .id("sash-sidebar")
@@ -141,7 +244,54 @@ impl Render for SeisWorkstation {
                             }),
                         ),
                 )
-                .child(self.render_inspector_pane(cx));
+                .child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                if this.tree_search_focused {
+                                    this.tree_search_focused = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(self.render_inspector_pane(cx)),
+                );
+        }
+        if self.agent_chat.open {
+            let chat_active = self.active_resize == Some(PaneResizeHandle::AgentChat);
+            body = body
+                .child(
+                    div()
+                        .id("sash-agent-chat")
+                        .w(px(4.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .bg(if chat_active { c(ACCENT_BLUE) } else { c(0x161d29) })
+                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.agent_chat.width = 380.0;
+                                    this.active_resize = None;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.active_resize = Some(PaneResizeHandle::AgentChat);
+                                this.resize_start_px = f32::from(ev.position.x);
+                                this.resize_start_val = this.agent_chat.width;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_agent_chat_pane(window, cx));
         }
 
         let mut root = div()
@@ -152,7 +302,7 @@ impl Render for SeisWorkstation {
             .flex_col()
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let Some(handle) = this.active_resize else {
                     return;
                 };
@@ -161,14 +311,26 @@ impl Render for SeisWorkstation {
                     cx.notify();
                     return;
                 }
+                let vw = f32::from(window.viewport_size().width).max(320.0);
+                let min_stage = 320.0f32;
+                let sb_w = if this.sidebar_open { this.sidebar_width + 4.0 } else { 0.0 };
+                let in_w = if this.inspector_open { this.inspector_width + 4.0 } else { 0.0 };
+                let ac_w = if this.agent_chat.open { this.agent_chat.width + 4.0 } else { 0.0 };
                 match handle {
                     PaneResizeHandle::Sidebar => {
                         let dx = f32::from(ev.position.x) - this.resize_start_px;
-                        this.sidebar_width = (this.resize_start_val + dx).clamp(200.0, 480.0);
+                        let max_w = (vw - min_stage - in_w - ac_w - 4.0).clamp(200.0, 480.0);
+                        this.sidebar_width = (this.resize_start_val + dx).clamp(200.0, max_w);
                     }
                     PaneResizeHandle::Inspector => {
                         let dx = f32::from(ev.position.x) - this.resize_start_px;
-                        this.inspector_width = (this.resize_start_val - dx).clamp(220.0, 500.0);
+                        let max_w = (vw - min_stage - sb_w - ac_w - 4.0).clamp(220.0, 500.0);
+                        this.inspector_width = (this.resize_start_val - dx).clamp(220.0, max_w);
+                    }
+                    PaneResizeHandle::AgentChat => {
+                        let dx = f32::from(ev.position.x) - this.resize_start_px;
+                        let max_w = (vw - min_stage - sb_w - in_w - 4.0).clamp(290.0, 680.0);
+                        this.agent_chat.width = (this.resize_start_val - dx).clamp(290.0, max_w);
                     }
                     PaneResizeHandle::Drawer => {
                         let dy = f32::from(ev.position.y) - this.resize_start_px;
@@ -180,7 +342,6 @@ impl Render for SeisWorkstation {
                         this.split_ratio = (this.resize_start_val + dx / sw).clamp(0.25, 0.75);
                     }
                 }
-                this.dirty_section_2d = true;
                 this.mark_frame_dirty();
                 cx.notify();
             }))
@@ -195,20 +356,26 @@ impl Render for SeisWorkstation {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.handle_attribute_dialog_key(ev, window, cx)
-                    || this.handle_rgb_blend_dialog_key(ev, window, cx)
-                    || this.handle_slice_dialog_key(ev)
-                    || this.handle_tree_key(ev)
-                {
-                    cx.notify();
-                    return;
-                }
-
+                // Always allow Ctrl/Cmd+L to toggle the Agent Chat dock, even while an input is focused.
                 let key = ev.keystroke.key.as_str();
                 let mods = &ev.keystroke.modifiers;
                 let cmd = mods.control || mods.platform;
+                if cmd && key.eq_ignore_ascii_case("l") {
+                    this.toggle_agent_chat(window, cx);
+                    return;
+                }
 
-                // Handle confirmation modal keys first
+                // Do not steal keystrokes while any gpui-component Input (chat composer/settings) has focus.
+                if window.has_focused_input(cx) {
+                    if key == "escape" && this.agent_chat.slash_menu_open {
+                        this.agent_chat.slash_menu_open = false;
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // Dispatch modal/dialog/popover keys in strict reverse visual z-order (topmost first).
+                // 1. Confirmation modal (visual top)
                 if let Some(action) = this.pending_confirm {
                     if key == "escape" {
                         this.pending_confirm = None;
@@ -220,27 +387,63 @@ impl Render for SeisWorkstation {
                     return;
                 }
 
-                // Swallow all keys behind open modal overlays (Escape closes the topmost one).
-                let any_modal = this.export_modal_open
-                    || this.guide_modal_open
-                    || this.agent_modal_open
+                // 2. Popovers & context menus
+                if this.tree_context_menu.is_some()
                     || this.palette_menu_open
-                    || this.new_window_menu_open;
-                if any_modal {
+                    || this.new_window_menu_open
+                {
                     if key == "escape" {
-                        if this.palette_menu_open {
+                        if this.tree_context_menu.is_some() {
+                            this.tree_context_menu = None;
+                        } else if this.palette_menu_open {
                             this.palette_menu_open = false;
                         } else if this.new_window_menu_open {
                             this.new_window_menu_open = false;
-                        } else if this.export_modal_open {
-                            this.export_modal_open = false;
-                        } else if this.guide_modal_open {
-                            this.guide_modal_open = false;
-                        } else if this.agent_modal_open {
-                            this.agent_modal_open = false;
                         }
                         cx.notify();
                     }
+                    return;
+                }
+
+                // 3. Interactive modal dialogs (topmost to bottommost: Slice -> RGB -> Attribute)
+                if this.slice_dialog.open {
+                    if this.handle_slice_dialog_key(ev) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.rgb_dialog.open {
+                    if this.handle_rgb_blend_dialog_key(ev, window, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.attr_dialog.open {
+                    if this.handle_attribute_dialog_key(ev, window, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // 4. Backdrop modals (topmost to bottommost: Agent -> Guide -> Export)
+                if this.agent_modal_open || this.guide_modal_open || this.export_modal_open {
+                    if key == "escape" {
+                        if this.agent_modal_open {
+                            this.agent_modal_open = false;
+                        } else if this.guide_modal_open {
+                            this.guide_modal_open = false;
+                        } else if this.export_modal_open {
+                            this.export_modal_open = false;
+                        }
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // 5. Inline tree search / rename
+                if this.handle_tree_key(ev) {
+                    cx.notify();
                     return;
                 }
 
@@ -262,12 +465,21 @@ impl Render for SeisWorkstation {
                             return;
                         }
                         "s" => {
-                            this.save_project_dialog();
+                            if mods.shift {
+                                this.save_project_as_dialog();
+                            } else {
+                                this.save_project_dialog();
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        "n" => {
+                            this.new_project_dialog();
                             cx.notify();
                             return;
                         }
                         "o" => {
-                            this.open_project_dialog();
+                            this.request_confirm_or_run(state::PendingConfirm::OpenProject);
                             cx.notify();
                             return;
                         }
@@ -416,7 +628,21 @@ impl Render for SeisWorkstation {
                     _ => {}
                 }
             }))
-            .child(self.render_ribbon(cx))
+            .child(
+                div()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            if this.tree_search_focused {
+                                this.tree_search_focused = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(self.render_ribbon(cx)),
+            )
             .child(body)
             .child(self.render_status_bar(cx));
 
@@ -445,7 +671,72 @@ impl Render for SeisWorkstation {
             root = root.child(self.render_palette_popover(cx));
         }
         if self.tree_context_menu.is_some() {
-            root = root.child(self.render_tree_context_menu(cx));
+            root = root.child(self.render_tree_context_menu(window, cx));
+        }
+        if self.pending_autosave_recovery {
+            root = root.child(
+                div()
+                    .id("autosave-recovery-banner")
+                    .absolute()
+                    .top(px(44.))
+                    .right(px(14.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme::c(0x1f1910))
+                    .border_1()
+                    .border_color(theme::c(0xf59e0b))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::c(0xfde68a))
+                            .child("Crash-recovery autosave found for this project."),
+                    )
+                    .child(
+                        div()
+                            .id("autosave-restore-btn")
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(theme::c(0xf59e0b))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(gpui::rgb(0x0b0e14))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.restore_autosave_snapshot();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Restore"),
+                    )
+                    .child(
+                        div()
+                            .id("autosave-discard-btn")
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(theme::c(theme::BG_CONTROL))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(theme::c(theme::TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.discard_autosave_snapshot();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Discard"),
+                    ),
+            );
         }
         if let Some(toast_el) = self.render_toast_overlay(cx) {
             root = root.child(toast_el);
@@ -460,7 +751,29 @@ impl Render for SeisWorkstation {
 fn main() {
     env_logger::init();
 
-    Application::new().run(|cx: &mut App| {
+    Application::new()
+        .with_assets(gpui_component_assets::Assets)
+        .run(|cx: &mut App| {
+        gpui_component::init(cx);
+        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        {
+            let th = gpui_component::Theme::global_mut(cx);
+            th.mono_font_size = px(11.5);
+            th.radius = px(6.);
+            th.colors.background = theme::c(theme::BG_APP).into();
+            th.colors.foreground = theme::c(theme::TEXT_PRIMARY).into();
+            th.colors.muted = theme::c(theme::BG_CARD).into();
+            th.colors.muted_foreground = theme::c(theme::TEXT_SECONDARY).into();
+            th.colors.input = theme::c(theme::BORDER_STRONG).into();
+            th.colors.border = theme::c(theme::BORDER_SUBTLE).into();
+            th.colors.ring = theme::c(theme::ACCENT_BLUE).into();
+            th.colors.primary = theme::c(theme::ACCENT_BLUE).into();
+            th.colors.secondary = theme::c(theme::BG_CONTROL).into();
+            th.colors.secondary_hover = theme::c(theme::BG_HOVER).into();
+            th.colors.popover = theme::c(theme::BG_CARD).into();
+            th.colors.popover_foreground = theme::c(theme::TEXT_PRIMARY).into();
+        }
+
         let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -471,7 +784,8 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| SeisWorkstation::new(window, cx))
+            let workstation = cx.new(|cx| SeisWorkstation::new(window, cx));
+            cx.new(|cx| gpui_component::Root::new(workstation, window, cx))
         })
         .expect("failed to open SeisTect GPUI window");
         cx.activate(true);

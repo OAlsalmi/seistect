@@ -168,34 +168,42 @@ impl OrbitCamera {
         let vp = self.view_proj(aspect);
         let h = survey.scene_half_extents(z_exaggeration);
 
-        // Full sweep vector from fraction 0 -> 1 in 3D scene space for each slice axis.
+        // Project a small tangent segment around `self.target` (always in front of the camera)
+        // so dragging never inverts when the camera is zoomed inside the seismic cube.
         let (p0, p1) = match axis {
             SliceAxis::Inline => (Vec3::new(0.0, 0.0, -h.z), Vec3::new(0.0, 0.0, h.z)),
             SliceAxis::Crossline => (Vec3::new(-h.x, 0.0, 0.0), Vec3::new(h.x, 0.0, 0.0)),
             SliceAxis::ZSlice => (Vec3::new(0.0, h.y, 0.0), Vec3::new(0.0, -h.y, 0.0)),
         };
+        let sweep = p1 - p0;
+        let frac_span = 0.1f32;
+        let a = self.target - sweep * (frac_span * 0.5);
+        let b = self.target + sweep * (frac_span * 0.5);
 
-        let proj_px = |p: Vec3| -> [f32; 2] {
+        let proj_px = |p: Vec3| -> Option<[f32; 2]> {
             let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);
-            let w = c.w.abs().max(1e-5);
-            let ndc_x = c.x / w;
-            let ndc_y = c.y / w;
-            [
+            if c.w <= 1e-5 {
+                return None;
+            }
+            let ndc_x = c.x / c.w;
+            let ndc_y = c.y / c.w;
+            Some([
                 (ndc_x * 0.5 + 0.5) * viewport_w,
                 (0.5 - ndc_y * 0.5) * viewport_h,
-            ]
+            ])
         };
 
-        let s0 = proj_px(p0);
-        let s1 = proj_px(p1);
+        let (Some(s0), Some(s1)) = (proj_px(a), proj_px(b)) else {
+            return dy_px / viewport_h.max(100.0);
+        };
         let vx = s1[0] - s0[0];
         let vy = s1[1] - s0[1];
         let len_sq = vx * vx + vy * vy;
-        if len_sq < 25.0 {
+        if len_sq < 0.25 {
             // Axis points almost directly toward camera; fall back to vertical drag.
             return dy_px / viewport_h.max(100.0);
         }
-        (dx_px * vx + dy_px * vy) / len_sq
+        ((dx_px * vx + dy_px * vy) / len_sq) * frac_span
     }
 
     /// Intersect a screen ray with all visible orthogonal slices and return the closest hit in grid indices.

@@ -1,14 +1,25 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::ipc::{BridgeClientError, LiveBridgeRequest, send_request};
 use crate::kernel::{AgentCommand, WorkspaceKernel};
+use crate::process;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_file(stem: &str, ext: &str) -> String {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    std::env::temp_dir()
+        .join(format!("{stem}_{pid}_{seq}.{ext}"))
+        .to_string_lossy()
+        .to_string()
+}
 
 /// Execution mode for `McpServer`:
 /// - `AutoLive`: probes the running `seistect-gpui` Unix socket on every command for real-time
@@ -30,6 +41,7 @@ pub enum McpDispatchMode {
 pub struct McpServer {
     pub mode: McpDispatchMode,
     next_ipc_id: u64,
+    embedded: bool,
 }
 
 impl McpServer {
@@ -38,6 +50,7 @@ impl McpServer {
         Self {
             mode: McpDispatchMode::HeadlessOnly(kernel),
             next_ipc_id: 1,
+            embedded: false,
         }
     }
 
@@ -51,7 +64,13 @@ impl McpServer {
                 headless_fallback: None,
             },
             next_ipc_id: 1,
+            embedded: false,
         }
+    }
+
+    /// Mark this server as embedded inside a live `seistect-gpui` session (hides `seistect_launch_app`).
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     /// Access the in-process headless kernel (if initialized).
@@ -126,8 +145,8 @@ impl McpServer {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // Notifications have no `id`
-        if id.is_none() && method.starts_with("notifications/") {
+        // Per JSON-RPC 2.0, any message without an `id` is a notification and must not be answered.
+        if id.is_none() {
             return None;
         }
 
@@ -145,7 +164,13 @@ impl McpServer {
                 }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": Self::tool_definitions() })),
+            "tools/list" => {
+                let mut tools = Self::tool_definitions();
+                if self.embedded {
+                    tools.retain(|t| t["name"].as_str() != Some("seistect_launch_app"));
+                }
+                Ok(json!({ "tools": tools }))
+            }
             "tools/call" => self.handle_tool_call(&params),
             "resources/list" => Ok(json!({
                 "resources": [
@@ -210,10 +235,73 @@ impl McpServer {
 
         // Special lifecycle tool: launch the live desktop GUI binary and wait for IPC attachment!
         if name == "seistect_launch_app" {
+            if self.embedded {
+                return Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&json!({
+                            "already_running": true,
+                            "launched": false,
+                            "embedded": true
+                        })).unwrap_or_default()
+                    }],
+                    "isError": false
+                }));
+            }
             let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(12).clamp(2, 30);
             return Ok(self.handle_launch_app(timeout_secs));
         }
 
+        let cmd = Self::parse_tool_command(name, &args).map_err(|e| (-32602, e))?;
+
+        match self.execute_command("MCP-Agent", cmd) {
+            Ok(data) => {
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&data).unwrap_or_default()
+                })];
+                // Attach native MCP `image` content blocks for visual probe / live screenshot tools
+                // so multimodal MCP clients (OpenCode, Pi, Claude, Cursor) see images directly.
+                if name == "seistect_capture_live_viewport"
+                    || name == "seistect_render_visual_probe"
+                {
+                    let img_path = data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            data.get("fallback_probe")
+                                .and_then(|fp| fp.get("path"))
+                                .and_then(|v| v.as_str())
+                        });
+                    if let Some(p) = img_path
+                        && let Ok(bytes) = std::fs::read(p)
+                        && bytes.len() <= 8 * 1024 * 1024
+                    {
+                        content.push(json!({
+                            "type": "image",
+                            "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            "mimeType": "image/png"
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "content": content,
+                    "isError": false
+                }))
+            }
+            Err(err) => Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("Error: {err}")
+                }],
+                "isError": true
+            })),
+        }
+    }
+
+    /// Parse any SeisTect MCP tool name + JSON arguments into a typed [`AgentCommand`].
+    /// Shared by both the standalone MCP server and the in-process embedded agent backend.
+    pub fn parse_tool_command(name: &str, args: &Value) -> Result<AgentCommand, String> {
         let cmd = match name {
             "seistect_list_workspace" => AgentCommand::ListWorkspace,
             "seistect_stats_roi" => {
@@ -306,8 +394,9 @@ impl McpServer {
                 index: args["index"].as_u64().unwrap_or(0) as usize,
                 output_path: args["output_path"]
                     .as_str()
-                    .unwrap_or("/tmp/seistect_probe.png")
-                    .to_string(),
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| unique_temp_file("seistect_probe", "png")),
                 volume_id: args
                     .get("volume_id")
                     .and_then(|v| v.as_u64())
@@ -535,7 +624,11 @@ impl McpServer {
             },
             "seistect_export_artifact" => AgentCommand::ExportArtifact {
                 kind: args["kind"].as_str().unwrap_or("segy").to_string(),
-                output_path: args["output_path"].as_str().unwrap_or("/tmp/seistect_export.sgy").to_string(),
+                output_path: args["output_path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| unique_temp_file("seistect_export", "sgy")),
                 volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
                 horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -554,29 +647,21 @@ impl McpServer {
             "seistect_capture_live_viewport" => AgentCommand::CaptureLiveViewport {
                 output_path: args["output_path"]
                     .as_str()
-                    .unwrap_or("/tmp/seistect_live_viewport.png")
-                    .to_string(),
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| unique_temp_file("seistect_live_viewport", "png")),
             },
             "seistect_get_ui_state" => AgentCommand::GetLiveUiState,
-            other => return Err((-32602, format!("Unknown tool: {other}"))),
+            "seistect_save_project" => AgentCommand::SaveProject {
+                directory: args
+                    .get("directory")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string()),
+            },
+            other => return Err(format!("Unknown tool: {other}")),
         };
-
-        match self.execute_command("MCP-Agent", cmd) {
-            Ok(data) => Ok(json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&data).unwrap_or_default()
-                }],
-                "isError": false
-            })),
-            Err(err) => Ok(json!({
-                "content": [{
-                    "type": "text",
-                    "text": format!("Error: {err}")
-                }],
-                "isError": true
-            })),
-        }
+        Ok(cmd)
     }
 
     fn handle_launch_app(&mut self, timeout_secs: u64) -> Value {
@@ -617,15 +702,7 @@ impl McpServer {
             });
         }
 
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("seistect-gpui"));
-        }
-        candidates.push(workspace_root.join("target/release/seistect-gpui"));
-        candidates.push(workspace_root.join("target/debug/seistect-gpui"));
-        let Some(bin) = candidates.into_iter().find(|p| p.exists()) else {
+        let Some(bin) = process::find_sibling_binary("seistect-gpui", Some(&workspace_root)) else {
             return json!({
                 "content": [{ "type": "text", "text": "Error: seistect-gpui binary not found. Build it with `cargo build --release -p seis-gpui`." }],
                 "isError": true
@@ -638,12 +715,18 @@ impl McpServer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(unix)]
-        launch_cmd.process_group(0);
+        process::apply_detached(&mut launch_cmd);
 
         match launch_cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
                 let pid = child.id();
+                // Reap the detached GUI child in the background on exit so long-lived `seistect-mcp`
+                // servers never accumulate `<defunct>` zombie processes on Unix.
+                let _ = std::thread::Builder::new()
+                    .name("seistect-gui-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
                 let deadline = Instant::now() + Duration::from_secs(timeout_secs);
                 while Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(250));
@@ -864,7 +947,7 @@ impl McpServer {
                         "x_curve": { "type": "string" },
                         "y_curve": { "type": "string" }
                     },
-                    "required": ["kind", "output_path"]
+                    "required": ["kind"]
                 }
             }),
             json!({
@@ -948,8 +1031,7 @@ impl McpServer {
                 "description": "Capture the exact live desktop 3D wgpu framebuffer (or active 2D/Map/Wheeler texture) as a PNG image for multimodal vision inspection.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "output_path": { "type": "string" } },
-                    "required": ["output_path"]
+                    "properties": { "output_path": { "type": "string", "description": "Optional destination PNG path (defaults to a unique file in OS temp dir)" } }
                 }
             }),
             json!({
@@ -1187,6 +1269,16 @@ impl McpServer {
                         "visible": { "type": "boolean" }
                     },
                     "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_save_project",
+                "description": "Save the active SeisTect project working directory (.seistect bundle: .sbrk volumes, binary horizons, faults, wells, open window/tab layout, Agent Chat history, and provenance). Pass `directory` when saving a scratch session to a new folder.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "directory": { "type": "string", "description": "Optional destination .seistect folder path (required if current session is scratch/unsaved)." }
+                    }
                 }
             }),
         ]

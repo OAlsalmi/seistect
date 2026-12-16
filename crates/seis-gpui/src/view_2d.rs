@@ -1,5 +1,3 @@
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -7,14 +5,13 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, RenderImage,
     ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb, rgba,
 };
-use image::{Frame, RgbaImage};
+use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::{
     HorizonAttrMode, compute_isopach, extract_horizon_attribute, extract_horizon_rgb_probe,
     extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
 };
 use seis_io::{VolumeRole, extract_random_line};
-use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
 use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
@@ -109,7 +106,7 @@ impl SeisWorkstation {
         let img = if well_composite {
             self.ensure_well_composite_image(&checked_wells_for_comp, window)
         } else if is_map && map_mode != Map2DMode::ZSlice {
-            self.ensure_map_attr_image(map_mode, window)
+            self.ensure_map_attr_image(tab_id as u64, map_mode, window)
         } else if show_zslice_bg {
             self.ensure_section_2d_image_for(axis, window, cx)
         } else {
@@ -118,13 +115,18 @@ impl SeisWorkstation {
 
         let survey = self.volume.survey().clone();
         let idx = self.slice_index(axis);
+        let tab_map_summary = self
+            .tab_caches
+            .get(&(tab_id as u64))
+            .map(|c| c.map_attr_summary.clone())
+            .unwrap_or_default();
         let title = if well_composite {
             format!("Well Composite ({} wells)", checked_wells_for_comp.len())
         } else if is_map && map_mode != Map2DMode::ZSlice {
-            if self.map_attr_summary.is_empty() {
+            if tab_map_summary.is_empty() {
                 map_mode.label().to_string()
             } else {
-                self.map_attr_summary.clone()
+                tab_map_summary
             }
         } else {
             match axis {
@@ -620,8 +622,8 @@ impl SeisWorkstation {
             .child(left_controls)
             .child(right_controls);
 
-        // Per-pane bounds so two 2D tiles side-by-side each hit-test accurately!
-        let bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+        // Per-pane persistent bounds so two 2D tiles side-by-side each hit-test and align overlays accurately!
+        let bounds_cell = self.tab_cache_mut(tab_id as u64).viewport_bounds.clone();
         let bounds_move = bounds_cell.clone();
         let bounds_down = bounds_cell.clone();
         let show_wiggles = !is_map && axis != SliceAxis::ZSlice && show_wiggles_raw;
@@ -833,12 +835,45 @@ impl SeisWorkstation {
             }
         };
 
-        // Visible normalized window [u0..u1, v0..v1] for axes
+        // Visible normalized window [u0..u1, v0..v1] + letterbox offsets matching `compute_2d_image_rect`
         let inv_z = 1.0 / zoom_2d;
         let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
         let u1 = (u0 + inv_z).min(1.0);
         let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
         let v1 = (v0 + inv_z).min(1.0);
+
+        let prev_bounds = bounds_cell.get();
+        let prev_bw = f32::from(prev_bounds.size.width);
+        let prev_bh = f32::from(prev_bounds.size.height);
+        let (lb_left, lb_right, lb_top, lb_bottom, axis_u0, axis_u1, axis_v0, axis_v1, rect_mapping) =
+            if prev_bw > 10.0 && prev_bh > 10.0 {
+                let (rx, ry, rw, rh) = compute_2d_image_rect(
+                    prev_bounds,
+                    natural_aspect,
+                    fit_aspect_2d,
+                    zoom_2d,
+                    pan_2d,
+                );
+                let bx = f32::from(prev_bounds.origin.x);
+                let by = f32::from(prev_bounds.origin.y);
+                let vis_x0 = rx.max(bx);
+                let vis_x1 = (rx + rw).min(bx + prev_bw);
+                let vis_y0 = ry.max(by);
+                let vis_y1 = (ry + rh).min(by + prev_bh);
+                (
+                    (vis_x0 - bx).max(0.0),
+                    ((bx + prev_bw) - vis_x1).max(0.0),
+                    (vis_y0 - by).max(0.0),
+                    ((by + prev_bh) - vis_y1).max(0.0),
+                    ((vis_x0 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_x1 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_y0 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_y1 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
+                    Some((bx, by, prev_bw, prev_bh, rx, ry, rw, rh)),
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0, u0, u1, v0, v1, None)
+            };
 
         let (x_axis_lbl, x_min, x_max) = if well_composite {
             (
@@ -871,8 +906,8 @@ impl SeisWorkstation {
             let mut row = div()
                 .h(px(18.))
                 .w_full()
-                .pl(px(46.))
-                .pr(px(44.))
+                .pl(px(46.0 + lb_left))
+                .pr(px(44.0 + lb_right))
                 .bg(c(0x0d1119))
                 .border_b_1()
                 .border_color(c(BORDER_SUBTLE))
@@ -883,7 +918,7 @@ impl SeisWorkstation {
                 .text_color(c(TEXT_MUTED));
             for i in 0..5 {
                 let f = i as f32 / 4.0;
-                let u = u0 + f * (u1 - u0);
+                let u = axis_u0 + f * (axis_u1 - axis_u0);
                 let val = x_min + u * (x_max - x_min);
                 let txt = if i == 0 {
                     format!("{x_axis_lbl} {val:.0}")
@@ -899,7 +934,8 @@ impl SeisWorkstation {
             let mut col = div()
                 .w(px(46.))
                 .h_full()
-                .py(px(4.))
+                .pt(px(4.0 + lb_top))
+                .pb(px(4.0 + lb_bottom))
                 .px(px(3.))
                 .bg(c(0x0d1119))
                 .border_r_1()
@@ -912,7 +948,7 @@ impl SeisWorkstation {
                 .text_color(c(TEXT_MUTED));
             for i in 0..5 {
                 let f = i as f32 / 4.0;
-                let v = v0 + f * (v1 - v0);
+                let v = axis_v0 + f * (axis_v1 - axis_v0);
                 let val = y_min + v * (y_max - y_min);
                 let txt = if i == 0 {
                     format!("{val:.0} {y_axis_lbl}")
@@ -929,7 +965,8 @@ impl SeisWorkstation {
         let active_cbar_mapper = if is_map
             && !is_rgb_map
             && map_mode != Map2DMode::ZSlice
-            && let Some((_, _, _, ref m, _)) = self.map_attr_values
+            && let Some(cache) = self.tab_caches.get(&(tab_id as u64))
+            && let Some((_, _, _, ref m, _)) = cache.map_attr_values
         {
             m.clone()
         } else {
@@ -937,7 +974,32 @@ impl SeisWorkstation {
         };
         let (cbar_lo, cbar_hi) = active_cbar_mapper.effective_range();
         let right_cbar = if is_rgb_map {
-            let [fr, fg, fb] = self.rgb_dialog.freqs_hz;
+            let (r_lbl, g_lbl, b_lbl, unit_lbl) =
+                if self.rgb_dialog.source_mode == RgbSourceMode::ExistingVolumes {
+                    let short_vol = |vid| -> String {
+                        self.volumes
+                            .get(vid)
+                            .map(|e| {
+                                let s = e.meta.name.trim();
+                                s.chars().take(5).collect::<String>()
+                            })
+                            .unwrap_or_else(|| "Vol".into())
+                    };
+                    (
+                        format!("R {}", short_vol(self.rgb_dialog.vol_r_id)),
+                        format!("G {}", short_vol(self.rgb_dialog.vol_g_id)),
+                        format!("B {}", short_vol(self.rgb_dialog.vol_b_id)),
+                        "Vol",
+                    )
+                } else {
+                    let [fr, fg, fb] = self.rgb_dialog.freqs_hz;
+                    (
+                        format!("R {fr:.0}"),
+                        format!("G {fg:.0}"),
+                        format!("B {fb:.0}"),
+                        "Hz",
+                    )
+                };
             div()
                 .w(px(44.))
                 .h_full()
@@ -951,10 +1013,10 @@ impl SeisWorkstation {
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0xf87171)).child(format!("R {fr:.0}")))
-                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x4ade80)).child(format!("G {fg:.0}")))
-                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x60a5fa)).child(format!("B {fb:.0}")))
-                .child(div().text_size(px(8.)).text_color(c(TEXT_MUTED)).child("Hz"))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0xf87171)).child(r_lbl))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x4ade80)).child(g_lbl))
+                .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x60a5fa)).child(b_lbl))
+                .child(div().text_size(px(8.)).text_color(c(TEXT_MUTED)).child(unit_lbl))
         } else {
             let mut strips = div()
                 .flex_1()
@@ -1462,11 +1524,21 @@ impl SeisWorkstation {
                 .size_full(),
             );
 
-        // Floating well name labels on 2D Maps (when not zoomed out of view)
+        let map_uv_to_canvas = |u: f32, v: f32| -> (f32, f32) {
+            if let Some((bx, by, bw, bh, rx, ry, rw, rh)) = rect_mapping {
+                (((rx + u * rw) - bx) / bw, ((ry + v * rh) - by) / bh)
+            } else {
+                (
+                    (u - u0) / (u1 - u0).max(1e-5),
+                    (v - v0) / (v1 - v0).max(1e-5),
+                )
+            }
+        };
+
+        // Floating well name labels on 2D Maps (aligned to exact letterboxed/zoomed image rect)
         if show_overlays && is_map {
             for (col, u, v, wlabel) in map_well_labels {
-                let lu = (u - u0) / (u1 - u0).max(1e-5);
-                let lv = (v - v0) / (v1 - v0).max(1e-5);
+                let (lu, lv) = map_uv_to_canvas(u, v);
                 if (0.0..=1.0).contains(&lu) && (0.0..=1.0).contains(&lv) {
                     canvas_host = canvas_host.child(
                         div()
@@ -1493,7 +1565,7 @@ impl SeisWorkstation {
         // Well Composite wellhead & formation-top labels
         if well_composite {
             for (wname, wu, wcol, markers) in well_markers_paint {
-                let lu = (wu - u0) / (u1 - u0).max(1e-5);
+                let (lu, _) = map_uv_to_canvas(wu, 0.0);
                 if !(0.0..=1.0).contains(&lu) {
                     continue;
                 }
@@ -1503,7 +1575,7 @@ impl SeisWorkstation {
                     div()
                         .absolute()
                         .left(gpui::relative(lu))
-                        .top(px(4.))
+                        .top(px(4.0 + lb_top))
                         .ml(px(4.))
                         .px(px(5.))
                         .py(px(1.5))
@@ -1517,7 +1589,7 @@ impl SeisWorkstation {
                         .child(short_w),
                 );
                 for (mname, mv) in markers.into_iter().take(8) {
-                    let lv = (mv - v0) / (v1 - v0).max(1e-5);
+                    let (_, lv) = map_uv_to_canvas(wu, mv);
                     if (0.03..=0.97).contains(&lv) {
                         canvas_host = canvas_host.child(
                             div()
@@ -1624,9 +1696,11 @@ impl SeisWorkstation {
         })
     }
 
-    /// Build/cache a 2D Plan Map image for Horizon Attribute, Isopach, or Stratal RGT slicing.
+    /// Build/cache a 2D Plan Map image for Horizon Attribute, Isopach, or Stratal RGT slicing
+    /// (scoped per `tab_id` so two tiled 2D Map tabs never overwrite each other's image cache).
     fn ensure_map_attr_image(
         &mut self,
+        tab_id: u64,
         mode: Map2DMode,
         window: &mut Window,
     ) -> Option<Arc<RenderImage>> {
@@ -1659,10 +1733,17 @@ impl SeisWorkstation {
             mode_tag,
             extra_hash,
         );
-        if self.map_attr_cache_key == Some(key) && self.map_attr_image.is_some() {
-            return self.map_attr_image.clone();
+        let is_active_tab = self.active_viz_window().is_some_and(|t| t.id == tab_id);
+        if let Some(cache) = self.tab_caches.get(&tab_id)
+            && cache.map_attr_cache_key == Some(key)
+            && let Some(ref img) = cache.map_attr_image
+        {
+            if is_active_tab {
+                self.map_attr_image = Some(img.clone());
+            }
+            return Some(img.clone());
         }
-        if let Some(old) = self.map_attr_image.take() {
+        if let Some(old) = self.tab_cache_mut(tab_id).map_attr_image.take() {
             window.drop_image(old).ok();
         }
 
@@ -1810,11 +1891,17 @@ impl SeisWorkstation {
                     cfg.scaling_mode,
                     cfg.log_scale,
                 );
-                self.map_attr_summary = format!("Z={z_phys:.0} {z_unit} · {src_summary}");
-                let frame = Frame::new(rgba);
-                let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-                self.map_attr_image = Some(ri.clone());
-                self.map_attr_cache_key = Some(key);
+                let summary = format!("Z={z_phys:.0} {z_unit} · {src_summary}");
+                let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+                let cache = self.tab_cache_mut(tab_id);
+                cache.map_attr_summary = summary.clone();
+                cache.map_attr_image = Some(ri.clone());
+                cache.map_attr_cache_key = Some(key);
+                if is_active_tab {
+                    self.map_attr_summary = summary;
+                    self.map_attr_image = Some(ri.clone());
+                    self.map_attr_cache_key = Some(key);
+                }
                 return Some(ri);
             }
 
@@ -1856,8 +1943,12 @@ impl SeisWorkstation {
                     cfg.freqs_hz,
                 )
             } else {
-                self.map_attr_summary =
-                    "Pick >= 1 horizon or click 'Edit Blend...' to choose Planar Z-Slice".into();
+                let msg =
+                    "Pick >= 1 horizon or click 'Edit Blend...' to choose Planar Z-Slice".to_string();
+                self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                if is_active_tab {
+                    self.map_attr_summary = msg;
+                }
                 return None;
             };
 
@@ -1871,43 +1962,59 @@ impl SeisWorkstation {
                 cfg.scaling_mode,
                 cfg.log_scale,
             );
-            self.map_attr_summary = format!(
-                "{} · {src_summary} ({} pts)",
-                probe.label, probe.valid_count
-            );
-            let frame = Frame::new(rgba);
-            let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-            self.map_attr_image = Some(ri.clone());
-            self.map_attr_cache_key = Some(key);
+            let summary = format!("{} · {src_summary} ({} pts)", probe.label, probe.valid_count);
+            let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+            let cache = self.tab_cache_mut(tab_id);
+            cache.map_attr_summary = summary.clone();
+            cache.map_attr_image = Some(ri.clone());
+            cache.map_attr_cache_key = Some(key);
+            if is_active_tab {
+                self.map_attr_summary = summary;
+                self.map_attr_image = Some(ri.clone());
+                self.map_attr_cache_key = Some(key);
+            }
             return Some(ri);
         }
         let survey = self.volume.survey().clone();
         let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
+        let mut isopach_summary: Option<String> = None;
         let map = match mode {
             Map2DMode::HorizonRms => {
                 let Some(h) = self.horizons.get(self.active_horizon) else {
-                    self.map_attr_summary = "Pick a horizon first to extract Horizon RMS".into();
+                    let msg = "Pick a horizon first to extract Horizon RMS".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
                     return None;
                 };
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::RmsWindow { half_window: 4 })
             }
             Map2DMode::HorizonAmplitude => {
                 let Some(h) = self.horizons.get(self.active_horizon) else {
-                    self.map_attr_summary = "Pick a horizon first to extract Horizon Amplitude".into();
+                    let msg = "Pick a horizon first to extract Horizon Amplitude".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
                     return None;
                 };
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::Amplitude)
             }
             Map2DMode::Isopach => {
                 if self.horizons.len() < 2 {
-                    self.map_attr_summary = "Isopach requires >= 2 horizons".into();
+                    let msg = "Isopach requires >= 2 horizons".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
                     return None;
                 }
                 let (m, crossings) = compute_isopach(&self.horizons[0], &self.horizons[1], &survey);
-                self.map_attr_summary = format!(
+                isopach_summary = Some(format!(
                     "{} · mean {:.1} {} ({crossings} cross)",
                     m.name, m.mean, m.unit
-                );
+                ));
                 m
             }
             Map2DMode::StratalRgt => {
@@ -1924,19 +2031,23 @@ impl SeisWorkstation {
                         alpha,
                     )
                 } else {
-                    self.map_attr_summary = "Run Flattener or pick 2 horizons for Stratal slice".into();
+                    let msg = "Run Flattener or pick 2 horizons for Stratal slice".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
                     return None;
                 }
             }
             Map2DMode::ZSlice | Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb => return None,
         };
 
-        if mode != Map2DMode::Isopach {
-            self.map_attr_summary = format!(
+        let summary = isopach_summary.unwrap_or_else(|| {
+            format!(
                 "{} · [{:.2} .. {:.2}] ({} pts)",
                 map.name, map.min, map.max, map.valid_count
-            );
-        }
+            )
+        });
         let abs_max = map.min.abs().max(map.max.abs()).max(1e-5);
         let mapper = ColorMapper {
             preset: if map.symmetric {
@@ -1966,11 +2077,19 @@ impl SeisWorkstation {
                 rgba.put_pixel(xl as u32, il as u32, image::Rgba(px_rgba));
             }
         }
-        let frame = Frame::new(rgba);
-        let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-        self.map_attr_values = Some((map.n_il, map.n_xl, map.values, mapper, map.unit));
-        self.map_attr_image = Some(ri.clone());
-        self.map_attr_cache_key = Some(key);
+        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+        let values_tuple = (map.n_il, map.n_xl, map.values, mapper, map.unit);
+        let cache = self.tab_cache_mut(tab_id);
+        cache.map_attr_summary = summary.clone();
+        cache.map_attr_values = Some(values_tuple.clone());
+        cache.map_attr_image = Some(ri.clone());
+        cache.map_attr_cache_key = Some(key);
+        if is_active_tab {
+            self.map_attr_summary = summary;
+            self.map_attr_values = Some(values_tuple);
+            self.map_attr_image = Some(ri.clone());
+            self.map_attr_cache_key = Some(key);
+        }
         Some(ri)
     }
 
@@ -2061,8 +2180,7 @@ impl SeisWorkstation {
                 .push((w.name.clone(), u, w.color, mlist));
         }
 
-        let frame = Frame::new(rgba);
-        let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
         self.well_section_image = Some(ri.clone());
         self.well_section_cache_key = Some(key);
         Some(ri)

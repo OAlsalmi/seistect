@@ -150,7 +150,9 @@ impl SeisWorkstation {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle);
                     this.tree_search_focused = true;
                     this.tree_context_menu = None;
                     cx.notify();
@@ -331,6 +333,7 @@ impl SeisWorkstation {
                     let accent = role.accent_hex();
                     let name = entry.meta.name.clone();
                     let badge = role.short_badge();
+                    let is_disk_backed = entry.meta.backing.is_disk_backed();
                     let toggle_ctrl: AnyElement = if !any_seismic_sup {
                         unsupported_slot()
                     } else if is_3d_tab {
@@ -466,14 +469,39 @@ impl SeisWorkstation {
                             )
                             .child(
                                 div()
-                                    .px(px(4.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .bg(c(accent))
-                                    .text_size(px(8.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0x0b0e14))
-                                    .child(badge),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .px(px(3.5))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(if is_disk_backed {
+                                                c(0x0f2922)
+                                            } else {
+                                                c(0x241d11)
+                                            })
+                                            .text_size(px(8.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if is_disk_backed {
+                                                c(0x34d399)
+                                            } else {
+                                                c(0xfbbf24)
+                                            })
+                                            .child(if is_disk_backed { "DISK" } else { "RAM" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(c(accent))
+                                            .text_size(px(8.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0b0e14))
+                                            .child(badge),
+                                    ),
                             ),
                     );
                 }
@@ -1930,7 +1958,10 @@ impl SeisWorkstation {
                                                 } else {
                                                     c(TEXT_MUTED)
                                                 })
-                                                .child("Ricker Synthetic (28Hz)"),
+                                                .child(format!(
+                                                    "Ricker Synthetic ({:.0}Hz)",
+                                                    self.log_wavelet_hz
+                                                )),
                                         ),
                                 )
                                 .child(pin_btn(
@@ -2597,6 +2628,9 @@ impl SeisWorkstation {
                     self.tree_search_query.pop();
                     return true;
                 }
+                "delete" => {
+                    return true;
+                }
                 _ => {
                     if let Some(ch) = &ev.keystroke.key_char
                         && !ev.keystroke.modifiers.control
@@ -2608,6 +2642,11 @@ impl SeisWorkstation {
                                 self.tree_search_query.push(c);
                             }
                         }
+                        return true;
+                    }
+                    // Consume unmodified single-key presses while search box is focused
+                    // so shortcuts like 1-4, R, M, [ ] don't fire while typing.
+                    if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.platform {
                         return true;
                     }
                 }
@@ -2710,9 +2749,19 @@ impl SeisWorkstation {
     pub fn delete_tree_target(&mut self, target: TreeContextTarget) {
         match target {
             TreeContextTarget::Volume(vid) => {
+                let old_rel = self
+                    .volumes
+                    .get(vid)
+                    .and_then(|e| e.meta.backing.project_rel_path().map(str::to_string));
                 if self.volumes.remove(vid) {
                     let active_id = self.volumes.active_id();
                     self.select_volume(active_id);
+                    if let Some(rel) = old_rel
+                        && let Ok(abs) = self.project.resolve_rel_path(&rel)
+                    {
+                        self.project.schedule_gc(abs);
+                    }
+                    self.has_unsaved_changes = true;
                     self.status_msg = "Removed derived volume".into();
                 } else {
                     self.status_msg = "Cannot remove primary survey volume".into();
@@ -2724,11 +2773,23 @@ impl SeisWorkstation {
             TreeContextTarget::Horizon(i) => {
                 if self.horizons.len() > 1 && i < self.horizons.len() {
                     let name = self.horizons.remove(i).name;
-                    self.active_horizon = self.active_horizon.min(self.horizons.len() - 1);
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_horizon(i);
+                    }
+                    let max_h = self.horizons.len().saturating_sub(1);
+                    self.active_horizon = self.active_horizon.min(max_h);
+                    self.rgb_dialog.horizon_idx = self.rgb_dialog.horizon_idx.min(max_h);
+                    self.rgb_dialog.top_horizon_idx = self.rgb_dialog.top_horizon_idx.min(max_h);
+                    self.rgb_dialog.base_horizon_idx = self.rgb_dialog.base_horizon_idx.min(max_h);
+                    self.pick_undo_stack.clear();
+                    self.pick_redo_stack.clear();
+                    self.tree_rename_target = None;
+                    self.map_attr_cache_key = None;
+                    self.invalidate_all_tab_2d_caches();
                     self.normalize_all_window_vis();
                     self.dirty_interp = true;
                     self.dirty_section_2d = true;
-                    self.dirty_frame = true;
+                    self.mark_frame_dirty();
                     self.status_msg = format!("Deleted horizon '{name}'");
                 } else {
                     self.status_msg = "Cannot delete the last remaining horizon".into();
@@ -2737,10 +2798,17 @@ impl SeisWorkstation {
             TreeContextTarget::Fault(i) => {
                 if self.faults.len() > 1 && i < self.faults.len() {
                     let name = self.faults.remove(i).name;
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_fault(i);
+                    }
+                    self.active_fault = self.active_fault.min(self.faults.len().saturating_sub(1));
+                    self.pick_undo_stack.clear();
+                    self.pick_redo_stack.clear();
+                    self.tree_rename_target = None;
                     self.normalize_all_window_vis();
                     self.dirty_interp = true;
                     self.dirty_section_2d = true;
-                    self.dirty_frame = true;
+                    self.mark_frame_dirty();
                     self.status_msg = format!("Deleted fault '{name}'");
                 } else {
                     self.status_msg = "Cannot delete the last remaining fault".into();
@@ -2749,11 +2817,20 @@ impl SeisWorkstation {
             TreeContextTarget::PointSet(i) => {
                 if self.point_sets.len() > 1 && i < self.point_sets.len() {
                     let name = self.point_sets.remove(i).name;
-                    self.active_pointset = self.active_pointset.min(self.point_sets.len() - 1);
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_pointset(i);
+                    }
+                    if i < self.tree_expanded_pointsets.len() {
+                        self.tree_expanded_pointsets.remove(i);
+                    }
+                    self.active_pointset = self.active_pointset.min(self.point_sets.len().saturating_sub(1));
+                    self.pick_undo_stack.clear();
+                    self.pick_redo_stack.clear();
+                    self.tree_rename_target = None;
                     self.normalize_all_window_vis();
                     self.dirty_interp = true;
                     self.dirty_section_2d = true;
-                    self.dirty_frame = true;
+                    self.mark_frame_dirty();
                     self.status_msg = format!("Deleted point set '{name}'");
                 } else {
                     self.status_msg = "Cannot delete the last remaining point set".into();
@@ -2762,30 +2839,56 @@ impl SeisWorkstation {
             TreeContextTarget::Well(i) => {
                 if i < self.wells.len() {
                     let name = self.wells.remove(i).name;
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_well(i);
+                    }
                     if i < self.expanded_wells.len() {
                         self.expanded_wells.remove(i);
                     }
+                    self.pinned_log_wells.retain_mut(|w| {
+                        if *w == i {
+                            false
+                        } else {
+                            if *w > i {
+                                *w -= 1;
+                            }
+                            true
+                        }
+                    });
+                    self.log_tie_cache.clear();
+                    self.log_synth_cache.clear();
+                    self.highlighted_log_curve = None;
+                    self.well_section_cache_key = None;
+                    self.tree_rename_target = None;
                     self.active_well = self.active_well.min(self.wells.len().saturating_sub(1));
                     self.normalize_all_window_vis();
                     self.dirty_interp = true;
                     self.dirty_section_2d = true;
-                    self.dirty_frame = true;
+                    self.mark_frame_dirty();
                     self.status_msg = format!("Removed well '{name}'");
                 }
             }
             TreeContextTarget::Geobody(i) => {
                 if i < self.geobodies.len() {
                     let name = self.geobodies.remove(i).name;
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_geobody(i);
+                    }
+                    self.tree_rename_target = None;
                     self.normalize_all_window_vis();
                     self.dirty_interp = true;
-                    self.dirty_frame = true;
+                    self.mark_frame_dirty();
                     self.status_msg = format!("Removed geobody '{name}'");
                 }
             }
         }
     }
 
-    pub fn render_tree_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_tree_context_menu(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some((x, y, target)) = self.tree_context_menu else {
             return div().into_any_element();
         };
@@ -2836,6 +2939,54 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ));
+                let is_proj_disk = self.volumes.get(vid).is_some_and(|e| {
+                    matches!(
+                        e.meta.backing,
+                        seis_io::VolumeBacking::ProjectBricked { .. }
+                    )
+                });
+                let is_disk = self
+                    .volumes
+                    .get(vid)
+                    .is_some_and(|e| e.meta.backing.is_disk_backed());
+                if !is_proj_disk {
+                    items.push(make_item(
+                        "tctx-vol-to-disk",
+                        "Move to Project Disk (.sbrk)",
+                        0x34d399,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.tree_context_menu = None;
+                            match this.move_volume_to_disk(vid) {
+                                Ok(msg) => {
+                                    this.push_toast(crate::state::ToastLevel::Success, msg);
+                                }
+                                Err(err) => {
+                                    this.push_toast(crate::state::ToastLevel::Error, err);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    ));
+                }
+                if is_disk {
+                    items.push(make_item(
+                        "tctx-vol-to-ram",
+                        "Pin in RAM",
+                        0xfbbf24,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.tree_context_menu = None;
+                            match this.pin_volume_in_ram(vid) {
+                                Ok(msg) => {
+                                    this.push_toast(crate::state::ToastLevel::Info, msg);
+                                }
+                                Err(err) => {
+                                    this.push_toast(crate::state::ToastLevel::Error, err);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    ));
+                }
             }
             TreeContextTarget::Well(wi) => {
                 items.push(make_item(
@@ -2936,12 +3087,20 @@ impl SeisWorkstation {
             ));
         }
 
+        let menu_w = 176.0f32;
+        let menu_h = (items.len() as f32 * 28.0 + 12.0).max(40.0);
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(vp.height) - menu_h - 8.0).max(8.0);
+        let clamped_x = x.clamp(8.0, max_x);
+        let clamped_y = y.clamp(8.0, max_y);
+
         let mut card = div()
             .id("tree-ctx-card")
             .absolute()
-            .left(px(x.max(8.0)))
-            .top(px(y.max(8.0)))
-            .w(px(176.))
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
             .p(px(4.))
             .rounded(px(7.))
             .bg(c(BG_CARD))

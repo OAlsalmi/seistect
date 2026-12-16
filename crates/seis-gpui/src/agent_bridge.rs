@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
@@ -36,18 +36,98 @@ pub struct IncomingBridgeCall {
 /// Handle to the live desktop IPC listener thread.
 pub struct LiveBridgeHandle {
     pub socket_path: PathBuf,
+    pub endpoint_label: String,
+    pub child_env: Vec<(String, String)>,
     pub init_error: Option<String>,
+    pub call_tx: async_channel::Sender<IncomingBridgeCall>,
+}
+
+fn pid_fallback_socket_path(default_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let stem = default_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("seistect-live");
+    let ext = default_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sock");
+    let file_name = format!("{stem}-{pid}.{ext}");
+    default_path
+        .parent()
+        .map(|p| p.join(&file_name))
+        .unwrap_or_else(|| PathBuf::from(file_name))
+}
+
+fn validate_read_only_temp_output_path(path_str: &str) -> Result<PathBuf, String> {
+    let raw = PathBuf::from(path_str);
+    let temp_dir = std::env::temp_dir();
+    let temp_canon = std::fs::canonicalize(&temp_dir).unwrap_or(temp_dir);
+
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        temp_canon.join(raw)
+    };
+
+    // Lexical normalization + canonicalizing the deepest existing ancestor prevents `..` or symlink escapes.
+    let mut normalized = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    let resolved = if let Ok(c) = std::fs::canonicalize(&normalized) {
+        c
+    } else if let Some(parent) = normalized.parent()
+        && let Ok(pc) = std::fs::canonicalize(parent)
+        && let Some(fname) = normalized.file_name()
+    {
+        pc.join(fname)
+    } else {
+        normalized
+    };
+
+    if !resolved.starts_with(&temp_canon) {
+        return Err(format!(
+            "Read-Only Lock is active: output_path '{}' must reside inside temp dir '{}'",
+            path_str,
+            temp_canon.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 impl LiveBridgeHandle {
-    /// Bind the per-user live IPC socket and spawn a zero-polling acceptor thread that delivers
+    /// Bind the per-user live IPC socket/endpoint and spawn a zero-polling acceptor thread that delivers
     /// incoming agent requests directly into GPUI's async foreground receiver.
+    /// If another SeisTect instance already owns the default endpoint, bind a per-PID fallback endpoint
+    /// so embedded ACP harnesses in secondary windows still control their own window.
     pub fn spawn() -> (Self, async_channel::Receiver<IncomingBridgeCall>) {
-        let socket_path = default_socket_path();
-        let (tx, rx) = async_channel::bounded::<IncomingBridgeCall>(32);
+        let default_path = default_socket_path();
+        let (tx, rx) = async_channel::bounded::<IncomingBridgeCall>(64);
+        let call_tx = tx.clone();
 
-        match LiveBridgeListener::bind(&socket_path) {
+        let (socket_path, bind_res) = match LiveBridgeListener::bind(&default_path) {
+            Ok(listener) => (default_path, Ok(listener)),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let fallback = pid_fallback_socket_path(&default_path);
+                let res = LiveBridgeListener::bind(&fallback);
+                (fallback, res)
+            }
+            Err(err) => (default_path, Err(err)),
+        };
+
+        match bind_res {
             Ok(listener) => {
+                let endpoint_label = listener.display_endpoint();
+                let child_env = listener.child_env_vars();
                 let path_clone = socket_path.clone();
                 let _ = thread::Builder::new()
                     .name("seistect-ipc-server".into())
@@ -90,15 +170,21 @@ impl LiveBridgeHandle {
                 (
                     Self {
                         socket_path,
+                        endpoint_label,
+                        child_env,
                         init_error: None,
+                        call_tx,
                     },
                     rx,
                 )
             }
             Err(err) => (
                 Self {
+                    endpoint_label: socket_path.display().to_string(),
                     socket_path,
+                    child_env: Vec::new(),
                     init_error: Some(err.to_string()),
+                    call_tx,
                 },
                 rx,
             ),
@@ -133,6 +219,19 @@ impl SeisWorkstation {
             let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, msg));
             return;
         }
+        if self.agent_read_only {
+            let check_path = match &cmd {
+                AgentCommand::CaptureLiveViewport { output_path } => Some(output_path.as_str()),
+                AgentCommand::RenderVisualProbe { output_path, .. } => Some(output_path.as_str()),
+                _ => None,
+            };
+            if let Some(p) = check_path
+                && let Err(msg) = validate_read_only_temp_output_path(p)
+            {
+                let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, msg));
+                return;
+            }
+        }
 
         // Offload heavy full-cube agent compute commands off the GPUI UI thread so live
         // co-presence never freezes the 3D viewport while the agent scans the volume.
@@ -155,77 +254,89 @@ impl SeisWorkstation {
                     let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
                     let _ = tx.send_blocking((dip, ms));
                 });
-                let task = cx.spawn_in(window, async move |this, cx| {
-                    if let Ok((dip, ms)) = rx.recv().await {
-                        let _ = this.update_in(cx, |this, _, cx| {
-                            this.finish_bg_job(job_id);
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = reply_tx.send(LiveBridgeResponse::err(
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok((dip, ms)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let il_id = this.register_or_spill_volume(
+                                    "Dip Inline (GST)",
+                                    VolumeRole::DipInline,
+                                    "RAM GST",
+                                    "3D Structure Tensor",
+                                    InMemoryVolume::new(survey.clone(), dip.dip_il),
+                                );
+                                let xl_id = this.register_or_spill_volume(
+                                    "Dip Crossline (GST)",
+                                    VolumeRole::DipCrossline,
+                                    "RAM GST",
+                                    "3D Structure Tensor",
+                                    InMemoryVolume::new(survey.clone(), dip.dip_xl),
+                                );
+                                let mag_id = this.register_or_spill_volume(
+                                    "Dip Magnitude (GST)",
+                                    VolumeRole::DipMagnitude,
+                                    "RAM GST",
+                                    "3D Structure Tensor",
+                                    InMemoryVolume::new(survey.clone(), dip.dip_magnitude),
+                                );
+                                let coh_id = this.register_or_spill_volume(
+                                    "Structure Coherence (GST)",
+                                    VolumeRole::StructureCoherence,
+                                    "RAM GST",
+                                    "3D Structure Tensor",
+                                    InMemoryVolume::new(survey, dip.coherence),
+                                );
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("GST Dip (Agent)", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "compute_dip_volumes",
+                                    format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
+                                    ms,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        volumes_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "compute_dip_volumes",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
                                     req_id,
-                                    "Cancelled by desktop user",
+                                    json!({
+                                        "dip_il_id": il_id.0,
+                                        "dip_xl_id": xl_id.0,
+                                        "dip_mag_id": mag_id.0,
+                                        "coherence_id": coh_id.0,
+                                        "elapsed_ms": ms,
+                                    }),
                                 ));
                                 cx.notify();
-                                return;
-                            }
-                            let il_id = this.volumes.upsert(
-                                "Dip Inline (GST)",
-                                VolumeRole::DipInline,
-                                "RAM GST",
-                                "3D Structure Tensor",
-                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_il)),
-                            );
-                            let xl_id = this.volumes.upsert(
-                                "Dip Crossline (GST)",
-                                VolumeRole::DipCrossline,
-                                "RAM GST",
-                                "3D Structure Tensor",
-                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_xl)),
-                            );
-                            let mag_id = this.volumes.upsert(
-                                "Dip Magnitude (GST)",
-                                VolumeRole::DipMagnitude,
-                                "RAM GST",
-                                "3D Structure Tensor",
-                                Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_magnitude)),
-                            );
-                            let coh_id = this.volumes.upsert(
-                                "Structure Coherence (GST)",
-                                VolumeRole::StructureCoherence,
-                                "RAM GST",
-                                "3D Structure Tensor",
-                                Arc::new(InMemoryVolume::new(survey, dip.coherence)),
-                            );
-                            this.agent_ops_count += 1;
-                            this.record_compute_duration("GST Dip (Agent)", ms);
-                            this.push_agent_provenance(
-                                &actor,
-                                "compute_dip_volumes",
-                                format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
-                                ms,
-                            );
-                            this.sync_after_agent_mutation(
-                                MutationFlags {
-                                    volumes_changed: true,
-                                    ..Default::default()
-                                },
-                                "compute_dip_volumes",
-                                true,
-                            );
-                            let _ = reply_tx.send(LiveBridgeResponse::ok(
+                            });
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
                                 req_id,
-                                json!({
-                                    "dip_il_id": il_id.0,
-                                    "dip_xl_id": xl_id.0,
-                                    "dip_mag_id": mag_id.0,
-                                    "coherence_id": coh_id.0,
-                                    "elapsed_ms": ms,
-                                }),
+                                "GST Dip background worker terminated unexpectedly",
                             ));
-                            cx.notify();
-                        });
+                        }
                     }
-                });
-                self.set_bg_job_task(job_id, task);
+                })
+                .detach();
                 cx.notify();
                 return;
             }
@@ -248,54 +359,66 @@ impl SeisWorkstation {
                     let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
                     let _ = tx.send_blocking((scan, ms));
                 });
-                let task = cx.spawn_in(window, async move |this, cx| {
-                    if let Ok((scan, ms)) = rx.recv().await {
-                        let _ = this.update_in(cx, |this, _, cx| {
-                            this.finish_bg_job(job_id);
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = reply_tx.send(LiveBridgeResponse::err(
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok((scan, ms)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                this.geobodies = scan.geobodies;
+                                this.hypotheses = scan.hypotheses;
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Discovery Scan (Agent)", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "run_discovery_scan",
+                                    format!(
+                                        "Emitted {} proposed hypotheses + {} geobodies in {ms:.0} ms",
+                                        this.hypotheses.len(),
+                                        this.geobodies.len()
+                                    ),
+                                    ms,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        geobodies_changed: true,
+                                        hypotheses_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "run_discovery_scan",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
                                     req_id,
-                                    "Cancelled by desktop user",
+                                    json!({
+                                        "hypotheses": &this.hypotheses,
+                                        "geobody_count": this.geobodies.len(),
+                                        "elapsed_ms": ms,
+                                    }),
                                 ));
                                 cx.notify();
-                                return;
-                            }
-                            this.geobodies = scan.geobodies;
-                            this.hypotheses = scan.hypotheses;
-                            this.agent_ops_count += 1;
-                            this.record_compute_duration("Discovery Scan (Agent)", ms);
-                            this.push_agent_provenance(
-                                &actor,
-                                "run_discovery_scan",
-                                format!(
-                                    "Emitted {} proposed hypotheses + {} geobodies in {ms:.0} ms",
-                                    this.hypotheses.len(),
-                                    this.geobodies.len()
-                                ),
-                                ms,
-                            );
-                            this.sync_after_agent_mutation(
-                                MutationFlags {
-                                    geobodies_changed: true,
-                                    hypotheses_changed: true,
-                                    ..Default::default()
-                                },
-                                "run_discovery_scan",
-                                true,
-                            );
-                            let _ = reply_tx.send(LiveBridgeResponse::ok(
+                            });
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
                                 req_id,
-                                json!({
-                                    "hypotheses": &this.hypotheses,
-                                    "geobody_count": this.geobodies.len(),
-                                    "elapsed_ms": ms,
-                                }),
+                                "Discovery scan background worker terminated unexpectedly",
                             ));
-                            cx.notify();
-                        });
+                        }
                     }
-                });
-                self.set_bg_job_task(job_id, task);
+                })
+                .detach();
                 cx.notify();
                 return;
             }
@@ -1065,7 +1188,7 @@ impl SeisWorkstation {
                         cycles: 3.0,
                         phase_deg: 0.0,
                         mode: seis_attrib::GsdMode::Convolution,
-                        max_filter_len: 129.0,
+                        max_filter_len: 0.5,
                     },
                     "inst_freq" => seis_attrib::AttributeKind::InstantaneousFrequency,
                     "inst_phase" => seis_attrib::AttributeKind::InstantaneousPhase,
@@ -1116,9 +1239,12 @@ impl SeisWorkstation {
                             let id = slice_id
                                 .ok_or_else(|| "slice_id required for set_visible".to_string())?;
                             let vis = visible.unwrap_or(true);
-                            if let Some(sl) = self.extra_slices.iter_mut().find(|s| s.id == id) {
-                                sl.visible = vis;
-                            }
+                            let sl = self
+                                .extra_slices
+                                .iter_mut()
+                                .find(|s| s.id == id)
+                                .ok_or_else(|| format!("Extra slice id {id} not found"))?;
+                            sl.visible = vis;
                             self.sync_runtime_into_active_tab();
                             self.dirty_extra_slices = true;
                             self.dirty_frame = true;
@@ -1185,7 +1311,16 @@ impl SeisWorkstation {
             }
 
             AgentCommand::CaptureLiveViewport { output_path } => {
-                let out_p = Path::new(&output_path);
+                let resolved_out = {
+                    let p = Path::new(&output_path);
+                    if p.is_relative() {
+                        self.project.probes_dir().join(p)
+                    } else {
+                        p.to_path_buf()
+                    }
+                };
+                let out_p = resolved_out.as_path();
+                let output_path = resolved_out.to_string_lossy().to_string();
                 if let Some(parent) = out_p.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -1245,9 +1380,11 @@ impl SeisWorkstation {
                         out_p,
                     )
                     .map(|meta| {
+                        let path_s = meta.path.clone();
                         json!({
                             "execution_mode": "live_desktop",
                             "live_gui_capture": false,
+                            "path": path_s,
                             "fallback_probe": meta,
                         })
                     })
@@ -1273,11 +1410,22 @@ impl SeisWorkstation {
 
             AgentCommand::GetLiveUiState => {
                 let s = self.volume.survey().clone();
+                let storage = self.project.storage_summary();
                 Ok((
                     json!({
                         "execution_mode": "live_desktop",
                         "gui_attached": true,
                         "read_only_lock": self.agent_read_only,
+                        "project": {
+                            "name": self.project.name(),
+                            "dir": self.project.root().to_string_lossy(),
+                            "is_scratch": self.project.is_scratch(),
+                            "exports_dir": self.project.exports_dir().to_string_lossy(),
+                            "probes_dir": self.project.probes_dir().to_string_lossy(),
+                            "has_unsaved_changes": self.has_unsaved_changes,
+                            "disk_bytes": storage.total_bytes,
+                            "volume_ram_bytes": self.volumes.total_ram_bytes(),
+                        },
                         "socket_path": self.agent_socket_path.to_string_lossy(),
                         "agent_ops_count": self.agent_ops_count,
                         "active_volume_id": self.volumes.active_id().0,
@@ -1317,6 +1465,115 @@ impl SeisWorkstation {
                     }),
                     MutationFlags::default(),
                 ))
+            }
+
+            AgentCommand::SaveProject { directory } => {
+                let save_res = if let Some(dir) = directory {
+                    self.save_project_as_dir(std::path::PathBuf::from(dir))
+                } else if !self.project.is_scratch() {
+                    self.save_project_to_workspace()
+                } else {
+                    Err("Current session is a temporary scratch workspace; pass `directory` (e.g. '/path/to/MyProject.seistect') to save it.".into())
+                };
+                match save_res {
+                    Ok(msg) => {
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.push_agent_provenance(&actor, "save_project", msg.clone(), ms);
+                        Ok((
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "saved": true,
+                                "project_name": self.project.name(),
+                                "project_dir": self.project.root().to_string_lossy(),
+                                "summary": msg,
+                            }),
+                            MutationFlags::default(),
+                        ))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            AgentCommand::ListWorkspace => {
+                let mut view = DomainViewMut {
+                    volumes: &mut self.volumes,
+                    engine: &mut self.engine,
+                    horizons: &mut self.horizons,
+                    faults: &mut self.faults,
+                    point_sets: &mut self.point_sets,
+                    wells: &mut self.wells,
+                    geobodies: &mut self.geobodies,
+                    hypotheses: &mut self.hypotheses,
+                    provenance: &mut self.agent_provenance,
+                    next_seq: &mut self.agent_next_seq,
+                };
+                match view.execute(&actor, AgentCommand::ListWorkspace, "live_desktop") {
+                    Ok((mut val, flags)) => {
+                        let storage = self.project.storage_summary();
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "project".to_string(),
+                                json!({
+                                    "name": self.project.name(),
+                                    "dir": self.project.root().to_string_lossy(),
+                                    "is_scratch": self.project.is_scratch(),
+                                    "exports_dir": self.project.exports_dir().to_string_lossy(),
+                                    "probes_dir": self.project.probes_dir().to_string_lossy(),
+                                    "disk_bytes": storage.total_bytes,
+                                    "volumes_disk_bytes": storage.volumes_bytes,
+                                    "cache_bytes": storage.cache_bytes,
+                                    "volume_ram_bytes": self.volumes.total_ram_bytes(),
+                                }),
+                            );
+                        }
+                        Ok((val, flags))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
+            AgentCommand::ExportArtifact {
+                kind,
+                output_path,
+                volume_id,
+                horizon_name,
+                pointset_name,
+            } => {
+                let resolved_path = {
+                    let p = Path::new(&output_path);
+                    if p.is_relative() {
+                        self.project
+                            .exports_dir()
+                            .join(p)
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        output_path
+                    }
+                };
+                let mut view = DomainViewMut {
+                    volumes: &mut self.volumes,
+                    engine: &mut self.engine,
+                    horizons: &mut self.horizons,
+                    faults: &mut self.faults,
+                    point_sets: &mut self.point_sets,
+                    wells: &mut self.wells,
+                    geobodies: &mut self.geobodies,
+                    hypotheses: &mut self.hypotheses,
+                    provenance: &mut self.agent_provenance,
+                    next_seq: &mut self.agent_next_seq,
+                };
+                view.execute(
+                    &actor,
+                    AgentCommand::ExportArtifact {
+                        kind,
+                        output_path: resolved_path,
+                        volume_id,
+                        horizon_name,
+                        pointset_name,
+                    },
+                    "live_desktop",
+                )
             }
 
             // Delegate all core geophysical / oracle / geobody / hypothesis / probe commands to shared DomainViewMut!
@@ -1415,6 +1672,17 @@ impl SeisWorkstation {
         }
         if flags.interp_changed {
             self.has_unsaved_changes = true;
+            let max_h = self.horizons.len().saturating_sub(1);
+            self.active_horizon = self.active_horizon.min(max_h);
+            self.rgb_dialog.horizon_idx = self.rgb_dialog.horizon_idx.min(max_h);
+            self.rgb_dialog.top_horizon_idx = self.rgb_dialog.top_horizon_idx.min(max_h);
+            self.rgb_dialog.base_horizon_idx = self.rgb_dialog.base_horizon_idx.min(max_h);
+            self.active_fault = self.active_fault.min(self.faults.len().saturating_sub(1));
+            self.active_pointset = self
+                .active_pointset
+                .min(self.point_sets.len().saturating_sub(1));
+            self.active_well = self.active_well.min(self.wells.len().saturating_sub(1));
+            self.map_attr_cache_key = None;
             self.normalize_all_window_vis();
             self.dirty_interp = true;
             self.dirty_section_2d = true;
@@ -1636,8 +1904,13 @@ impl SeisWorkstation {
                                             .text_size(px(10.5))
                                             .text_color(c(TEXT_SECONDARY))
                                             .child(format!(
-                                                "Socket: {}",
-                                                self.agent_socket_path.display()
+                                                "Bridge: {}",
+                                                self.agent_bridge
+                                                    .as_ref()
+                                                    .map(|b| b.endpoint_label.clone())
+                                                    .unwrap_or_else(|| {
+                                                        self.agent_socket_path.display().to_string()
+                                                    })
                                             )),
                                     )
                                     .child(
@@ -1661,20 +1934,15 @@ impl SeisWorkstation {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            let mcp_cmd = std::env::current_exe()
-                                                                .ok()
-                                                                .and_then(|p| {
-                                                                    p.parent().map(|d| {
-                                                                        d.join("seistect-mcp")
-                                                                    })
-                                                                })
-                                                                .filter(|p| p.exists())
+                                                            let mcp_cmd = seis_agent::process::find_sibling_binary("seistect-mcp", None)
                                                                 .map(|p| {
                                                                     p.to_string_lossy().to_string()
                                                                 })
                                                                 .unwrap_or_else(|| {
-                                                                    "./target/release/seistect-mcp"
-                                                                        .to_string()
+                                                                    format!(
+                                                                        "./target/release/{}",
+                                                                        seis_agent::process::exe_name("seistect-mcp")
+                                                                    )
                                                                 });
                                                             let cfg = serde_json::to_string_pretty(
                                                                 &json!({
@@ -1720,8 +1988,8 @@ impl SeisWorkstation {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.agent_read_only =
-                                                                !this.agent_read_only;
+                                                            let next = !this.agent_read_only;
+                                                            this.set_agent_read_only(next);
                                                             this.status_msg = if this.agent_read_only
                                                             {
                                                                 "MCP Live Bridge locked to Read-Only"

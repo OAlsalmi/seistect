@@ -133,8 +133,8 @@ pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize)
     out
 }
 
-/// Power iteration + deflation for symmetric 3x3 matrix `[[a, d, e], [d, b, f], [e, f, c]]`.
-/// Returns `(principal_eigenvector, lambda1, lambda2, lambda3)`.
+/// Exact 3×3 symmetric Jacobi eigensolver for `[[a, d, e], [d, b, f], [e, f, c]]`.
+/// Returns `(principal_eigenvector, lambda1, lambda2, lambda3)` with `lambda1 >= lambda2 >= lambda3 >= 0`.
 #[inline]
 fn principal_eigen_3x3(
     a: f32,
@@ -144,67 +144,88 @@ fn principal_eigen_3x3(
     e: f32,
     f: f32,
 ) -> ([f32; 3], f32, f32, f32) {
-    let trace = a + b + c;
-    if trace <= 1e-18 {
+    let trace = (a as f64) + (b as f64) + (c as f64);
+    if !trace.is_finite() || trace <= 1e-18 {
         return ([0.0, 0.0, 1.0], 0.0, 0.0, 0.0);
     }
 
-    // Start along vertical axis (dominant reflector normal direction) with small tilt tie-breaker.
-    let mut vx = 0.07f32;
-    let mut vy = 0.07f32;
-    let mut vz = 0.995f32;
-    let mut lam1 = 0.0f32;
+    let mut m = [
+        [a as f64, d as f64, e as f64],
+        [d as f64, b as f64, f as f64],
+        [e as f64, f as f64, c as f64],
+    ];
+    let mut v = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-    for _ in 0..10 {
-        let nx = a * vx + d * vy + e * vz;
-        let ny = d * vx + b * vy + f * vz;
-        let nz = e * vx + f * vy + c * vz;
-        let norm = (nx * nx + ny * ny + nz * nz).sqrt();
-        if norm <= 1e-18 {
-            return ([0.0, 0.0, 1.0], 0.0, 0.0, 0.0);
+    // 8 cyclic Jacobi sweeps drive off-diagonals to ~1e-15 on any 3x3 symmetric matrix.
+    const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+    for _ in 0..8 {
+        let mut max_off = 0.0f64;
+        for &(p, q) in &PAIRS {
+            let apq = m[p][q];
+            max_off = max_off.max(apq.abs());
+            if apq.abs() <= 1e-15 * trace {
+                continue;
+            }
+            let app = m[p][p];
+            let aqq = m[q][q];
+            let tau = (aqq - app) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let cs = 1.0 / (1.0 + t * t).sqrt();
+            let sn = t * cs;
+
+            m[p][p] = app - t * apq;
+            m[q][q] = aqq + t * apq;
+            m[p][q] = 0.0;
+            m[q][p] = 0.0;
+
+            let r = 3 - p - q;
+            let arp = m[r][p];
+            let arq = m[r][q];
+            m[r][p] = cs * arp - sn * arq;
+            m[p][r] = m[r][p];
+            m[r][q] = sn * arp + cs * arq;
+            m[q][r] = m[r][q];
+
+            for row in &mut v {
+                let vp = row[p];
+                let vq = row[q];
+                row[p] = cs * vp - sn * vq;
+                row[q] = sn * vp + cs * vq;
+            }
         }
-        let inv = 1.0 / norm;
-        vx = nx * inv;
-        vy = ny * inv;
-        vz = nz * inv;
-        lam1 = norm;
-    }
-
-    // Deflate to find lambda2 via 6 power iterations on M' = M - lam1 * v * v^T.
-    let a2 = a - lam1 * vx * vx;
-    let b2 = b - lam1 * vy * vy;
-    let c2 = c - lam1 * vz * vz;
-    let d2 = d - lam1 * vx * vy;
-    let e2 = e - lam1 * vx * vz;
-    let f2 = f - lam1 * vy * vz;
-
-    let mut ux = 1.0f32;
-    let mut uy = 0.0f32;
-    let mut uz = 0.0f32;
-    if vx.abs() > 0.8 {
-        ux = 0.0;
-        uy = 1.0;
-    }
-    let mut lam2 = 0.0f32;
-    for _ in 0..6 {
-        let nx = a2 * ux + d2 * uy + e2 * uz;
-        let ny = d2 * ux + b2 * uy + f2 * uz;
-        let nz = e2 * ux + f2 * uy + c2 * uz;
-        let norm = (nx * nx + ny * ny + nz * nz).sqrt();
-        if norm <= 1e-18 {
-            lam2 = 0.0;
+        if max_off <= 1e-14 * trace {
             break;
         }
-        let inv = 1.0 / norm;
-        ux = nx * inv;
-        uy = ny * inv;
-        uz = nz * inv;
-        lam2 = norm;
     }
 
-    let l2 = lam2.min(lam1);
-    let l3 = (trace - lam1 - l2).clamp(0.0, l2);
-    ([vx, vy, vz], lam1, l2, l3)
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| m[j][j].total_cmp(&m[i][i]));
+    let i0 = order[0];
+    let i1 = order[1];
+    let i2 = order[2];
+
+    let l1 = m[i0][i0].max(0.0) as f32;
+    let l2 = m[i1][i1].max(0.0).min(l1 as f64) as f32;
+    let l3 = m[i2][i2].max(0.0).min(l2 as f64) as f32;
+
+    let mut vx = v[0][i0];
+    let mut vy = v[1][i0];
+    let mut vz = v[2][i0];
+    let norm = (vx * vx + vy * vy + vz * vz).sqrt();
+    if norm > 1e-18 {
+        vx /= norm;
+        vy /= norm;
+        vz /= norm;
+    } else {
+        vx = 0.0;
+        vy = 0.0;
+        vz = 1.0;
+    }
+    ([vx as f32, vy as f32, vz as f32], l1, l2, l3)
 }
 
 /// Compute 3D reflector dip (`dip_il`, `dip_xl`, `dip_magnitude`), `azimuth_deg`, and
@@ -383,6 +404,9 @@ pub fn dip_steered_median_filter(
     let n_z = seismic.layout.n_z;
     let r = radius_xy.clamp(1, 3) as isize;
     let mut out = VolumeBrick::zeros(n_il, n_xl, n_z);
+    if n_il == 0 || n_xl == 0 || n_z == 0 {
+        return out;
+    }
     let stride_il = n_xl * n_z;
 
     out.data
@@ -400,9 +424,11 @@ pub fn dip_steered_median_filter(
                     vals.clear();
                     for di in -r..=r {
                         let ni = (il as isize + di).clamp(0, (n_il - 1) as isize) as usize;
+                        let eff_di = (ni as isize - il as isize) as f32;
                         for dx in -r..=r {
                             let nx = (xl as isize + dx).clamp(0, (n_xl - 1) as isize) as usize;
-                            let zf = (z as f32 + p_il * di as f32 + p_xl * dx as f32)
+                            let eff_dx = (nx as isize - xl as isize) as f32;
+                            let zf = (z as f32 + p_il * eff_di + p_xl * eff_dx)
                                 .clamp(0.0, (n_z - 1) as f32);
                             let z0 = zf.floor() as usize;
                             let z1 = (z0 + 1).min(n_z - 1);
@@ -468,5 +494,18 @@ mod tests {
         let filtered = dip_steered_median_filter(&brick, &res.dip_il, &res.dip_xl, 1);
         assert!(filtered.get(il, xl, z).is_finite());
         assert!((filtered.get(il, xl, z) - brick.get(il, xl, z)).abs() < 0.25);
+    }
+
+    #[test]
+    fn jacobi_eigensolver_handles_inline_invariant_fault_without_deflation_failure() {
+        // Purely 2D dipping fault (gi == 0, only gx & gz nonzero): tensor has an exact zero row/col.
+        let ([vi, vx, vz], l1, l2, l3) = principal_eigen_3x3(0.0, 4.0, 9.0, 0.0, 0.0, 5.0);
+        assert!(vi.abs() < 1e-5, "expected vi ~ 0, got {vi}");
+        assert!(l1 > l2 && l2 >= l3 && l3.abs() < 1e-4, "eigenvalues: {l1}, {l2}, {l3}");
+        // Verify A * v = l1 * v
+        let avx = 4.0 * vx + 5.0 * vz;
+        let avz = 5.0 * vx + 9.0 * vz;
+        assert!((avx - l1 * vx).abs() < 1e-4);
+        assert!((avz - l1 * vz).abs() < 1e-4);
     }
 }

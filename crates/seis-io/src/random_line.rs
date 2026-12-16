@@ -21,15 +21,24 @@ pub fn extract_random_line(
     let max_il = survey.n_il().saturating_sub(1) as f32;
     let max_xl = survey.n_xl().saturating_sub(1) as f32;
     let n_z = survey.n_z();
+    if survey.n_il() == 0 || survey.n_xl() == 0 || n_z == 0 {
+        return RandomLineSection {
+            trace_coords: Vec::new(),
+            slice: SliceData::new(SliceAxis::Inline, 0, 0, 0, Vec::new()),
+        };
+    }
 
     let mut coords: Vec<[f32; 2]> = Vec::new();
     for seg in waypoints.windows(2) {
         let a = seg[0];
         let b = seg[1];
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+            continue;
+        }
         let di = b[0] - a[0];
         let dx = b[1] - a[1];
         let dist = (di * di + dx * dx).sqrt();
-        let steps = (dist.ceil() as usize).max(1);
+        let steps = (dist.ceil() as usize).clamp(1, 16_384);
         let start_k = if coords.is_empty() { 0 } else { 1 };
         for k in start_k..=steps {
             let t = k as f32 / steps as f32;
@@ -48,9 +57,9 @@ pub fn extract_random_line(
     let mut values = vec![0.0f32; width * n_z];
 
     for (x_pos, &[il_f, xl_f]) in coords.iter().enumerate() {
-        let i0 = (il_f.floor() as usize).min(survey.n_il().saturating_sub(1));
+        let i0 = (il_f.floor().max(0.0) as usize).min(survey.n_il().saturating_sub(1));
         let i1 = (i0 + 1).min(survey.n_il().saturating_sub(1));
-        let x0 = (xl_f.floor() as usize).min(survey.n_xl().saturating_sub(1));
+        let x0 = (xl_f.floor().max(0.0) as usize).min(survey.n_xl().saturating_sub(1));
         let x1 = (x0 + 1).min(survey.n_xl().saturating_sub(1));
         let fi = (il_f - i0 as f32).clamp(0.0, 1.0);
         let fx = (xl_f - x0 as f32).clamp(0.0, 1.0);
@@ -61,8 +70,12 @@ pub fn extract_random_line(
         let t11 = volume.read_trace(i1, x1);
 
         for z in 0..n_z {
-            let v0 = t00[z] * (1.0 - fx) + t01[z] * fx;
-            let v1 = t10[z] * (1.0 - fx) + t11[z] * fx;
+            let v00 = t00.get(z).copied().unwrap_or(0.0);
+            let v01 = t01.get(z).copied().unwrap_or(0.0);
+            let v10 = t10.get(z).copied().unwrap_or(0.0);
+            let v11 = t11.get(z).copied().unwrap_or(0.0);
+            let v0 = v00 * (1.0 - fx) + v01 * fx;
+            let v1 = v10 * (1.0 - fx) + v11 * fx;
             values[z * width + x_pos] = v0 * (1.0 - fi) + v1 * fi;
         }
     }

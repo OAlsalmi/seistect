@@ -339,7 +339,12 @@ fn compute_relative_acoustic_impedance(
     let mut filter = vec![Complex::new(0.0f32, 0.0f32); fft_len];
     let half = fft_len / 2;
     for k in 1..fft_len {
-        let signed_bin = if k <= half {
+        if fft_len % 2 == 0 && k == half {
+            // Preserve exact Hermitian symmetry for real-valued IFFT at Nyquist.
+            filter[k] = Complex::new(0.0, 0.0);
+            continue;
+        }
+        let signed_bin = if k < half {
             k as f32
         } else {
             (k as isize - fft_len as isize) as f32
@@ -348,7 +353,7 @@ fn compute_relative_acoustic_impedance(
         let gain = if abs_freq <= lo - taper {
             0.0
         } else if abs_freq < lo {
-            0.5 * (1.0 - ((lo - abs_freq) / taper * PI).cos())
+            0.5 * (1.0 + ((lo - abs_freq) / taper * PI).cos())
         } else {
             1.0
         };
@@ -446,14 +451,14 @@ fn compute_bandpass(input: &VolumeBrick, dt_ms: f32, low_hz: f32, high_hz: f32) 
         let lo_gain = if freq <= low - taper {
             0.0
         } else if freq < low {
-            0.5 * (1.0 - ((low - freq) / taper * PI).cos())
+            0.5 * (1.0 + ((low - freq) / taper * PI).cos())
         } else {
             1.0
         };
         let hi_gain = if freq >= high + taper {
             0.0
         } else if freq > high {
-            0.5 * (1.0 - ((freq - high) / taper * PI).cos())
+            0.5 * (1.0 + ((freq - high) / taper * PI).cos())
         } else {
             1.0
         };
@@ -620,5 +625,51 @@ mod tests {
             smooth_zone > 0.95 && fault_zone < 0.65,
             "expected fault_zone ({fault_zone}) << smooth_zone ({smooth_zone})"
         );
+    }
+
+    #[test]
+    fn bandpass_passes_inband_and_attenuates_taper_stopband() {
+        // dt = 4 ms (Nyquist = 125 Hz), N = 256 -> df = 0.9765625 Hz
+        let n_z = 256;
+        let dt_ms = 4.0f32;
+        let dt_s = dt_ms * 0.001;
+        let make_sine = |freq_hz: f32| {
+            let mut b = VolumeBrick::zeros(1, 1, n_z);
+            for z in 0..n_z {
+                b.set(0, 0, z, (2.0 * PI * freq_hz * (z as f32) * dt_s).sin());
+            }
+            b
+        };
+        let rms_of = |b: &VolumeBrick| -> f32 {
+            let s: f32 = b.data.iter().map(|v| v * v).sum();
+            (s / b.data.len() as f32).sqrt()
+        };
+
+        let kind = AttributeKind::Bandpass {
+            low_hz: 15.0,
+            high_hz: 45.0,
+        };
+        // In-band (30 Hz) -> gain ~ 1.0
+        let in_in = make_sine(30.0);
+        let in_out = RustCpuBackend.compute_brick(&in_in, &kind, dt_ms);
+        let in_gain = rms_of(&in_out) / rms_of(&in_in);
+        assert!(in_gain > 0.95, "expected in-band gain ~1.0, got {in_gain}");
+
+        // Mid-taper near passband edge (13.5 Hz, taper = 4.5 Hz, so 13.5 is closer to 15 than 10.5)
+        // must have HIGHER gain than near stopband edge (11.5 Hz)!
+        let near_pass = make_sine(13.5);
+        let near_stop = make_sine(11.5);
+        let g_pass = rms_of(&RustCpuBackend.compute_brick(&near_pass, &kind, dt_ms)) / rms_of(&near_pass);
+        let g_stop = rms_of(&RustCpuBackend.compute_brick(&near_stop, &kind, dt_ms)) / rms_of(&near_stop);
+        assert!(
+            g_pass > 0.7 && g_stop < 0.3 && g_pass > g_stop,
+            "cosine taper must rise monotonically into passband: g_pass={g_pass}, g_stop={g_stop}"
+        );
+
+        // Deep stopband (4 Hz) -> gain ~ 0.0
+        let stop_in = make_sine(4.0);
+        let stop_out = RustCpuBackend.compute_brick(&stop_in, &kind, dt_ms);
+        let stop_gain = rms_of(&stop_out) / rms_of(&stop_in);
+        assert!(stop_gain < 0.05, "expected stopband gain ~0.0, got {stop_gain}");
     }
 }

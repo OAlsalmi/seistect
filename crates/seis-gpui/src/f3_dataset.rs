@@ -9,6 +9,7 @@ use seis_io::{BrickedVolume, VolumeStore};
 
 pub struct LoadedF3Dataset {
     pub volume: Box<dyn VolumeStore>,
+    pub sbrk_path: PathBuf,
     pub storage_label: String,
     pub header_text: String,
     pub status_msg: String,
@@ -236,8 +237,10 @@ pub fn try_load_f3_dataset() -> Option<LoadedF3Dataset> {
         mmu_picks
     );
 
+    let abs_sbrk_path = std::fs::canonicalize(&sbrk_path).unwrap_or(sbrk_path);
     Some(LoadedF3Dataset {
         volume: Box::new(vol),
+        sbrk_path: abs_sbrk_path,
         storage_label: format!("F3 MMAP {brick_dim}³"),
         header_text,
         status_msg,

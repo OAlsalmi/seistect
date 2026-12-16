@@ -10,10 +10,9 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
-use seis_attrib::AttributeKind;
-use seis_core::{ColormapPreset, SurvInfo, VolumeBrick};
+use seis_core::{SurvInfo, VolumeBrick};
 use seis_interp::Horizon3D;
-use seis_io::{InMemoryVolume, VolumeStore, extract_random_line};
+use seis_io::InMemoryVolume;
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
@@ -25,7 +24,7 @@ use crate::theme::{
 };
 use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenMethod {
     HaleSlope,
     Wu2022Iterative,
@@ -47,7 +46,7 @@ impl FlattenMethod {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenBackend {
     Mojo,
     Gpu,
@@ -72,14 +71,14 @@ impl FlattenBackend {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenDisplayMode {
     Original,
     Flattened,
     Rgt,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlattenerParams {
     pub method: FlattenMethod,
     pub backend: FlattenBackend,
@@ -269,10 +268,11 @@ impl SeisWorkstation {
 
         let (tx, rx) = async_channel::bounded::<Result<FlattenerArtifacts, String>>(1);
         let cancel_bg = cancel.clone();
+        let cache_root = self.project.cache_dir();
 
         thread::spawn(move || {
-            let job_dir = std::env::temp_dir().join(format!(
-                "seistect_flatten_{}_{}",
+            let job_dir = cache_root.join(format!(
+                "flatten_{}_{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -406,29 +406,35 @@ impl SeisWorkstation {
                                 m.p99_shift_samples
                             );
                             this.flattener_artifacts = Some(art.clone());
-                            // Register Flattened & RGT volumes as first-class cubes in the Multi-Volume Registry
-                            let flat_vol = std::sync::Arc::new(InMemoryVolume::new(
+                            // Register Flattened & RGT volumes into the Multi-Volume Registry,
+                            // spilling to project `.sbrk` on disk automatically when above RAM budget!
+                            let flat_mem = InMemoryVolume::new(
                                 art.survey.clone(),
                                 art.flattened_brick.clone(),
-                            ));
-                            let rgt_vol = std::sync::Arc::new(InMemoryVolume::new(
+                            );
+                            let rgt_mem = InMemoryVolume::new(
                                 art.survey.clone(),
                                 art.rgt_brick.clone(),
-                            ));
-                            this.volumes.upsert(
+                            );
+                            this.register_or_spill_volume(
                                 "Flattened Seismic (Wheeler)",
                                 seis_io::VolumeRole::Flattened,
                                 format!("RAM ({})", art.metrics.backend),
-                                format!("Flattener {} ({:.2}s)", art.metrics.method, art.metrics.elapsed_ms / 1000.0),
-                                flat_vol,
+                                format!(
+                                    "Flattener {} ({:.2}s)",
+                                    art.metrics.method,
+                                    art.metrics.elapsed_ms / 1000.0
+                                ),
+                                flat_mem,
                             );
-                            this.volumes.upsert(
+                            this.register_or_spill_volume(
                                 "Relative Geologic Time (RGT)",
                                 seis_io::VolumeRole::RelativeGeologicTime,
                                 format!("RAM ({})", art.metrics.backend),
                                 format!("Flattener {} u1", art.metrics.method),
-                                rgt_vol,
+                                rgt_mem,
                             );
+                            this.has_unsaved_changes = true;
                             // Automatically switch into Flattened (Wheeler/Stratal) view so user immediately sees the flattened cube!
                             this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
                             this.push_toast(
@@ -454,90 +460,77 @@ impl SeisWorkstation {
         }));
     }
 
-    /// Instantly switch the active 3D/2D seismic cube between Original, Flattened (Wheeler), and RGT (u1).
+    /// Instantly switch the active 3D/2D seismic cube between Original, Flattened (Wheeler), and RGT (u1),
+    /// keeping `self.volumes` registry and `self.volume` completely synchronized.
     pub fn set_flatten_display_mode(&mut self, mode: FlattenDisplayMode) {
         if mode == self.flatten_display_mode && mode == FlattenDisplayMode::Original {
             return;
         }
         match mode {
             FlattenDisplayMode::Original => {
-                if let Some((orig, label)) = self.flatten_original_backup.take() {
-                    self.volume = orig;
-                    self.storage_label = label;
-                }
+                let raw_id = self.volumes.primary_raw().meta.id;
+                self.flatten_original_backup = None;
+                self.select_volume(raw_id);
                 self.flatten_display_mode = FlattenDisplayMode::Original;
-                self.primary_attrib = AttributeKind::RawAmplitude;
-                self.primary_mapper.preset = ColormapPreset::SeismicRwb;
                 self.status_msg = "Viewing Original Structural Seismic Volume".into();
             }
             FlattenDisplayMode::Flattened => {
-                let Some(art) = &self.flattener_artifacts else {
+                if let Some(existing) = self.volumes.get_by_role(seis_io::VolumeRole::Flattened) {
+                    let flat_id = existing.meta.id;
+                    self.select_volume(flat_id);
+                    self.flatten_display_mode = FlattenDisplayMode::Flattened;
+                } else if let Some(art) = self.flattener_artifacts.clone() {
+                    let flat_id = self.volumes.upsert(
+                        "Flattened Seismic (Wheeler)",
+                        seis_io::VolumeRole::Flattened,
+                        format!("Flattened ({})", art.metrics.backend),
+                        format!("3D Flattener ({:.2}s)", art.metrics.elapsed_ms / 1000.0),
+                        std::sync::Arc::new(InMemoryVolume::new(
+                            art.survey.clone(),
+                            art.flattened_brick.clone(),
+                        )),
+                    );
+                    self.select_volume(flat_id);
+                    self.flatten_display_mode = FlattenDisplayMode::Flattened;
+                } else {
                     return;
-                };
-                let flat_vol: Box<dyn VolumeStore> = Box::new(InMemoryVolume::new(
-                    art.survey.clone(),
-                    art.flattened_brick.clone(),
-                ));
-                let prev = std::mem::replace(&mut self.volume, flat_vol);
-                let prev_lbl = std::mem::replace(
-                    &mut self.storage_label,
-                    format!("Flattened ({})", art.metrics.backend),
-                );
-                if self.flatten_original_backup.is_none() {
-                    self.flatten_original_backup = Some((prev, prev_lbl));
                 }
-                self.flatten_display_mode = FlattenDisplayMode::Flattened;
-                self.primary_attrib = AttributeKind::RawAmplitude;
-                self.primary_mapper.preset = ColormapPreset::SeismicRwb;
-                self.status_msg = format!(
-                    "Viewing Flattened Wheeler/Stratal Volume ({:.2}s · {}) — scrub Z-slice for paleogeographic stratal slices!",
-                    art.metrics.elapsed_ms / 1000.0,
-                    art.metrics.backend
-                );
+                self.status_msg =
+                    "Viewing Flattened Wheeler/Stratal Volume — scrub Z-slice for paleogeographic stratal slices!"
+                        .into();
             }
             FlattenDisplayMode::Rgt => {
-                let Some(art) = &self.flattener_artifacts else {
+                if let Some(existing) = self
+                    .volumes
+                    .get_by_role(seis_io::VolumeRole::RelativeGeologicTime)
+                {
+                    let rgt_id = existing.meta.id;
+                    self.select_volume(rgt_id);
+                    self.flatten_display_mode = FlattenDisplayMode::Rgt;
+                } else if let Some(art) = self.flattener_artifacts.clone() {
+                    let rgt_id = self.volumes.upsert(
+                        "Relative Geologic Time (RGT u1)",
+                        seis_io::VolumeRole::RelativeGeologicTime,
+                        format!("RGT u1 ({})", art.metrics.backend),
+                        format!("3D Flattener RGT ({:.2}s)", art.metrics.elapsed_ms / 1000.0),
+                        std::sync::Arc::new(InMemoryVolume::new(
+                            art.survey.clone(),
+                            art.rgt_brick.clone(),
+                        )),
+                    );
+                    self.select_volume(rgt_id);
+                    self.flatten_display_mode = FlattenDisplayMode::Rgt;
+                } else {
                     return;
-                };
-                let rgt_vol: Box<dyn VolumeStore> = Box::new(InMemoryVolume::new(
-                    art.survey.clone(),
-                    art.rgt_brick.clone(),
-                ));
-                let prev = std::mem::replace(&mut self.volume, rgt_vol);
-                let prev_lbl = std::mem::replace(
-                    &mut self.storage_label,
-                    format!("RGT u1 ({})", art.metrics.backend),
-                );
-                if self.flatten_original_backup.is_none() {
-                    self.flatten_original_backup = Some((prev, prev_lbl));
                 }
-                self.flatten_display_mode = FlattenDisplayMode::Rgt;
-                self.primary_attrib = AttributeKind::RawAmplitude;
-                self.primary_mapper.preset = ColormapPreset::Spectrum;
-                self.primary_mapper.symmetric = false;
+                let s = self.volume.survey();
                 self.status_msg = format!(
                     "Viewing 3D Relative Geologic Time (RGT u1) — {:.0}..{:.0} {}",
-                    art.survey.z.start,
-                    art.survey.z.stop(),
-                    art.survey.z_domain.unit_label()
+                    s.z.start,
+                    s.z.stop(),
+                    s.z_domain.unit_label()
                 );
             }
-        }
-
-        self.engine.invalidate();
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
-        self.dirty_random_img = true;
-        self.dirty_volume_3d = true;
-        self.dirty_section_2d = true;
-        self.dirty_luts = true;
-        self.refresh_all_slices();
-        if mode == FlattenDisplayMode::Rgt {
-            let s = self.volume.survey();
-            self.primary_mapper.symmetric = false;
-            self.primary_mapper.clip_min = s.z.start;
-            self.primary_mapper.clip_max = s.z.stop();
-        } else {
-            self.auto_clip_primary();
         }
     }
 

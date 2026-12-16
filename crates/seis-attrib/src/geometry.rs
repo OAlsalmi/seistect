@@ -125,6 +125,9 @@ pub fn compute_dip_guided_variance(
     let stride_il = n_xl * n_z;
 
     let mut out = VolumeBrick::zeros(n_il, n_xl, n_z);
+    if n_il == 0 || n_xl == 0 || n_z == 0 {
+        return out;
+    }
     out.data
         .par_chunks_mut(stride_il)
         .enumerate()
@@ -132,8 +135,9 @@ pub fn compute_dip_guided_variance(
             let mut offsets = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
             for di in -r..=r {
                 let ni = (il as isize + di).clamp(0, (n_il - 1) as isize) as usize;
+                let eff_di = (ni as isize - il as isize) as f32;
                 for dx in -r..=r {
-                    offsets.push((di, dx, ni));
+                    offsets.push((eff_di, dx, ni));
                 }
             }
 
@@ -158,9 +162,10 @@ pub fn compute_dip_guided_variance(
                         let mut sum_sq = 0.0f64;
                         let mut cnt = 0usize;
 
-                        for &(di, dx, ni) in &offsets {
+                        for &(eff_di, dx, ni) in &offsets {
                             let nx = (xl as isize + dx).clamp(0, (n_xl - 1) as isize) as usize;
-                            let zf = (z_base as f32 + p_il * di as f32 + p_xl * dx as f32)
+                            let eff_dx = (nx as isize - xl as isize) as f32;
+                            let zf = (z_base as f32 + p_il * eff_di + p_xl * eff_dx)
                                 .clamp(0.0, (n_z - 1) as f32);
                             let z0 = zf.floor() as usize;
                             let z1 = (z0 + 1).min(n_z - 1);

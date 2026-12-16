@@ -1,7 +1,9 @@
+pub mod chat;
 pub mod ipc;
 pub mod kernel;
 pub mod mcp;
 pub mod probes;
+pub mod process;
 
 pub use ipc::{
     BridgeClientError, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,

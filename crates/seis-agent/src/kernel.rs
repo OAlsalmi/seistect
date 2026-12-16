@@ -295,37 +295,41 @@ pub enum AgentCommand {
         output_path: String,
     },
     GetLiveUiState,
+    SaveProject {
+        directory: Option<String>,
+    },
 }
 
 impl AgentCommand {
     /// Returns `true` for commands that mutate workspace state or drive the live desktop UI.
     /// Read-only queries, statistical probes, oracles, and visual captures return `false`.
     pub fn is_mutating(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::ManageSlices { action, .. } => !action.eq_ignore_ascii_case("list"),
+            Self::ManageHorizon { action, .. } => !action.eq_ignore_ascii_case("isopach"),
             Self::ComputeDipVolumes
-                | Self::ComputeSweetnessDag
-                | Self::SeedAndTrackHorizon { .. }
-                | Self::ExtractGeobodies { .. }
-                | Self::RunDiscoveryScan
-                | Self::ReviewHypothesis { .. }
-                | Self::FocusGrid { .. }
-                | Self::SetCamera { .. }
-                | Self::OpenVizWindow { .. }
-                | Self::SelectVolume { .. }
-                | Self::ComputeAttributeVolume { .. }
-                | Self::ConfigureRgbBlend { .. }
-                | Self::ManageTabs { .. }
-                | Self::SetDisplay { .. }
-                | Self::SetObjectVisibility { .. }
-                | Self::ManageHorizon { .. }
-                | Self::AddFaultStick { .. }
-                | Self::AddPointPick { .. }
-                | Self::SetCrossplot { .. }
-                | Self::BuildHorizonRgt { .. }
-                | Self::ExportArtifact { .. }
-                | Self::ManageSlices { .. }
-        )
+            | Self::ComputeSweetnessDag
+            | Self::SeedAndTrackHorizon { .. }
+            | Self::ExtractGeobodies { .. }
+            | Self::RunDiscoveryScan
+            | Self::ReviewHypothesis { .. }
+            | Self::FocusGrid { .. }
+            | Self::SetCamera { .. }
+            | Self::OpenVizWindow { .. }
+            | Self::SelectVolume { .. }
+            | Self::ComputeAttributeVolume { .. }
+            | Self::ConfigureRgbBlend { .. }
+            | Self::ManageTabs { .. }
+            | Self::SetDisplay { .. }
+            | Self::SetObjectVisibility { .. }
+            | Self::AddFaultStick { .. }
+            | Self::AddPointPick { .. }
+            | Self::SetCrossplot { .. }
+            | Self::BuildHorizonRgt { .. }
+            | Self::ExportArtifact { .. }
+            | Self::SaveProject { .. } => true,
+            _ => false,
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -368,6 +372,7 @@ impl AgentCommand {
             Self::ManageSlices { .. } => "manage_slices",
             Self::CaptureLiveViewport { .. } => "capture_live_viewport",
             Self::GetLiveUiState => "get_live_ui_state",
+            Self::SaveProject { .. } => "save_project",
         }
     }
 }
@@ -591,6 +596,7 @@ impl<'a> DomainViewMut<'a> {
                     },
                     "active_volume_id": self.volumes.active_id().0,
                     "volumes": self.volumes.entries().iter().map(|e| &e.meta).collect::<Vec<_>>(),
+                    "total_volume_ram_bytes": self.volumes.total_ram_bytes(),
                     "horizons": self.horizons.iter().map(|h| json!({
                         "name": h.name,
                         "pick_count": h.pick_count(),
@@ -1817,6 +1823,13 @@ impl<'a> DomainViewMut<'a> {
                             "crossings": crossings,
                         })
                     }
+                    "select" => {
+                        json!({
+                            "selected": self.horizons[idx].name,
+                            "index": idx,
+                            "applied_to_gui": false
+                        })
+                    }
                     "delete" => {
                         let removed = self.horizons.remove(idx);
                         flags.interp_changed = true;
@@ -2158,6 +2171,7 @@ impl<'a> DomainViewMut<'a> {
                 json!({
                     "execution_mode": execution_mode,
                     "live_gui_capture": false,
+                    "path": meta.path,
                     "fallback_probe": meta,
                 })
             }
@@ -2166,6 +2180,13 @@ impl<'a> DomainViewMut<'a> {
                 "execution_mode": execution_mode,
                 "gui_attached": false,
                 "active_volume_id": self.volumes.active_id().0,
+            }),
+
+            AgentCommand::SaveProject { directory } => json!({
+                "execution_mode": execution_mode,
+                "saved": false,
+                "directory": directory,
+                "note": "Project directory saving requires a live SeisTect desktop window.",
             }),
         };
         Ok((val, flags))

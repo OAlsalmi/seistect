@@ -1,0 +1,1529 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use glam::Vec3;
+use seis_attrib::{AttributeKind, GsdMode};
+use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SurvInfo};
+use seis_interp::{
+    FaultSurface, Geobody3D, GeologicalHypothesis, Horizon3D, PointSet3D, SeedPoint,
+    TrackerConfig, WellBore,
+};
+use seis_io::{
+    BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RecentProjectEntry,
+    SharedVolume, VolumeBacking, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
+    extract_random_line, format_bytes, load_recent_projects, load_segy_file, read_f32_vec,
+    record_recent_project, sanitize_slug, unix_now, write_f32_slice_atomic, write_json_atomic,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::agent_chat::{UiChatImage, UiChatMessage, UiToolCall};
+use crate::flattener_ui::{FlattenDisplayMode, FlattenerMetrics, FlattenerParams};
+use crate::rgb_blend_dialog::{
+    RgbBlendDialogState, RgbProbeGeometry, RgbScalingMode, RgbSourceMode,
+};
+use crate::slice_dialog::{SceneSliceObject, SliceSource};
+use crate::state::{DrawerTab, RibbonTab, SeisWorkstation, ToastLevel};
+use crate::viz_tabs::VizWindow;
+
+pub const PROJECT_MANIFEST_VERSION: u32 = 3;
+
+/// Serializable volume catalog entry stored in `project.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedVolumeEntry {
+    pub id: usize,
+    pub name: String,
+    pub role: VolumeRole,
+    pub storage_label: String,
+    pub provenance: String,
+    pub backing: VolumeBacking,
+}
+
+/// Serializable 3D volume raymarching parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedVolumeRenderParams {
+    pub enabled: bool,
+    pub deadband: f32,
+    pub density: f32,
+    pub steps: u32,
+    pub crop_il: [f32; 2],
+    pub crop_xl: [f32; 2],
+    pub crop_z: [f32; 2],
+}
+
+/// Serializable user-added 3D extra slice object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedExtraSlice {
+    pub id: u64,
+    pub name: String,
+    pub axis: SliceAxis,
+    pub index: usize,
+    pub source: SliceSource,
+    pub mapper: ColorMapper,
+    pub visible: bool,
+    pub border_color: [f32; 4],
+}
+
+/// Serializable RGB Spectral Blend / Horizon Probe configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRgbConfig {
+    pub configured: bool,
+    pub source_mode: RgbSourceMode,
+    pub geometry: RgbProbeGeometry,
+    pub input_volume_id: usize,
+    pub freqs_hz: [f32; 3],
+    pub cycles: f32,
+    pub phase_deg: f32,
+    pub gsd_mode: GsdMode,
+    pub max_filter_len: f32,
+    pub save_gsd_volumes: bool,
+    pub vol_r_id: usize,
+    pub vol_g_id: usize,
+    pub vol_b_id: usize,
+    pub horizon_idx: usize,
+    pub top_horizon_idx: usize,
+    pub base_horizon_idx: usize,
+    pub stratal_alpha: f32,
+    pub probe_half_window: usize,
+    pub smooth_horizon: bool,
+    pub fill_horizon_gaps: bool,
+    pub scaling_mode: RgbScalingMode,
+    pub clip_pct: f32,
+    pub log_scale: bool,
+}
+
+impl SavedRgbConfig {
+    pub fn from_dialog(d: &RgbBlendDialogState) -> Self {
+        Self {
+            configured: d.configured,
+            source_mode: d.source_mode,
+            geometry: d.geometry,
+            input_volume_id: d.input_volume_id.0,
+            freqs_hz: d.freqs_hz,
+            cycles: d.cycles,
+            phase_deg: d.phase_deg,
+            gsd_mode: d.gsd_mode,
+            max_filter_len: d.max_filter_len,
+            save_gsd_volumes: d.save_gsd_volumes,
+            vol_r_id: d.vol_r_id.0,
+            vol_g_id: d.vol_g_id.0,
+            vol_b_id: d.vol_b_id.0,
+            horizon_idx: d.horizon_idx,
+            top_horizon_idx: d.top_horizon_idx,
+            base_horizon_idx: d.base_horizon_idx,
+            stratal_alpha: d.stratal_alpha,
+            probe_half_window: d.probe_half_window,
+            smooth_horizon: d.smooth_horizon,
+            fill_horizon_gaps: d.fill_horizon_gaps,
+            scaling_mode: d.scaling_mode,
+            clip_pct: d.clip_pct,
+            log_scale: d.log_scale,
+        }
+    }
+
+    pub fn apply_to_dialog(&self, d: &mut RgbBlendDialogState) {
+        d.open = false;
+        d.configured = self.configured;
+        d.source_mode = self.source_mode;
+        d.geometry = self.geometry;
+        d.input_volume_id = VolumeId(self.input_volume_id);
+        d.freqs_hz = self.freqs_hz;
+        d.cycles = self.cycles;
+        d.phase_deg = self.phase_deg;
+        d.gsd_mode = self.gsd_mode;
+        d.max_filter_len = self.max_filter_len;
+        d.save_gsd_volumes = self.save_gsd_volumes;
+        d.vol_r_id = VolumeId(self.vol_r_id);
+        d.vol_g_id = VolumeId(self.vol_g_id);
+        d.vol_b_id = VolumeId(self.vol_b_id);
+        d.horizon_idx = self.horizon_idx;
+        d.top_horizon_idx = self.top_horizon_idx;
+        d.base_horizon_idx = self.base_horizon_idx;
+        d.stratal_alpha = self.stratal_alpha;
+        d.probe_half_window = self.probe_half_window;
+        d.smooth_horizon = self.smooth_horizon;
+        d.fill_horizon_gaps = self.fill_horizon_gaps;
+        d.scaling_mode = self.scaling_mode;
+        d.clip_pct = self.clip_pct;
+        d.log_scale = self.log_scale;
+        d.spectrum_vol_id = None;
+        d.spectrum = None;
+        d.spectrum_loading = false;
+    }
+}
+
+/// Top-level `project.json` manifest (schema v3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    pub version: u32,
+    pub name: String,
+    pub created_unix: u64,
+    pub modified_unix: u64,
+    pub survey: SurvInfo,
+    pub header_text: String,
+    pub volumes: Vec<SavedVolumeEntry>,
+    pub active_volume_id: usize,
+    pub il_idx: usize,
+    pub xl_idx: usize,
+    pub z_idx: usize,
+    pub z_exaggeration: f32,
+    pub show_bbox: bool,
+    pub smooth_interp: bool,
+    pub primary_attrib: AttributeKind,
+    pub overlay_attrib: AttributeKind,
+    pub overlay_enabled: bool,
+    pub primary_mapper: ColorMapper,
+    pub overlay_mapper: ColorMapper,
+    pub vol_render: SavedVolumeRenderParams,
+    #[serde(default)]
+    pub extra_slices: Vec<SavedExtraSlice>,
+    pub rgb_config: SavedRgbConfig,
+    pub tracker_cfg: TrackerConfig,
+    pub dip_guided_tracking: bool,
+    #[serde(default)]
+    pub random_waypoints: Vec<[f32; 2]>,
+    pub flattener_params: FlattenerParams,
+    #[serde(default)]
+    pub flattener_metrics: Option<FlattenerMetrics>,
+    pub flatten_display_mode: FlattenDisplayMode,
+    pub active_horizon: usize,
+    pub active_fault: usize,
+    pub active_pointset: usize,
+    pub active_well: usize,
+    pub xplot_x_curve: String,
+    pub xplot_y_curve: String,
+    pub log_fixed_scale: bool,
+    pub log_wavelet_hz: f32,
+    pub wheeler_cmap: ColormapPreset,
+    #[serde(default)]
+    pub pinned_log_wells: Vec<usize>,
+    #[serde(default)]
+    pub pinned_log_tracks: Vec<String>,
+}
+
+/// Complete UI window, tab, split, camera, and pane layout persisted in `state/layout.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLayoutState {
+    pub camera_target: [f32; 3],
+    pub camera_yaw: f32,
+    pub camera_pitch: f32,
+    pub camera_distance: f32,
+    pub viz_tabs: Vec<VizWindow>,
+    pub active_viz_tab: usize,
+    #[serde(default)]
+    pub secondary_viz_tab: Option<usize>,
+    #[serde(default)]
+    pub split_left_tab: Option<usize>,
+    #[serde(default)]
+    pub split_right_tab: Option<usize>,
+    pub tile_split_mode: bool,
+    pub split_ratio: f32,
+    pub ribbon_tab: RibbonTab,
+    pub ribbon_collapsed: bool,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub inspector_open: bool,
+    pub inspector_width: f32,
+    pub drawer_open: bool,
+    pub drawer_height: f32,
+    pub drawer_tab: DrawerTab,
+    pub agent_chat_open: bool,
+    pub agent_chat_width: f32,
+    pub tree_open_surveys: bool,
+    pub tree_open_surfaces: bool,
+    pub tree_open_faults: bool,
+    pub tree_open_points: bool,
+    pub tree_open_wells: bool,
+    pub tree_open_geobodies: bool,
+    pub tree_open_hypotheses: bool,
+    pub tree_filter_compatible: bool,
+    #[serde(default)]
+    pub expanded_wells: Vec<bool>,
+}
+
+/// Compact horizon metadata written to `interp/horizons.json`; dense `z_grid` lives in a binary `.f32` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedHorizonMeta {
+    pub name: String,
+    pub color: [f32; 4],
+    pub visible: bool,
+    #[serde(default)]
+    pub color_by_depth: bool,
+    pub n_il: usize,
+    pub n_xl: usize,
+    pub seeds: Vec<SeedPoint>,
+    pub z_grid_rel_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedChatToolCall {
+    pub call_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub source: String,
+    pub arguments_preview: String,
+    #[serde(default)]
+    pub ok: Option<bool>,
+    pub summary: String,
+    pub output_pretty: String,
+    #[serde(default)]
+    pub focus_grid: Option<[usize; 3]>,
+    #[serde(default)]
+    pub locations: Vec<seis_agent::chat::ToolLocation>,
+    #[serde(default)]
+    pub diffs: Vec<seis_agent::chat::ToolDiffBlock>,
+    #[serde(default)]
+    pub terminal: Option<seis_agent::chat::ToolTerminalOutput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum SavedChatMessage {
+    User {
+        text: String,
+        #[serde(default)]
+        images: Vec<seis_agent::chat::ChatImage>,
+    },
+    Assistant {
+        backend: String,
+        text: String,
+        #[serde(default)]
+        thinking: String,
+        #[serde(default)]
+        plan: Vec<seis_agent::chat::PlanItem>,
+        #[serde(default)]
+        tool_calls: Vec<SavedChatToolCall>,
+        #[serde(default)]
+        images: Vec<seis_agent::chat::ChatImage>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedChatHistory {
+    pub saved_unix: u64,
+    pub messages: Vec<SavedChatMessage>,
+}
+
+/// Lightweight periodic crash-recovery snapshot (`state/autosave.json`, never rewrites `.sbrk`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutosaveSnapshot {
+    pub saved_unix: u64,
+    pub layout: WorkspaceLayoutState,
+    pub il_idx: usize,
+    pub xl_idx: usize,
+    pub z_idx: usize,
+    pub faults: Vec<FaultSurface>,
+    pub point_sets: Vec<PointSet3D>,
+    pub hypotheses: Vec<GeologicalHypothesis>,
+}
+
+/// Save horizons with binary little-endian `.f32` grids inside `interp/horizons/`.
+pub fn save_horizons_binary(ws: &ProjectWorkspace, horizons: &[Horizon3D]) -> Result<(), String> {
+    let mut metas = Vec::with_capacity(horizons.len());
+    for (idx, h) in horizons.iter().enumerate() {
+        let rel = format!("interp/horizons/h_{idx:03}_{}.f32", sanitize_slug(&h.name));
+        let abs = ws.resolve_rel_path(&rel)?;
+        write_f32_slice_atomic(&abs, &h.z_grid).map_err(|e| e.to_string())?;
+        metas.push(SavedHorizonMeta {
+            name: h.name.clone(),
+            color: h.color,
+            visible: h.visible,
+            color_by_depth: h.color_by_depth,
+            n_il: h.n_il,
+            n_xl: h.n_xl,
+            seeds: h.seeds.clone(),
+            z_grid_rel_path: rel,
+        });
+    }
+    write_json_atomic(&ws.interp_dir().join("horizons.json"), &metas).map_err(|e| e.to_string())
+}
+
+/// Load horizons and their binary `.f32` grids from `interp/horizons.json`.
+pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, String> {
+    let meta_path = ws.interp_dir().join("horizons.json");
+    if !meta_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let txt = fs::read_to_string(&meta_path).map_err(|e| e.to_string())?;
+    let metas: Vec<SavedHorizonMeta> = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(metas.len());
+    for m in metas {
+        let abs = ws.resolve_rel_path(&m.z_grid_rel_path)?;
+        let expected = m.n_il.saturating_mul(m.n_xl);
+        let mut z_grid = read_f32_vec(&abs).unwrap_or_else(|_| vec![f32::NAN; expected]);
+        if z_grid.len() != expected {
+            z_grid.resize(expected, f32::NAN);
+        }
+        out.push(Horizon3D {
+            name: m.name,
+            color: m.color,
+            visible: m.visible,
+            color_by_depth: m.color_by_depth,
+            n_il: m.n_il,
+            n_xl: m.n_xl,
+            z_grid,
+            seeds: m.seeds,
+        });
+    }
+    Ok(out)
+}
+
+pub fn save_chat_history(ws: &ProjectWorkspace, messages: &[UiChatMessage]) -> Result<(), String> {
+    let saved_msgs: Vec<SavedChatMessage> = messages
+        .iter()
+        .map(|m| match m {
+            UiChatMessage::User { text, images } => SavedChatMessage::User {
+                text: text.clone(),
+                images: images.iter().map(|i| i.raw.clone()).collect(),
+            },
+            UiChatMessage::Assistant {
+                backend,
+                text,
+                thinking,
+                plan,
+                tool_calls,
+                images,
+                error,
+                ..
+            } => SavedChatMessage::Assistant {
+                backend: backend.clone(),
+                text: text.clone(),
+                thinking: thinking.clone(),
+                plan: plan.clone(),
+                tool_calls: tool_calls
+                    .iter()
+                    .map(|tc| SavedChatToolCall {
+                        call_id: tc.call_id.clone(),
+                        name: tc.name.clone(),
+                        kind: tc.kind.clone(),
+                        source: tc.source.clone(),
+                        arguments_preview: tc.arguments_preview.clone(),
+                        ok: tc.ok,
+                        summary: tc.summary.clone(),
+                        output_pretty: tc.output_pretty.clone(),
+                        focus_grid: tc.focus_grid,
+                        locations: tc.locations.clone(),
+                        diffs: tc.diffs.clone(),
+                        terminal: tc.terminal.clone(),
+                    })
+                    .collect(),
+                images: images.iter().map(|i| i.raw.clone()).collect(),
+                error: error.clone(),
+            },
+        })
+        .collect();
+    let payload = SavedChatHistory {
+        saved_unix: unix_now(),
+        messages: saved_msgs,
+    };
+    write_json_atomic(&ws.chat_history_path(), &payload).map_err(|e| e.to_string())
+}
+
+pub fn load_chat_history(ws: &ProjectWorkspace) -> Vec<UiChatMessage> {
+    let path = ws.chat_history_path();
+    let Ok(txt) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(payload) = serde_json::from_str::<SavedChatHistory>(&txt) else {
+        return Vec::new();
+    };
+    payload
+        .messages
+        .into_iter()
+        .map(|m| match m {
+            SavedChatMessage::User { text, images } => UiChatMessage::User {
+                text,
+                images: images
+                    .into_iter()
+                    .map(UiChatImage::from_chat_image)
+                    .collect(),
+            },
+            SavedChatMessage::Assistant {
+                backend,
+                text,
+                thinking,
+                plan,
+                tool_calls,
+                images,
+                error,
+            } => UiChatMessage::Assistant {
+                backend,
+                text,
+                thinking,
+                show_thinking: false,
+                plan,
+                tool_calls: tool_calls
+                    .into_iter()
+                    .map(|tc| UiToolCall {
+                        call_id: tc.call_id,
+                        name: tc.name,
+                        kind: tc.kind,
+                        source: tc.source,
+                        arguments_preview: tc.arguments_preview,
+                        ok: tc.ok,
+                        summary: tc.summary,
+                        output_pretty: tc.output_pretty,
+                        expanded: false,
+                        focus_grid: tc.focus_grid,
+                        locations: tc.locations,
+                        diffs: tc.diffs,
+                        terminal: tc.terminal,
+                    })
+                    .collect(),
+                images: images
+                    .into_iter()
+                    .map(UiChatImage::from_chat_image)
+                    .collect(),
+                error,
+            },
+        })
+        .collect()
+}
+
+pub fn save_provenance_jsonl(
+    ws: &ProjectWorkspace,
+    entries: &[seis_agent::ProvenanceEntry],
+) -> Result<(), String> {
+    let mut out = String::new();
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    seis_io::write_bytes_atomic(&ws.provenance_path(), out.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn load_provenance_jsonl(ws: &ProjectWorkspace) -> Vec<seis_agent::ProvenanceEntry> {
+    let Ok(txt) = fs::read_to_string(ws.provenance_path()) else {
+        return Vec::new();
+    };
+    txt.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<seis_agent::ProvenanceEntry>(l).ok())
+        .collect()
+}
+
+impl SeisWorkstation {
+    /// Register a newly computed `InMemoryVolume`, automatically spilling it to `<project>/volumes/*.sbrk`
+    /// (`BrickedVolume` mmap) if the cube size or total derived RAM exceeds the project's auto-spill budget.
+    pub fn register_or_spill_volume(
+        &mut self,
+        name: impl Into<String>,
+        role: VolumeRole,
+        ram_storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        mem_vol: InMemoryVolume,
+    ) -> VolumeId {
+        let name_str = name.into();
+        let ram_label = ram_storage_label.into();
+        let prov_str = provenance.into();
+        let s = mem_vol.survey();
+        let cube_bytes = (s.n_il() as u64)
+            .saturating_mul(s.n_xl() as u64)
+            .saturating_mul(s.n_z() as u64)
+            .saturating_mul(4);
+
+        if self
+            .project
+            .should_auto_spill(cube_bytes, self.volumes.derived_ram_bytes())
+        {
+            let next_id = self
+                .volumes
+                .entries()
+                .iter()
+                .find(|e| e.meta.role == role && e.meta.name == name_str)
+                .map(|e| e.meta.id.0)
+                .unwrap_or_else(|| self.volumes.next_volume_id());
+            let rel_path = self.project.allocate_volume_rel_path(next_id, &name_str);
+            if let Ok(abs_path) = self.project.resolve_rel_path(&rel_path)
+                && let Ok(bricked) =
+                    BrickedVolume::write_from_store_atomic(&abs_path, &mem_vol, DEFAULT_BRICK_DIM)
+            {
+                let old_rel = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == role && e.meta.name == name_str)
+                    .and_then(|e| e.meta.backing.project_rel_path().map(str::to_string));
+                let lbl = bricked.storage_badge_label();
+                let id = self.volumes.upsert_with_backing(
+                    name_str,
+                    role,
+                    lbl,
+                    prov_str,
+                    VolumeBacking::ProjectBricked { rel_path },
+                    Arc::new(bricked),
+                );
+                if let Some(old_r) = old_rel
+                    && let Ok(old_abs) = self.project.resolve_rel_path(&old_r)
+                {
+                    self.project.schedule_gc(old_abs);
+                }
+                return id;
+            }
+        }
+
+        self.volumes.upsert_with_backing(
+            name_str,
+            role,
+            ram_label,
+            prov_str,
+            VolumeBacking::Memory,
+            Arc::new(mem_vol),
+        )
+    }
+
+    /// Move a RAM-backed volume onto `<project>/volumes/*.sbrk` and mount it via `Mmap`, freeing RAM immediately.
+    pub fn move_volume_to_disk(&mut self, id: VolumeId) -> Result<String, String> {
+        let Some(entry) = self.volumes.get(id).cloned() else {
+            return Err(format!("Volume #{:?} not found", id));
+        };
+        if matches!(entry.meta.backing, VolumeBacking::ProjectBricked { .. }) {
+            return Ok(format!("'{}' is already stored in project disk (.sbrk)", entry.meta.name));
+        }
+        let rel_path = self.project.allocate_volume_rel_path(id.0, &entry.meta.name);
+        let abs_path = self.project.resolve_rel_path(&rel_path)?;
+        let bricked =
+            BrickedVolume::write_from_store_atomic(&abs_path, entry.store.as_ref(), DEFAULT_BRICK_DIM)
+                .map_err(|e| format!("Failed writing .sbrk: {e}"))?;
+        let label = bricked.storage_badge_label();
+        let arc_store: Arc<dyn VolumeStore> = Arc::new(bricked);
+        self.volumes.replace_store_with_backing(
+            id,
+            label.clone(),
+            VolumeBacking::ProjectBricked {
+                rel_path: rel_path.clone(),
+            },
+            arc_store.clone(),
+        );
+        if self.volumes.active_id() == id {
+            self.volume = Box::new(SharedVolume(arc_store));
+            self.storage_label = label;
+            self.engine.invalidate();
+            self.trace_fft_cache = None;
+        }
+        self.has_unsaved_changes = true;
+        Ok(format!(
+            "Moved '{}' to project disk ({rel_path})",
+            entry.meta.name
+        ))
+    }
+
+    /// Pin a disk-backed `.sbrk` volume into RAM (`InMemoryVolume`) for maximum random-access speed.
+    pub fn pin_volume_in_ram(&mut self, id: VolumeId) -> Result<String, String> {
+        let Some(entry) = self.volumes.get(id).cloned() else {
+            return Err(format!("Volume #{:?} not found", id));
+        };
+        if matches!(entry.meta.backing, VolumeBacking::Memory) {
+            return Ok(format!("'{}' is already in RAM", entry.meta.name));
+        }
+        let s = entry.store.survey().clone();
+        let brick = entry.store.read_brick(s.full_sampling());
+        let mem = Arc::new(InMemoryVolume::new(s, brick));
+        self.volumes.replace_store_with_backing(
+            id,
+            "RAM Cube",
+            VolumeBacking::Memory,
+            mem.clone(),
+        );
+        if self.volumes.active_id() == id {
+            self.volume = Box::new(SharedVolume(mem));
+            self.storage_label = "RAM Cube".into();
+            self.engine.invalidate();
+            self.trace_fft_cache = None;
+        }
+        Ok(format!(
+            "Pinned '{}' into RAM ({})",
+            entry.meta.name,
+            format_bytes(entry.cube_bytes())
+        ))
+    }
+
+    /// Import a SEG-Y file and automatically convert it into `<project>/volumes/*.sbrk` (`BrickedVolume` mmap)
+    /// so slicing is O(1) in all 3 axes and the primary cube is immediately persisted in the project!
+    pub fn import_segy_auto_bricked(&mut self, path: &Path) -> Result<String, String> {
+        let res = load_segy_file(path, self.segy_mapping).map_err(|e| e.to_string())?;
+        let s = res.volume.survey().clone();
+        let dims_msg = format!(
+            "{} ({}×{}×{}, {} traces)",
+            s.name,
+            s.n_il(),
+            s.n_xl(),
+            s.n_z(),
+            res.trace_count
+        );
+        let rel_path = self.project.allocate_volume_rel_path(0, &s.name);
+        let abs_path = self.project.resolve_rel_path(&rel_path)?;
+        match BrickedVolume::write_from_store_atomic(&abs_path, &res.volume, DEFAULT_BRICK_DIM) {
+            Ok(bricked) => {
+                let label = bricked.storage_badge_label();
+                let msg = format!("Imported & bricked SEG-Y {dims_msg} ({label}) -> {rel_path}");
+                self.load_volume_with_backing(
+                    Box::new(bricked),
+                    label,
+                    VolumeBacking::ProjectBricked { rel_path },
+                    res.textual_header,
+                    msg.clone(),
+                );
+                self.has_unsaved_changes = true;
+                Ok(msg)
+            }
+            Err(e) => {
+                // Graceful fallback to RAM if disk write fails
+                let msg = format!("Loaded SEG-Y {dims_msg} in RAM (.sbrk auto-convert failed: {e})");
+                self.load_volume_with_backing(
+                    Box::new(res.volume),
+                    "SEG-Y RAM",
+                    VolumeBacking::Memory,
+                    res.textual_header,
+                    msg.clone(),
+                );
+                self.has_unsaved_changes = true;
+                Ok(msg)
+            }
+        }
+    }
+
+    /// Flush all RAM-backed volumes in `self.volumes` to `<project>/volumes/*.sbrk` so every volume
+    /// is persistently saved on disk before writing `project.json`.
+    fn flush_memory_volumes_to_project(&mut self) -> Result<usize, String> {
+        let mem_ids: Vec<VolumeId> = self
+            .volumes
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.meta.backing, VolumeBacking::Memory))
+            .map(|e| e.meta.id)
+            .collect();
+        let mut flushed = 0usize;
+        for id in mem_ids {
+            self.move_volume_to_disk(id)?;
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
+    pub fn build_layout_state(&self) -> WorkspaceLayoutState {
+        WorkspaceLayoutState {
+            camera_target: self.camera.target.to_array(),
+            camera_yaw: self.camera.yaw,
+            camera_pitch: self.camera.pitch,
+            camera_distance: self.camera.distance,
+            viz_tabs: self.viz_tabs.clone(),
+            active_viz_tab: self.active_viz_tab,
+            secondary_viz_tab: self.secondary_viz_tab,
+            split_left_tab: self.split_left_tab,
+            split_right_tab: self.split_right_tab,
+            tile_split_mode: self.tile_split_mode,
+            split_ratio: self.split_ratio,
+            ribbon_tab: self.ribbon_tab,
+            ribbon_collapsed: self.ribbon_collapsed,
+            sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width,
+            inspector_open: self.inspector_open,
+            inspector_width: self.inspector_width,
+            drawer_open: self.drawer_open,
+            drawer_height: self.drawer_height,
+            drawer_tab: self.drawer_tab,
+            agent_chat_open: self.agent_chat.open,
+            agent_chat_width: self.agent_chat.width,
+            tree_open_surveys: self.tree_open_surveys,
+            tree_open_surfaces: self.tree_open_surfaces,
+            tree_open_faults: self.tree_open_faults,
+            tree_open_points: self.tree_open_points,
+            tree_open_wells: self.tree_open_wells,
+            tree_open_geobodies: self.tree_open_geobodies,
+            tree_open_hypotheses: self.tree_open_hypotheses,
+            tree_filter_compatible: self.tree_filter_compatible,
+            expanded_wells: self.expanded_wells.clone(),
+        }
+    }
+
+    pub fn build_project_manifest(&self) -> ProjectManifest {
+        let now = unix_now();
+        let volumes: Vec<SavedVolumeEntry> = self
+            .volumes
+            .entries()
+            .iter()
+            .map(|e| SavedVolumeEntry {
+                id: e.meta.id.0,
+                name: e.meta.name.clone(),
+                role: e.meta.role,
+                storage_label: e.meta.storage_label.clone(),
+                provenance: e.meta.provenance.clone(),
+                backing: e.meta.backing.clone(),
+            })
+            .collect();
+        let extra_slices: Vec<SavedExtraSlice> = self
+            .extra_slices
+            .iter()
+            .map(|sl| SavedExtraSlice {
+                id: sl.id,
+                name: sl.name.clone(),
+                axis: sl.axis,
+                index: sl.index,
+                source: sl.source.clone(),
+                mapper: sl.mapper.clone(),
+                visible: sl.visible,
+                border_color: sl.border_color,
+            })
+            .collect();
+
+        ProjectManifest {
+            version: PROJECT_MANIFEST_VERSION,
+            name: self.project.name().to_string(),
+            created_unix: self.project_created_unix.unwrap_or(now),
+            modified_unix: now,
+            survey: self.volume.survey().clone(),
+            header_text: self.header_text.clone(),
+            volumes,
+            active_volume_id: self.volumes.active_id().0,
+            il_idx: self.il_idx,
+            xl_idx: self.xl_idx,
+            z_idx: self.z_idx,
+            z_exaggeration: self.z_exaggeration,
+            show_bbox: self.show_bbox,
+            smooth_interp: self.smooth_interp,
+            primary_attrib: self.primary_attrib.clone(),
+            overlay_attrib: self.overlay_attrib.clone(),
+            overlay_enabled: self.overlay_enabled,
+            primary_mapper: self.primary_mapper.clone(),
+            overlay_mapper: self.overlay_mapper.clone(),
+            vol_render: SavedVolumeRenderParams {
+                enabled: self.vol_render.enabled,
+                deadband: self.vol_render.deadband,
+                density: self.vol_render.density,
+                steps: self.vol_render.steps,
+                crop_il: self.vol_render.crop_il,
+                crop_xl: self.vol_render.crop_xl,
+                crop_z: self.vol_render.crop_z,
+            },
+            extra_slices,
+            rgb_config: SavedRgbConfig::from_dialog(&self.rgb_dialog),
+            tracker_cfg: self.tracker_cfg.clone(),
+            dip_guided_tracking: self.dip_guided_tracking,
+            random_waypoints: self.random_waypoints.clone(),
+            flattener_params: self.flattener_params.clone(),
+            flattener_metrics: self
+                .flattener_artifacts
+                .as_ref()
+                .map(|a| a.metrics.clone()),
+            flatten_display_mode: self.flatten_display_mode,
+            active_horizon: self.active_horizon,
+            active_fault: self.active_fault,
+            active_pointset: self.active_pointset,
+            active_well: self.active_well,
+            xplot_x_curve: self.xplot_x_curve.clone(),
+            xplot_y_curve: self.xplot_y_curve.clone(),
+            log_fixed_scale: self.log_fixed_scale,
+            log_wavelet_hz: self.log_wavelet_hz,
+            wheeler_cmap: self.wheeler_cmap,
+            pinned_log_wells: self.pinned_log_wells.clone(),
+            pinned_log_tracks: self.pinned_log_tracks.clone(),
+        }
+    }
+
+    /// Save the entire project (volumes as `.sbrk`, binary horizons, interp JSON, full window layout,
+    /// Agent Chat history, and provenance) into the active `self.project` working directory.
+    pub fn save_project_to_workspace(&mut self) -> Result<String, String> {
+        self.sync_runtime_into_active_tab();
+        self.project.ensure_dirs().map_err(|e| e.to_string())?;
+
+        // 1. Ensure every RAM-backed volume is persisted as an immutable `.sbrk` inside `volumes/`
+        let flushed = self.flush_memory_volumes_to_project()?;
+
+        // 2. Write binary horizons + interpretation JSON files
+        save_horizons_binary(&self.project, &self.horizons)?;
+        write_json_atomic(&self.project.interp_dir().join("faults.json"), &self.faults)
+            .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("pointsets.json"),
+            &self.point_sets,
+        )
+        .map_err(|e| e.to_string())?;
+        write_json_atomic(&self.project.interp_dir().join("wells.json"), &self.wells)
+            .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("geobodies.json"),
+            &self.geobodies,
+        )
+        .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("hypotheses.json"),
+            &self.hypotheses,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 3. Write Agent Chat history + provenance log
+        save_chat_history(&self.project, &self.agent_chat.messages)?;
+        save_provenance_jsonl(&self.project, &self.agent_provenance)?;
+
+        // 4. Write UI/window layout + project manifest atomically
+        let layout = self.build_layout_state();
+        write_json_atomic(&self.project.layout_path(), &layout).map_err(|e| e.to_string())?;
+
+        let manifest = self.build_project_manifest();
+        self.project_created_unix = Some(manifest.created_unix);
+        write_json_atomic(&self.project.manifest_path(), &manifest).map_err(|e| e.to_string())?;
+
+        // 5. Clear stale autosave & sweep deferred GC
+        let _ = fs::remove_file(self.project.autosave_path());
+        self.project.sweep_gc();
+        self.has_unsaved_changes = false;
+        self.current_project_path = Some(self.project.root().to_path_buf());
+        self.last_autosave_at = Some(std::time::Instant::now());
+
+        if !self.project.is_scratch() {
+            let s = self.volume.survey();
+            record_recent_project(RecentProjectEntry {
+                name: self.project.name().to_string(),
+                path: self.project.root().to_path_buf(),
+                survey_name: s.name.clone(),
+                survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
+                volume_count: self.volumes.len(),
+                last_opened_unix: unix_now(),
+            });
+            self.recent_projects = load_recent_projects();
+        }
+
+        let extra = if flushed > 0 {
+            format!(" (saved {flushed} RAM volume(s) to .sbrk)")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Saved project '{}' -> {}{extra}",
+            self.project.name(),
+            self.project.root().display()
+        ))
+    }
+
+    /// Save (or promote scratch session) to a new `.seistect` directory, safely re-opening all
+    /// `ProjectBricked` `Mmap` handles at the new directory before releasing the old scratch folder.
+    pub fn save_project_as_dir(&mut self, dest_dir: PathBuf) -> Result<String, String> {
+        let dest_root = self
+            .project
+            .copy_assets_to(&dest_dir)
+            .map_err(|e| format!("Failed preparing project folder: {e}"))?;
+
+        // Re-open all ProjectBricked handles against `dest_root` so old scratch files can be removed on Windows
+        let proj_vols: Vec<(VolumeId, String)> = self
+            .volumes
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                e.meta
+                    .backing
+                    .project_rel_path()
+                    .map(|rel| (e.meta.id, rel.to_string()))
+            })
+            .collect();
+        for (vid, rel) in proj_vols {
+            let new_abs = dest_root.join(&rel);
+            if new_abs.is_file()
+                && let Ok(bv) = BrickedVolume::open(&new_abs)
+            {
+                let label = bv.storage_badge_label();
+                let arc: Arc<dyn VolumeStore> = Arc::new(bv);
+                self.volumes.replace_store_with_backing(
+                    vid,
+                    label,
+                    VolumeBacking::ProjectBricked { rel_path: rel },
+                    arc.clone(),
+                );
+                if self.volumes.active_id() == vid {
+                    self.volume = Box::new(SharedVolume(arc));
+                }
+            }
+        }
+
+        self.project
+            .switch_root(dest_root, None)
+            .map_err(|e| format!("Failed switching project root: {e}"))?;
+        self.save_project_to_workspace()
+    }
+
+    /// Open a `.seistect` project directory (or its `project.json`) and restore volumes,
+    /// interpretation, all windows/tabs/splits/cameras, and Agent Chat history.
+    pub fn open_project_from_dir(&mut self, dir_or_manifest: &Path) -> Result<String, String> {
+        let (ws, lock_warn) = ProjectWorkspace::open(dir_or_manifest)?;
+        let manifest_txt = fs::read_to_string(ws.manifest_path())
+            .map_err(|e| format!("Failed reading project.json: {e}"))?;
+        let manifest: ProjectManifest = serde_json::from_str(&manifest_txt)
+            .map_err(|e| format!("Invalid project.json: {e}"))?;
+
+        // 1. Mount all volumes from `volumes/*.sbrk` or linked external `.sbrk`
+        let mut loaded_vols: Vec<(SavedVolumeEntry, Arc<dyn VolumeStore>)> = Vec::new();
+        let mut missing_vols: Vec<String> = Vec::new();
+        for ve in &manifest.volumes {
+            let store_res: Result<Arc<dyn VolumeStore>, String> = match &ve.backing {
+                VolumeBacking::ProjectBricked { rel_path } => ws
+                    .resolve_rel_path(rel_path)
+                    .and_then(|p| BrickedVolume::open(&p).map_err(|e| e.to_string()))
+                    .map(|bv| Arc::new(bv) as Arc<dyn VolumeStore>),
+                VolumeBacking::LinkedBricked { path } => BrickedVolume::open(path)
+                    .map(|bv| Arc::new(bv) as Arc<dyn VolumeStore>)
+                    .map_err(|e| e.to_string()),
+                VolumeBacking::Memory => {
+                    Err("Volume was saved without disk backing".to_string())
+                }
+            };
+            match store_res {
+                Ok(store) => loaded_vols.push((ve.clone(), store)),
+                Err(err) => missing_vols.push(format!("{} ({err})", ve.name)),
+            }
+        }
+
+        if loaded_vols.is_empty() {
+            return Err(format!(
+                "Could not open any volume in project '{}': {}",
+                manifest.name,
+                missing_vols.join("; ")
+            ));
+        }
+
+        let (first_meta, first_store) = loaded_vols.remove(0);
+        let mut reg = VolumeRegistry::new_with_backing(
+            first_meta.name,
+            first_meta.role,
+            first_meta.storage_label,
+            first_meta.provenance,
+            first_meta.backing,
+            first_store,
+        );
+        // Preserve exact VolumeId if first entry wasn't 0
+        if first_meta.id != 0 {
+            let e0 = reg.entries()[0].clone();
+            reg.insert_restored(
+                VolumeId(first_meta.id),
+                e0.meta.name,
+                e0.meta.role,
+                e0.meta.storage_label,
+                e0.meta.provenance,
+                e0.meta.backing,
+                e0.store,
+            );
+        }
+        for (ve, store) in loaded_vols {
+            reg.insert_restored(
+                VolumeId(ve.id),
+                ve.name,
+                ve.role,
+                ve.storage_label,
+                ve.provenance,
+                ve.backing,
+                store,
+            );
+        }
+        let target_active = VolumeId(manifest.active_volume_id);
+        if !reg.set_active(target_active) {
+            let first_id = reg.entries()[0].meta.id;
+            reg.set_active(first_id);
+        }
+
+        // 2. Load binary horizons + interpretation JSON
+        let horizons = load_horizons_binary(&ws)?;
+        let faults: Vec<FaultSurface> = read_json_or_default(&ws.interp_dir().join("faults.json"));
+        let point_sets: Vec<PointSet3D> =
+            read_json_or_default(&ws.interp_dir().join("pointsets.json"));
+        let wells: Vec<WellBore> = read_json_or_default(&ws.interp_dir().join("wells.json"));
+        let geobodies: Vec<Geobody3D> =
+            read_json_or_default(&ws.interp_dir().join("geobodies.json"));
+        let hypotheses: Vec<GeologicalHypothesis> =
+            read_json_or_default(&ws.interp_dir().join("hypotheses.json"));
+
+        // 3. Load layout state
+        let layout: Option<WorkspaceLayoutState> = fs::read_to_string(ws.layout_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+
+        // 4. Load Agent Chat history & provenance
+        let chat_messages = load_chat_history(&ws);
+        let provenance = load_provenance_jsonl(&ws);
+        let has_autosave = ws.autosave_path().is_file();
+
+        // 5. Swap live workstation state cleanly
+        let active_entry = reg.active().clone();
+        self.volumes = reg;
+        self.volume = Box::new(SharedVolume(active_entry.store.clone()));
+        self.storage_label = active_entry.meta.storage_label.clone();
+        self.header_text = manifest.header_text;
+        self.project_created_unix = Some(manifest.created_unix);
+        self.engine.invalidate();
+        self.trace_fft_cache = None;
+        self.log_tie_cache.clear();
+        self.log_synth_cache.clear();
+        self.spectral_rgb_cache = None;
+        self.well_section_cache_key = None;
+        self.flattener_artifacts = None;
+        self.flatten_original_backup = None;
+        self.original_volume_backup = None;
+        self.baked_kernel_label = None;
+        self.tab_caches.clear();
+
+        let s = self.volume.survey().clone();
+        self.il_idx = manifest.il_idx.min(s.n_il().saturating_sub(1));
+        self.xl_idx = manifest.xl_idx.min(s.n_xl().saturating_sub(1));
+        self.z_idx = manifest.z_idx.min(s.n_z().saturating_sub(1));
+        self.z_exaggeration = manifest.z_exaggeration.clamp(0.25, 3.0);
+        self.show_bbox = manifest.show_bbox;
+        self.smooth_interp = manifest.smooth_interp;
+        self.primary_attrib = manifest.primary_attrib;
+        self.overlay_attrib = manifest.overlay_attrib;
+        self.overlay_enabled = manifest.overlay_enabled;
+        self.primary_mapper = manifest.primary_mapper;
+        self.overlay_mapper = manifest.overlay_mapper;
+        self.vol_render.enabled = manifest.vol_render.enabled;
+        self.vol_render.deadband = manifest.vol_render.deadband.clamp(0.0, 0.95);
+        self.vol_render.density = manifest.vol_render.density.clamp(0.1, 10.0);
+        self.vol_render.steps = manifest.vol_render.steps.clamp(32, 256);
+        self.vol_render.crop_il = manifest.vol_render.crop_il;
+        self.vol_render.crop_xl = manifest.vol_render.crop_xl;
+        self.vol_render.crop_z = manifest.vol_render.crop_z;
+        manifest.rgb_config.apply_to_dialog(&mut self.rgb_dialog);
+        self.tracker_cfg = manifest.tracker_cfg;
+        self.dip_guided_tracking = manifest.dip_guided_tracking;
+        self.flattener_params = manifest.flattener_params;
+        self.flatten_display_mode = manifest.flatten_display_mode;
+        self.xplot_x_curve = manifest.xplot_x_curve;
+        self.xplot_y_curve = manifest.xplot_y_curve;
+        self.log_fixed_scale = manifest.log_fixed_scale;
+        self.log_wavelet_hz = manifest.log_wavelet_hz.clamp(8.0, 80.0);
+        self.wheeler_cmap = manifest.wheeler_cmap;
+        self.pinned_log_wells = manifest.pinned_log_wells;
+        self.pinned_log_tracks = manifest.pinned_log_tracks;
+
+        self.horizons = if horizons.is_empty() {
+            vec![Horizon3D::new(
+                "Horizon-1",
+                s.n_il(),
+                s.n_xl(),
+                [1.0, 0.78, 0.22, 0.96],
+            )]
+        } else {
+            horizons
+        };
+        self.faults = if faults.is_empty() {
+            vec![FaultSurface::new("Fault-1", [0.95, 0.28, 0.72, 0.85])]
+        } else {
+            faults
+        };
+        self.point_sets = if point_sets.is_empty() {
+            vec![PointSet3D::new("Picked Points", [0.22, 0.95, 0.88, 1.0])]
+        } else {
+            point_sets
+        };
+        self.wells = wells;
+        self.geobodies = geobodies;
+        self.hypotheses = hypotheses;
+        self.active_horizon = manifest
+            .active_horizon
+            .min(self.horizons.len().saturating_sub(1));
+        self.active_fault = manifest
+            .active_fault
+            .min(self.faults.len().saturating_sub(1));
+        self.active_pointset = manifest
+            .active_pointset
+            .min(self.point_sets.len().saturating_sub(1));
+        self.active_well = manifest
+            .active_well
+            .min(self.wells.len().saturating_sub(1));
+
+        // Restore extra slices by re-sampling their data from the restored volumes/geobodies
+        self.extra_slices.clear();
+        let mut max_esl_id = 0u64;
+        for sl in manifest.extra_slices {
+            max_esl_id = max_esl_id.max(sl.id);
+            let data = self.compute_slice_data_for_source(&sl.source, sl.axis, sl.index);
+            self.extra_slices.push(SceneSliceObject {
+                id: sl.id,
+                name: sl.name,
+                axis: sl.axis,
+                index: sl.index,
+                source: sl.source,
+                mapper: sl.mapper,
+                visible: sl.visible,
+                data: Arc::new(data),
+                border_color: sl.border_color,
+            });
+        }
+        self.next_extra_slice_id = max_esl_id + 1;
+        self.dirty_extra_slices = true;
+
+        self.random_waypoints = if manifest.random_waypoints.len() >= 2 {
+            manifest.random_waypoints
+        } else {
+            crate::state::default_random_waypoints(&s)
+        };
+        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_img = true;
+
+        // Restore full layout, windows, tabs, cameras, split & pane sizes
+        if let Some(lay) = layout {
+            self.camera.target = Vec3::from_array(lay.camera_target);
+            self.camera.yaw = lay.camera_yaw;
+            self.camera.pitch = lay.camera_pitch;
+            self.camera.distance = lay.camera_distance;
+            if !lay.viz_tabs.is_empty() {
+                self.viz_tabs = lay.viz_tabs;
+                self.active_viz_tab = lay
+                    .active_viz_tab
+                    .min(self.viz_tabs.len().saturating_sub(1));
+                self.secondary_viz_tab = lay
+                    .secondary_viz_tab
+                    .filter(|&i| i < self.viz_tabs.len());
+                self.split_left_tab = lay.split_left_tab.filter(|&i| i < self.viz_tabs.len());
+                self.split_right_tab = lay.split_right_tab.filter(|&i| i < self.viz_tabs.len());
+                self.tile_split_mode = lay.tile_split_mode && self.viz_tabs.len() >= 2;
+                self.split_ratio = lay.split_ratio.clamp(0.25, 0.75);
+                self.next_viz_tab_id = self
+                    .viz_tabs
+                    .iter()
+                    .map(|t| t.id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+            }
+            self.ribbon_tab = lay.ribbon_tab;
+            self.ribbon_collapsed = lay.ribbon_collapsed;
+            self.sidebar_open = lay.sidebar_open;
+            self.sidebar_width = lay.sidebar_width.clamp(180.0, 480.0);
+            self.inspector_open = lay.inspector_open;
+            self.inspector_width = lay.inspector_width.clamp(200.0, 500.0);
+            self.drawer_open = lay.drawer_open;
+            self.drawer_height = lay.drawer_height.clamp(140.0, 460.0);
+            self.drawer_tab = lay.drawer_tab;
+            self.agent_chat.open = lay.agent_chat_open;
+            self.agent_chat.width = lay.agent_chat_width.clamp(260.0, 680.0);
+            self.tree_open_surveys = lay.tree_open_surveys;
+            self.tree_open_surfaces = lay.tree_open_surfaces;
+            self.tree_open_faults = lay.tree_open_faults;
+            self.tree_open_points = lay.tree_open_points;
+            self.tree_open_wells = lay.tree_open_wells;
+            self.tree_open_geobodies = lay.tree_open_geobodies;
+            self.tree_open_hypotheses = lay.tree_open_hypotheses;
+            self.tree_filter_compatible = lay.tree_filter_compatible;
+            self.expanded_wells = if lay.expanded_wells.len() == self.wells.len() {
+                lay.expanded_wells
+            } else {
+                vec![true; self.wells.len()]
+            };
+        } else {
+            self.expanded_wells = vec![true; self.wells.len()];
+        }
+
+        // Restore Agent Chat history & provenance
+        self.agent_chat.messages = chat_messages;
+        self.agent_chat.session_gen = self.agent_chat.session_gen.wrapping_add(1);
+        self.agent_chat.pending_permission = None;
+        self.agent_chat.is_streaming = false;
+        self.agent_chat.stopping = false;
+        self.agent_provenance = provenance;
+        self.agent_next_seq = self
+            .agent_provenance
+            .iter()
+            .map(|p| p.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.agent_ops_count = self.agent_provenance.len();
+
+        let proj_root = ws.root().to_path_buf();
+        let proj_name = ws.name().to_string();
+        self.project = ws;
+        self.current_project_path = Some(proj_root.clone());
+        self.pick_undo_stack.clear();
+        self.pick_redo_stack.clear();
+        self.has_unsaved_changes = false;
+        self.pending_autosave_recovery = has_autosave;
+
+        self.normalize_all_window_vis();
+        self.apply_tab_to_runtime(self.active_viz_tab);
+        self.dirty_geom = true;
+        self.dirty_interp = true;
+        self.dirty_luts = true;
+        self.dirty_volume_3d = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.invalidate_all_tab_2d_caches();
+        self.mark_frame_dirty();
+        self.refresh_all_slices();
+
+        record_recent_project(RecentProjectEntry {
+            name: proj_name.clone(),
+            path: proj_root,
+            survey_name: s.name.clone(),
+            survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
+            volume_count: self.volumes.len(),
+            last_opened_unix: unix_now(),
+        });
+        self.recent_projects = load_recent_projects();
+
+        let mut summary = format!(
+            "Opened project '{proj_name}' ({} vol(s), {} tab(s), {} horizon(s), {} chat msg(s))",
+            self.volumes.len(),
+            self.viz_tabs.len(),
+            self.horizons.len(),
+            self.agent_chat.messages.len(),
+        );
+        if let Some(lock) = lock_warn {
+            summary.push_str(&format!(" · Warning: locked by PID {} on {}", lock.pid, lock.host));
+        }
+        if !missing_vols.is_empty() {
+            summary.push_str(&format!(" · Missing: {}", missing_vols.join(", ")));
+        }
+        Ok(summary)
+    }
+
+    /// Lightweight metadata/layout/interp autosave (`state/autosave.json`) when dirty.
+    pub fn write_autosave_snapshot(&mut self) {
+        if !self.has_unsaved_changes || self.project.is_scratch() {
+            return;
+        }
+        self.sync_runtime_into_active_tab();
+        let snap = AutosaveSnapshot {
+            saved_unix: unix_now(),
+            layout: self.build_layout_state(),
+            il_idx: self.il_idx,
+            xl_idx: self.xl_idx,
+            z_idx: self.z_idx,
+            faults: self.faults.clone(),
+            point_sets: self.point_sets.clone(),
+            hypotheses: self.hypotheses.clone(),
+        };
+        let _ = write_json_atomic(&self.project.autosave_path(), &snap);
+        let _ = save_chat_history(&self.project, &self.agent_chat.messages);
+        self.last_autosave_at = Some(std::time::Instant::now());
+    }
+
+    /// Restore crash-recovery snapshot (`state/autosave.json`) if present.
+    pub fn restore_autosave_snapshot(&mut self) {
+        let path = self.project.autosave_path();
+        if let Ok(txt) = fs::read_to_string(&path)
+            && let Ok(snap) = serde_json::from_str::<AutosaveSnapshot>(&txt)
+        {
+            let s = self.volume.survey().clone();
+            self.il_idx = snap.il_idx.min(s.n_il().saturating_sub(1));
+            self.xl_idx = snap.xl_idx.min(s.n_xl().saturating_sub(1));
+            self.z_idx = snap.z_idx.min(s.n_z().saturating_sub(1));
+            if !snap.faults.is_empty() {
+                self.faults = snap.faults;
+            }
+            if !snap.point_sets.is_empty() {
+                self.point_sets = snap.point_sets;
+            }
+            self.hypotheses = snap.hypotheses;
+            if !snap.layout.viz_tabs.is_empty() {
+                self.viz_tabs = snap.layout.viz_tabs;
+                self.active_viz_tab = snap
+                    .layout
+                    .active_viz_tab
+                    .min(self.viz_tabs.len().saturating_sub(1));
+                self.tile_split_mode = snap.layout.tile_split_mode && self.viz_tabs.len() >= 2;
+            }
+            self.camera.target = Vec3::from_array(snap.layout.camera_target);
+            self.camera.yaw = snap.layout.camera_yaw;
+            self.camera.pitch = snap.layout.camera_pitch;
+            self.camera.distance = snap.layout.camera_distance;
+            self.has_unsaved_changes = true;
+            self.normalize_all_window_vis();
+            self.apply_tab_to_runtime(self.active_viz_tab);
+            self.dirty_geom = true;
+            self.dirty_interp = true;
+            self.mark_frame_dirty();
+            self.refresh_all_slices();
+            self.push_toast(
+                ToastLevel::Success,
+                "Restored unsaved session from crash-recovery autosave",
+            );
+        }
+        let _ = fs::remove_file(&path);
+        self.pending_autosave_recovery = false;
+    }
+
+    pub fn discard_autosave_snapshot(&mut self) {
+        let _ = fs::remove_file(self.project.autosave_path());
+        self.pending_autosave_recovery = false;
+    }
+
+    /// Compact unreferenced `.sbrk` files inside `<project>/volumes/`.
+    pub fn compact_project_volumes(&mut self) -> (usize, u64) {
+        let active_rels: HashSet<String> = self
+            .volumes
+            .entries()
+            .iter()
+            .filter_map(|e| e.meta.backing.project_rel_path().map(str::to_string))
+            .collect();
+        self.project.compact_unused_volumes(&active_rels)
+    }
+
+    /// Save project to its existing working directory, or open Save Project As dialog if scratch.
+    pub fn save_project_dialog(&mut self) {
+        if !self.project.is_scratch() {
+            match self.save_project_to_workspace() {
+                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Err(err) => self.push_toast(ToastLevel::Error, format!("Save failed: {err}")),
+            }
+            return;
+        }
+        self.save_project_as_dialog();
+    }
+
+    /// Create / save the current workspace as a named `.seistect` project folder.
+    pub fn save_project_as_dialog(&mut self) {
+        let suggested = format!(
+            "{}.seistect",
+            sanitize_slug(&self.volume.survey().name)
+        );
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save SeisTect Project Folder")
+            .set_file_name(&suggested)
+            .save_file()
+        {
+            match self.save_project_as_dir(path) {
+                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Err(err) => self.push_toast(ToastLevel::Error, format!("Save As failed: {err}")),
+            }
+        }
+    }
+
+    /// Create a brand-new named `.seistect` project working directory (saves active survey into it).
+    pub fn new_project_dialog(&mut self) {
+        let suggested = format!("{}_project.seistect", sanitize_slug(&self.volume.survey().name));
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("New SeisTect Project Directory")
+            .set_file_name(&suggested)
+            .save_file()
+        {
+            match self.save_project_as_dir(path) {
+                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Err(err) => {
+                    self.push_toast(ToastLevel::Error, format!("New project failed: {err}"))
+                }
+            }
+        }
+    }
+
+    /// Open an existing `.seistect` project folder (user can pick the folder directly).
+    pub fn open_project_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Open SeisTect Project Folder (.seistect)")
+            .pick_folder()
+        {
+            match self.open_project_from_dir(&dir) {
+                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Err(err) => self.push_toast(ToastLevel::Error, format!("Open failed: {err}")),
+            }
+        }
+    }
+
+    /// Reveal the active project working directory in the OS file manager (Linux/macOS/Windows).
+    pub fn reveal_project_folder(&mut self) {
+        let dir = self.project.root().to_path_buf();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer").arg(&dir).spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(&dir).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        match res {
+            Ok(_) => self.status_msg = format!("Opened {}", dir.display()),
+            Err(e) => self.push_toast(ToastLevel::Warning, format!("Could not open folder: {e}")),
+        }
+    }
+}
+
+fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| serde_json::from_str(&txt).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seis_io::{SyntheticConfig, generate_synthetic_volume};
+
+    #[test]
+    fn binary_horizons_and_chat_history_roundtrip_inside_project_workspace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seistect_proj_io_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let ws = ProjectWorkspace::create_at(tmp.join("Basin_Test"), Some("Basin Test".into()))
+            .expect("create project");
+
+        // 1. Multi-volume .sbrk persistence
+        let vol = generate_synthetic_volume(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 20,
+            n_z: 40,
+            ..Default::default()
+        });
+        let rel = ws.allocate_volume_rel_path(0, "Raw Basin");
+        let abs = ws.resolve_rel_path(&rel).unwrap();
+        let bv = BrickedVolume::write_from_store_atomic(&abs, &vol, 16).unwrap();
+        assert_eq!(bv.survey().n_il(), 24);
+        drop(bv);
+
+        // 2. Binary horizon grids (including NaN gaps)
+        let mut h = Horizon3D::new("Top Reservoir", 24, 20, [1.0, 0.8, 0.2, 1.0]);
+        h.z_grid[0] = 12.5;
+        h.z_grid[1] = f32::NAN;
+        h.z_grid[25] = 18.75;
+        h.seeds.push(SeedPoint {
+            il_idx: 1,
+            xl_idx: 5,
+            z_idx: 18.75,
+        });
+        save_horizons_binary(&ws, &[h.clone()]).unwrap();
+        let reloaded_h = load_horizons_binary(&ws).unwrap();
+        assert_eq!(reloaded_h.len(), 1);
+        assert_eq!(reloaded_h[0].name, "Top Reservoir");
+        assert_eq!(reloaded_h[0].z_grid[0], 12.5);
+        assert!(reloaded_h[0].z_grid[1].is_nan());
+        assert_eq!(reloaded_h[0].z_grid[25], 18.75);
+        assert_eq!(reloaded_h[0].seeds.len(), 1);
+
+        // 3. Agent Chat transcript roundtrip
+        let msgs = vec![
+            UiChatMessage::User {
+                text: "Summarize the bright spot".into(),
+                images: Vec::new(),
+            },
+            UiChatMessage::Assistant {
+                backend: "Native".into(),
+                text: "Found a gas anomaly near IL 12.".into(),
+                thinking: "Checking amplitude envelope".into(),
+                show_thinking: false,
+                plan: Vec::new(),
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+                error: None,
+            },
+        ];
+        save_chat_history(&ws, &msgs).unwrap();
+        let reloaded_msgs = load_chat_history(&ws);
+        assert_eq!(reloaded_msgs.len(), 2);
+        match &reloaded_msgs[0] {
+            UiChatMessage::User { text, .. } => assert_eq!(text, "Summarize the bright spot"),
+            _ => panic!("expected user message"),
+        }
+        match &reloaded_msgs[1] {
+            UiChatMessage::Assistant { text, thinking, .. } => {
+                assert_eq!(text, "Found a gas anomaly near IL 12.");
+                assert_eq!(thinking, "Checking amplitude envelope");
+            }
+            _ => panic!("expected assistant message"),
+        }
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

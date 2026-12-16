@@ -1,4 +1,5 @@
 use seis_core::ColormapPreset;
+use serde::{Deserialize, Serialize};
 
 use crate::spectral::GsdMode;
 
@@ -24,7 +25,7 @@ impl AttributeFamily {
 
 /// Core seismic attribute operators,
 /// plus dynamically discovered custom Mojo/C-ABI plugin kernels.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AttributeKind {
     /// Original seismic trace amplitude.
     RawAmplitude,
@@ -413,12 +414,16 @@ impl AttributeKind {
             Self::DipGuidedVariance {
                 radius_xy,
                 z_half_window,
-            } => (radius_xy + 3, radius_xy + 3, z_half_window + 5),
+            } => (
+                radius_xy + 5,
+                radius_xy + 5,
+                z_half_window + radius_xy * 4 + 7,
+            ),
             Self::Sobel { z_half_window } => (1, 1, z_half_window),
             Self::Chaos {
                 smooth_xy,
                 smooth_z,
-            } => (smooth_xy * 2 + 1, smooth_xy * 2 + 1, smooth_z * 2 + 1),
+            } => (smooth_xy * 2 + 2, smooth_xy * 2 + 2, smooth_z * 2 + 2),
             Self::CurvatureMostPos {
                 smooth_xy,
                 smooth_z,
@@ -426,7 +431,7 @@ impl AttributeKind {
             | Self::CurvatureMostNeg {
                 smooth_xy,
                 smooth_z,
-            } => (smooth_xy + 4, smooth_xy + 4, smooth_z + 5),
+            } => (smooth_xy + 5, smooth_xy + 5, smooth_z + 6),
             Self::Custom {
                 il_stepout,
                 xl_stepout,

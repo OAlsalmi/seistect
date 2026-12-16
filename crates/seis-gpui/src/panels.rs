@@ -372,6 +372,8 @@ impl SeisWorkstation {
                                 cx.listener(move |this, _, _, cx| {
                                     this.primary_mapper.preset = p;
                                     this.dirty_luts = true;
+                                    this.dirty_section_2d = true;
+                                    this.section_2d_dirty_axes = [true, true, true];
                                     this.mark_frame_dirty();
                                     cx.notify();
                                 }),
@@ -556,7 +558,9 @@ impl SeisWorkstation {
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(h) = this.horizons.get_mut(this.active_horizon) {
                                         h.visible = !h.visible;
+                                        this.sync_runtime_into_active_tab();
                                         this.dirty_interp = true;
+                                        this.dirty_section_2d = true;
                                         this.mark_frame_dirty();
                                         cx.notify();
                                     }
@@ -641,9 +645,9 @@ impl SeisWorkstation {
                 "sl-corr",
                 strict_frac,
                 ACCENT_HORIZON,
-                cx.listener(|this, t: &f32, _, cx| {
+                cx.listener(|this, t: &f32, window, cx| {
                     this.tracker_cfg.min_correlation = 0.30 + *t * 0.68;
-                    this.retrack_active_horizon();
+                    this.schedule_retrack_active_horizon_debounced(window, cx);
                     cx.notify();
                 }),
             ))
@@ -750,7 +754,9 @@ impl SeisWorkstation {
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(f) = this.faults.get_mut(active_fi) {
                                         f.visible = !f.visible;
+                                        this.sync_runtime_into_active_tab();
                                         this.dirty_interp = true;
+                                        this.dirty_section_2d = true;
                                         this.mark_frame_dirty();
                                         cx.notify();
                                     }
@@ -863,7 +869,9 @@ impl SeisWorkstation {
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(wb) = this.wells.get_mut(idx) {
                                         wb.visible = !wb.visible;
+                                        this.sync_runtime_into_active_tab();
                                         this.dirty_interp = true;
+                                        this.dirty_section_2d = true;
                                         this.mark_frame_dirty();
                                         cx.notify();
                                     }
@@ -1542,7 +1550,7 @@ impl SeisWorkstation {
                         "Open Project",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.open_project_dialog();
+                            this.request_confirm_or_run(crate::state::PendingConfirm::OpenProject);
                             cx.notify();
                         }),
                     ))
@@ -1569,7 +1577,7 @@ impl SeisWorkstation {
                         "Open SEG-Y",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.open_segy_dialog();
+                            this.request_confirm_or_run(crate::state::PendingConfirm::OpenSegy);
                             cx.notify();
                         }),
                     ))
@@ -1614,7 +1622,7 @@ impl SeisWorkstation {
                 "Load Netherlands F3 3D (Real + 4 Wells)",
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.load_f3_real_dataset();
+                    this.request_confirm_or_run(crate::state::PendingConfirm::LoadF3);
                     cx.notify();
                 }),
             ))
@@ -1625,7 +1633,7 @@ impl SeisWorkstation {
                 "Switch to Synthetic Basin 3D",
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.reset_synthetic();
+                    this.request_confirm_or_run(crate::state::PendingConfirm::LoadSynthetic);
                     cx.notify();
                 }),
             ));
@@ -1677,10 +1685,205 @@ impl SeisWorkstation {
                     )),
             );
 
-        div()
+        let storage = self.project.storage_summary();
+        let ram_bytes = self.volumes.total_ram_bytes();
+        let proj_badge = if self.project.is_scratch() {
+            "Scratch (unsaved folder)"
+        } else if self.has_unsaved_changes {
+            "Unsaved changes *"
+        } else {
+            "Saved"
+        };
+
+        let workspace_card = card("PROJECT WORKING DIRECTORY")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(self.project.name().to_string()),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(if self.project.is_scratch() || self.has_unsaved_changes {
+                                c(0x2a2110)
+                            } else {
+                                c(0x102b23)
+                            })
+                            .text_size(px(9.5))
+                            .text_color(if self.project.is_scratch() || self.has_unsaved_changes {
+                                c(0xfbbf24)
+                            } else {
+                                c(0x34d399)
+                            })
+                            .child(proj_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_MUTED))
+                    .child(self.project.root().display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!(
+                        "Disk: {} ({} .sbrk: {}, Interp: {}, Cache: {})\nResident Volume RAM: {}  ·  Auto-Spill >= {}",
+                        seis_io::format_bytes(storage.total_bytes),
+                        storage.volume_file_count,
+                        seis_io::format_bytes(storage.volumes_bytes),
+                        seis_io::format_bytes(storage.interp_bytes),
+                        seis_io::format_bytes(storage.cache_bytes),
+                        seis_io::format_bytes(ram_bytes),
+                        seis_io::format_bytes(self.project.auto_spill_volume_bytes()),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(icon_action_button(
+                        "proj-new-dir",
+                        Icon::Plus,
+                        0x34d399,
+                        "New Project",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.new_project_dialog();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "proj-reveal-dir",
+                        Icon::FolderOpen,
+                        ACCENT_ZSLICE,
+                        "Open Folder",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.reveal_project_folder();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(icon_action_button(
+                        "proj-purge-cache",
+                        Icon::Refresh,
+                        TEXT_SECONDARY,
+                        "Purge Cache",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let (cnt, bytes) = this.project.purge_cache();
+                            this.push_toast(
+                                crate::state::ToastLevel::Info,
+                                format!(
+                                    "Purged {cnt} cache file(s) ({})",
+                                    seis_io::format_bytes(bytes)
+                                ),
+                            );
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "proj-compact-vols",
+                        Icon::Layers,
+                        ACCENT_HORIZON,
+                        "Compact .sbrk",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let (cnt, bytes) = this.compact_project_volumes();
+                            this.push_toast(
+                                crate::state::ToastLevel::Info,
+                                format!(
+                                    "Compacted {cnt} unused .sbrk file(s) ({})",
+                                    seis_io::format_bytes(bytes)
+                                ),
+                            );
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let recent_card = if !self.recent_projects.is_empty() {
+            let mut rc = card("RECENT PROJECTS");
+            for (ri, entry) in self.recent_projects.iter().take(6).enumerate() {
+                let p_open = entry.path.clone();
+                let title = entry.name.clone();
+                let meta = format!(
+                    "{} · {}×{}×{} · {} vol(s)",
+                    entry.survey_name,
+                    entry.survey_dims[0],
+                    entry.survey_dims[1],
+                    entry.survey_dims[2],
+                    entry.volume_count
+                );
+                rc = rc.child(
+                    div()
+                        .id(("recent-proj-row", ri))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                match this.open_project_from_dir(&p_open) {
+                                    Ok(msg) => this.push_toast(crate::state::ToastLevel::Success, msg),
+                                    Err(err) => this.push_toast(
+                                        crate::state::ToastLevel::Error,
+                                        format!("Open failed: {err}"),
+                                    ),
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(meta),
+                        ),
+                );
+            }
+            Some(rc)
+        } else {
+            None
+        };
+
+        let mut root_col = div()
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(workspace_card);
+        if let Some(rc) = recent_card {
+            root_col = root_col.child(rc);
+        }
+        root_col
             .child(info_card)
             .child(io_card)
             .child(compute_card)
@@ -1697,8 +1900,9 @@ impl SeisWorkstation {
             self.ensure_random_line_image(window, cx);
         }
 
+        let active_drawer_tab = self.drawer_tab;
         let dtab = |id: &'static str, tab: DrawerTab, label: &'static str| {
-            let active = self.drawer_tab == tab;
+            let active = active_drawer_tab == tab;
             div()
                 .id(id)
                 .px(px(10.))
@@ -1721,8 +1925,8 @@ impl SeisWorkstation {
 
         let content: AnyElement = match self.drawer_tab {
             DrawerTab::TraceFft => {
-                let s = self.volume.survey();
                 let (trc, spec) = self.compute_active_trace_fft();
+                let s = self.volume.survey();
                 let z_frac = self.z_idx as f32 / s.n_z().saturating_sub(1).max(1) as f32;
                 div()
                     .flex()
@@ -1969,7 +2173,9 @@ impl SeisWorkstation {
                 .text_size(px(10.5))
                 .text_color(c(TEXT_MUTED))
                 .child(format!(
-                    "MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
+                    "Proj: {}{}  ·  MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
+                    self.project.name(),
+                    if self.has_unsaved_changes { "*" } else { "" },
                     if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
                         if self.agent_read_only { "RO" } else { "Live" }
                     } else {
@@ -2001,6 +2207,12 @@ impl SeisWorkstation {
             .overflow_hidden();
         if let Some(job) = &self.active_job {
             let secs = job.started_at.elapsed().as_secs_f32();
+            let pct = job.progress_pct.load(std::sync::atomic::Ordering::Relaxed);
+            let job_text = if pct <= 100 {
+                format!("{} · {pct}% · {secs:.1}s", job.label)
+            } else {
+                format!("{} · {secs:.1}s", job.label)
+            };
             left_status = left_status.child(
                 div()
                     .flex()
@@ -2024,7 +2236,7 @@ impl SeisWorkstation {
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(0x93c5fd))
-                            .child(format!("{} · {secs:.1}s", job.label)),
+                            .child(job_text),
                     )
                     .child(
                         div()

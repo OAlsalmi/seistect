@@ -46,7 +46,12 @@ impl RangeStep {
     }
 
     pub fn len(&self) -> usize {
-        ((self.stop - self.start) / self.step) as usize + 1
+        let step = self.step.max(1) as i64;
+        let span = (self.stop as i64) - (self.start as i64);
+        if span < 0 {
+            return 0;
+        }
+        ((span / step) + 1) as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,18 +59,21 @@ impl RangeStep {
     }
 
     pub fn value_at(&self, idx: usize) -> i32 {
-        self.start + (idx as i32) * self.step
+        let step = self.step.max(1) as i64;
+        let v = (self.start as i64).saturating_add((idx as i64).saturating_mul(step));
+        v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
     pub fn index_of(&self, val: i32) -> Option<usize> {
         if val < self.start || val > self.stop {
             return None;
         }
-        let delta = val - self.start;
-        if delta % self.step != 0 {
+        let step = self.step.max(1) as i64;
+        let delta = (val as i64) - (self.start as i64);
+        if delta % step != 0 {
             return None;
         }
-        Some((delta / self.step) as usize)
+        Some((delta / step) as usize)
     }
 
     pub fn clamp_index(&self, idx: usize) -> usize {
@@ -146,7 +154,9 @@ impl SurvInfo {
     }
 
     pub fn total_samples(&self) -> usize {
-        self.n_il() * self.n_xl() * self.n_z()
+        self.n_il()
+            .saturating_mul(self.n_xl())
+            .saturating_mul(self.n_z())
     }
 
     /// Physical extent along inline, crossline, and vertical axes (arbitrary consistent units).

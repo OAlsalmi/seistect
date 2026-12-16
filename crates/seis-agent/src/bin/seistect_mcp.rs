@@ -5,6 +5,9 @@ use seis_agent::{McpServer, WorkspaceKernel, default_socket_path};
 
 fn main() {
     let mut headless = false;
+    let mut embedded = std::env::var("SEISTECT_EMBEDDED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut root: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
 
@@ -12,6 +15,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => headless = true,
+            "--embedded" => embedded = true,
             "--socket" => {
                 if let Some(p) = args.next() {
                     socket_override = Some(PathBuf::from(p));
@@ -34,6 +38,7 @@ fn main() {
         let sock = socket_override.unwrap_or_else(default_socket_path);
         McpServer::new_auto_live(sock, workspace_root)
     };
+    server.set_embedded(embedded);
 
     let stdin = io::stdin();
     let stdout = io::stdout();

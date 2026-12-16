@@ -99,6 +99,32 @@ pub fn load_segy_reader<R: Read + Seek>(
     let samples_per_trace = read_be_u16(&bin_raw, 20);
     let sample_format = read_be_i16(&bin_raw, 24);
     let measurement_system = read_be_i16(&bin_raw, 54);
+    // SEG-Y Rev 1 bytes 3505-3506 (offset 304 in 400-byte binary header): extended textual header count.
+    let ext_hdr_count = read_be_i16(&bin_raw, 304);
+    let mut header_bytes: u64 = 3600;
+    if ext_hdr_count > 0 {
+        let skip = (ext_hdr_count as u64).saturating_mul(3200);
+        header_bytes = header_bytes.saturating_add(skip);
+        if header_bytes > file_len {
+            return Err(SegyError::InvalidHeader(format!(
+                "SEG-Y declares {ext_hdr_count} extended textual headers exceeding file size"
+            )));
+        }
+        reader.seek(SeekFrom::Start(header_bytes))?;
+    } else if ext_hdr_count == -1 {
+        // Variable number of 3200-byte extended textual headers terminated by `((SEG: EndText))`.
+        let mut ext_buf = [0u8; 3200];
+        let mut blocks = 0u64;
+        while header_bytes + 3200 <= file_len && blocks < 1024 {
+            reader.read_exact(&mut ext_buf)?;
+            header_bytes += 3200;
+            blocks += 1;
+            let decoded = decode_textual_header(&ext_buf);
+            if decoded.contains("((SEG: EndText))") {
+                break;
+            }
+        }
+    }
 
     let bytes_per_sample = match sample_format {
         1 | 2 | 5 => 4usize,
@@ -122,7 +148,7 @@ pub fn load_segy_reader<R: Read + Seek>(
     let n_z = samples_per_trace as usize;
     let trace_data_bytes = n_z * bytes_per_sample;
     let trace_stride = 240 + trace_data_bytes;
-    let payload_bytes = (file_len as usize).saturating_sub(3600);
+    let payload_bytes = file_len.saturating_sub(header_bytes) as usize;
     let trace_count = payload_bytes / trace_stride;
 
     if trace_count == 0 {
@@ -214,6 +240,23 @@ pub fn load_segy_reader<R: Read + Seek>(
         crossline_bin_size: 25.0,
         azimuth_deg: 0.0,
     };
+
+    // Guard against corrupt inline/crossline header byte offsets requesting gigabytes of sparse RAM.
+    const MAX_IMPORT_SAMPLES: usize = 512_000_000;
+    let total_samples = survey
+        .n_il()
+        .checked_mul(survey.n_xl())
+        .and_then(|v| v.checked_mul(survey.n_z()));
+    if total_samples.is_none_or(|n| n > MAX_IMPORT_SAMPLES) {
+        return Err(SegyError::InvalidHeader(format!(
+            "Inferred 3D grid {}x{}x{} exceeds safe RAM import limit — check Inline/Crossline byte offsets (current IL={}, XL={})",
+            survey.n_il(),
+            survey.n_xl(),
+            survey.n_z(),
+            mapping.inline_byte,
+            mapping.crossline_byte,
+        )));
+    }
 
     let mut brick = VolumeBrick::zeros(survey.n_il(), survey.n_xl(), survey.n_z());
     for (il, xl, samples) in raw_traces {
@@ -309,18 +352,34 @@ pub fn write_segy_file(
     Ok(())
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 fn infer_step(sorted_unique: &[i32]) -> i32 {
     if sorted_unique.len() < 2 {
         return 1;
     }
-    let mut step = i32::MAX;
+    let mut g = 0u64;
     for w in sorted_unique.windows(2) {
-        let d = (w[1] - w[0]).abs();
-        if d > 0 && d < step {
-            step = d;
+        let d = ((w[1] as i64) - (w[0] as i64)).unsigned_abs();
+        if d > 0 {
+            g = if g == 0 { d } else { gcd_u64(g, d) };
+            if g == 1 {
+                return 1;
+            }
         }
     }
-    if step == i32::MAX { 1 } else { step }
+    if g == 0 || g > i32::MAX as u64 {
+        1
+    } else {
+        g as i32
+    }
 }
 
 fn decode_samples(raw: &[u8], format: i16, out: &mut [f32]) -> Result<(), SegyError> {

@@ -17,15 +17,26 @@ use crate::theme::{
 impl SeisWorkstation {
     pub fn render_viewport_3d(
         &mut self,
+        tab_idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Sync dirty GPU buffers & render BGRA frame if anything changed.
-        self.ensure_rendered_frame(window, cx);
+        // Sync dirty GPU buffers & render BGRA frame for this specific 3D tab if anything changed.
+        self.ensure_rendered_frame_for_tab(tab_idx, window, cx);
 
-        let bounds_cell = self.viewport_bounds.clone();
-        let last_logical = self.last_logical_px;
-        let frame_img = self.frame_image.clone();
+        let tab_id = self
+            .viz_tabs
+            .get(tab_idx)
+            .map(|t| t.id)
+            .unwrap_or(tab_idx as u64);
+        let (bounds_cell, last_logical, frame_img) = {
+            let cache = self.tab_cache_mut(tab_id);
+            (
+                cache.viewport_bounds.clone(),
+                cache.last_logical_px,
+                cache.frame_image.clone(),
+            )
+        };
         let in_pick_mode = matches!(
             self.interaction_mode,
             InteractionMode::PickHorizonSeed
@@ -35,7 +46,7 @@ impl SeisWorkstation {
         let is_dragging = self.drag_action.is_some();
 
         let mut container = div()
-            .id("viewport-3d-root")
+            .id(("viewport-3d-root", tab_id as usize))
             .flex_1()
             .h_full()
             .relative()
@@ -52,7 +63,15 @@ impl SeisWorkstation {
             // 3D Mouse Down: Alt+Drag always orbits; double-click focuses; picks commit on MouseUp
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.tree_search_focused = false;
+                    if this.active_viz_tab != tab_idx {
+                        this.focus_viz_tab(tab_idx);
+                    }
+                    if let Some(cache) = this.tab_caches.get(&tab_id) {
+                        this.viewport_bounds.set(cache.viewport_bounds.get());
+                    }
                     this.context_menu_pos = None;
                     this.last_mouse_pos = Some(ev.position);
                     this.pending_pick_down = None;
@@ -135,7 +154,15 @@ impl SeisWorkstation {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, _cx| {
+                    window.focus(&this.focus_handle);
+                    this.tree_search_focused = false;
+                    if this.active_viz_tab != tab_idx {
+                        this.focus_viz_tab(tab_idx);
+                    }
+                    if let Some(cache) = this.tab_caches.get(&tab_id) {
+                        this.viewport_bounds.set(cache.viewport_bounds.get());
+                    }
                     this.last_mouse_pos = Some(ev.position);
                     this.rmb_down_pos = Some(ev.position);
                     this.drag_action = Some(DragAction::Pan);
@@ -143,7 +170,15 @@ impl SeisWorkstation {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, _cx| {
+                    window.focus(&this.focus_handle);
+                    this.tree_search_focused = false;
+                    if this.active_viz_tab != tab_idx {
+                        this.focus_viz_tab(tab_idx);
+                    }
+                    if let Some(cache) = this.tab_caches.get(&tab_id) {
+                        this.viewport_bounds.set(cache.viewport_bounds.get());
+                    }
                     this.last_mouse_pos = Some(ev.position);
                     this.drag_action = Some(DragAction::Pan);
                 }),
@@ -629,8 +664,8 @@ impl SeisWorkstation {
             s.z.value_at(self.z_idx),
             s.z_domain.unit_label()
         );
-        let hor_vis = self.horizons.first().is_some_and(|h| h.visible);
-        let well_vis = self.wells.first().is_some_and(|w| w.visible);
+        let hor_vis = self.horizons.iter().any(|h| h.visible);
+        let well_vis = self.wells.iter().any(|w| w.visible);
 
         div()
             .absolute()

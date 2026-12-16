@@ -321,6 +321,7 @@ impl HorizonTracker {
 
         let mut heap = BinaryHeap::new();
         let mut best_corr = vec![-2.0f32; n_il * n_xl];
+        let mut finalized = vec![false; n_il * n_xl];
 
         for seed in &horizon.seeds {
             if seed.il_idx < n_il && seed.xl_idx < n_xl {
@@ -341,9 +342,10 @@ impl HorizonTracker {
 
         while let Some(node) = heap.pop() {
             let flat = node.il * n_xl + node.xl;
-            if node.corr < best_corr[flat] - 1e-6 {
+            if finalized[flat] || node.corr < best_corr[flat] - 1e-6 {
                 continue;
             }
+            finalized[flat] = true;
             let src_trc = brick.trace(node.il, node.xl);
 
             for &(di, dx) in &DIRS {
@@ -355,7 +357,7 @@ impl HorizonTracker {
                 let ni = ni as usize;
                 let nx = nx as usize;
                 let nflat = ni * n_xl + nx;
-                if best_corr[nflat] >= cfg.min_correlation {
+                if finalized[nflat] {
                     continue;
                 }
 
@@ -410,6 +412,7 @@ impl HorizonTracker {
 
         let mut heap = BinaryHeap::new();
         let mut best_corr = vec![-2.0f32; n_il * n_xl];
+        let mut finalized = vec![false; n_il * n_xl];
 
         for seed in &horizon.seeds {
             if seed.il_idx < n_il && seed.xl_idx < n_xl {
@@ -430,9 +433,10 @@ impl HorizonTracker {
 
         while let Some(node) = heap.pop() {
             let flat = node.il * n_xl + node.xl;
-            if node.corr < best_corr[flat] - 1e-6 {
+            if finalized[flat] || node.corr < best_corr[flat] - 1e-6 {
                 continue;
             }
+            finalized[flat] = true;
             let src_trc = brick.trace(node.il, node.xl);
             let zc = node.z_idx.round().clamp(0.0, (n_z - 1) as f32) as usize;
             let p_il = dip_il.get(node.il, node.xl, zc);
@@ -447,7 +451,7 @@ impl HorizonTracker {
                 let ni = ni as usize;
                 let nx = nx as usize;
                 let nflat = ni * n_xl + nx;
-                if best_corr[nflat] >= cfg.min_correlation {
+                if finalized[nflat] {
                     continue;
                 }
 

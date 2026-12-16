@@ -98,6 +98,10 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
         col = vec4<f32>(rgb, max(col.a, alpha));
     }
 
+    if (col.a < 0.01) {
+        discard;
+    }
+
     return col;
 }
 
@@ -200,7 +204,8 @@ fn vs_volume(in: VolVertIn) -> VolVertOut {
 }
 
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
-    let inv_rd = 1.0 / rd;
+    let safe_rd = select(rd, vec3<f32>(1e-7), abs(rd) < vec3<f32>(1e-7));
+    let inv_rd = 1.0 / safe_rd;
     let t0 = (bmin - ro) * inv_rd;
     let t1 = (bmax - ro) * inv_rd;
     let tmin = min(t0, t1);

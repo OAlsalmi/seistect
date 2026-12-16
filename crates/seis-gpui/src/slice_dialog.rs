@@ -7,6 +7,7 @@ use gpui::{
 use seis_attrib::{AttributeKind, GsdMode};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo};
 use seis_io::{VolumeId, VolumeRole};
+use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
 use crate::state::{SeisWorkstation, TreeSelection};
@@ -18,7 +19,7 @@ use crate::theme::{
 use crate::widgets::sleek_slider;
 
 /// Georeferenced subsurface data source displayed on a 3D slice object.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SliceSource {
     /// Sample any georeferenced 3D volume in `VolumeRegistry` (Raw Seismic, Computed Attribute,
     /// Dip/Coherence, Flattened, RGT, or Conditioned) with an optional on-the-fly `AttributeKind`.

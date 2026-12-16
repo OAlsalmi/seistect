@@ -369,6 +369,58 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
+                            .id("rb-agent-chat-toggle")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .bg(if self.agent_chat.open {
+                                c(ACCENT_BLUE)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(move |s| {
+                                if self.agent_chat.open {
+                                    s.bg(c(ACCENT_BLUE))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .border_1()
+                            .border_color(if self.agent_chat.open {
+                                c(ACCENT_BLUE)
+                            } else {
+                                c(BORDER_SUBTLE)
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.agent_chat.open {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_PRIMARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_agent_chat(window, cx);
+                                }),
+                            )
+                            .child(icon(
+                                Icon::Bolt,
+                                11.0,
+                                if self.agent_chat.open {
+                                    0xffffff
+                                } else {
+                                    ACCENT_ZSLICE
+                                },
+                            ))
+                            .child("Agent Chat"),
+                    )
+                    .child(
+                        div()
                             .id("rb-inspector-toggle")
                             .h(px(24.))
                             .px(px(8.))
@@ -496,6 +548,58 @@ impl SeisWorkstation {
             "PROJECT & DATA",
             vec![
                 ribbon_btn(
+                    "rh-new-proj",
+                    Icon::Plus,
+                    0x34d399,
+                    "New Proj",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.new_project_dialog();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "rh-open-proj",
+                    Icon::FolderOpen,
+                    ACCENT_HORIZON,
+                    "Open Proj",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.request_confirm_or_run(crate::state::PendingConfirm::OpenProject);
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "rh-save",
+                    Icon::Save,
+                    ACCENT_WELL,
+                    if self.has_unsaved_changes {
+                        "Save *"
+                    } else {
+                        "Save"
+                    },
+                    self.has_unsaved_changes,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.save_project_dialog();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "rh-save-as",
+                    Icon::Save,
+                    TEXT_SECONDARY,
+                    "Save As...",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.save_project_as_dialog();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
                     "rh-open-sgy",
                     Icon::FolderOpen,
                     ACCENT_ZSLICE,
@@ -516,18 +620,6 @@ impl SeisWorkstation {
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
                         this.open_bricked_dialog();
-                        cx.notify();
-                    })),
-                ),
-                ribbon_btn(
-                    "rh-open-proj",
-                    Icon::FolderOpen,
-                    ACCENT_HORIZON,
-                    "Open Proj",
-                    false,
-                    false,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.request_confirm_or_run(crate::state::PendingConfirm::OpenProject);
                         cx.notify();
                     })),
                 ),
@@ -576,18 +668,6 @@ impl SeisWorkstation {
                     false,
                     Box::new(cx.listener(|this, _, _, cx| {
                         this.palette_menu_open = !this.palette_menu_open;
-                        cx.notify();
-                    })),
-                ),
-                ribbon_btn(
-                    "rh-save",
-                    Icon::Save,
-                    ACCENT_WELL,
-                    "Save",
-                    false,
-                    false,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.save_project_dialog();
                         cx.notify();
                     })),
                 ),

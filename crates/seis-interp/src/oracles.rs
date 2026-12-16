@@ -370,25 +370,51 @@ pub fn compute_well_tie_oracle(
     let mut seis = vec![0.0f32; n_z];
     let mut valid_range: Option<(usize, usize)> = None;
 
-    let top = well.trajectory[0];
-    let bot = *well.trajectory.last().unwrap_or(&top);
+    let max_il_f = seismic.layout.n_il.saturating_sub(1) as f32;
+    let max_xl_f = seismic.layout.n_xl.saturating_sub(1) as f32;
 
     for z_idx in 0..n_z {
         let z_val = survey.z.value_at(z_idx);
-        let t_frac = z_idx as f32 / (n_z.saturating_sub(1).max(1) as f32);
-        let il = (top[0] + t_frac * (bot[0] - top[0]))
-            .round()
-            .clamp(0.0, (seismic.layout.n_il - 1) as f32) as usize;
-        let xl = (top[1] + t_frac * (bot[1] - top[1]))
-            .round()
-            .clamp(0.0, (seismic.layout.n_xl - 1) as f32) as usize;
+
+        // Find nearest log/trajectory sample in well.z_values via binary search
+        let pp = well.z_values.partition_point(|&zv| zv < z_val);
+        let pos = if pp == 0 {
+            0
+        } else if pp >= well.z_values.len() {
+            well.z_values.len() - 1
+        } else if (z_val - well.z_values[pp - 1]).abs() <= (well.z_values[pp] - z_val).abs() {
+            pp - 1
+        } else {
+            pp
+        };
+
+        // Interpolate (il, xl) along the actual wellbore trajectory rather than a straight top->bot chord!
+        let (il_f, xl_f) = if well.trajectory.len() == well.z_values.len() && well.trajectory.len() >= 2
+        {
+            if pp == 0 {
+                (well.trajectory[0][0], well.trajectory[0][1])
+            } else if pp >= well.trajectory.len() {
+                let last = well.trajectory[well.trajectory.len() - 1];
+                (last[0], last[1])
+            } else {
+                let z0 = well.z_values[pp - 1];
+                let z1 = well.z_values[pp];
+                let frac = ((z_val - z0) / (z1 - z0).abs().max(1e-6)).clamp(0.0, 1.0);
+                let p0 = well.trajectory[pp - 1];
+                let p1 = well.trajectory[pp];
+                (
+                    p0[0] + frac * (p1[0] - p0[0]),
+                    p0[1] + frac * (p1[1] - p0[1]),
+                )
+            }
+        } else {
+            let t_idx = pos.min(well.trajectory.len() - 1);
+            (well.trajectory[t_idx][0], well.trajectory[t_idx][1])
+        };
+        let il = il_f.round().clamp(0.0, max_il_f) as usize;
+        let xl = xl_f.round().clamp(0.0, max_xl_f) as usize;
         seis[z_idx] = seismic.get(il, xl, z_idx);
 
-        // Find nearest log sample in well.z_values
-        let pos = well
-            .z_values
-            .partition_point(|&zv| zv < z_val)
-            .min(well.z_values.len() - 1);
         if (well.z_values[pos] - z_val).abs() <= survey.z.step * 2.5 {
             let vp = if let Some(vp_c) = vp_curve {
                 vp_c.get(pos).copied().filter(|v| v.is_finite() && *v > 100.0)
@@ -461,10 +487,14 @@ pub fn compute_well_tie_oracle(
         }
     }
 
-    // Zero-phase Ricker wavelet (dt = 0.004 s nominal)
-    let dt_s = 0.004f32;
-    let f0 = wavelet_hz.clamp(8.0, 80.0);
-    let hw = 16isize;
+    // Zero-phase Ricker wavelet using the survey's actual temporal sample interval `dt_s`
+    let dt_s = match survey.z_domain {
+        seis_core::ZDomain::TimeMs => (survey.z.step * 0.001).clamp(1e-4, 0.05),
+        _ => 0.004,
+    };
+    let nyquist = 0.5 / dt_s;
+    let f0 = wavelet_hz.clamp(5.0, (nyquist * 0.92).max(10.0));
+    let hw = ((2.0 / (f0 * dt_s)).ceil() as isize).clamp(12, 64);
     let mut wavelet = Vec::with_capacity((2 * hw + 1) as usize);
     for k in -hw..=hw {
         let t = k as f32 * dt_s;
@@ -869,6 +899,7 @@ pub fn evaluate_attribute_qc_stop_gate(
     let n = maps.len();
     let attribute_names: Vec<String> = maps.iter().map(|(name, _)| (*name).to_string()).collect();
     let mut correlation_matrix = vec![0.0f32; n * n];
+    let mut valid_counts = vec![0usize; n * n];
     let mut redundant_pairs = Vec::new();
 
     for i in 0..n {
@@ -877,6 +908,8 @@ pub fn evaluate_attribute_qc_stop_gate(
             let (r, cnt) = map_pearson_corr(maps[i].1, maps[j].1);
             correlation_matrix[i * n + j] = r;
             correlation_matrix[j * n + i] = r;
+            valid_counts[i * n + j] = cnt;
+            valid_counts[j * n + i] = cnt;
             if cnt >= 5 && r.abs() >= thresh {
                 redundant_pairs.push(AttributeRedundancyPair {
                     attr_a: attribute_names[i].clone(),
@@ -888,13 +921,14 @@ pub fn evaluate_attribute_qc_stop_gate(
         }
     }
 
-    // Greedy pruning: keep the first attribute of each collinear cluster; prune later duplicates.
+    // Greedy pruning: keep the first attribute of each collinear cluster; prune later duplicates
+    // using the exact same `cnt >= 5 && |r| >= thresh` criterion as `redundant_pairs`.
     let mut retained_idx: Vec<usize> = Vec::new();
     let mut pruned_redundant_attributes = Vec::new();
     for i in 0..n {
         let is_dup = retained_idx
             .iter()
-            .any(|&kept| correlation_matrix[kept * n + i].abs() >= thresh);
+            .any(|&kept| valid_counts[kept * n + i] >= 5 && correlation_matrix[kept * n + i].abs() >= thresh);
         if is_dup {
             pruned_redundant_attributes.push(attribute_names[i].clone());
         } else {

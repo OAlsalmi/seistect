@@ -410,6 +410,45 @@ impl WindowVisibility {
     pub fn is_synth_checked(&self, well_idx: usize) -> bool {
         self.well_synthetic.get(well_idx).copied().unwrap_or(false)
     }
+
+    pub fn remove_horizon(&mut self, idx: usize) {
+        if idx < self.horizons.len() {
+            self.horizons.remove(idx);
+        }
+    }
+
+    pub fn remove_fault(&mut self, idx: usize) {
+        if idx < self.faults.len() {
+            self.faults.remove(idx);
+        }
+    }
+
+    pub fn remove_pointset(&mut self, idx: usize) {
+        if idx < self.point_sets.len() {
+            self.point_sets.remove(idx);
+        }
+    }
+
+    pub fn remove_well(&mut self, idx: usize) {
+        if idx < self.wells.len() {
+            self.wells.remove(idx);
+        }
+        if idx < self.well_log_curves.len() {
+            self.well_log_curves.remove(idx);
+        }
+        if idx < self.well_seismic_tie.len() {
+            self.well_seismic_tie.remove(idx);
+        }
+        if idx < self.well_synthetic.len() {
+            self.well_synthetic.remove(idx);
+        }
+    }
+
+    pub fn remove_geobody(&mut self, idx: usize) {
+        if idx < self.geobodies.len() {
+            self.geobodies.remove(idx);
+        }
+    }
 }
 
 /// An open visualization window tab (3D Scene, 2D Section, 2D Map, Well Log, or Wheeler Window).
@@ -1359,6 +1398,7 @@ impl SeisWorkstation {
             return;
         }
         let closed = self.viz_tabs.remove(idx);
+        self.tab_caches.remove(&closed.id);
         if self.viz_tabs.is_empty() {
             self.active_viz_tab = 0;
             self.secondary_viz_tab = None;
@@ -2017,8 +2057,8 @@ impl SeisWorkstation {
                             } else if both_3d && tab.kind == VizWindowKind::Scene3D {
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(c(0xfbbf24))
-                                    .child("(shared GPU view — click to focus camera)")
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("(click to focus camera)")
                             } else {
                                 div()
                                     .text_size(px(9.5))
@@ -2061,8 +2101,10 @@ impl SeisWorkstation {
         };
         match kind {
             VizWindowKind::Scene3D => {
-                self.apply_tab_to_runtime(tab_idx);
-                self.render_viewport_3d(window, cx)
+                if tab_idx == self.active_viz_tab {
+                    self.apply_tab_to_runtime(tab_idx);
+                }
+                self.render_viewport_3d(tab_idx, window, cx)
             }
             VizWindowKind::Section2D | VizWindowKind::Map2D => {
                 self.render_view_2d(tab_idx, window, cx)

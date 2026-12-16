@@ -265,8 +265,10 @@ pub fn parse_las_2_0(
     let mut section = "";
     let mut well_name = fallback_name.to_string();
     let mut null_val = -999.25f32;
+    let mut wrap_mode = false;
     let mut curve_defs: Vec<(String, String)> = Vec::new();
     let mut rows: Vec<Vec<f32>> = Vec::new();
+    let mut wrap_buf: Vec<f32> = Vec::new();
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -275,6 +277,7 @@ pub fn parse_las_2_0(
         }
         if let Some(rest) = line.strip_prefix('~') {
             section = match rest.chars().next().map(|c| c.to_ascii_uppercase()) {
+                Some('V') => "V",
                 Some('W') => "W",
                 Some('C') => "C",
                 Some('A') => "A",
@@ -284,6 +287,13 @@ pub fn parse_las_2_0(
         }
 
         match section {
+            "V" => {
+                if let Some((mnem, val)) = parse_las_kv(line)
+                    && mnem.eq_ignore_ascii_case("WRAP")
+                {
+                    wrap_mode = val.eq_ignore_ascii_case("YES");
+                }
+            }
             "W" => {
                 if let Some((mnem, val)) = parse_las_kv(line) {
                     if mnem.eq_ignore_ascii_case("WELL") && !val.is_empty() {
@@ -305,7 +315,14 @@ pub fn parse_las_2_0(
                     .split_whitespace()
                     .filter_map(|t| t.parse::<f32>().ok())
                     .collect();
-                if nums.len() >= 2 {
+                if wrap_mode && curve_defs.len() >= 2 {
+                    wrap_buf.extend(nums);
+                    let n_c = curve_defs.len();
+                    while wrap_buf.len() >= n_c {
+                        let row: Vec<f32> = wrap_buf.drain(..n_c).collect();
+                        rows.push(row);
+                    }
+                } else if nums.len() >= 2 {
                     rows.push(nums);
                 }
             }
@@ -328,11 +345,18 @@ pub fn parse_las_2_0(
         .iter()
         .filter(|r| r.len() >= n_curves && r[0] >= z_start - 10.0 && r[0] <= z_stop + 10.0)
         .collect();
-    let selected_rows: Vec<&Vec<f32>> = if in_window.len() >= 8 {
+    let mut selected_rows: Vec<&Vec<f32>> = if in_window.len() >= 8 {
         in_window
     } else {
         rows.iter().filter(|r| r.len() >= n_curves).collect()
     };
+    if selected_rows.is_empty() {
+        return Err("LAS ~Ascii rows have fewer columns than ~Curve definitions".into());
+    }
+    // Ensure depth/TWT rows are monotonically ascending (handles negative STEP in LAS 2.0).
+    if selected_rows.len() >= 2 && selected_rows[0][0] > selected_rows[selected_rows.len() - 1][0] {
+        selected_rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    }
 
     // Keep crisp petrophysical resolution (<= 640 samples) so 10,000-row 0.15m LAS files
     // render instantaneously in both 3D well tubes and vertical Log View.
@@ -443,17 +467,22 @@ pub fn parse_well_markers_txt(content: &str, survey: &SurvInfo) -> Vec<WellMarke
 
 fn parse_las_kv(line: &str) -> Option<(&str, &str)> {
     let dot = line.find('.')?;
-    let colon = line.find(':')?;
+    let colon = line.rfind(':')?;
     if colon <= dot {
         return None;
     }
     let mnem = line[..dot].trim();
-    let mid = line[dot + 1..colon].trim();
-    // Skip optional unit token before whitespace
-    let val = mid
-        .split_once(char::is_whitespace)
-        .map(|(_, v)| v.trim())
-        .unwrap_or(mid);
+    // Per LAS 2.0 spec, the optional unit appears immediately after `.` with no leading space.
+    // If whitespace immediately follows `.`, the unit is empty and the entire trimmed text is the value.
+    let after_dot = &line[dot + 1..colon];
+    let val = if after_dot.starts_with(char::is_whitespace) || after_dot.is_empty() {
+        after_dot.trim()
+    } else {
+        after_dot
+            .split_once(char::is_whitespace)
+            .map(|(_, v)| v.trim())
+            .unwrap_or("")
+    };
     Some((mnem, val))
 }
 
@@ -517,5 +546,46 @@ mod tests {
         assert_eq!(reloaded.logs.len(), 2);
         assert!(reloaded.logs[0].values[1].is_nan());
         assert!((reloaded.logs[1].values[2] - 91.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn las_2_0_handles_spaced_well_names_wrap_mode_and_descending_depths() {
+        let las = "\
+~Version Information
+ VERS. 2.0 : CWLS LOG ASCII STANDARD
+ WRAP. YES : MULTIPLE LINES PER DEPTH STEP
+~Well Information
+ WELL.  NORTH SEA EXP 42 : WELL NAME
+ NULL.  -999.25 : NULL VALUE
+~Curve Information
+ DEPT.ms : TWT
+ GR.API : Gamma Ray
+ DT.us/ft : Sonic
+~Ascii
+ 108.0
+ 42.0  91.5
+ 104.0
+ -999.25 84.1
+ 100.0
+ 65.2  85.0
+";
+        let survey = SurvInfo {
+            name: "S".into(),
+            inline: RangeStep::new(1, 10, 1),
+            crossline: RangeStep::new(1, 10, 1),
+            z: ZRange::new(0.0, 4.0, 64),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let well = parse_las_2_0(las, "fallback", 5.0, 5.0, &survey).expect("valid wrapped LAS");
+        assert_eq!(well.name, "NORTH SEA EXP 42");
+        // Sorted ascending from descending input!
+        assert_eq!(well.z_values, vec![100.0, 104.0, 108.0]);
+        assert!((well.logs[0].values[0] - 65.2).abs() < 1e-3);
+        assert!(well.logs[0].values[1].is_nan());
+        assert!((well.logs[0].values[2] - 42.0).abs() < 1e-3);
     }
 }

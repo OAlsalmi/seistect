@@ -179,11 +179,16 @@ impl ColorMapper {
     /// Map a single scalar value directly to an RGBA `[u8; 4]` pixel.
     #[inline]
     pub fn map_rgba(&self, value: f32) -> [u8; 4] {
+        if !value.is_finite() {
+            return [0, 0, 0, 0];
+        }
         let (lo, hi) = self.effective_range();
         let mut t = ((value - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
         if self.reverse {
             t = 1.0 - t;
         }
-        self.preset.sample_rgba(t)
+        let mut rgba = self.preset.sample_rgba(t);
+        rgba[3] = ((rgba[3] as f32) * self.opacity.clamp(0.0, 1.0)).round() as u8;
+        rgba
     }
 }

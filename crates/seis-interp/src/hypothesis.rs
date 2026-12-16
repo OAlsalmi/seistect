@@ -84,8 +84,19 @@ pub fn run_autonomous_discovery_scan(
     let mut hypotheses = Vec::new();
     let mut next_id = 1usize;
 
+    if seismic.data.is_empty()
+        || seismic.layout.n_il == 0
+        || seismic.layout.n_xl == 0
+        || seismic.layout.n_z == 0
+    {
+        return DiscoveryScanResult {
+            hypotheses,
+            geobodies: Vec::new(),
+        };
+    }
+
     // Estimate volume RMS for adaptive anomaly threshold
-    let total = seismic.data.len().max(1);
+    let total = seismic.data.len();
     let stride = (total / 100_000).max(1);
     let mut ss = 0.0f64;
     let mut cnt = 0usize;

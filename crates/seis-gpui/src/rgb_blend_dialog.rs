@@ -12,6 +12,7 @@ use seis_attrib::{
 };
 use seis_core::TrcKeyZSampling;
 use seis_io::{InMemoryVolume, VolumeId, VolumeRole};
+use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
 use crate::state::SeisWorkstation;
@@ -23,7 +24,7 @@ use crate::theme::{
 use crate::viz_tabs::Map2DMode;
 
 /// Where the 3 RGB channels come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RgbSourceMode {
     /// Compute 3 GSD frequencies on the fly from a chosen unstretched seismic volume.
     OnTheFlyGsd,
@@ -32,7 +33,7 @@ pub enum RgbSourceMode {
 }
 
 /// Geometry along which the 3 RGB channels are extracted into a 2D plan map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RgbProbeGeometry {
     /// Horizontal planar Z-slice (scrubs with the active Z-slice index).
     ZSlice,
@@ -43,7 +44,7 @@ pub enum RgbProbeGeometry {
 }
 
 /// Color normalization strategy for combining the 3 channels into RGB.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RgbScalingMode {
     /// Uses a shared minimum floor across the 3 channels so a weak noise-only frequency
     /// band cannot be stretched to full brightness.
@@ -899,8 +900,8 @@ impl SeisWorkstation {
                                 .text_color(c(ACCENT_ZSLICE))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.refresh_rgb_dialog_spectrum(true);
+                                    cx.listener(|this, _, window, cx| {
+                                        this.refresh_rgb_dialog_spectrum_async(true, window, cx);
                                         cx.notify();
                                     }),
                                 )

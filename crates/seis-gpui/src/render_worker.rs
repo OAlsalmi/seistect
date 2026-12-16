@@ -76,6 +76,7 @@ impl GpuSyncDelta {
 
 /// Render job dispatched from the UI thread to the background GPU thread.
 pub struct RenderJob {
+    pub tab_id: u64,
     pub width: u32,
     pub height: u32,
     pub scale_pct: u8,
@@ -86,6 +87,7 @@ pub struct RenderJob {
 
 /// Completed BGRA frame wrapped into a GPUI `RenderImage` off the UI thread.
 pub struct CompletedFrame {
+    pub tab_id: u64,
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
@@ -98,29 +100,29 @@ pub struct CompletedFrame {
 #[derive(Default)]
 struct Mailbox {
     sync: GpuSyncDelta,
-    job: Option<RenderJob>,
+    jobs: Vec<RenderJob>,
     shutdown: bool,
 }
 
 /// Non-blocking dedicated OS thread owning `HeadlessSeismicRenderer`.
 ///
-/// Coalesces rapid UI mouse events into the single latest GPU render job, builds
-/// `Arc<RenderImage>` off the UI thread, and delivers only the freshest frame to GPUI.
+/// Coalesces rapid UI mouse events per `tab_id` into the latest GPU render job for each open 3D
+/// pane, builds `Arc<RenderImage>` off the UI thread, and delivers frames keyed by `tab_id`.
 pub struct RenderWorker {
     mailbox: Arc<(Mutex<Mailbox>, Condvar)>,
-    latest_frame: Arc<Mutex<Option<CompletedFrame>>>,
+    completed_frames: Arc<Mutex<Vec<CompletedFrame>>>,
     pub init_error: Option<String>,
 }
 
 impl RenderWorker {
     pub fn spawn() -> (Self, async_channel::Receiver<()>) {
         let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
-        let latest_frame = Arc::new(Mutex::new(None));
+        let completed_frames = Arc::new(Mutex::new(Vec::<CompletedFrame>::new()));
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let mb_clone = mailbox.clone();
-        let lf_clone = latest_frame.clone();
+        let cf_clone = completed_frames.clone();
         let _ = thread::Builder::new()
             .name("seistect-gpu-worker".into())
             .spawn(move || {
@@ -139,16 +141,14 @@ impl RenderWorker {
                     let (sync, job) = {
                         let (lock, cvar) = &*mb_clone;
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.job.is_none() && !guard.shutdown {
+                        while guard.jobs.is_empty() && !guard.shutdown {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         if guard.shutdown {
                             return;
                         }
                         let sync = std::mem::take(&mut guard.sync);
-                        let Some(job) = guard.job.take() else {
-                            continue;
-                        };
+                        let job = guard.jobs.remove(0);
                         (sync, job)
                     };
 
@@ -194,6 +194,7 @@ impl RenderWorker {
                         let image =
                             Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
                         let completed = CompletedFrame {
+                            tab_id: job.tab_id,
                             image,
                             width: rw,
                             height: rh,
@@ -202,8 +203,12 @@ impl RenderWorker {
                             resize_gen: job.resize_gen,
                             render_ms,
                         };
-                        if let Ok(mut slot) = lf_clone.lock() {
-                            *slot = Some(completed);
+                        if let Ok(mut list) = cf_clone.lock() {
+                            if let Some(existing) = list.iter_mut().find(|f| f.tab_id == completed.tab_id) {
+                                *existing = completed;
+                            } else {
+                                list.push(completed);
+                            }
                         }
                         let _ = wake_tx.try_send(());
                     }
@@ -219,25 +224,33 @@ impl RenderWorker {
         (
             Self {
                 mailbox,
-                latest_frame,
+                completed_frames,
                 init_error,
             },
             wake_rx,
         )
     }
 
-    /// Submit GPU uploads and a render request without ever blocking the UI thread.
+    /// Submit GPU uploads and a per-tab render request without ever blocking the UI thread.
     pub fn submit(&self, delta: GpuSyncDelta, job: RenderJob) {
         let (lock, cvar) = &*self.mailbox;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.sync.merge_from(delta);
-        guard.job = Some(job);
+        if let Some(existing) = guard.jobs.iter_mut().find(|j| j.tab_id == job.tab_id) {
+            *existing = job;
+        } else {
+            guard.jobs.push(job);
+        }
         cvar.notify_one();
     }
 
-    /// Take the latest completed frame produced by the GPU worker thread, if any.
-    pub fn take_completed(&self) -> Option<CompletedFrame> {
-        self.latest_frame.lock().ok().and_then(|mut s| s.take())
+    /// Drain all completed per-tab frames produced by the GPU worker thread.
+    pub fn take_completed_all(&self) -> Vec<CompletedFrame> {
+        self.completed_frames
+            .lock()
+            .ok()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 }
 

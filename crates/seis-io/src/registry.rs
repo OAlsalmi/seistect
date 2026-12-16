@@ -1,9 +1,35 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use seis_core::{ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
 use crate::volume::{VolumeStats, VolumeStore};
+
+/// Storage backing for a registered volume inside a SeisTect project workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VolumeBacking {
+    /// Held completely in RAM (`InMemoryVolume`); ephemeral until persisted to `.sbrk`.
+    #[default]
+    Memory,
+    /// Owned `64^3` `.sbrk` file stored inside `<project>/volumes/` and accessed via `mmap`.
+    ProjectBricked { rel_path: String },
+    /// Zero-copy external reference to an existing `.sbrk` file outside the project folder.
+    LinkedBricked { path: PathBuf },
+}
+
+impl VolumeBacking {
+    pub fn is_disk_backed(&self) -> bool {
+        !matches!(self, Self::Memory)
+    }
+
+    pub fn project_rel_path(&self) -> Option<&str> {
+        match self {
+            Self::ProjectBricked { rel_path } => Some(rel_path.as_str()),
+            _ => None,
+        }
+    }
+}
 
 /// Stable handle for a registered 3D seismic / geophysical volume in a multi-volume workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,6 +111,8 @@ pub struct VolumeMeta {
     pub storage_label: String,
     pub provenance: String,
     pub stats: VolumeStats,
+    #[serde(default)]
+    pub backing: VolumeBacking,
 }
 
 /// Thin zero-copy adapter so an `Arc<dyn VolumeStore>` can be passed anywhere a `Box<dyn VolumeStore>` is expected.
@@ -111,6 +139,14 @@ impl VolumeStore for SharedVolume {
     fn read_trace(&self, il: usize, xl: usize) -> Vec<f32> {
         self.0.read_trace(il, xl)
     }
+
+    fn lod_count(&self) -> usize {
+        self.0.lod_count()
+    }
+
+    fn read_brick_for_gpu_cloud(&self, max_voxels: usize) -> VolumeBrick {
+        self.0.read_brick_for_gpu_cloud(max_voxels)
+    }
 }
 
 /// Live entry inside a `VolumeRegistry`.
@@ -118,6 +154,25 @@ impl VolumeStore for SharedVolume {
 pub struct VolumeEntry {
     pub meta: VolumeMeta,
     pub store: Arc<dyn VolumeStore>,
+}
+
+impl VolumeEntry {
+    /// Uncompressed `f32` cube size in bytes (`n_il * n_xl * n_z * 4`).
+    pub fn cube_bytes(&self) -> u64 {
+        let s = self.store.survey();
+        (s.n_il() as u64)
+            .saturating_mul(s.n_xl() as u64)
+            .saturating_mul(s.n_z() as u64)
+            .saturating_mul(4)
+    }
+
+    /// Estimated resident heap RAM in bytes (`cube_bytes` for RAM volumes, `0` for `mmap` disk volumes).
+    pub fn estimated_ram_bytes(&self) -> u64 {
+        match self.meta.backing {
+            VolumeBacking::Memory => self.cube_bytes(),
+            VolumeBacking::ProjectBricked { .. } | VolumeBacking::LinkedBricked { .. } => 0,
+        }
+    }
 }
 
 /// Multi-volume workspace registry holding Raw Seismic, Flattened, RGT, Dip/Azimuth,
@@ -136,6 +191,24 @@ impl VolumeRegistry {
         provenance: impl Into<String>,
         store: Arc<dyn VolumeStore>,
     ) -> Self {
+        Self::new_with_backing(
+            name,
+            role,
+            storage_label,
+            provenance,
+            VolumeBacking::Memory,
+            store,
+        )
+    }
+
+    pub fn new_with_backing(
+        name: impl Into<String>,
+        role: VolumeRole,
+        storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        backing: VolumeBacking,
+        store: Arc<dyn VolumeStore>,
+    ) -> Self {
         let id = VolumeId(0);
         let stats = store.stats();
         let entry = VolumeEntry {
@@ -146,6 +219,7 @@ impl VolumeRegistry {
                 storage_label: storage_label.into(),
                 provenance: provenance.into(),
                 stats,
+                backing,
             },
             store,
         };
@@ -165,6 +239,26 @@ impl VolumeRegistry {
         provenance: impl Into<String>,
         store: Arc<dyn VolumeStore>,
     ) -> VolumeId {
+        self.register_with_backing(
+            name,
+            role,
+            storage_label,
+            provenance,
+            VolumeBacking::Memory,
+            store,
+        )
+    }
+
+    /// Register a new volume with explicit storage backing (`Memory`, `ProjectBricked`, `LinkedBricked`).
+    pub fn register_with_backing(
+        &mut self,
+        name: impl Into<String>,
+        role: VolumeRole,
+        storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        backing: VolumeBacking,
+        store: Arc<dyn VolumeStore>,
+    ) -> VolumeId {
         let id = VolumeId(self.next_id);
         self.next_id += 1;
         let stats = store.stats();
@@ -176,10 +270,39 @@ impl VolumeRegistry {
                 storage_label: storage_label.into(),
                 provenance: provenance.into(),
                 stats,
+                backing,
             },
             store,
         });
         id
+    }
+
+    /// Insert a volume with an explicit preserved `VolumeId` (used when restoring a saved project).
+    pub fn insert_restored(
+        &mut self,
+        id: VolumeId,
+        name: impl Into<String>,
+        role: VolumeRole,
+        storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        backing: VolumeBacking,
+        store: Arc<dyn VolumeStore>,
+    ) {
+        let stats = store.stats();
+        self.entries.retain(|e| e.meta.id != id);
+        self.entries.push(VolumeEntry {
+            meta: VolumeMeta {
+                id,
+                name: name.into(),
+                role,
+                storage_label: storage_label.into(),
+                provenance: provenance.into(),
+                stats,
+                backing,
+            },
+            store,
+        });
+        self.next_id = self.next_id.max(id.0 + 1);
     }
 
     /// Update an existing volume with the same `(name, role)` or register a new one if absent.
@@ -189,6 +312,27 @@ impl VolumeRegistry {
         role: VolumeRole,
         storage_label: impl Into<String>,
         provenance: impl Into<String>,
+        store: Arc<dyn VolumeStore>,
+    ) -> VolumeId {
+        self.upsert_with_backing(
+            name,
+            role,
+            storage_label,
+            provenance,
+            VolumeBacking::Memory,
+            store,
+        )
+    }
+
+    /// Update an existing volume with the same `(name, role)` (returning any previous backing)
+    /// or register a new one with explicit storage backing.
+    pub fn upsert_with_backing(
+        &mut self,
+        name: impl Into<String>,
+        role: VolumeRole,
+        storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        backing: VolumeBacking,
         store: Arc<dyn VolumeStore>,
     ) -> VolumeId {
         let name_str = name.into();
@@ -202,10 +346,11 @@ impl VolumeRegistry {
             existing.meta.storage_label = storage_str;
             existing.meta.provenance = prov_str;
             existing.meta.stats = store.stats();
+            existing.meta.backing = backing;
             existing.store = store;
             return existing.meta.id;
         }
-        self.register(name_str, role, storage_str, prov_str, store)
+        self.register_with_backing(name_str, role, storage_str, prov_str, backing, store)
     }
 
     /// Reset the registry around a newly loaded primary survey volume.
@@ -215,6 +360,25 @@ impl VolumeRegistry {
         role: VolumeRole,
         storage_label: impl Into<String>,
         provenance: impl Into<String>,
+        store: Arc<dyn VolumeStore>,
+    ) -> VolumeId {
+        self.reset_primary_with_backing(
+            name,
+            role,
+            storage_label,
+            provenance,
+            VolumeBacking::Memory,
+            store,
+        )
+    }
+
+    pub fn reset_primary_with_backing(
+        &mut self,
+        name: impl Into<String>,
+        role: VolumeRole,
+        storage_label: impl Into<String>,
+        provenance: impl Into<String>,
+        backing: VolumeBacking,
         store: Arc<dyn VolumeStore>,
     ) -> VolumeId {
         let id = VolumeId(0);
@@ -228,6 +392,7 @@ impl VolumeRegistry {
                 storage_label: storage_label.into(),
                 provenance: provenance.into(),
                 stats,
+                backing,
             },
             store,
         });
@@ -251,6 +416,50 @@ impl VolumeRegistry {
         } else {
             false
         }
+    }
+
+    /// Replace store, storage label, and backing mode atomically; returns the old backing if found.
+    pub fn replace_store_with_backing(
+        &mut self,
+        id: VolumeId,
+        storage_label: impl Into<String>,
+        backing: VolumeBacking,
+        store: Arc<dyn VolumeStore>,
+    ) -> Option<VolumeBacking> {
+        let entry = self.entries.iter_mut().find(|e| e.meta.id == id)?;
+        entry.meta.storage_label = storage_label.into();
+        entry.meta.stats = store.stats();
+        entry.store = store;
+        Some(std::mem::replace(&mut entry.meta.backing, backing))
+    }
+
+    /// Update only the `VolumeBacking` metadata of an entry (e.g. after moving a scratch file).
+    pub fn set_backing(&mut self, id: VolumeId, backing: VolumeBacking) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.meta.id == id) {
+            entry.meta.backing = backing;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Total estimated resident RAM bytes across all RAM-backed volumes in the registry.
+    pub fn total_ram_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.estimated_ram_bytes()).sum()
+    }
+
+    /// Estimated resident RAM bytes across derived (non-primary) RAM-backed volumes.
+    pub fn derived_ram_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.meta.id != VolumeId(0))
+            .map(|e| e.estimated_ram_bytes())
+            .sum()
+    }
+
+    /// Return the next `VolumeId` that will be assigned on `register`.
+    pub fn next_volume_id(&self) -> usize {
+        self.next_id
     }
 
     /// Rename a registered volume by ID.

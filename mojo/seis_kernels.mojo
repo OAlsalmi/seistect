@@ -130,7 +130,7 @@ fn seis_mojo_kernel_meta(kernel_index: Int, out_meta: UnsafePointer[CKernelMeta]
         _write_cstr(out_meta[].description, "SIMD Automatic Gain Control boosting deep weak reflectors")
         out_meta[].il_stepout = 0
         out_meta[].xl_stepout = 0
-        out_meta[].z_stepout = 24
+        out_meta[].z_stepout = 48
         out_meta[].colormap_id = 0  # SeismicRwb
         out_meta[].symmetric = 1
         out_meta[].param_count = 3
@@ -176,7 +176,7 @@ fn seis_mojo_kernel_meta(kernel_index: Int, out_meta: UnsafePointer[CKernelMeta]
         _write_cstr(out_meta[].description, "Direct Hydrocarbon Indicator highlighting bright-spot gas sands")
         out_meta[].il_stepout = 0
         out_meta[].xl_stepout = 0
-        out_meta[].z_stepout = 10
+        out_meta[].z_stepout = 20
         out_meta[].colormap_id = 5  # Turbo
         out_meta[].symmetric = 0
         out_meta[].param_count = 3

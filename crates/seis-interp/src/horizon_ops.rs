@@ -613,6 +613,9 @@ pub fn build_wheeler_section(
     let span = (rgt_max - rgt_min).max(1e-5);
     let mut sum_grid = vec![0.0f32; width * n_gt];
     let mut cnt_grid = vec![0u32; width * n_gt];
+    // Continuous deposition spans <= ~3.5 average RGT steps per depth sample; larger jumps are true hiatuses.
+    let expected_step = span / (n_z.saturating_sub(1).max(1) as f32);
+    let max_cont_drgt = (expected_step * 3.5).max(1e-4);
 
     for x in 0..width {
         let (il, xl) = if axis == SliceAxis::Crossline {
@@ -633,6 +636,27 @@ pub fn build_wheeler_section(
             let idx = gt * width + x;
             sum_grid[idx] += strc[z];
             cnt_grid[idx] += 1;
+
+            // Interpolate across adjacent continuous samples so oversampled Wheeler grids
+            // (n_gt > n_z) don't show fake 1-bin hiatus stripes between depositional samples.
+            if z + 1 < n_z {
+                let rv_next = rtrc[z + 1];
+                let drgt = rv_next - rv;
+                if rv_next.is_finite() && drgt > 0.0 && drgt <= max_cont_drgt {
+                    let gt_next_f = ((rv_next - rgt_min) / span) * (n_gt - 1) as f32;
+                    let gt_next = gt_next_f.round().clamp(0.0, (n_gt - 1) as f32) as usize;
+                    if gt_next > gt + 1 {
+                        let span_bins = (gt_next - gt) as f32;
+                        for g in (gt + 1)..gt_next {
+                            let f = (g - gt) as f32 / span_bins;
+                            let interp_amp = strc[z] * (1.0 - f) + strc[z + 1] * f;
+                            let gidx = g * width + x;
+                            sum_grid[gidx] += interp_amp;
+                            cnt_grid[gidx] += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 

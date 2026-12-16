@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use glam::Vec3;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, px, rgba,
@@ -8,9 +7,7 @@ use gpui::{
 use image::RgbaImage;
 use seis_attrib::AttributeKind;
 use seis_core::{ColorMapper, SliceAxis, SliceData};
-use seis_interp::{FaultSurface, Horizon3D, PointSet3D, WellBore};
 use seis_io::{InMemoryVolume, write_segy_file};
-use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
 use crate::state::{RibbonTab, SeisWorkstation};
@@ -33,53 +30,8 @@ pub enum PickUndoEntry {
 #[derive(Debug, Clone)]
 pub enum PickRedoEntry {
     HorizonSeed(usize, seis_interp::SeedPoint),
-    FaultPick(usize, [f32; 3]),
+    FaultPick(usize, [f32; 3], bool),
     PointPick(usize, seis_interp::PickPoint3D),
-}
-
-/// Serializable SeisTect interpretation project (`.stproj.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SeisProjectFile {
-    pub version: u32,
-    pub survey_name: String,
-    #[serde(default)]
-    pub survey_dims: [usize; 3],
-    pub il_idx: usize,
-    pub xl_idx: usize,
-    pub z_idx: usize,
-    pub z_exaggeration: f32,
-    pub camera_target: [f32; 3],
-    pub camera_yaw: f32,
-    pub camera_pitch: f32,
-    pub camera_distance: f32,
-    pub primary_mapper: ColorMapper,
-    pub overlay_mapper: ColorMapper,
-    #[serde(default)]
-    pub overlay_enabled: bool,
-    #[serde(default)]
-    pub vol_render_enabled: bool,
-    #[serde(default)]
-    pub vol_render_deadband: f32,
-    #[serde(default)]
-    pub vol_render_density: f32,
-    pub horizons: Vec<Horizon3D>,
-    pub faults: Vec<FaultSurface>,
-    pub point_sets: Vec<PointSet3D>,
-    pub wells: Vec<WellBore>,
-    #[serde(default)]
-    pub geobodies: Vec<seis_interp::Geobody3D>,
-    #[serde(default)]
-    pub hypotheses: Vec<seis_interp::GeologicalHypothesis>,
-    #[serde(default)]
-    pub viz_tabs: Vec<crate::viz_tabs::VizWindow>,
-    #[serde(default)]
-    pub active_viz_tab: usize,
-    #[serde(default)]
-    pub tile_split_mode: bool,
-    #[serde(default)]
-    pub pinned_log_wells: Vec<usize>,
-    #[serde(default)]
-    pub pinned_log_tracks: Vec<String>,
 }
 
 /// Render a 2D `SliceData` with a `ColorMapper` into an RGBA image for PNG export.
@@ -100,6 +52,17 @@ fn slice_to_rgba_image(slice: &SliceData, mapper: &ColorMapper) -> Option<RgbaIm
         rgba_bytes.extend_from_slice(&[px_col[0], px_col[1], px_col[2], 255]);
     }
     RgbaImage::from_raw(w, h, rgba_bytes)
+}
+
+/// Convert an RGBA `RgbaImage` into GPUI's BGRA `RenderImage` (swapping R and B channels in-place).
+pub(crate) fn rgba_image_to_gpui_render_image(mut rgba: RgbaImage) -> std::sync::Arc<gpui::RenderImage> {
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    std::sync::Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_elem(
+        image::Frame::new(rgba),
+        1,
+    )))
 }
 
 /// Convert GPUI's BGRA `RenderImage` frame 0 back into an RGBA `RgbaImage` for PNG export.
@@ -158,16 +121,18 @@ impl SeisWorkstation {
                 }
             }
             PickUndoEntry::FaultPick(f_idx) => {
-                let popped_pt = self
+                let (popped_pt, removed_stick) = self
                     .faults
                     .get(f_idx)
-                    .and_then(|f| f.sticks.last())
-                    .and_then(|st| st.points.last().copied());
+                    .and_then(|f| f.sticks.iter().rev().find(|st| !st.points.is_empty()))
+                    .map(|st| (st.points.last().copied(), st.points.len() == 1))
+                    .unwrap_or((None, false));
                 if let Some(flt) = self.faults.get_mut(f_idx)
                     && flt.pop_last_pick()
                 {
                     if let Some(pt) = popped_pt {
-                        self.pick_redo_stack.push(PickRedoEntry::FaultPick(f_idx, pt));
+                        self.pick_redo_stack
+                            .push(PickRedoEntry::FaultPick(f_idx, pt, removed_stick));
                     }
                     self.dirty_interp = true;
                     self.dirty_section_2d = true;
@@ -218,9 +183,12 @@ impl SeisWorkstation {
                     self.status_msg = format!("Redid horizon seed on '{name}'");
                 }
             }
-            PickRedoEntry::FaultPick(f_idx, pt) => {
+            PickRedoEntry::FaultPick(f_idx, pt, started_new_stick) => {
                 if let Some(flt) = self.faults.get_mut(f_idx) {
                     flt.visible = true;
+                    if started_new_stick && flt.sticks.last().is_some_and(|s| !s.points.is_empty()) {
+                        flt.start_new_stick();
+                    }
                     flt.add_pick(pt[0], pt[1], pt[2]);
                     self.pick_undo_stack.push(PickUndoEntry::FaultPick(f_idx));
                     self.dirty_interp = true;
@@ -488,7 +456,10 @@ impl SeisWorkstation {
 
     /// One-click Export All Deliverables to a chosen directory (report + PNGs + horizons + faults + points + wells).
     pub fn export_all_bundle_dialog(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_directory(self.project.exports_dir())
+            .pick_folder()
+        else {
             return;
         };
         match self.write_deliverable_bundle(&dir) {
@@ -574,14 +545,7 @@ impl SeisWorkstation {
             count += 1;
         }
 
-        // 8. Project JSON
-        let proj = self.build_project_snapshot();
-        if let Ok(json) = serde_json::to_string_pretty(&proj) {
-            std::fs::write(dir.join("project.stproj.json"), json).map_err(|e| e.to_string())?;
-            count += 1;
-        }
-
-        // 9. Summary Markdown Report
+        // 8. Summary Markdown Report
         let mut report = String::new();
         report.push_str(&format!("# SeisTect Deliverable Report — {}\n\n", survey.name));
         report.push_str(&format!(
@@ -623,195 +587,6 @@ impl SeisWorkstation {
         count += 1;
 
         Ok(count)
-    }
-
-    fn build_project_snapshot(&self) -> SeisProjectFile {
-        let s = self.volume.survey();
-        SeisProjectFile {
-            version: 2,
-            survey_name: s.name.clone(),
-            survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
-            il_idx: self.il_idx,
-            xl_idx: self.xl_idx,
-            z_idx: self.z_idx,
-            z_exaggeration: self.z_exaggeration,
-            camera_target: self.camera.target.to_array(),
-            camera_yaw: self.camera.yaw,
-            camera_pitch: self.camera.pitch,
-            camera_distance: self.camera.distance,
-            primary_mapper: self.primary_mapper.clone(),
-            overlay_mapper: self.overlay_mapper.clone(),
-            overlay_enabled: self.overlay_enabled,
-            vol_render_enabled: self.vol_render.enabled,
-            vol_render_deadband: self.vol_render.deadband,
-            vol_render_density: self.vol_render.density,
-            horizons: self.horizons.clone(),
-            faults: self.faults.clone(),
-            point_sets: self.point_sets.clone(),
-            wells: self.wells.clone(),
-            geobodies: self.geobodies.clone(),
-            hypotheses: self.hypotheses.clone(),
-            viz_tabs: self.viz_tabs.clone(),
-            active_viz_tab: self.active_viz_tab,
-            tile_split_mode: self.tile_split_mode,
-            pinned_log_wells: self.pinned_log_wells.clone(),
-            pinned_log_tracks: self.pinned_log_tracks.clone(),
-        }
-    }
-
-    fn write_project_to_path(&mut self, path: &std::path::Path) {
-        self.sync_runtime_into_active_tab();
-        let snap = self.build_project_snapshot();
-        match serde_json::to_string_pretty(&snap) {
-            Ok(json) => match std::fs::write(path, json) {
-                Ok(()) => {
-                    self.current_project_path = Some(path.to_path_buf());
-                    self.has_unsaved_changes = false;
-                    self.push_toast(
-                        crate::state::ToastLevel::Success,
-                        format!("Saved project to {}", path.display()),
-                    );
-                }
-                Err(e) => self.push_toast(
-                    crate::state::ToastLevel::Error,
-                    format!("Project save failed: {e}"),
-                ),
-            },
-            Err(e) => self.push_toast(
-                crate::state::ToastLevel::Error,
-                format!("Project serialize error: {e}"),
-            ),
-        }
-    }
-
-    /// Save interpretation workspace: overwrites `current_project_path` if set, otherwise opens Save As.
-    pub fn save_project_dialog(&mut self) {
-        if let Some(existing) = self.current_project_path.clone() {
-            self.write_project_to_path(&existing);
-            return;
-        }
-        self.save_project_as_dialog();
-    }
-
-    /// Save interpretation workspace to a chosen `.stproj.json` path.
-    pub fn save_project_as_dialog(&mut self) {
-        let suggested = format!("{}.stproj.json", sanitize_filename(&self.volume.survey().name));
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&suggested)
-            .add_filter("SeisTect Project", &["json", "stproj.json"])
-            .save_file()
-        {
-            self.write_project_to_path(&path);
-        }
-    }
-
-    /// Open a previously saved `.stproj.json` interpretation workspace.
-    pub fn open_project_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("SeisTect Project", &["json"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|txt| serde_json::from_str::<SeisProjectFile>(&txt).map_err(|e| e.to_string()))
-            {
-                Ok(proj) => {
-                    let s = self.volume.survey().clone();
-                    let dim_mismatch = proj.survey_dims != [0, 0, 0]
-                        && proj.survey_dims != [s.n_il(), s.n_xl(), s.n_z()];
-                    self.il_idx = proj.il_idx.min(s.n_il().saturating_sub(1));
-                    self.xl_idx = proj.xl_idx.min(s.n_xl().saturating_sub(1));
-                    self.z_idx = proj.z_idx.min(s.n_z().saturating_sub(1));
-                    self.z_exaggeration = proj.z_exaggeration.clamp(0.25, 3.0);
-                    self.camera.target = Vec3::from_array(proj.camera_target);
-                    self.camera.yaw = proj.camera_yaw;
-                    self.camera.pitch = proj.camera_pitch;
-                    self.camera.distance = proj.camera_distance;
-                    self.primary_mapper = proj.primary_mapper;
-                    self.overlay_mapper = proj.overlay_mapper;
-                    self.overlay_enabled = proj.overlay_enabled;
-                    if proj.version >= 2 {
-                        self.vol_render.enabled = proj.vol_render_enabled;
-                        if proj.vol_render_deadband > 0.0 {
-                            self.vol_render.deadband = proj.vol_render_deadband.clamp(0.0, 0.95);
-                        }
-                        if proj.vol_render_density > 0.0 {
-                            self.vol_render.density = proj.vol_render_density.clamp(0.1, 10.0);
-                        }
-                        self.geobodies = proj.geobodies;
-                        self.hypotheses = proj.hypotheses;
-                        self.pinned_log_wells = proj.pinned_log_wells;
-                        self.pinned_log_tracks = proj.pinned_log_tracks;
-                        if !proj.viz_tabs.is_empty() {
-                            self.viz_tabs = proj.viz_tabs;
-                            self.active_viz_tab =
-                                proj.active_viz_tab.min(self.viz_tabs.len().saturating_sub(1));
-                            self.tile_split_mode =
-                                proj.tile_split_mode && self.viz_tabs.len() >= 2;
-                            self.next_viz_tab_id = self
-                                .viz_tabs
-                                .iter()
-                                .map(|t| t.id)
-                                .max()
-                                .unwrap_or(0)
-                                + 1;
-                        }
-                    }
-                    if !proj.horizons.is_empty() {
-                        self.horizons = proj.horizons;
-                        self.active_horizon = 0;
-                    }
-                    if !proj.faults.is_empty() {
-                        self.faults = proj.faults;
-                        self.active_fault = 0;
-                    }
-                    if !proj.point_sets.is_empty() {
-                        self.point_sets = proj.point_sets;
-                        self.active_pointset = 0;
-                    }
-                    if !proj.wells.is_empty() {
-                        self.wells = proj.wells;
-                        self.expanded_wells = vec![true; self.wells.len()];
-                        self.active_well = 0;
-                    }
-                    self.pick_undo_stack.clear();
-                    self.pick_redo_stack.clear();
-                    self.has_unsaved_changes = false;
-                    self.current_project_path = Some(path.clone());
-                    self.normalize_all_window_vis();
-                    self.apply_tab_to_runtime(self.active_viz_tab);
-                    self.dirty_geom = true;
-                    self.dirty_interp = true;
-                    self.dirty_luts = true;
-                    self.dirty_section_2d = true;
-                    self.section_2d_dirty_axes = [true, true, true];
-                    self.dirty_frame = true;
-                    self.refresh_all_slices();
-                    if dim_mismatch {
-                        self.push_toast(
-                            crate::state::ToastLevel::Warning,
-                            format!(
-                                "Loaded '{}' — survey dimensions {:?} differ from active cube {}×{}×{}",
-                                path.display(),
-                                proj.survey_dims,
-                                s.n_il(),
-                                s.n_xl(),
-                                s.n_z()
-                            ),
-                        );
-                    } else {
-                        self.push_toast(
-                            crate::state::ToastLevel::Success,
-                            format!("Loaded project '{}'", path.display()),
-                        );
-                    }
-                }
-                Err(e) => self.push_toast(
-                    crate::state::ToastLevel::Error,
-                    format!("Project load failed: {e}"),
-                ),
-            }
-        }
     }
 
     /// Render the floating **Export Center** modal with every figure, volume, and interpretation export.
@@ -876,7 +651,6 @@ impl SeisWorkstation {
             .id("export-modal-box")
             .w(px(640.))
             .max_h(px(640.))
-            .overflow_y_scroll()
             .rounded(px(12.))
             .bg(c(0x11151d))
             .border_1()
@@ -889,6 +663,7 @@ impl SeisWorkstation {
             .child(
                 // Modal Header
                 div()
+                    .flex_shrink_0()
                     .px(px(16.))
                     .py(px(12.))
                     .bg(c(BG_HEADER))
@@ -934,6 +709,10 @@ impl SeisWorkstation {
             )
             .child(
                 div()
+                    .id("export-modal-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p(px(14.))
                     .flex()
                     .flex_col()
@@ -1258,7 +1037,6 @@ impl SeisWorkstation {
             .id("guide-modal-box")
             .w(px(640.))
             .max_h(px(640.))
-            .overflow_y_scroll()
             .rounded(px(12.))
             .bg(c(0x11151d))
             .border_1()
@@ -1270,6 +1048,7 @@ impl SeisWorkstation {
             .flex_col()
             .child(
                 div()
+                    .flex_shrink_0()
                     .px(px(16.))
                     .py(px(12.))
                     .bg(c(BG_HEADER))
@@ -1315,6 +1094,10 @@ impl SeisWorkstation {
             )
             .child(
                 div()
+                    .id("guide-modal-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p(px(14.))
                     .flex()
                     .flex_col()

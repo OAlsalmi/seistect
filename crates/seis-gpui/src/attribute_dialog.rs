@@ -7,10 +7,15 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_attrib::{
-    AttributeKind, DipConfig, GsdMode, compute_structure_tensor_dip, dip_steered_median_filter,
+    AttributeKind, BrickedGstDipSet, DipConfig, GsdMode, compute_attribute_to_sbrk,
+    compute_dip_steered_median_to_sbrk, compute_gst_dip_set_to_sbrk, compute_structure_tensor_dip,
+    dip_steered_median_filter,
 };
 use seis_core::{ColormapPreset, TrcKeyZSampling};
-use seis_io::{InMemoryVolume, VolumeId, VolumeRole};
+use seis_io::{
+    BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, VolumeBacking, VolumeId, VolumeRole,
+    format_bytes,
+};
 
 use crate::icons::{Icon, icon};
 use crate::state::SeisWorkstation;
@@ -188,6 +193,28 @@ pub enum AttributeDialogFocus {
     NumericParam(u8),
 }
 
+/// Storage destination for full-cube computed seismic attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttributeStorageTarget {
+    /// Automatically stream brick-by-brick to `<project>/volumes/*.sbrk` when above RAM budget.
+    #[default]
+    AutoSpill,
+    /// Always stream out-of-core directly into `<project>/volumes/*.sbrk` (`mmap`).
+    ProjectDisk,
+    /// Keep the resulting volume in RAM (`InMemoryVolume`) until project Save.
+    RamMemory,
+}
+
+impl AttributeStorageTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoSpill => "Auto Spill",
+            Self::ProjectDisk => "Disk (.sbrk)",
+            Self::RamMemory => "RAM",
+        }
+    }
+}
+
 /// Interactive state for the Compute Attribute modal / popover dialog.
 #[derive(Debug, Clone)]
 pub struct AttributeComputeDialogState {
@@ -198,6 +225,7 @@ pub struct AttributeComputeDialogState {
     pub output_name: String,
     pub output_name_customized: bool,
     pub activate_after_compute: bool,
+    pub storage_target: AttributeStorageTarget,
     pub focus: AttributeDialogFocus,
     pub numeric_buf: String,
 
@@ -233,6 +261,7 @@ impl Default for AttributeComputeDialogState {
             output_name: "F3_GSD_30Hz_3c_Corr".into(),
             output_name_customized: false,
             activate_after_compute: true,
+            storage_target: AttributeStorageTarget::AutoSpill,
             focus: AttributeDialogFocus::None,
             numeric_buf: String::new(),
             rms_half_window: 6,
@@ -666,18 +695,67 @@ impl SeisWorkstation {
             _ => {}
         }
 
-        if ctrl && key.eq_ignore_ascii_case("a") {
-            match self.attr_dialog.focus {
-                AttributeDialogFocus::OutputName => {
-                    self.attr_dialog.output_name.clear();
-                    self.attr_dialog.output_name_customized = true;
+        if ctrl {
+            match key.to_ascii_lowercase().as_str() {
+                "c" => {
+                    let copied = match self.attr_dialog.focus {
+                        AttributeDialogFocus::OutputName => Some(self.attr_dialog.output_name.clone()),
+                        AttributeDialogFocus::NumericParam(_) => {
+                            Some(self.attr_dialog.numeric_buf.clone())
+                        }
+                        AttributeDialogFocus::None => None,
+                    };
+                    if let Some(txt) = copied {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                    }
+                    return true;
                 }
-                AttributeDialogFocus::NumericParam(_) => {
-                    self.attr_dialog.numeric_buf.clear();
+                "v" => {
+                    if let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        match self.attr_dialog.focus {
+                            AttributeDialogFocus::OutputName => {
+                                for ch in txt.chars() {
+                                    if (ch.is_ascii_graphic() || ch == ' ')
+                                        && self.attr_dialog.output_name.len() < 48
+                                    {
+                                        self.attr_dialog.output_name.push(ch);
+                                        self.attr_dialog.output_name_customized = true;
+                                    }
+                                }
+                            }
+                            AttributeDialogFocus::NumericParam(_) => {
+                                for ch in txt.chars() {
+                                    if (ch.is_ascii_digit() || ch == '.' || ch == '-')
+                                        && self.attr_dialog.numeric_buf.len() < 12
+                                    {
+                                        self.attr_dialog.numeric_buf.push(ch);
+                                    }
+                                }
+                            }
+                            AttributeDialogFocus::None => {}
+                        }
+                    }
+                    return true;
                 }
-                AttributeDialogFocus::None => {}
+                "u" => {
+                    match self.attr_dialog.focus {
+                        AttributeDialogFocus::OutputName => {
+                            self.attr_dialog.output_name.clear();
+                            self.attr_dialog.output_name_customized = true;
+                        }
+                        AttributeDialogFocus::NumericParam(_) => {
+                            self.attr_dialog.numeric_buf.clear();
+                        }
+                        AttributeDialogFocus::None => {}
+                    }
+                    return true;
+                }
+                "a" => {
+                    // Preserve field text on Ctrl+A (do not wipe); use Ctrl+U or Backspace to clear.
+                    return true;
+                }
+                _ => {}
             }
-            return true;
         }
 
         if !ctrl {
@@ -750,6 +828,23 @@ impl SeisWorkstation {
         // Close modal right away so the user stays productive while computing in the background.
         self.attr_dialog.open = false;
 
+        let cube_bytes = (survey.n_il() as u64)
+            .saturating_mul(survey.n_xl() as u64)
+            .saturating_mul(survey.n_z() as u64)
+            .saturating_mul(4);
+        let est_out_bytes = if d.op == AttributeDialogOp::GstDipSet {
+            cube_bytes.saturating_mul(5)
+        } else {
+            cube_bytes
+        };
+        let stream_to_disk = match d.storage_target {
+            AttributeStorageTarget::ProjectDisk => true,
+            AttributeStorageTarget::RamMemory => false,
+            AttributeStorageTarget::AutoSpill => self
+                .project
+                .should_auto_spill(est_out_bytes, self.volumes.derived_ram_bytes()),
+        };
+
         match d.op {
             AttributeDialogOp::GstDipSet => {
                 let cfg = DipConfig {
@@ -757,11 +852,161 @@ impl SeisWorkstation {
                     smooth_z: d.smooth_z,
                     max_dip: d.gst_max_dip,
                 };
-                let (job_id, cancel) =
-                    self.begin_bg_job(format!("Computing GST Dip '{out_name}'"), window, cx);
-                let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!(
+                        "Computing GST Dip '{}'{}",
+                        out_name,
+                        if stream_to_disk { " -> .sbrk" } else { "" }
+                    ),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
                 let cancel_bg = cancel.clone();
                 let survey_bg = survey.clone();
+
+                if stream_to_disk {
+                    let base_id = self.volumes.next_volume_id();
+                    let rels = [
+                        self.project
+                            .allocate_volume_rel_path(base_id, &format!("{out_name}_DipIL")),
+                        self.project
+                            .allocate_volume_rel_path(base_id + 1, &format!("{out_name}_DipXL")),
+                        self.project
+                            .allocate_volume_rel_path(base_id + 2, &format!("{out_name}_DipMag")),
+                        self.project
+                            .allocate_volume_rel_path(base_id + 3, &format!("{out_name}_Coherence")),
+                        self.project
+                            .allocate_volume_rel_path(base_id + 4, &format!("{out_name}_Chaos")),
+                    ];
+                    let abs_res: Result<Vec<std::path::PathBuf>, String> = rels
+                        .iter()
+                        .map(|r| self.project.resolve_rel_path(r))
+                        .collect();
+                    let Ok(abs_paths) = abs_res else {
+                        self.finish_bg_job(job_id);
+                        self.push_toast(
+                            crate::state::ToastLevel::Error,
+                            "Failed resolving project volume paths for GST Dip",
+                        );
+                        return;
+                    };
+                    let (tx, rx) =
+                        async_channel::bounded::<Result<(BrickedGstDipSet, f32), String>>(1);
+                    let progress_bg = progress.clone();
+                    std::thread::spawn(move || {
+                        let t0 = Instant::now();
+                        let refs: [&std::path::Path; 5] = [
+                            &abs_paths[0],
+                            &abs_paths[1],
+                            &abs_paths[2],
+                            &abs_paths[3],
+                            &abs_paths[4],
+                        ];
+                        let res = compute_gst_dip_set_to_sbrk(
+                            store.as_ref(),
+                            &cfg,
+                            refs,
+                            DEFAULT_BRICK_DIM,
+                            Some(&cancel_bg),
+                            progress_bg.as_deref(),
+                        )
+                        .map(|set| (set, t0.elapsed().as_secs_f32() * 1000.0));
+                        let _ = tx.send_blocking(res);
+                    });
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        if let Ok(res) = rx.recv().await {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(Ordering::Relaxed) {
+                                    cx.notify();
+                                    return;
+                                }
+                                match res {
+                                    Ok((set, ms)) => {
+                                        let prov = format!(
+                                            "GST ({}x{}, max_dip={:.1}) from {}",
+                                            d.smooth_xy, d.smooth_z, d.gst_max_dip, input_name
+                                        );
+                                        let lbl = set.dip_magnitude.storage_badge_label();
+                                        let _il = this.volumes.upsert_with_backing(
+                                            format!("{out_name}_DipIL"),
+                                            VolumeRole::DipInline,
+                                            &lbl,
+                                            &prov,
+                                            VolumeBacking::ProjectBricked {
+                                                rel_path: rels[0].clone(),
+                                            },
+                                            Arc::new(set.dip_il),
+                                        );
+                                        let _xl = this.volumes.upsert_with_backing(
+                                            format!("{out_name}_DipXL"),
+                                            VolumeRole::DipCrossline,
+                                            &lbl,
+                                            &prov,
+                                            VolumeBacking::ProjectBricked {
+                                                rel_path: rels[1].clone(),
+                                            },
+                                            Arc::new(set.dip_xl),
+                                        );
+                                        let mag_id = this.volumes.upsert_with_backing(
+                                            format!("{out_name}_DipMag"),
+                                            VolumeRole::DipMagnitude,
+                                            &lbl,
+                                            &prov,
+                                            VolumeBacking::ProjectBricked {
+                                                rel_path: rels[2].clone(),
+                                            },
+                                            Arc::new(set.dip_magnitude),
+                                        );
+                                        let _coh = this.volumes.upsert_with_backing(
+                                            format!("{out_name}_Coherence"),
+                                            VolumeRole::StructureCoherence,
+                                            &lbl,
+                                            &prov,
+                                            VolumeBacking::ProjectBricked {
+                                                rel_path: rels[3].clone(),
+                                            },
+                                            Arc::new(set.coherence),
+                                        );
+                                        let _ch = this.volumes.upsert_with_backing(
+                                            format!("{out_name}_Chaos"),
+                                            VolumeRole::Attribute,
+                                            &lbl,
+                                            &prov,
+                                            VolumeBacking::ProjectBricked {
+                                                rel_path: rels[4].clone(),
+                                            },
+                                            Arc::new(set.chaos),
+                                        );
+                                        this.has_unsaved_changes = true;
+                                        if d.activate_after_compute {
+                                            this.select_volume(mag_id);
+                                        }
+                                        this.record_compute_duration("GST Dip (.sbrk)", ms);
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Success,
+                                            format!(
+                                                "Streamed 5 GST volumes '{out_name}_*' to .sbrk in {ms:.0} ms"
+                                            ),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Error,
+                                            format!("GST Dip compute failed: {err}"),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                    self.set_bg_job_task(job_id, task);
+                    return;
+                }
+
+                let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
                 std::thread::spawn(move || {
                     let t0 = Instant::now();
                     let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
@@ -822,6 +1067,7 @@ impl SeisWorkstation {
                                 &prov,
                                 Arc::new(InMemoryVolume::new(survey, dip_set.chaos)),
                             );
+                            this.has_unsaved_changes = true;
                             if d.activate_after_compute {
                                 this.select_volume(mag_id);
                             }
@@ -837,11 +1083,97 @@ impl SeisWorkstation {
                 return;
             }
             AttributeDialogOp::DipSteeredMedian => {
-                let (job_id, cancel) =
-                    self.begin_bg_job(format!("Computing Dip-Steered Median '{out_name}'"), window, cx);
-                let (tx, rx) = async_channel::bounded::<(seis_core::VolumeBrick, f32)>(1);
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!(
+                        "Computing Dip-Steered Median '{}'{}",
+                        out_name,
+                        if stream_to_disk { " -> .sbrk" } else { "" }
+                    ),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
                 let cancel_bg = cancel.clone();
                 let survey_bg = survey.clone();
+
+                if stream_to_disk {
+                    let next_id = self.volumes.next_volume_id();
+                    let rel_path = self.project.allocate_volume_rel_path(next_id, &out_name);
+                    let Ok(abs_path) = self.project.resolve_rel_path(&rel_path) else {
+                        self.finish_bg_job(job_id);
+                        return;
+                    };
+                    let (tx, rx) =
+                        async_channel::bounded::<Result<(BrickedVolume, f32), String>>(1);
+                    let progress_bg = progress.clone();
+                    std::thread::spawn(move || {
+                        let t0 = Instant::now();
+                        let res = compute_dip_steered_median_to_sbrk(
+                            store.as_ref(),
+                            d.dsm_radius_xy,
+                            &abs_path,
+                            DEFAULT_BRICK_DIM,
+                            Some(&cancel_bg),
+                            progress_bg.as_deref(),
+                        )
+                        .map(|bv| (bv, t0.elapsed().as_secs_f32() * 1000.0));
+                        let _ = tx.send_blocking(res);
+                    });
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        if let Ok(res) = rx.recv().await {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(Ordering::Relaxed) {
+                                    cx.notify();
+                                    return;
+                                }
+                                match res {
+                                    Ok((bv, ms)) => {
+                                        let prov = format!(
+                                            "Dip-Steered Median (r={}) from {}",
+                                            d.dsm_radius_xy, input_name
+                                        );
+                                        let lbl = bv.storage_badge_label();
+                                        let id = this.volumes.upsert_with_backing(
+                                            out_name.clone(),
+                                            VolumeRole::Attribute,
+                                            lbl,
+                                            prov,
+                                            VolumeBacking::ProjectBricked { rel_path },
+                                            Arc::new(bv),
+                                        );
+                                        this.has_unsaved_changes = true;
+                                        if d.activate_after_compute {
+                                            this.select_volume(id);
+                                            this.primary_mapper.preset = ColormapPreset::SeismicRwb;
+                                            this.primary_mapper.symmetric = true;
+                                            this.auto_clip_primary();
+                                            this.dirty_luts = true;
+                                        }
+                                        this.record_compute_duration("DSM (.sbrk)", ms);
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Success,
+                                            format!(
+                                                "Streamed '{out_name}' to project .sbrk in {ms:.0} ms"
+                                            ),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Error,
+                                            format!("Dip-Steered Median failed: {err}"),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                    self.set_bg_job_task(job_id, task);
+                    return;
+                }
+
+                let (tx, rx) = async_channel::bounded::<(seis_core::VolumeBrick, f32)>(1);
                 std::thread::spawn(move || {
                     let t0 = Instant::now();
                     let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
@@ -880,6 +1212,7 @@ impl SeisWorkstation {
                                 prov,
                                 Arc::new(InMemoryVolume::new(survey, filtered)),
                             );
+                            this.has_unsaved_changes = true;
                             if d.activate_after_compute {
                                 this.select_volume(id);
                                 this.primary_mapper.preset = ColormapPreset::SeismicRwb;
@@ -968,63 +1301,135 @@ impl SeisWorkstation {
 
         let backend = self.engine.backend_arc();
         let kind_label = kind.display_name().to_string();
-        let (job_id, cancel) =
-            self.begin_bg_job(format!("Computing {kind_label} -> '{out_name}'"), window, cx);
-        let (tx, rx) = async_channel::bounded::<(seis_core::VolumeBrick, f32)>(1);
+        let (job_id, cancel) = self.begin_bg_job(
+            format!(
+                "Computing {kind_label} -> '{out_name}'{}",
+                if stream_to_disk { " (.sbrk)" } else { "" }
+            ),
+            window,
+            cx,
+        );
+        let progress = self.active_job_progress(job_id);
         let cancel_bg = cancel.clone();
         let survey_bg = survey.clone();
         let kind_bg = kind.clone();
+
+        enum AttrComputeOutcome {
+            Disk(BrickedVolume, String),
+            Ram(seis_core::VolumeBrick),
+        }
+
+        let disk_target: Option<(String, std::path::PathBuf)> = if stream_to_disk {
+            let next_id = self.volumes.next_volume_id();
+            let rel = self.project.allocate_volume_rel_path(next_id, &out_name);
+            self.project
+                .resolve_rel_path(&rel)
+                .ok()
+                .map(|abs| (rel, abs))
+        } else {
+            None
+        };
+
+        let (tx, rx) = async_channel::bounded::<Result<(AttrComputeOutcome, f32), String>>(1);
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-            let out_brick = backend.compute_brick(&input_brick, &kind_bg, dt_ms);
+            let res = if let Some((rel, abs)) = disk_target {
+                compute_attribute_to_sbrk(
+                    store.as_ref(),
+                    &backend,
+                    &kind_bg,
+                    dt_ms,
+                    &abs,
+                    DEFAULT_BRICK_DIM,
+                    Some(&cancel_bg),
+                    progress.as_deref(),
+                )
+                .map(|bv| AttrComputeOutcome::Disk(bv, rel))
+            } else {
+                let input_brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
+                if cancel_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                Ok(AttrComputeOutcome::Ram(
+                    backend.compute_brick(&input_brick, &kind_bg, dt_ms),
+                ))
+            };
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            let _ = tx.send_blocking((out_brick, ms));
+            let _ = tx.send_blocking(res.map(|o| (o, ms)));
         });
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok((out_brick, ms)) = rx.recv().await {
+            if let Ok(result) = rx.recv().await {
                 let _ = this.update_in(cx, |this, _, cx| {
                     this.finish_bg_job(job_id);
                     if cancel.load(Ordering::Relaxed) {
                         cx.notify();
                         return;
                     }
-                    let role = match d.op {
-                        AttributeDialogOp::Similarity
-                        | AttributeDialogOp::DipGuidedVariance
-                        | AttributeDialogOp::Sobel => VolumeRole::StructureCoherence,
-                        AttributeDialogOp::CustomMojo(_) => VolumeRole::Custom,
-                        _ => VolumeRole::Attribute,
-                    };
-                    let storage_lbl = match d.op {
-                        AttributeDialogOp::Gsd => "RAM GSD",
-                        AttributeDialogOp::CustomMojo(_) => "RAM MOJO",
-                        _ => "RAM ATTR",
-                    };
-                    let prov = format!("{} from {}", kind.display_name(), input_name);
-                    let id = this.volumes.upsert(
-                        out_name.clone(),
-                        role,
-                        storage_lbl,
-                        prov,
-                        Arc::new(InMemoryVolume::new(survey, out_brick)),
-                    );
-                    if d.activate_after_compute {
-                        this.select_volume(id);
-                        this.primary_mapper.preset = kind.default_colormap();
-                        this.primary_mapper.symmetric = kind.is_symmetric();
-                        this.auto_clip_primary();
-                        this.dirty_luts = true;
+                    match result {
+                        Ok((outcome, ms)) => {
+                            let role = match d.op {
+                                AttributeDialogOp::Similarity
+                                | AttributeDialogOp::DipGuidedVariance
+                                | AttributeDialogOp::Sobel => VolumeRole::StructureCoherence,
+                                AttributeDialogOp::CustomMojo(_) => VolumeRole::Custom,
+                                _ => VolumeRole::Attribute,
+                            };
+                            let prov = format!("{} from {}", kind.display_name(), input_name);
+                            let (id, suffix) = match outcome {
+                                AttrComputeOutcome::Disk(bv, rel_path) => {
+                                    let lbl = format!("MMAP {}³", bv.brick_dim());
+                                    let id = this.volumes.upsert_with_backing(
+                                        out_name.clone(),
+                                        role,
+                                        lbl,
+                                        prov,
+                                        VolumeBacking::ProjectBricked { rel_path },
+                                        Arc::new(bv),
+                                    );
+                                    (id, " [disk .sbrk]")
+                                }
+                                AttrComputeOutcome::Ram(out_brick) => {
+                                    let storage_lbl = match d.op {
+                                        AttributeDialogOp::Gsd => "RAM GSD",
+                                        AttributeDialogOp::CustomMojo(_) => "RAM MOJO",
+                                        _ => "RAM ATTR",
+                                    };
+                                    let id = this.volumes.upsert_with_backing(
+                                        out_name.clone(),
+                                        role,
+                                        storage_lbl,
+                                        prov,
+                                        VolumeBacking::Memory,
+                                        Arc::new(InMemoryVolume::new(survey, out_brick)),
+                                    );
+                                    (id, " [RAM]")
+                                }
+                            };
+                            this.has_unsaved_changes = true;
+                            if d.activate_after_compute {
+                                this.select_volume(id);
+                                this.primary_mapper.preset = kind.default_colormap();
+                                this.primary_mapper.symmetric = kind.is_symmetric();
+                                this.auto_clip_primary();
+                                this.dirty_luts = true;
+                            }
+                            this.record_compute_duration(kind.display_name(), ms);
+                            this.push_toast(
+                                crate::state::ToastLevel::Success,
+                                format!(
+                                    "Created '{out_name}' ({}){suffix} in {ms:.0} ms",
+                                    kind.display_name()
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                format!("Attribute compute failed: {err}"),
+                            );
+                        }
                     }
-                    this.record_compute_duration(kind.display_name(), ms);
-                    this.push_toast(
-                        crate::state::ToastLevel::Success,
-                        format!("Created '{out_name}' ({}) in {ms:.0} ms", kind.display_name()),
-                    );
                     cx.notify();
                 });
             }
@@ -1749,11 +2154,99 @@ impl SeisWorkstation {
             .map(|e| e.store.survey().clone())
             .unwrap_or_else(|| self.volume.survey().clone());
         let mvox = (in_survey.n_il() * in_survey.n_xl() * in_survey.n_z()) as f32 / 1_000_000.0;
+        let est_cube_bytes = (in_survey.n_il() as u64)
+            .saturating_mul(in_survey.n_xl() as u64)
+            .saturating_mul(in_survey.n_z() as u64)
+            .saturating_mul(4)
+            .saturating_mul(if d.op == AttributeDialogOp::GstDipSet {
+                5
+            } else {
+                1
+            });
+        let will_spill = match d.storage_target {
+            AttributeStorageTarget::ProjectDisk => true,
+            AttributeStorageTarget::RamMemory => false,
+            AttributeStorageTarget::AutoSpill => self
+                .project
+                .should_auto_spill(est_cube_bytes, self.volumes.derived_ram_bytes()),
+        };
+
+        let storage_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("STORAGE:"),
+                    )
+                    .children(
+                        [
+                            AttributeStorageTarget::AutoSpill,
+                            AttributeStorageTarget::ProjectDisk,
+                            AttributeStorageTarget::RamMemory,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(si, tgt)| {
+                            let active = d.storage_target == tgt;
+                            div()
+                                .id(("ad-storage-tgt", si))
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(4.))
+                                .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.))
+                                .text_color(if active {
+                                    rgb(0xffffff)
+                                } else {
+                                    c(TEXT_SECONDARY)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.attr_dialog.storage_target = tgt;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tgt.label())
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(if will_spill {
+                        c(0x34d399)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .child(format!(
+                        "{} -> {}",
+                        format_bytes(est_cube_bytes),
+                        if will_spill {
+                            "stream .sbrk (low RAM)"
+                        } else {
+                            "in RAM"
+                        }
+                    )),
+            );
 
         let output_section = div()
             .flex()
             .flex_col()
             .gap(px(6.))
+            .child(storage_row)
             .child(
                 div()
                     .flex()

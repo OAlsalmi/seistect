@@ -179,13 +179,23 @@ fn parse_kernel_meta(index: usize, meta: &CKernelMeta) -> CustomKernelInfo {
                 s
             }
         };
-        let min = meta.param_mins[i];
-        let max = if meta.param_maxs[i] > min {
-            meta.param_maxs[i]
+        let min = if meta.param_mins[i].is_finite() {
+            meta.param_mins[i]
+        } else {
+            0.0
+        };
+        let raw_max = meta.param_maxs[i];
+        let max = if raw_max.is_finite() && raw_max > min {
+            raw_max
         } else {
             min + 1.0
         };
-        let default = meta.param_defaults[i].clamp(min, max);
+        let raw_def = meta.param_defaults[i];
+        let default = if raw_def.is_finite() {
+            raw_def.clamp(min, max)
+        } else {
+            min
+        };
         params.push(CustomKernelParam {
             name: pname,
             default,
@@ -217,6 +227,8 @@ fn parse_kernel_meta(index: usize, meta: &CKernelMeta) -> CustomKernelInfo {
 pub struct MojoBackend {
     _library: Option<Arc<Library>>,
     library_path: Option<PathBuf>,
+    #[cfg(windows)]
+    shadow_dll_path: Option<PathBuf>,
     label: String,
     rms_energy_fn: Option<MojoRmsEnergyFn>,
     similarity_fn: Option<MojoSimilarityFn>,
@@ -225,6 +237,17 @@ pub struct MojoBackend {
     v2_run_multi_fn: Option<MojoV2RunMultiFn>,
     custom_kernels: Vec<CustomKernelInfo>,
     fallback: RustCpuBackend,
+}
+
+#[cfg(windows)]
+impl Drop for MojoBackend {
+    fn drop(&mut self) {
+        // Drop library handle first so Windows releases the DLL file lock before removing the shadow copy.
+        self._library = None;
+        if let Some(p) = self.shadow_dll_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 // SAFETY: Resolved C function pointers inside an immutable loaded shared library are thread-safe
@@ -237,8 +260,25 @@ impl MojoBackend {
     /// or any user-written Mojo kernel file implementing the SeisTect Mojo Plugin ABI v1.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, MojoLoadError> {
         let path_buf = path.as_ref().to_path_buf();
+        // On Windows, LoadLibrary locks the DLL file on disk so subsequent Mojo/C recompiles fail
+        // with Access Denied. Shadow-copying to a unique temp DLL unlocks hot-reloading on Windows!
+        #[cfg(windows)]
+        let (load_path, shadow_dll_path) = {
+            static SHADOW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SHADOW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp = std::env::temp_dir().join(format!("seistect_mojo_shadow_{pid}_{seq}.dll"));
+            if std::fs::copy(&path_buf, &tmp).is_ok() {
+                (tmp.clone(), Some(tmp))
+            } else {
+                (path_buf.clone(), None)
+            }
+        };
+        #[cfg(not(windows))]
+        let load_path = path_buf.clone();
+
         // SAFETY: Loading a user-selected native shared library with matching C ABI.
-        let lib = unsafe { Library::new(&path_buf)? };
+        let lib = unsafe { Library::new(&load_path)? };
 
         if let Ok(abi_fn) = unsafe { lib.get::<MojoAbiVersionFn>(b"seis_mojo_abi_version\0") } {
             let ver = unsafe { (*abi_fn)() };
@@ -302,7 +342,11 @@ impl MojoBackend {
             }
         }
 
-        if rms_energy_fn.is_none() && similarity_fn.is_none() && custom_kernels.is_empty() {
+        if rms_energy_fn.is_none()
+            && similarity_fn.is_none()
+            && custom_kernels.is_empty()
+            && v2_kernel_count == 0
+        {
             return Err(MojoLoadError::NoSymbols);
         }
 
@@ -311,6 +355,8 @@ impl MojoBackend {
             format!("Mojo C-ABI ({} custom + {} accel)", custom_kernels.len(), accel_count)
         } else if !custom_kernels.is_empty() {
             format!("Mojo C-ABI ({} custom)", custom_kernels.len())
+        } else if v2_kernel_count > 0 && accel_count == 0 {
+            format!("Mojo C-ABI v2 ({v2_kernel_count} multi-vol)")
         } else {
             format!("Mojo C-ABI ({accel_count} accel)")
         };
@@ -318,6 +364,8 @@ impl MojoBackend {
         Ok(Self {
             _library: Some(Arc::new(lib)),
             library_path: Some(path_buf),
+            #[cfg(windows)]
+            shadow_dll_path,
             label,
             rms_energy_fn,
             similarity_fn,
@@ -360,6 +408,8 @@ impl MojoBackend {
         Self {
             _library: None,
             library_path: None,
+            #[cfg(windows)]
+            shadow_dll_path: None,
             label: format!("Mojo C-ABI ({} custom)", custom_kernels.len()),
             rms_energy_fn,
             similarity_fn,
@@ -393,6 +443,12 @@ impl MojoBackend {
         let Some(run_fn) = self.v2_run_multi_fn else {
             return Err("Loaded Mojo library does not export ABI v2 seis_mojo_v2_run_multi".into());
         };
+        if kernel_index >= self.v2_kernel_count {
+            return Err(format!(
+                "Mojo ABI v2 kernel index {kernel_index} out of range (count={})",
+                self.v2_kernel_count
+            ));
+        }
         if inputs.is_empty() {
             return Err("ABI v2 multi-volume kernel requires >= 1 input brick".into());
         }
@@ -416,13 +472,18 @@ impl MojoBackend {
             layout: out.layout,
             dt_ms,
         };
+        let params_ptr = if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
+        };
         let rc = unsafe {
             run_fn(
                 kernel_index,
                 views.as_ptr(),
                 views.len(),
                 &out_view,
-                params.as_ptr(),
+                params_ptr,
                 params.len(),
             )
         };
@@ -582,7 +643,9 @@ impl ComputeBackend for MojoBackend {
                 param_count,
                 ..
             } => {
-                if let Some(f) = self.run_kernel_fn {
+                if let Some(f) = self.run_kernel_fn
+                    && *kernel_index < self.custom_kernels.len()
+                {
                     let mut out = VolumeBrick::zeros(
                         input.layout.n_il,
                         input.layout.n_xl,
@@ -599,13 +662,18 @@ impl ComputeBackend for MojoBackend {
                         dt_ms,
                     };
                     let pcount = (*param_count).min(4);
+                    let params_ptr = if pcount == 0 {
+                        std::ptr::null()
+                    } else {
+                        params.as_ptr()
+                    };
                     // SAFETY: `in_view`, `out_view`, and `params` remain valid for the FFI call.
                     let rc = unsafe {
                         f(
                             *kernel_index,
                             &in_view,
                             &out_view,
-                            params.as_ptr(),
+                            params_ptr,
                             pcount,
                         )
                     };

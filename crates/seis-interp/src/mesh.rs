@@ -378,7 +378,13 @@ fn append_well_geometry(
         .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
         .collect();
     if let Some(last) = well.trajectory.last() {
-        pts.push(grid_to_scene(survey, last[0], last[1], last[2], z_exag));
+        let last_p = grid_to_scene(survey, last[0], last[1], last[2], z_exag);
+        if pts
+            .last()
+            .is_none_or(|prev| (*prev - last_p).length_squared() > 1e-10)
+        {
+            pts.push(last_p);
+        }
     }
 
     let base = out.mesh_vertices.len() as u32;
@@ -413,12 +419,32 @@ fn append_well_geometry(
         }
     }
 
-    // Draw horizontal formation marker discs/crosses along the wellbore
+    // Draw horizontal formation marker discs/crosses along the wellbore using z_values lookup
     for m in &well.markers {
         let z_idx = ((m.z_value - survey.z.start) / survey.z.step.max(1e-6))
             .clamp(0.0, (survey.n_z().saturating_sub(1)) as f32);
-        let idx = (z_idx.round() as usize).min(well.trajectory.len() - 1);
-        let wp = well.trajectory[idx];
+        let wp = if well.z_values.len() == well.trajectory.len() && well.trajectory.len() >= 2 {
+            let pp = well.z_values.partition_point(|&zv| zv < m.z_value);
+            if pp == 0 {
+                well.trajectory[0]
+            } else if pp >= well.trajectory.len() {
+                well.trajectory[well.trajectory.len() - 1]
+            } else {
+                let z0 = well.z_values[pp - 1];
+                let z1 = well.z_values[pp];
+                let f = ((m.z_value - z0) / (z1 - z0).abs().max(1e-6)).clamp(0.0, 1.0);
+                let p0 = well.trajectory[pp - 1];
+                let p1 = well.trajectory[pp];
+                [
+                    p0[0] + f * (p1[0] - p0[0]),
+                    p0[1] + f * (p1[1] - p0[1]),
+                    z_idx,
+                ]
+            }
+        } else {
+            let idx = (z_idx.round() as usize).min(well.trajectory.len() - 1);
+            well.trajectory[idx]
+        };
         let p = grid_to_scene(survey, wp[0], wp[1], z_idx, z_exag);
         let r = 0.032;
         for axis in [Vec3::X * r, Vec3::Z * r] {

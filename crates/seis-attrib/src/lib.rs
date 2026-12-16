@@ -6,6 +6,7 @@ pub mod graph;
 pub mod mojo;
 pub mod spec;
 pub mod spectral;
+pub mod streaming;
 
 pub use backend::{
     CBrickView, CBrickViewMut, ComputeBackend, CustomKernelInfo, CustomKernelParam, RustCpuBackend,
@@ -31,4 +32,8 @@ pub use spectral::{
     AmplitudeSpectrum, GsdMode, IsaAtom, IsaConfig, IsaFrequencyGather, compute_amplitude_spectrum,
     compute_gsd_brick, compute_isa_trace, compute_low_freq_shadow_brick,
     narrow_rgb_frequencies_for_thickness, tuning_frequency_hz, tuning_thickness_ms,
+};
+pub use streaming::{
+    BrickedGstDipSet, compute_attribute_to_sbrk, compute_dip_steered_median_to_sbrk,
+    compute_gst_dip_set_to_sbrk,
 };

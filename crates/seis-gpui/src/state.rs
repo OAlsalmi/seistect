@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
@@ -20,10 +20,12 @@ use seis_interp::{
     parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
-    BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, RandomLineSection, SegyHeaderMapping,
-    SharedVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
-    extract_random_line, generate_synthetic_volume, load_segy_file, write_segy_file,
+    BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RandomLineSection,
+    RecentProjectEntry, SegyHeaderMapping, SharedVolume, SyntheticConfig, VolumeBacking, VolumeId,
+    VolumeRegistry, VolumeRole, VolumeStore, extract_random_line, generate_synthetic_volume,
+    load_recent_projects, write_segy_file,
 };
+use serde::{Deserialize, Serialize};
 use seis_render::{
     ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera, RenderFrameParams, SlicePickHit,
     SliceRef, VolumeRenderParams,
@@ -31,6 +33,7 @@ use seis_render::{
 use smallvec::SmallVec;
 
 use crate::agent_bridge::LiveBridgeHandle;
+use crate::agent_chat::AgentChatState;
 use crate::attribute_dialog::AttributeComputeDialogState;
 use crate::export_hub::PickUndoEntry;
 use crate::rgb_blend_dialog::RgbBlendDialogState;
@@ -106,7 +109,7 @@ pub enum TreeContextTarget {
 }
 
 /// Top-level functional modules hosted in the Top Module Ribbon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RibbonTab {
     Home,
     SeismicInterp,
@@ -154,7 +157,7 @@ pub enum SidebarTab {
     Data,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrawerTab {
     TraceFft,
     RandomLine,
@@ -166,6 +169,7 @@ pub enum DrawerTab {
 pub enum PaneResizeHandle {
     Sidebar,
     Inspector,
+    AgentChat,
     Drawer,
     Split2Up,
 }
@@ -180,6 +184,46 @@ pub enum DragAction {
     },
 }
 
+/// Per-tab runtime render/image caches keyed by `VizWindow::id`, preventing collisions when
+/// two 3D, two 2D Map, or two Wheeler windows are tiled side-by-side in 2-Up mode.
+pub struct TabRenderCache {
+    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub frame_image: Option<Arc<RenderImage>>,
+    pub last_logical_px: (u32, u32),
+    pub resize_gen: u64,
+    pub dirty_frame: bool,
+    pub map_attr_image: Option<Arc<RenderImage>>,
+    pub map_attr_cache_key: Option<(usize, usize, usize, u8, u64)>,
+    pub map_attr_summary: String,
+    pub map_attr_values: Option<(usize, usize, Vec<f32>, ColorMapper, String)>,
+    pub wheeler_image: Option<Arc<RenderImage>>,
+    pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize, u8)>,
+    pub wheeler_values: Option<(usize, usize, Vec<f32>, f32, f32)>,
+    pub wheeler_last_hiatus: f32,
+    pub wheeler_last_rgt_span: String,
+}
+
+impl Default for TabRenderCache {
+    fn default() -> Self {
+        Self {
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            frame_image: None,
+            last_logical_px: (0, 0),
+            resize_gen: 0,
+            dirty_frame: true,
+            map_attr_image: None,
+            map_attr_cache_key: None,
+            map_attr_summary: String::new(),
+            map_attr_values: None,
+            wheeler_image: None,
+            wheeler_cache_key: None,
+            wheeler_values: None,
+            wheeler_last_hiatus: 0.0,
+            wheeler_last_rgt_span: String::new(),
+        }
+    }
+}
+
 /// Unified state for a long-running background compute/I/O job (flattening, full-cube attributes,
 /// GSD spectral decomposition, GST dip, discovery scan, Mojo/C compile, SEG-Y export).
 pub struct ActiveBgJob {
@@ -187,6 +231,8 @@ pub struct ActiveBgJob {
     pub label: String,
     pub started_at: Instant,
     pub cancel: Arc<AtomicBool>,
+    /// Optional completion percentage (`0..=100`, or `u32::MAX` when indeterminate).
+    pub progress_pct: Arc<AtomicU32>,
     pub task: Option<Task<()>>,
 }
 
@@ -397,13 +443,23 @@ pub struct SeisWorkstation {
     pub pick_undo_stack: Vec<PickUndoEntry>,
     pub pick_redo_stack: Vec<crate::export_hub::PickRedoEntry>,
     pub focus_handle: gpui::FocusHandle,
+    pub project: ProjectWorkspace,
+    pub project_created_unix: Option<u64>,
+    pub recent_projects: Vec<RecentProjectEntry>,
+    pub last_autosave_at: Option<Instant>,
+    pub pending_autosave_recovery: bool,
+    pub last_window_title: String,
     pub has_unsaved_changes: bool,
     pub current_project_path: Option<PathBuf>,
     pub toast: Option<ToastMessage>,
+    pub toast_dismiss_task: Option<Task<()>>,
+    pub toast_timer_scheduled_at: Option<Instant>,
     pub pending_confirm: Option<PendingConfirm>,
     pub active_job: Option<ActiveBgJob>,
     pub next_job_id: u64,
     pub job_ticker_task: Option<Task<()>>,
+    pub trace_fft_cache: Option<((usize, usize, usize), Vec<f32>, Vec<f32>)>,
+    pub retrack_debounce_task: Option<Task<()>>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
     pub flattener_env: Option<(PathBuf, PathBuf)>,
@@ -417,6 +473,7 @@ pub struct SeisWorkstation {
 
     // Closable multi-window visualization tabs + 2-Up tiling + resizable pane layout
     pub viz_tabs: Vec<VizWindow>,
+    pub tab_caches: std::collections::HashMap<u64, TabRenderCache>,
     pub active_viz_tab: usize,
     pub secondary_viz_tab: Option<usize>,
     pub split_left_tab: Option<usize>,
@@ -436,11 +493,13 @@ pub struct SeisWorkstation {
     pub agent_bridge: Option<LiveBridgeHandle>,
     pub agent_socket_path: PathBuf,
     pub agent_read_only: bool,
+    pub agent_read_only_flag: Arc<AtomicBool>,
     pub agent_modal_open: bool,
     pub agent_provenance: Vec<seis_agent::ProvenanceEntry>,
     pub agent_next_seq: u64,
     pub agent_ops_count: usize,
     pub expanded_hypotheses: HashSet<usize>,
+    pub agent_chat: AgentChatState,
 }
 
 impl SeisWorkstation {
@@ -490,6 +549,7 @@ impl SeisWorkstation {
         // gracefully to Synthetic Basin 3D otherwise.
         let (
             volume,
+            primary_backing,
             storage_label,
             header_text,
             status_msg,
@@ -502,6 +562,7 @@ impl SeisWorkstation {
             wells,
         ): (
             Box<dyn VolumeStore>,
+            VolumeBacking,
             String,
             String,
             String,
@@ -515,6 +576,7 @@ impl SeisWorkstation {
         ) = if let Some(f3) = crate::f3_dataset::try_load_f3_dataset() {
             (
                 f3.volume,
+                VolumeBacking::LinkedBricked { path: f3.sbrk_path },
                 f3.storage_label,
                 f3.header_text,
                 f3.status_msg,
@@ -582,6 +644,7 @@ impl SeisWorkstation {
             );
             (
                 Box::new(volume),
+                VolumeBacking::Memory,
                 "RAM Cube".into(),
                 default_synthetic_notes().into(),
                 status,
@@ -596,12 +659,22 @@ impl SeisWorkstation {
         };
 
         let survey = volume.survey().clone();
+        let project = ProjectWorkspace::create_scratch(format!("{} (Scratch)", survey.name))
+            .unwrap_or_else(|_| {
+                ProjectWorkspace::create_at(
+                    std::env::temp_dir().join(format!("seistect_scratch_{}", std::process::id())),
+                    Some("Untitled".into()),
+                )
+                .expect("create fallback scratch project")
+            });
+        let recent_projects = load_recent_projects();
         let primary_arc: Arc<dyn VolumeStore> = Arc::from(volume);
-        let volumes = VolumeRegistry::new(
+        let volumes = VolumeRegistry::new_with_backing(
             format!("{} (Raw)", survey.name),
             VolumeRole::SeismicRaw,
             storage_label.clone(),
             "Survey Primary Seismic",
+            primary_backing,
             primary_arc.clone(),
         );
         let volume: Box<dyn VolumeStore> = Box::new(SharedVolume(primary_arc));
@@ -859,13 +932,23 @@ impl SeisWorkstation {
             pick_undo_stack: Vec::new(),
             pick_redo_stack: Vec::new(),
             focus_handle,
+            project,
+            project_created_unix: None,
+            recent_projects,
+            last_autosave_at: None,
+            pending_autosave_recovery: false,
+            last_window_title: String::new(),
             has_unsaved_changes: false,
             current_project_path: None,
             toast: None,
+            toast_dismiss_task: None,
+            toast_timer_scheduled_at: None,
             pending_confirm: None,
             active_job: None,
             next_job_id: 1,
             job_ticker_task: None,
+            trace_fft_cache: None,
+            retrack_debounce_task: None,
             flattener_env: detect_flattener_python(),
             flattener_params: FlattenerParams::default(),
             flattener_running: false,
@@ -875,6 +958,7 @@ impl SeisWorkstation {
             flatten_display_mode: FlattenDisplayMode::Original,
             flatten_original_backup: None,
             viz_tabs,
+            tab_caches: std::collections::HashMap::new(),
             active_viz_tab: 0,
             secondary_viz_tab: Some(1),
             split_left_tab: Some(0),
@@ -892,12 +976,20 @@ impl SeisWorkstation {
             agent_bridge: Some(bridge_handle),
             agent_socket_path,
             agent_read_only: false,
+            agent_read_only_flag: Arc::new(AtomicBool::new(false)),
             agent_modal_open: false,
             agent_provenance: Vec::new(),
             agent_next_seq: 1,
             agent_ops_count: 0,
             expanded_hypotheses: HashSet::new(),
+            agent_chat: AgentChatState::new(window, cx),
         }
+    }
+
+    pub fn set_agent_read_only(&mut self, read_only: bool) {
+        self.agent_read_only = read_only;
+        self.agent_read_only_flag
+            .store(read_only, Ordering::SeqCst);
     }
 
     pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {
@@ -962,8 +1054,24 @@ impl SeisWorkstation {
         }
     }
 
+    pub fn tab_cache_mut(&mut self, tab_id: u64) -> &mut TabRenderCache {
+        self.tab_caches.entry(tab_id).or_default()
+    }
+
+    pub fn invalidate_all_tab_2d_caches(&mut self) {
+        self.map_attr_cache_key = None;
+        self.wheeler_cache_key = None;
+        for c in self.tab_caches.values_mut() {
+            c.map_attr_cache_key = None;
+            c.wheeler_cache_key = None;
+        }
+    }
+
     pub fn mark_frame_dirty(&mut self) {
         self.dirty_frame = true;
+        for c in self.tab_caches.values_mut() {
+            c.dirty_frame = true;
+        }
     }
 
     pub fn record_compute_duration(&mut self, label: impl Into<String>, elapsed_ms: f32) {
@@ -972,22 +1080,35 @@ impl SeisWorkstation {
 
     pub fn note_interactive_motion(&mut self) {
         self.last_interact_at = Some(Instant::now());
-        self.dirty_frame = true;
+        self.mark_frame_dirty();
     }
 
     pub fn consume_completed_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(done) = self.worker.take_completed() {
-            if done.resize_gen < self.resize_gen {
+        let frames = self.worker.take_completed_all();
+        if frames.is_empty() {
+            return;
+        }
+        let active_tab_id = self.active_viz_window().map(|t| t.id);
+        let mut any_applied = false;
+        for done in frames {
+            let cache = self.tab_caches.entry(done.tab_id).or_default();
+            if done.resize_gen < cache.resize_gen {
                 cx.drop_image(done.image, Some(window));
-                return;
+                continue;
             }
-            if let Some(old_img) = self.frame_image.replace(done.image) {
+            if let Some(old_img) = cache.frame_image.replace(done.image.clone()) {
                 cx.drop_image(old_img, Some(window));
             }
-            self.last_render_px = (done.width, done.height);
-            self.last_render_ms = done.render_ms;
-            self.last_scale_pct = done.scale_pct;
-            self.last_was_preview = done.is_preview;
+            if active_tab_id == Some(done.tab_id) || active_tab_id.is_none() {
+                self.frame_image = Some(done.image);
+                self.last_render_px = (done.width, done.height);
+                self.last_render_ms = done.render_ms;
+                self.last_scale_pct = done.scale_pct;
+                self.last_was_preview = done.is_preview;
+            }
+            any_applied = true;
+        }
+        if any_applied {
             cx.notify();
         }
     }
@@ -1000,29 +1121,70 @@ impl SeisWorkstation {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
     }
 
-    /// Dispatch dirty GPU uploads and a render job to the background GPU thread without blocking UI!
+    /// Dispatch dirty GPU uploads and a per-tab render job to the background GPU thread without blocking UI!
     /// Uses fast 65% adaptive resolution scaling during drags/scrolls, then auto-refines to 100% HiDPI.
-    pub fn ensure_rendered_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ensure_rendered_frame_for_tab(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.renderer_err.is_some() {
             return;
         }
-        let bounds = self.viewport_bounds.get();
+        let Some(tab) = self.viz_tabs.get(tab_idx).cloned() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let is_active_tab = tab_idx == self.active_viz_tab;
+
+        let (bounds, prev_logical, has_img, tab_dirty) = {
+            let cache = self.tab_caches.entry(tab_id).or_default();
+            (
+                cache.viewport_bounds.get(),
+                cache.last_logical_px,
+                cache.frame_image.is_some(),
+                cache.dirty_frame,
+            )
+        };
+        if is_active_tab {
+            self.viewport_bounds.set(bounds);
+        }
+
         let scale = window.scale_factor();
         let full_w = ((f32::from(bounds.size.width) * scale).round() as u32).clamp(64, 3840);
         let full_h = ((f32::from(bounds.size.height) * scale).round() as u32).clamp(64, 2160);
 
-        if full_w <= 64 && full_h <= 64 && self.frame_image.is_some() {
+        if full_w <= 64 && full_h <= 64 && has_img {
             return;
         }
-        let size_changed = self.last_logical_px != (full_w, full_h);
-        if !self.dirty_frame && !size_changed && self.frame_image.is_some() {
+        let size_changed = prev_logical != (full_w, full_h);
+        let global_dirty = self.dirty_frame
+            || self.dirty_luts
+            || self.dirty_inline
+            || self.dirty_crossline
+            || self.dirty_zslice
+            || self.dirty_extra_slices
+            || self.dirty_interp
+            || self.dirty_geom;
+        if !tab_dirty && !global_dirty && !size_changed && has_img {
             return;
         }
-        if size_changed {
-            self.resize_gen = self.resize_gen.wrapping_add(1);
+
+        let resize_gen = {
+            let cache = self.tab_caches.entry(tab_id).or_default();
+            if size_changed {
+                cache.resize_gen = cache.resize_gen.wrapping_add(1);
+            }
+            cache.last_logical_px = (full_w, full_h);
+            cache.dirty_frame = false;
+            cache.resize_gen
+        };
+        if is_active_tab {
+            self.last_logical_px = (full_w, full_h);
+            self.resize_gen = resize_gen;
+            self.dirty_frame = false;
         }
-        self.last_logical_px = (full_w, full_h);
-        self.dirty_frame = false;
 
         let mut delta = GpuSyncDelta::default();
 
@@ -1065,8 +1227,15 @@ impl SeisWorkstation {
             });
             self.dirty_extra_slices = false;
         }
-        if self.dirty_volume_3d && self.vol_render.enabled {
-            let brick = Arc::new(self.volume.read_brick(self.volume.survey().full_sampling()));
+        let tab_show_cloud = if is_active_tab {
+            self.vol_render.enabled
+        } else {
+            tab.vis.show_cloud
+        };
+        if self.dirty_volume_3d && tab_show_cloud {
+            // Bounded to <= 16.7M voxels (256^3, ~32 MiB R16Float VRAM), using precomputed
+            // SEISBRK2 2x/4x 3D LOD mipmaps instantaneously when available.
+            let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(16_777_216));
             delta.volume_3d = Some(brick);
             self.dirty_volume_3d = false;
         }
@@ -1116,9 +1285,13 @@ impl SeisWorkstation {
             self.dirty_geom = false;
         }
 
-        let active_slice_ref = match self.drag_action {
-            Some(DragAction::SlideSlice { target, .. }) => Some(target),
-            _ => self.hovered_slice,
+        let active_slice_ref = if is_active_tab {
+            match self.drag_action {
+                Some(DragAction::SlideSlice { target, .. }) => Some(target),
+                _ => self.hovered_slice,
+            }
+        } else {
+            None
         };
         let highlighted_slice = match active_slice_ref {
             Some(SliceRef::Primary(axis)) => Some(axis),
@@ -1129,7 +1302,7 @@ impl SeisWorkstation {
             _ => None,
         };
 
-        let is_preview = self.is_actively_interacting();
+        let is_preview = is_active_tab && self.is_actively_interacting();
         let (target_w, target_h, scale_pct) = if is_preview {
             let pw = ((full_w as f32 * 0.65).round() as u32).max(128);
             let ph = ((full_h as f32 * 0.65).round() as u32).max(128);
@@ -1139,17 +1312,28 @@ impl SeisWorkstation {
         };
 
         let mut vol_params = self.vol_render.clone();
+        vol_params.enabled = tab_show_cloud;
         vol_params.survey_half = self.volume.survey().scene_half_extents(self.z_exaggeration);
         if is_preview && vol_params.enabled {
-            // Cut raymarch step count slightly while actively dragging for 120Hz responsiveness!
             vol_params.steps = vol_params.steps.min(84);
         }
 
+        let tab_camera = if is_active_tab {
+            self.camera.clone()
+        } else {
+            tab.camera.clone().unwrap_or_else(|| self.camera.clone())
+        };
+        let (show_il, show_xl, show_zs) = if is_active_tab {
+            (self.show_inline, self.show_crossline, self.show_zslice)
+        } else {
+            (tab.vis.show_inline, tab.vis.show_crossline, tab.vis.show_zslice)
+        };
+
         let params = RenderFrameParams {
-            camera: self.camera.clone(),
-            show_inline: self.show_inline,
-            show_crossline: self.show_crossline,
-            show_zslice: self.show_zslice,
+            camera: tab_camera,
+            show_inline: show_il,
+            show_crossline: show_xl,
+            show_zslice: show_zs,
             show_bbox: self.show_bbox,
             smooth_interp: self.smooth_interp,
             highlighted_slice,
@@ -1164,11 +1348,12 @@ impl SeisWorkstation {
         self.worker.submit(
             delta,
             RenderJob {
+                tab_id,
                 width: target_w,
                 height: target_h,
                 scale_pct,
                 is_preview,
-                resize_gen: self.resize_gen,
+                resize_gen,
                 params,
             },
         );
@@ -1181,12 +1366,12 @@ impl SeisWorkstation {
                     .await;
                 let _ = this.update_in(cx, |this, _window, cx| {
                     if !this.is_actively_interacting() {
-                        this.dirty_frame = true;
+                        this.mark_frame_dirty();
                         cx.notify();
                     }
                 });
             }));
-        } else {
+        } else if is_active_tab {
             self.refine_task = None;
         }
     }
@@ -1556,7 +1741,6 @@ impl SeisWorkstation {
         }
         self.dirty_frame = true;
         self.section_2d_dirty_axes[axis as usize] = true;
-        self.dirty_section_2d = true;
     }
 
     pub fn refresh_all_slices(&mut self) {
@@ -1622,14 +1806,32 @@ impl SeisWorkstation {
         header_text: String,
         status: String,
     ) {
+        self.load_volume_with_backing(
+            volume,
+            storage_label,
+            VolumeBacking::Memory,
+            header_text,
+            status,
+        );
+    }
+
+    pub fn load_volume_with_backing(
+        &mut self,
+        volume: Box<dyn VolumeStore>,
+        storage_label: impl Into<String>,
+        backing: VolumeBacking,
+        header_text: String,
+        status: String,
+    ) {
         let label = storage_label.into();
         let survey = volume.survey().clone();
         let arc_vol: Arc<dyn VolumeStore> = Arc::from(volume);
-        self.volumes.reset_primary(
+        self.volumes.reset_primary_with_backing(
             format!("{} (Raw)", survey.name),
             VolumeRole::SeismicRaw,
             label.clone(),
             "Loaded Survey",
+            backing,
             arc_vol.clone(),
         );
         self.volume = Box::new(SharedVolume(arc_vol));
@@ -1665,8 +1867,11 @@ impl SeisWorkstation {
         self.current_project_path = None;
         self.log_tie_cache.clear();
         self.log_synth_cache.clear();
+        self.trace_fft_cache = None;
         self.wheeler_cache_key = None;
         self.wheeler_values = None;
+        self.invalidate_all_tab_2d_caches();
+        self.tab_caches.clear();
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
@@ -1736,7 +1941,28 @@ impl SeisWorkstation {
         );
         self.record_compute_duration(format!("{mode_lbl} Track"), elapsed_ms);
         self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.invalidate_all_tab_2d_caches();
         self.dirty_frame = true;
+    }
+
+    /// Debounced horizon retrack for interactive parameter sliders (e.g., Fault Stop Strictness)
+    /// so dragging stays at 60 FPS and full 3D MPE runs once the user pauses for 120 ms.
+    pub fn schedule_retrack_active_horizon_debounced(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.retrack_debounce_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.retrack_active_horizon();
+                cx.notify();
+            });
+        }));
     }
 
     /// Compute and cache 3-frequency GSD Spectral Decomposition RGB volumes using the user's
@@ -1856,20 +2082,9 @@ impl SeisWorkstation {
             .add_filter("SEG-Y Seismic", &["sgy", "segy", "SGY", "SEGY"])
             .pick_file()
         {
-            match load_segy_file(&path, self.segy_mapping) {
-                Ok(res) => {
-                    let s = res.volume.survey();
-                    let msg = format!(
-                        "Loaded {} ({}x{}x{}, {} traces)",
-                        s.name,
-                        s.n_il(),
-                        s.n_xl(),
-                        s.n_z(),
-                        res.trace_count
-                    );
-                    self.load_volume(Box::new(res.volume), "SEG-Y RAM", res.textual_header, msg);
-                }
-                Err(e) => self.status_msg = format!("SEG-Y load failed: {e}"),
+            match self.import_segy_auto_bricked(&path) {
+                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Err(e) => self.push_toast(ToastLevel::Error, format!("SEG-Y load failed: {e}")),
             }
         }
     }
@@ -1882,7 +2097,7 @@ impl SeisWorkstation {
             match BrickedVolume::open(&path) {
                 Ok(bv) => {
                     let s = bv.survey();
-                    let label = format!("MMAP {}^3", bv.brick_dim());
+                    let label = bv.storage_badge_label();
                     let msg = format!(
                         "Opened mmap {} ({}x{}x{})",
                         s.name,
@@ -1891,7 +2106,14 @@ impl SeisWorkstation {
                         s.n_z()
                     );
                     let hdr = format!("Memory-mapped BrickedVolume: {}", path.display());
-                    self.load_volume(Box::new(bv), label, hdr, msg);
+                    let abs_path = std::fs::canonicalize(&path).unwrap_or(path);
+                    self.load_volume_with_backing(
+                        Box::new(bv),
+                        label,
+                        VolumeBacking::LinkedBricked { path: abs_path },
+                        hdr,
+                        msg,
+                    );
                 }
                 Err(e) => self.status_msg = format!("Failed to open .sbrk: {e}"),
             }
@@ -1909,24 +2131,36 @@ impl SeisWorkstation {
                 .collect::<String>()
         );
         if let Some(path) = rfd::FileDialog::new()
+            .set_directory(self.project.volumes_dir())
             .set_file_name(&suggested)
             .add_filter("SeisTect Bricked Volume", &["sbrk"])
             .save_file()
         {
-            match BrickedVolume::write_from_store(&path, self.volume.as_ref(), DEFAULT_BRICK_DIM) {
-                Ok(()) => match BrickedVolume::open(&path) {
-                    Ok(bv) => {
-                        let label = format!("MMAP {DEFAULT_BRICK_DIM}^3");
-                        let arc_bv: Arc<dyn VolumeStore> = Arc::new(bv);
-                        let active_id = self.volumes.active_id();
-                        self.volumes.replace_store(active_id, label.clone(), arc_bv.clone());
-                        self.volume = Box::new(SharedVolume(arc_bv));
-                        self.storage_label = label;
-                        self.engine.invalidate();
-                        self.status_msg = format!("Switched to 64^3 mmap volume: {}", path.display());
-                    }
-                    Err(e) => self.status_msg = format!("Saved .sbrk, reopen failed: {e}"),
-                },
+            match BrickedVolume::write_from_store_atomic(&path, self.volume.as_ref(), DEFAULT_BRICK_DIM) {
+                Ok(bv) => {
+                    let label = bv.storage_badge_label();
+                    let arc_bv: Arc<dyn VolumeStore> = Arc::new(bv);
+                    let active_id = self.volumes.active_id();
+                    let abs_path = std::fs::canonicalize(&path).unwrap_or(path.clone());
+                    let backing = if let Ok(rel) = abs_path.strip_prefix(self.project.root()) {
+                        VolumeBacking::ProjectBricked {
+                            rel_path: rel.to_string_lossy().replace('\\', "/"),
+                        }
+                    } else {
+                        VolumeBacking::LinkedBricked { path: abs_path }
+                    };
+                    self.volumes.replace_store_with_backing(
+                        active_id,
+                        label.clone(),
+                        backing,
+                        arc_bv.clone(),
+                    );
+                    self.volume = Box::new(SharedVolume(arc_bv));
+                    self.storage_label = label;
+                    self.engine.invalidate();
+                    self.trace_fft_cache = None;
+                    self.status_msg = format!("Switched to 64³ mmap volume: {}", path.display());
+                }
                 Err(e) => self.status_msg = format!("Failed to write .sbrk: {e}"),
             }
         }
@@ -2094,11 +2328,12 @@ impl SeisWorkstation {
         };
         let f3_survey = f3.volume.survey().clone();
         let f3_arc: Arc<dyn VolumeStore> = Arc::from(f3.volume);
-        self.volumes.reset_primary(
+        self.volumes.reset_primary_with_backing(
             format!("{} (Raw)", f3_survey.name),
             VolumeRole::SeismicRaw,
             f3.storage_label.clone(),
             "F3 Netherlands Offshore 3D",
+            VolumeBacking::LinkedBricked { path: f3.sbrk_path },
             f3_arc.clone(),
         );
         self.volume = Box::new(SharedVolume(f3_arc));
@@ -2132,8 +2367,11 @@ impl SeisWorkstation {
         self.current_project_path = None;
         self.log_tie_cache.clear();
         self.log_synth_cache.clear();
+        self.trace_fft_cache = None;
         self.wheeler_cache_key = None;
         self.wheeler_values = None;
+        self.invalidate_all_tab_2d_caches();
+        self.tab_caches.clear();
         self.normalize_all_window_vis();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
@@ -2172,7 +2410,13 @@ impl SeisWorkstation {
         self.dirty_frame = true;
     }
 
-    pub fn compute_active_trace_fft(&self) -> (Vec<f32>, Vec<f32>) {
+    pub fn compute_active_trace_fft(&mut self) -> (Vec<f32>, Vec<f32>) {
+        let key = (self.volumes.active_id().0, self.il_idx, self.xl_idx);
+        if let Some((cached_key, ref trc, ref spec)) = self.trace_fft_cache
+            && cached_key == key
+        {
+            return (trc.clone(), spec.clone());
+        }
         let trc = self.volume.read_trace(self.il_idx, self.xl_idx);
         let fft_len = trc.len().next_power_of_two().max(16);
         let mut planner = rustfft::FftPlanner::<f32>::new();
@@ -2183,6 +2427,7 @@ impl SeisWorkstation {
         }
         fft.process(&mut buf);
         let spec: Vec<f32> = (0..=(fft_len / 2)).map(|k| buf[k].norm()).collect();
+        self.trace_fft_cache = Some((key, trc.clone(), spec.clone()));
         (trc, spec)
     }
 
@@ -2198,11 +2443,13 @@ impl SeisWorkstation {
         self.primary_mapper.preset = entry.meta.role.default_colormap();
         self.primary_mapper.symmetric = entry.meta.role.is_symmetric();
         self.engine.invalidate();
+        self.trace_fft_cache = None;
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
         self.dirty_random_img = true;
         self.dirty_volume_3d = true;
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
+        self.invalidate_all_tab_2d_caches();
         self.dirty_luts = true;
         self.refresh_all_slices();
         if entry.meta.role == VolumeRole::RelativeGeologicTime {
@@ -2234,12 +2481,14 @@ impl SeisWorkstation {
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         let label = label.into();
         let cancel = Arc::new(AtomicBool::new(false));
+        let progress_pct = Arc::new(AtomicU32::new(u32::MAX));
         self.status_msg = format!("{label}...");
         self.active_job = Some(ActiveBgJob {
             id,
             label,
             started_at: Instant::now(),
             cancel: cancel.clone(),
+            progress_pct,
             task: None,
         });
         // Lightweight 250 ms ticker to update the elapsed counter while the job runs.
@@ -2270,6 +2519,13 @@ impl SeisWorkstation {
         {
             job.task = Some(task);
         }
+    }
+
+    pub fn active_job_progress(&self, id: u64) -> Option<Arc<AtomicU32>> {
+        self.active_job
+            .as_ref()
+            .filter(|j| j.id == id)
+            .map(|j| j.progress_pct.clone())
     }
 
     pub fn finish_bg_job(&mut self, id: u64) {

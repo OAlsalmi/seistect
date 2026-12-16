@@ -1437,7 +1437,12 @@ fn vertical_log_track(
 
                     let n = values.len().min(z_fracs.len());
                     if n >= 2 {
-                        let step_h = (h / (n as f32).min(240.0)).max(1.4);
+                        // Pixel-row decimation: cap fill quads to <= track height (at most 320 rows)
+                        // while preserving peak excursions in each vertical bin.
+                        let max_rows = (h.ceil() as usize).clamp(32, 320);
+                        let stride = (n / max_rows).max(1);
+                        let binned_n = n.div_ceil(stride).max(1);
+                        let step_h = (h / (binned_n as f32).min(max_rows as f32)).max(1.4);
                         match fill_mode {
                             TrackFillMode::None => {}
                             TrackFillMode::GammaSandShale { cutoff_frac } => {
@@ -1449,18 +1454,26 @@ fn vertical_log_track(
                                     ),
                                     rgba(0xfacc1540),
                                 ));
-                                for i in 0..n {
-                                    let zf = z_fracs[i];
-                                    if !(0.0..=1.0).contains(&zf) {
+                                for base in (0..n).step_by(stride) {
+                                    let end = (base + stride).min(n);
+                                    let mut sum_v = 0.0f32;
+                                    let mut sum_z = 0.0f32;
+                                    let mut cnt = 0usize;
+                                    for i in base..end {
+                                        let zf = z_fracs[i];
+                                        let v = values[i];
+                                        if (0.0..=1.0).contains(&zf) && v.is_finite() {
+                                            sum_v += v;
+                                            sum_z += zf;
+                                            cnt += 1;
+                                        }
+                                    }
+                                    if cnt == 0 {
                                         continue;
                                     }
-                                    let v = values[i];
-                                    if !v.is_finite() {
-                                        continue;
-                                    }
-                                    let fx = map_fx(v);
+                                    let fx = map_fx(sum_v / cnt as f32);
                                     let vx = ox + pad_x + fx * pw;
-                                    let y = oy + zf * h;
+                                    let y = oy + (sum_z / cnt as f32) * h;
                                     if fx < cutoff_frac {
                                         window.paint_quad(gpui::fill(
                                             Bounds::new(
@@ -1482,17 +1495,25 @@ fn vertical_log_track(
                             }
                             TrackFillMode::LeftArea(rgba_col) => {
                                 let left_x = ox + pad_x;
-                                for i in 0..n {
-                                    let zf = z_fracs[i];
-                                    if !(0.0..=1.0).contains(&zf) {
+                                for base in (0..n).step_by(stride) {
+                                    let end = (base + stride).min(n);
+                                    let mut sum_v = 0.0f32;
+                                    let mut sum_z = 0.0f32;
+                                    let mut cnt = 0usize;
+                                    for i in base..end {
+                                        let zf = z_fracs[i];
+                                        let v = values[i];
+                                        if (0.0..=1.0).contains(&zf) && v.is_finite() {
+                                            sum_v += v;
+                                            sum_z += zf;
+                                            cnt += 1;
+                                        }
+                                    }
+                                    if cnt == 0 {
                                         continue;
                                     }
-                                    let v = values[i];
-                                    if !v.is_finite() {
-                                        continue;
-                                    }
-                                    let fx = map_fx(v);
-                                    let y = oy + zf * h;
+                                    let fx = map_fx(sum_v / cnt as f32);
+                                    let y = oy + (sum_z / cnt as f32) * h;
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
                                             point(px(left_x), px(y)),
@@ -1504,18 +1525,29 @@ fn vertical_log_track(
                             }
                             TrackFillMode::SeismicVa => {
                                 let zero_x = ox + pad_x + 0.5 * pw;
-                                for i in 0..n {
-                                    let zf = z_fracs[i];
-                                    if !(0.0..=1.0).contains(&zf) {
+                                for base in (0..n).step_by(stride) {
+                                    let end = (base + stride).min(n);
+                                    let mut best_v = f32::NAN;
+                                    let mut best_abs = -1.0f32;
+                                    let mut best_z = 0.0f32;
+                                    for i in base..end {
+                                        let zf = z_fracs[i];
+                                        let v = values[i];
+                                        if (0.0..=1.0).contains(&zf) && v.is_finite() {
+                                            let a = v.abs();
+                                            if a > best_abs {
+                                                best_abs = a;
+                                                best_v = v;
+                                                best_z = zf;
+                                            }
+                                        }
+                                    }
+                                    if !best_v.is_finite() {
                                         continue;
                                     }
-                                    let v = values[i];
-                                    if !v.is_finite() {
-                                        continue;
-                                    }
-                                    let fx = map_fx(v);
+                                    let fx = map_fx(best_v);
                                     let vx = ox + pad_x + fx * pw;
-                                    let y = oy + zf * h;
+                                    let y = oy + best_z * h;
                                     if vx >= zero_x {
                                         window.paint_quad(gpui::fill(
                                             Bounds::new(

@@ -26,7 +26,15 @@ impl HeadlessSeismicRenderer {
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .map_err(|e| format!("Failed to find wgpu GPU adapter: {e}"))?;
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .map_err(|e| format!("Failed to find wgpu GPU or software adapter: {e}"))?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("seistect_gpui_wgpu_device"),
@@ -191,13 +199,19 @@ impl HeadlessSeismicRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let poll_ok = self.device.poll(wgpu::PollType::wait_indefinitely()).is_ok();
 
         let row_bytes = (w * 4) as usize;
         let stride_bytes = bpr as usize;
         let byte_len = row_bytes * (h as usize);
         let mut out = vec![0u8; byte_len];
-        if rx.recv().ok().and_then(Result::ok).is_some() {
+        if poll_ok
+            && rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .ok()
+                .and_then(Result::ok)
+                .is_some()
+        {
             if let Ok(mapped) = slice.get_mapped_range() {
                 if stride_bytes == row_bytes {
                     out.copy_from_slice(&mapped[..byte_len]);

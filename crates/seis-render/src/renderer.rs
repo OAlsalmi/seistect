@@ -184,6 +184,7 @@ pub struct SeismicRenderer {
     vol_uniform_buf: wgpu::Buffer,
     vol_tex: wgpu::Texture,
     vol_bg: wgpu::BindGroup,
+    vol_value_scale: f32,
 
     bbox_vertex_buffer: wgpu::Buffer,
     bbox_vertex_count: u32,
@@ -754,6 +755,7 @@ impl SeismicRenderer {
             vol_uniform_buf,
             vol_tex,
             vol_bg,
+            vol_value_scale: 1.0,
             bbox_vertex_buffer,
             bbox_vertex_count: 0,
             interp_mesh_vb: None,
@@ -909,14 +911,33 @@ impl SeismicRenderer {
         queue: &wgpu::Queue,
         brick: &VolumeBrick,
     ) {
+        if brick.layout.n_il == 0 || brick.layout.n_xl == 0 || brick.layout.n_z == 0 || brick.data.is_empty() {
+            return;
+        }
         const MAX_DIM: usize = 256;
-        let src_il = brick.layout.n_il.max(1);
-        let src_xl = brick.layout.n_xl.max(1);
-        let src_z = brick.layout.n_z.max(1);
+        let src_il = brick.layout.n_il;
+        let src_xl = brick.layout.n_xl;
+        let src_z = brick.layout.n_z;
 
         let dst_il = src_il.min(MAX_DIM);
         let dst_xl = src_xl.min(MAX_DIM);
         let dst_z = src_z.min(MAX_DIM);
+
+        // Normalize voxels into safe f16 range so large raw SEG-Y amplitudes (>65504) don't
+        // overflow to ±Inf and tiny attributes (<1e-4) don't flush to zero in R16Float.
+        let max_abs = brick
+            .data
+            .par_iter()
+            .filter(|v| v.is_finite())
+            .map(|v| v.abs())
+            .reduce(|| 0.0f32, f32::max);
+        let scale = if max_abs > 16_384.0 || (max_abs > 0.0 && max_abs < 1e-3) {
+            max_abs / 1000.0
+        } else {
+            1.0
+        };
+        self.vol_value_scale = scale;
+        let inv_scale = 1.0 / scale;
 
         // Pack into 3D texture order in parallel via rayon: width = XL, height = Z, depth = IL
         let mut f16_bits = vec![0u16; dst_il * dst_z * dst_xl];
@@ -931,7 +952,8 @@ impl SeismicRenderer {
                     let row_off = z * dst_xl;
                     for xl in 0..dst_xl {
                         let s_xl = (xl * src_xl) / dst_xl;
-                        let v = brick.get(s_il, s_xl, s_z);
+                        let raw = brick.get(s_il, s_xl, s_z);
+                        let v = if raw.is_finite() { raw * inv_scale } else { 0.0 };
                         plane[row_off + xl] = f16::from_f32(v).to_bits();
                     }
                 }
@@ -1285,8 +1307,8 @@ impl SeismicRenderer {
                     crop_max[2],
                     params.volume.steps.clamp(32, 256) as f32,
                 ],
-                clip_min: p_min,
-                clip_max: p_max,
+                clip_min: p_min / self.vol_value_scale,
+                clip_max: p_max / self.vol_value_scale,
                 deadband: params.volume.deadband,
                 density: params.volume.density,
                 viewport_size: [w as f32, h as f32, 0.0, 0.0],

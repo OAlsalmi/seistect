@@ -1,16 +1,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, RenderImage, ScrollDelta,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta,
     ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb,
 };
-use image::{Frame, RgbaImage};
+use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis};
 use seis_io::VolumeRole;
-use smallvec::SmallVec;
 
 use crate::icons::{Icon, icon};
 use crate::state::{RibbonTab, SeisWorkstation};
@@ -115,12 +113,18 @@ impl SeisWorkstation {
             _ => 4u8,
         };
 
+        let is_active_tab = tab_idx == self.active_viz_tab;
+        let tab_id_u64 = tab_id as u64;
         let (wheeler_img, hiatus_pct, rgt_span_label, rgt_min, rgt_max) =
             if let Some(rgt_e) = rgt_entry {
                 let raw_e = self.volumes.primary_raw().clone();
                 let key = (axis, slice_idx, raw_e.meta.id.0, rgt_e.meta.id.0, cmap_tag);
-                if self.wheeler_cache_key != Some(key) || self.wheeler_image.is_none() {
-                    if let Some(old) = self.wheeler_image.take() {
+                let cache_hit = self
+                    .tab_caches
+                    .get(&tab_id_u64)
+                    .is_some_and(|c| c.wheeler_cache_key == Some(key) && c.wheeler_image.is_some());
+                if !cache_hit {
+                    if let Some(old) = self.tab_cache_mut(tab_id_u64).wheeler_image.take() {
                         window.drop_image(old).ok();
                     }
                     let raw_sl = raw_e.store.read_slice(axis, slice_idx);
@@ -150,31 +154,41 @@ impl SeisWorkstation {
                             rgba.put_pixel(x as u32, gt as u32, image::Rgba(px_rgba));
                         }
                     }
-                    let frame = Frame::new(rgba);
-                    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-                    self.wheeler_image = Some(ri);
-                    self.wheeler_cache_key = Some(key);
-                    self.wheeler_values = Some((w, n_gt, vals, rmin, rmax));
-                    self.wheeler_last_hiatus = hpct;
-                    self.wheeler_last_rgt_span = format!(
+                    let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+                    let span_lbl = format!(
                         "RGT {:.0}..{:.0} {}",
                         rmin,
                         rmax,
                         survey.z_domain.unit_label()
                     );
+                    let values_tuple = (w, n_gt, vals, rmin, rmax);
+                    let cache = self.tab_cache_mut(tab_id_u64);
+                    cache.wheeler_image = Some(ri.clone());
+                    cache.wheeler_cache_key = Some(key);
+                    cache.wheeler_values = Some(values_tuple.clone());
+                    cache.wheeler_last_hiatus = hpct;
+                    cache.wheeler_last_rgt_span = span_lbl.clone();
+                    if is_active_tab {
+                        self.wheeler_image = Some(ri);
+                        self.wheeler_cache_key = Some(key);
+                        self.wheeler_values = Some(values_tuple);
+                        self.wheeler_last_hiatus = hpct;
+                        self.wheeler_last_rgt_span = span_lbl;
+                    }
                 }
-                let (rmin, rmax) = self
+                let cache = self.tab_cache_mut(tab_id_u64);
+                let (rmin, rmax) = cache
                     .wheeler_values
                     .as_ref()
                     .map(|(_, _, _, a, b)| (*a, *b))
                     .unwrap_or((survey.z.start, survey.z.stop()));
-                (
-                    self.wheeler_image.clone(),
-                    self.wheeler_last_hiatus,
-                    self.wheeler_last_rgt_span.clone(),
-                    rmin,
-                    rmax,
-                )
+                let img_out = cache.wheeler_image.clone();
+                let hpct_out = cache.wheeler_last_hiatus;
+                let span_out = cache.wheeler_last_rgt_span.clone();
+                if is_active_tab && let Some(ref img) = img_out {
+                    self.wheeler_image = Some(img.clone());
+                }
+                (img_out, hpct_out, span_out, rmin, rmax)
             } else {
                 (
                     None,
@@ -485,7 +499,7 @@ impl SeisWorkstation {
                     )
                 }
             } else {
-                "Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion · Scroll: Step · Ctrl+Scroll: Zoom".to_string()
+                "Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan · Dbl-Click: Reset".to_string()
             };
 
             div()
@@ -574,11 +588,76 @@ impl SeisWorkstation {
                                         }
                                     },
                                 ))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.focus_viz_tab(tab_idx);
+                                        this.pan_2d_last_pos = Some((
+                                            tab_idx,
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                        ));
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.focus_viz_tab(tab_idx);
+                                        this.pan_2d_last_pos = Some((
+                                            tab_idx,
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                        ));
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Right,
+                                    cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                        this.pan_2d_last_pos = None;
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Middle,
+                                    cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                        this.pan_2d_last_pos = None;
+                                    }),
+                                )
                                 .on_mouse_move(cx.listener(
                                     move |this, ev: &MouseMoveEvent, _, cx| {
                                         let b = b_move.get();
                                         let bw = f32::from(b.size.width);
                                         let bh = f32::from(b.size.height);
+                                        if matches!(
+                                            ev.pressed_button,
+                                            Some(MouseButton::Right) | Some(MouseButton::Middle)
+                                        ) {
+                                            if let Some((pan_tab, lx, ly)) = this.pan_2d_last_pos
+                                                && pan_tab == tab_idx
+                                            {
+                                                let cx_p = f32::from(ev.position.x);
+                                                let cy_p = f32::from(ev.position.y);
+                                                let dx = cx_p - lx;
+                                                let dy = cy_p - ly;
+                                                this.pan_2d_last_pos = Some((tab_idx, cx_p, cy_p));
+                                                if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
+                                                    && tab.zoom_2d > 1.01
+                                                {
+                                                    let span = 1.0 / tab.zoom_2d;
+                                                    tab.pan_2d[0] = (tab.pan_2d[0]
+                                                        - (dx / bw.max(1.0)) * span)
+                                                        .clamp(0.0, (1.0 - span).max(0.0));
+                                                    tab.pan_2d[1] = (tab.pan_2d[1]
+                                                        - (dy / bh.max(1.0)) * span)
+                                                        .clamp(0.0, (1.0 - span).max(0.0));
+                                                    cx.notify();
+                                                }
+                                                return;
+                                            }
+                                        } else if this.pan_2d_last_pos.is_some() {
+                                            this.pan_2d_last_pos = None;
+                                        }
                                         if bw < 8.0 || bh < 8.0 {
                                             return;
                                         }
@@ -618,6 +697,14 @@ impl SeisWorkstation {
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         this.focus_viz_tab(tab_idx);
+                                        if ev.click_count >= 2 {
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                tab.zoom_2d = 1.0;
+                                                tab.pan_2d = [0.0, 0.0];
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
                                         let b = b_down.get();
                                         let bw = f32::from(b.size.width).max(1.0);
                                         let ru = ((f32::from(ev.position.x - b.origin.x)) / bw)

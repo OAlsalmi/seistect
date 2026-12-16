@@ -21,13 +21,79 @@ impl Default for VolumeStats {
     }
 }
 
-/// Abstract seismic volume store (implemented by in-memory cubes and future out-of-core bricked/Zarr stores).
+/// Abstract seismic volume store (implemented by in-memory cubes and out-of-core bricked stores).
 pub trait VolumeStore: Send + Sync {
     fn survey(&self) -> &SurvInfo;
     fn stats(&self) -> VolumeStats;
     fn read_brick(&self, sampling: TrcKeyZSampling) -> VolumeBrick;
     fn read_slice(&self, axis: SliceAxis, index: usize) -> SliceData;
     fn read_trace(&self, il: usize, xl: usize) -> Vec<f32>;
+
+    /// Number of stored 3D LOD mipmap levels (`1` = full-res only; `2` or `3` for `SEISBRK2`).
+    fn lod_count(&self) -> usize {
+        1
+    }
+
+    /// Read a whole-survey brick bounded to at most `max_voxels` for GPU 3D volume raymarching,
+    /// using precomputed `SEISBRK2` 2x/4x LOD mipmaps when available.
+    fn read_brick_for_gpu_cloud(&self, max_voxels: usize) -> VolumeBrick {
+        let s = self.survey();
+        let full_voxels = s.n_il().saturating_mul(s.n_xl()).saturating_mul(s.n_z());
+        let full = self.read_brick(s.full_sampling());
+        if full_voxels <= max_voxels.max(1) {
+            return full;
+        }
+        let mut stride = 2usize;
+        while s.n_il().div_ceil(stride)
+            * s.n_xl().div_ceil(stride)
+            * s.n_z().div_ceil(stride)
+            > max_voxels.max(1)
+            && stride < 8
+        {
+            stride *= 2;
+        }
+        downsample_brick_box(&full, stride)
+    }
+}
+
+/// Box-filter downsample a `VolumeBrick` by an integer factor `stride` along all 3 axes.
+pub fn downsample_brick_box(src: &VolumeBrick, stride: usize) -> VolumeBrick {
+    let s = stride.max(1);
+    if s == 1 {
+        return src.clone();
+    }
+    let ni = src.layout.n_il.div_ceil(s).max(1);
+    let nx = src.layout.n_xl.div_ceil(s).max(1);
+    let nz = src.layout.n_z.div_ceil(s).max(1);
+    let mut out = VolumeBrick::zeros(ni, nx, nz);
+    for i in 0..ni {
+        let i0 = i * s;
+        let i1 = (i0 + s).min(src.layout.n_il);
+        for x in 0..nx {
+            let x0 = x * s;
+            let x1 = (x0 + s).min(src.layout.n_xl);
+            let dst = out.trace_mut(i, x);
+            for z in 0..nz {
+                let z0 = z * s;
+                let z1 = (z0 + s).min(src.layout.n_z);
+                let mut sum = 0.0f32;
+                let mut cnt = 0u32;
+                for ii in i0..i1 {
+                    for xx in x0..x1 {
+                        let trc = src.trace(ii, xx);
+                        for &v in &trc[z0..z1] {
+                            if v.is_finite() {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                dst[z] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+            }
+        }
+    }
+    out
 }
 
 /// Contiguous in-memory 3D seismic cube backed by `VolumeBrick`.
