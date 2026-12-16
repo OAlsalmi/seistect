@@ -1,8 +1,10 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
+
+use crate::polygon::Polygon3D;
 
 /// Seismic event type to snap and track along during 3D horizon auto-tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +494,647 @@ impl HorizonTracker {
 
         horizon.pick_count()
     }
+
+    /// Execute grid-constrained surface interpretation inside `region` (and optional `polygon_mask`).
+    ///
+    /// Supports:
+    /// - [`GridInterpMode::Track`]: Best-first MPE (or dip-guided) tracking strictly inside `region` + optional polygon mask.
+    /// - [`GridInterpMode::SnapWindow`]: Auto-picks the strongest Peak/Trough/Zero-Crossing inside `[z_min..=z_max]` on every grid node.
+    /// - [`GridInterpMode::Interpolate`]: Harmonic Laplace infill from coarse grid picks/seeds across `region` (+ optional seismic snap).
+    /// - [`GridInterpMode::Smooth`]: Localized 3x3 Gaussian smoothing strictly inside `region`.
+    /// - [`GridInterpMode::Clear`]: Erases picks (`NaN`) strictly inside `region`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn interpret_grid(
+        brick: &VolumeBrick,
+        horizon: &mut Horizon3D,
+        region: InterpGridRegion,
+        mode: GridInterpMode,
+        cfg: &TrackerConfig,
+        polygon_mask: Option<&Polygon3D>,
+        dip_volumes: Option<(&VolumeBrick, &VolumeBrick)>,
+        snap_after_interpolate: bool,
+        smooth_passes: usize,
+    ) -> GridInterpReport {
+        let n_il = brick.layout.n_il;
+        let n_xl = brick.layout.n_xl;
+        let n_z = brick.layout.n_z;
+        if horizon.n_il != n_il || horizon.n_xl != n_xl {
+            horizon.n_il = n_il;
+            horizon.n_xl = n_xl;
+            horizon.z_grid = vec![f32::NAN; n_il * n_xl];
+        }
+
+        let reg = region.clamped(n_il, n_xl, n_z);
+        let in_mask = |il: usize, xl: usize| -> bool {
+            il >= reg.il_min
+                && il <= reg.il_max
+                && xl >= reg.xl_min
+                && xl <= reg.xl_max
+                && polygon_mask.is_none_or(|p| p.vertices.len() < 3 || p.contains_il_xl(il as f32, xl as f32))
+        };
+        let on_step = |il: usize, xl: usize| -> bool {
+            ((il - reg.il_min) % reg.il_step == 0 || il == reg.il_max)
+                && ((xl - reg.xl_min) % reg.xl_step == 0 || xl == reg.xl_max)
+        };
+
+        let mut total_cells = 0usize;
+        for il in reg.il_min..=reg.il_max {
+            for xl in reg.xl_min..=reg.xl_max {
+                if in_mask(il, xl) {
+                    total_cells += 1;
+                }
+            }
+        }
+
+        match mode {
+            GridInterpMode::Clear => {
+                for il in reg.il_min..=reg.il_max {
+                    for xl in reg.xl_min..=reg.xl_max {
+                        if in_mask(il, xl) {
+                            horizon.z_grid[il * n_xl + xl] = f32::NAN;
+                        }
+                    }
+                }
+                horizon.seeds.retain(|s| !in_mask(s.il_idx, s.xl_idx));
+            }
+            GridInterpMode::SnapWindow => {
+                for il in reg.il_min..=reg.il_max {
+                    for xl in reg.xl_min..=reg.xl_max {
+                        if !in_mask(il, xl) || !on_step(il, xl) {
+                            continue;
+                        }
+                        let trc = brick.trace(il, xl);
+                        if let Some(z) = find_strongest_event_in_window(trc, reg.z_min, reg.z_max, cfg.event) {
+                            horizon.z_grid[il * n_xl + xl] = z;
+                        }
+                    }
+                }
+                if smooth_passes > 0 {
+                    apply_local_smooth(horizon, &reg, polygon_mask, smooth_passes);
+                }
+            }
+            GridInterpMode::Track => {
+                // Collect active seeds inside the region; if none exist, snap the strongest event at region center.
+                let mut active_seeds: Vec<SeedPoint> = horizon
+                    .seeds
+                    .iter()
+                    .copied()
+                    .filter(|s| in_mask(s.il_idx, s.xl_idx))
+                    .collect();
+
+                // Also seed from any already-picked traces inside the region if no explicit SeedPoints exist.
+                if active_seeds.is_empty() {
+                    let mid_il = (reg.il_min + reg.il_max) / 2;
+                    let mid_xl = (reg.xl_min + reg.xl_max) / 2;
+                    let mut chosen: Option<(usize, usize)> = None;
+                    if in_mask(mid_il, mid_xl) {
+                        chosen = Some((mid_il, mid_xl));
+                    } else {
+                        'find_cell: for il in reg.il_min..=reg.il_max {
+                            for xl in reg.xl_min..=reg.xl_max {
+                                if in_mask(il, xl) {
+                                    chosen = Some((il, xl));
+                                    break 'find_cell;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((si, sx)) = chosen {
+                        let trc = brick.trace(si, sx);
+                        let z = find_strongest_event_in_window(trc, reg.z_min, reg.z_max, cfg.event)
+                            .unwrap_or(0.5 * (reg.z_min + reg.z_max) as f32);
+                        let sp = SeedPoint {
+                            il_idx: si,
+                            xl_idx: sx,
+                            z_idx: z,
+                        };
+                        horizon.seeds.push(sp);
+                        active_seeds.push(sp);
+                    }
+                }
+
+                // Clear only cells inside the target grid/polygon before re-tracking this region.
+                for il in reg.il_min..=reg.il_max {
+                    for xl in reg.xl_min..=reg.xl_max {
+                        if in_mask(il, xl) {
+                            horizon.z_grid[il * n_xl + xl] = f32::NAN;
+                        }
+                    }
+                }
+
+                let mut heap = BinaryHeap::new();
+                let mut best_corr = vec![-2.0f32; n_il * n_xl];
+                let mut finalized = vec![false; n_il * n_xl];
+
+                for seed in &active_seeds {
+                    let snapped = Self::snap_seed(brick, seed.il_idx, seed.xl_idx, seed.z_idx, cfg)
+                        .clamp(reg.z_min as f32, reg.z_max as f32);
+                    let flat = seed.il_idx * n_xl + seed.xl_idx;
+                    horizon.z_grid[flat] = snapped;
+                    best_corr[flat] = 1.0;
+                    heap.push(HeapNode {
+                        corr: 1.0,
+                        il: seed.il_idx,
+                        xl: seed.xl_idx,
+                        z_idx: snapped,
+                    });
+                }
+
+                const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+                let z_lo_f = reg.z_min as f32;
+                let z_hi_f = reg.z_max as f32;
+
+                while let Some(node) = heap.pop() {
+                    let flat = node.il * n_xl + node.xl;
+                    if finalized[flat] || node.corr < best_corr[flat] - 1e-6 {
+                        continue;
+                    }
+                    finalized[flat] = true;
+                    let src_trc = brick.trace(node.il, node.xl);
+                    let z_int = (node.z_idx.round() as usize).min(n_z.saturating_sub(1));
+
+                    for &(di, dx) in &DIRS {
+                        let ni = node.il as isize + di;
+                        let nx = node.xl as isize + dx;
+                        if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                            continue;
+                        }
+                        let ni = ni as usize;
+                        let nx = nx as usize;
+                        if !in_mask(ni, nx) {
+                            continue;
+                        }
+                        let nflat = ni * n_xl + nx;
+                        if finalized[nflat] {
+                            continue;
+                        }
+
+                        let predicted_z = if let Some((dip_il, dip_xl)) = dip_volumes {
+                            let d_il = dip_il.get(node.il, node.xl, z_int);
+                            let d_xl = dip_xl.get(node.il, node.xl, z_int);
+                            (node.z_idx + di as f32 * d_il + dx as f32 * d_xl)
+                                .clamp(z_lo_f, z_hi_f)
+                        } else {
+                            node.z_idx
+                        };
+                        let search_win = if dip_volumes.is_some() {
+                            cfg.max_dip_samples.min(3).max(1)
+                        } else {
+                            cfg.max_dip_samples
+                        };
+
+                        let dst_trc = brick.trace(ni, nx);
+                        let Some(cand_z) = find_event_near(dst_trc, predicted_z, search_win, cfg.event) else {
+                            continue;
+                        };
+                        if cand_z < z_lo_f || cand_z > z_hi_f {
+                            continue;
+                        }
+                        let corr = local_waveform_correlation(
+                            src_trc,
+                            node.z_idx,
+                            dst_trc,
+                            cand_z,
+                            cfg.corr_half_window,
+                        );
+                        if corr >= cfg.min_correlation && corr > best_corr[nflat] {
+                            best_corr[nflat] = corr;
+                            horizon.z_grid[nflat] = cand_z;
+                            heap.push(HeapNode {
+                                corr,
+                                il: ni,
+                                xl: nx,
+                                z_idx: cand_z,
+                            });
+                        }
+                    }
+                }
+
+                // If coarse grid spacing was requested, decimate picks inside region to the grid lattice.
+                if reg.il_step > 1 || reg.xl_step > 1 {
+                    for il in reg.il_min..=reg.il_max {
+                        for xl in reg.xl_min..=reg.xl_max {
+                            if in_mask(il, xl) && !on_step(il, xl) {
+                                horizon.z_grid[il * n_xl + xl] = f32::NAN;
+                            }
+                        }
+                    }
+                }
+                if smooth_passes > 0 {
+                    apply_local_smooth(horizon, &reg, polygon_mask, smooth_passes);
+                }
+            }
+            GridInterpMode::Interpolate => {
+                // Ensure any explicit seeds inside the region are materialized as pinned control picks.
+                for seed in &horizon.seeds {
+                    if in_mask(seed.il_idx, seed.xl_idx) && !horizon.z_grid[seed.il_idx * n_xl + seed.xl_idx].is_finite() {
+                        horizon.z_grid[seed.il_idx * n_xl + seed.xl_idx] =
+                            seed.z_idx.clamp(reg.z_min as f32, reg.z_max as f32);
+                    }
+                }
+
+                let sub_il = reg.il_max - reg.il_min + 1;
+                let sub_xl = reg.xl_max - reg.xl_min + 1;
+                let mut fixed = vec![false; sub_il * sub_xl];
+                let mut vals = vec![f32::NAN; sub_il * sub_xl];
+                let mut queue = VecDeque::new();
+
+                for il in reg.il_min..=reg.il_max {
+                    for xl in reg.xl_min..=reg.xl_max {
+                        if !in_mask(il, xl) {
+                            continue;
+                        }
+                        let v = horizon.z_grid[il * n_xl + xl];
+                        let li = il - reg.il_min;
+                        let lx = xl - reg.xl_min;
+                        let lidx = li * sub_xl + lx;
+                        if v.is_finite() {
+                            fixed[lidx] = true;
+                            vals[lidx] = v;
+                            queue.push_back((li, lx));
+                        }
+                    }
+                }
+
+                // Step A: Multi-source BFS nearest-control initialization so Laplace relaxation starts warm.
+                const DIRS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+                while let Some((li, lx)) = queue.pop_front() {
+                    let v = vals[li * sub_xl + lx];
+                    for &(di, dx) in &DIRS4 {
+                        let ni = li as isize + di;
+                        let nx = lx as isize + dx;
+                        if ni < 0 || nx < 0 || ni >= sub_il as isize || nx >= sub_xl as isize {
+                            continue;
+                        }
+                        let ni = ni as usize;
+                        let nx = nx as usize;
+                        let nidx = ni * sub_xl + nx;
+                        if vals[nidx].is_finite() || !in_mask(reg.il_min + ni, reg.xl_min + nx) {
+                            continue;
+                        }
+                        vals[nidx] = v;
+                        queue.push_back((ni, nx));
+                    }
+                }
+
+                // Step B: Harmonic Laplace relaxation (smooth C1 surface honoring all control picks).
+                let relax_iters = (sub_il.max(sub_xl) * 2).clamp(24, 160);
+                let mut next = vals.clone();
+                for _ in 0..relax_iters {
+                    let mut max_delta = 0.0f32;
+                    for li in 0..sub_il {
+                        for lx in 0..sub_xl {
+                            let lidx = li * sub_xl + lx;
+                            if fixed[lidx] || !vals[lidx].is_finite() {
+                                next[lidx] = vals[lidx];
+                                continue;
+                            }
+                            let mut sum = 0.0f32;
+                            let mut cnt = 0.0f32;
+                            for &(di, dx) in &DIRS4 {
+                                let ni = li as isize + di;
+                                let nx = lx as isize + dx;
+                                if ni >= 0 && nx >= 0 && ni < sub_il as isize && nx < sub_xl as isize {
+                                    let nv = vals[ni as usize * sub_xl + nx as usize];
+                                    if nv.is_finite() {
+                                        sum += nv;
+                                        cnt += 1.0;
+                                    }
+                                }
+                            }
+                            if cnt > 0.0 {
+                                let avg = sum / cnt;
+                                max_delta = max_delta.max((avg - vals[lidx]).abs());
+                                next[lidx] = avg;
+                            } else {
+                                next[lidx] = vals[lidx];
+                            }
+                        }
+                    }
+                    std::mem::swap(&mut vals, &mut next);
+                    if max_delta < 1e-3 {
+                        break;
+                    }
+                }
+
+                // Step C: Write interpolated surface back (optionally snapping to nearest seismic event).
+                for li in 0..sub_il {
+                    for lx in 0..sub_xl {
+                        let lidx = li * sub_xl + lx;
+                        let v = vals[lidx];
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let il = reg.il_min + li;
+                        let xl = reg.xl_min + lx;
+                        let final_z = if snap_after_interpolate && !fixed[lidx] {
+                            let trc = brick.trace(il, xl);
+                            find_event_near(trc, v, cfg.max_dip_samples.max(2), cfg.event)
+                                .unwrap_or(v)
+                                .clamp(reg.z_min as f32, reg.z_max as f32)
+                        } else {
+                            v.clamp(reg.z_min as f32, reg.z_max as f32)
+                        };
+                        horizon.z_grid[il * n_xl + xl] = final_z;
+                    }
+                }
+                if smooth_passes > 0 {
+                    apply_local_smooth(horizon, &reg, polygon_mask, smooth_passes);
+                }
+            }
+            GridInterpMode::Smooth => {
+                apply_local_smooth(horizon, &reg, polygon_mask, smooth_passes.max(1));
+            }
+        }
+
+        // Summarize coverage & Z statistics inside the selected grid region
+        let mut picked_in_grid = 0usize;
+        let mut z_lo = f32::INFINITY;
+        let mut z_hi = f32::NEG_INFINITY;
+        let mut z_sum = 0.0f64;
+        for il in reg.il_min..=reg.il_max {
+            for xl in reg.xl_min..=reg.xl_max {
+                if !in_mask(il, xl) {
+                    continue;
+                }
+                let v = horizon.z_grid[il * n_xl + xl];
+                if v.is_finite() {
+                    picked_in_grid += 1;
+                    z_lo = z_lo.min(v);
+                    z_hi = z_hi.max(v);
+                    z_sum += v as f64;
+                }
+            }
+        }
+        let coverage_pct = if total_cells > 0 {
+            (picked_in_grid as f32 / total_cells as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        GridInterpReport {
+            mode: mode.as_str().to_string(),
+            picked_in_grid,
+            total_grid_cells: total_cells,
+            coverage_pct,
+            total_horizon_picks: horizon.pick_count(),
+            z_min_picked: (picked_in_grid > 0).then_some(z_lo),
+            z_max_picked: (picked_in_grid > 0).then_some(z_hi),
+            z_mean_picked: (picked_in_grid > 0).then_some((z_sum / picked_in_grid as f64) as f32),
+            il_range: [reg.il_min, reg.il_max],
+            xl_range: [reg.xl_min, reg.xl_max],
+            z_range: [reg.z_min, reg.z_max],
+            il_step: reg.il_step,
+            xl_step: reg.xl_step,
+            polygon_mask: polygon_mask.map(|p| p.name.clone()),
+        }
+    }
+}
+
+/// Selected 3D grid region & line step spacing for localized surface interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpGridRegion {
+    pub il_min: usize,
+    pub il_max: usize,
+    pub xl_min: usize,
+    pub xl_max: usize,
+    pub z_min: usize,
+    pub z_max: usize,
+    #[serde(default = "default_step_one")]
+    pub il_step: usize,
+    #[serde(default = "default_step_one")]
+    pub xl_step: usize,
+}
+
+fn default_step_one() -> usize {
+    1
+}
+
+impl InterpGridRegion {
+    pub fn full_survey(survey: &SurvInfo) -> Self {
+        Self {
+            il_min: 0,
+            il_max: survey.n_il().saturating_sub(1),
+            xl_min: 0,
+            xl_max: survey.n_xl().saturating_sub(1),
+            z_min: 0,
+            z_max: survey.n_z().saturating_sub(1),
+            il_step: 1,
+            xl_step: 1,
+        }
+    }
+
+    pub fn from_polygon(poly: &Polygon3D, survey: &SurvInfo, z_pad: usize) -> Option<Self> {
+        let (il_b, xl_b, z_b) = poly.grid_bounds()?;
+        let n_il = survey.n_il().saturating_sub(1);
+        let n_xl = survey.n_xl().saturating_sub(1);
+        let n_z = survey.n_z().saturating_sub(1);
+        let z0 = (z_b[0].floor().max(0.0) as usize).saturating_sub(z_pad).min(n_z);
+        let z1 = ((z_b[1].ceil().max(0.0) as usize) + z_pad).min(n_z);
+        Some(Self {
+            il_min: (il_b[0].floor().max(0.0) as usize).min(n_il),
+            il_max: (il_b[1].ceil().max(0.0) as usize).min(n_il),
+            xl_min: (xl_b[0].floor().max(0.0) as usize).min(n_xl),
+            xl_max: (xl_b[1].ceil().max(0.0) as usize).min(n_xl),
+            z_min: z0,
+            z_max: z1.max(z0),
+            il_step: 1,
+            xl_step: 1,
+        })
+    }
+
+    pub fn clamped(self, n_il: usize, n_xl: usize, n_z: usize) -> Self {
+        let max_il = n_il.saturating_sub(1);
+        let max_xl = n_xl.saturating_sub(1);
+        let max_z = n_z.saturating_sub(1);
+        let il_min = self.il_min.min(self.il_max).min(max_il);
+        let il_max = self.il_max.max(self.il_min).min(max_il);
+        let xl_min = self.xl_min.min(self.xl_max).min(max_xl);
+        let xl_max = self.xl_max.max(self.xl_min).min(max_xl);
+        let z_min = self.z_min.min(self.z_max).min(max_z);
+        let z_max = self.z_max.max(self.z_min).min(max_z);
+        Self {
+            il_min,
+            il_max,
+            xl_min,
+            xl_max,
+            z_min,
+            z_max,
+            il_step: self.il_step.max(1),
+            xl_step: self.xl_step.max(1),
+        }
+    }
+}
+
+/// Grid-based surface interpretation operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridInterpMode {
+    Track,
+    SnapWindow,
+    Interpolate,
+    Smooth,
+    Clear,
+}
+
+impl GridInterpMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "track" | "autotrack" | "mpe" => Some(Self::Track),
+            "snap" | "snap_window" | "window" | "event" => Some(Self::SnapWindow),
+            "interpolate" | "infill" | "grid_interp" => Some(Self::Interpolate),
+            "smooth" => Some(Self::Smooth),
+            "clear" | "erase" => Some(Self::Clear),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Track => "track",
+            Self::SnapWindow => "snap_window",
+            Self::Interpolate => "interpolate",
+            Self::Smooth => "smooth",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// Quantitative report returned after grid-based surface interpretation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridInterpReport {
+    pub mode: String,
+    pub picked_in_grid: usize,
+    pub total_grid_cells: usize,
+    pub coverage_pct: f32,
+    pub total_horizon_picks: usize,
+    pub z_min_picked: Option<f32>,
+    pub z_max_picked: Option<f32>,
+    pub z_mean_picked: Option<f32>,
+    pub il_range: [usize; 2],
+    pub xl_range: [usize; 2],
+    pub z_range: [usize; 2],
+    pub il_step: usize,
+    pub xl_step: usize,
+    pub polygon_mask: Option<String>,
+}
+
+fn find_strongest_event_in_window(
+    trc: &[f32],
+    z_min: usize,
+    z_max: usize,
+    event: TrackEvent,
+) -> Option<f32> {
+    let n = trc.len();
+    if n < 3 {
+        return None;
+    }
+    let lo = z_min.max(1).min(n - 2);
+    let hi = z_max.max(lo).min(n - 2);
+
+    let mut best_z: Option<f32> = None;
+    let mut best_score = f32::NEG_INFINITY;
+
+    match event {
+        TrackEvent::Peak => {
+            for z in lo..=hi {
+                let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
+                if v1 >= v0 && v1 >= v2 && v1 > best_score {
+                    best_score = v1;
+                    best_z = Some(parabolic_peak(z, v0, v1, v2));
+                }
+            }
+        }
+        TrackEvent::Trough => {
+            for z in lo..=hi {
+                let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
+                if v1 <= v0 && v1 <= v2 && (-v1) > best_score {
+                    best_score = -v1;
+                    best_z = Some(parabolic_peak(z, -v0, -v1, -v2));
+                }
+            }
+        }
+        TrackEvent::ZeroCrossingPosNeg => {
+            for z in lo..=hi {
+                let (v0, v1) = (trc[z], trc[z + 1]);
+                if v0 >= 0.0 && v1 < 0.0 {
+                    let slope = v0 - v1;
+                    if slope > best_score {
+                        best_score = slope;
+                        best_z = Some(z as f32 + v0 / slope.max(1e-6));
+                    }
+                }
+            }
+        }
+        TrackEvent::ZeroCrossingNegPos => {
+            for z in lo..=hi {
+                let (v0, v1) = (trc[z], trc[z + 1]);
+                if v0 <= 0.0 && v1 > 0.0 {
+                    let slope = v1 - v0;
+                    if slope > best_score {
+                        best_score = slope;
+                        best_z = Some(z as f32 + (-v0) / slope.max(1e-6));
+                    }
+                }
+            }
+        }
+    }
+    best_z
+}
+
+fn apply_local_smooth(
+    horizon: &mut Horizon3D,
+    reg: &InterpGridRegion,
+    polygon_mask: Option<&Polygon3D>,
+    passes: usize,
+) {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let in_mask = |il: usize, xl: usize| -> bool {
+        il >= reg.il_min
+            && il <= reg.il_max
+            && xl >= reg.xl_min
+            && xl <= reg.xl_max
+            && polygon_mask.is_none_or(|p| p.vertices.len() < 3 || p.contains_il_xl(il as f32, xl as f32))
+    };
+
+    for _ in 0..passes {
+        let prev = horizon.z_grid.clone();
+        for il in reg.il_min..=reg.il_max {
+            for xl in reg.xl_min..=reg.xl_max {
+                if !in_mask(il, xl) {
+                    continue;
+                }
+                let center = prev[il * n_xl + xl];
+                if !center.is_finite() {
+                    continue;
+                }
+                let mut sum = 4.0 * center;
+                let mut wsum = 4.0f32;
+                for di in -1isize..=1 {
+                    let ni = il as isize + di;
+                    if ni < 0 || ni >= n_il as isize {
+                        continue;
+                    }
+                    for dx in -1isize..=1 {
+                        if di == 0 && dx == 0 {
+                            continue;
+                        }
+                        let nx = xl as isize + dx;
+                        if nx < 0 || nx >= n_xl as isize {
+                            continue;
+                        }
+                        let v = prev[ni as usize * n_xl + nx as usize];
+                        if v.is_finite() {
+                            let w = if di == 0 || dx == 0 { 2.0 } else { 1.0 };
+                            sum += w * v;
+                            wsum += w;
+                        }
+                    }
+                }
+                horizon.z_grid[il * n_xl + xl] = sum / wsum;
+            }
+        }
+    }
 }
 
 fn find_event_near(
@@ -690,5 +1333,85 @@ mod tests {
         let z_end = hor.get(14, 14).expect("picked at (14,14)");
         let expected = 10.0 + 1.5 * 14.0 + 0.5 * 14.0;
         assert!((z_end - expected).abs() < 0.6, "expected {expected}, got {z_end}");
+    }
+
+    #[test]
+    fn grid_interpretation_snap_coarse_interpolate_and_polygon_mask() {
+        let (n_il, n_xl, n_z) = (24, 24, 64);
+        let mut brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let z0 = 20.0 + 0.4 * il as f32 + 0.25 * xl as f32;
+                for z in 0..n_z {
+                    let dz = z as f32 - z0;
+                    brick.set(il, xl, z, (-(dz * dz) / 3.0).exp());
+                }
+            }
+        }
+        let cfg = TrackerConfig::default();
+        let mut hor = Horizon3D::new("Grid Surface", n_il, n_xl, [0.3, 0.9, 1.0, 1.0]);
+        let coarse_reg = InterpGridRegion {
+            il_min: 4,
+            il_max: 20,
+            xl_min: 4,
+            xl_max: 20,
+            z_min: 14,
+            z_max: 42,
+            il_step: 4,
+            xl_step: 4,
+        };
+        let rep_snap = HorizonTracker::interpret_grid(
+            &brick,
+            &mut hor,
+            coarse_reg,
+            GridInterpMode::SnapWindow,
+            &cfg,
+            None,
+            None,
+            false,
+            0,
+        );
+        assert_eq!(rep_snap.picked_in_grid, 25); // 5 x 5 coarse grid nodes
+        assert!(hor.get(0, 0).is_none(), "outside grid must stay unpicked");
+
+        let dense_reg = InterpGridRegion {
+            il_step: 1,
+            xl_step: 1,
+            ..coarse_reg
+        };
+        let rep_interp = HorizonTracker::interpret_grid(
+            &brick,
+            &mut hor,
+            dense_reg,
+            GridInterpMode::Interpolate,
+            &cfg,
+            None,
+            None,
+            true,
+            1,
+        );
+        assert_eq!(rep_interp.picked_in_grid, 17 * 17);
+        let z_mid = hor.get(12, 12).expect("interpolated interior");
+        let exp_mid = 20.0 + 0.4 * 12.0 + 0.25 * 12.0;
+        assert!((z_mid - exp_mid).abs() < 0.6, "expected {exp_mid}, got {z_mid}");
+
+        // Clear strictly inside a polygon
+        let mut poly = Polygon3D::new("Cutout", "ROI", [1.0, 0.5, 0.2, 1.0]);
+        for [il, xl] in [[9.5, 9.5], [14.5, 9.5], [14.5, 14.5], [9.5, 14.5]] {
+            poly.add_vertex(il, xl, 28.0);
+        }
+        let _ = HorizonTracker::interpret_grid(
+            &brick,
+            &mut hor,
+            dense_reg,
+            GridInterpMode::Clear,
+            &cfg,
+            Some(&poly),
+            None,
+            false,
+            0,
+        );
+        assert!(hor.get(12, 12).is_none(), "interior of polygon should be cleared");
+        assert!(hor.get(5, 5).is_some(), "outside polygon should remain intact");
     }
 }

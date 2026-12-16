@@ -30,6 +30,7 @@ pub enum TreeObjectKind {
     HorizonSurface,
     FaultSurface,
     PointSet,
+    Polygon,
     WellTrajectory,
     WellLogCurve,
     SeismicWellTie,
@@ -145,6 +146,7 @@ impl VizWindowKind {
                 | HorizonSurface
                 | FaultSurface
                 | PointSet
+                | Polygon
                 | WellTrajectory
                 | Geobody,
             ) => MultiToggle,
@@ -157,7 +159,7 @@ impl VizWindowKind {
             ) => ExclusiveSelect,
             (
                 Self::Section2D,
-                HorizonSurface | FaultSurface | PointSet | WellTrajectory | Geobody,
+                HorizonSurface | FaultSurface | PointSet | Polygon | WellTrajectory | Geobody,
             ) => MultiToggle,
             (
                 Self::Section2D,
@@ -167,7 +169,13 @@ impl VizWindowKind {
             // 2D Map / Z-Slice (plan view): Z-Slice + horizon Z-contours + fault traces + pierce pts
             (
                 Self::Map2D,
-                SeismicZSlice | HorizonSurface | FaultSurface | PointSet | WellTrajectory | Geobody,
+                SeismicZSlice
+                | HorizonSurface
+                | FaultSurface
+                | PointSet
+                | Polygon
+                | WellTrajectory
+                | Geobody,
             ) => MultiToggle,
             (
                 Self::Map2D,
@@ -189,6 +197,7 @@ impl VizWindowKind {
                 | HorizonSurface
                 | FaultSurface
                 | PointSet
+                | Polygon
                 | Geobody,
             ) => Unsupported,
 
@@ -201,6 +210,7 @@ impl VizWindowKind {
                 | SeismicVolumeCloud
                 | FaultSurface
                 | PointSet
+                | Polygon
                 | WellLogCurve
                 | SeismicWellTie
                 | Geobody,
@@ -219,6 +229,7 @@ impl VizWindowKind {
                 | SeismicVolumeCloud
                 | FaultSurface
                 | PointSet
+                | Polygon
                 | SeismicWellTie,
             ) => Unsupported,
         }
@@ -251,6 +262,7 @@ impl TreeObjectKind {
             | Self::HorizonSurface
             | Self::FaultSurface
             | Self::PointSet
+            | Self::Polygon
             | Self::WellTrajectory
             | Self::Geobody => VizWindowKind::Scene3D,
             Self::WellLogCurve | Self::SeismicWellTie => VizWindowKind::WellLogs,
@@ -263,7 +275,7 @@ impl TreeObjectKind {
             Self::SeismicInline | Self::SeismicCrossline => "3D / 2D Sec",
             Self::SeismicZSlice => "3D / 2D / Map",
             Self::SeismicVolumeCloud => "3D only",
-            Self::HorizonSurface | Self::FaultSurface | Self::PointSet => "3D / 2D",
+            Self::HorizonSurface | Self::FaultSurface | Self::PointSet | Self::Polygon => "3D / 2D",
             Self::WellTrajectory => "3D / 2D / Log",
             Self::WellLogCurve | Self::SeismicWellTie => "Log / XPlot",
             Self::Geobody => "3D / 2D / XPlot",
@@ -282,6 +294,8 @@ pub struct WindowVisibility {
     pub horizons: Vec<bool>,
     pub faults: Vec<bool>,
     pub point_sets: Vec<bool>,
+    #[serde(default)]
+    pub polygons: Vec<bool>,
     pub geobodies: Vec<bool>,
     /// Per-well visibility: 3D/2D wellbore visibility OR whether a well appears in a Well Log window.
     pub wells: Vec<bool>,
@@ -315,6 +329,7 @@ impl WindowVisibility {
             horizons,
             faults: vec![true; n_flt],
             point_sets: vec![true; n_pts],
+            polygons: Vec::new(),
             geobodies: Vec::new(),
             wells: vec![true; n_wells],
             well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
@@ -341,6 +356,7 @@ impl WindowVisibility {
             horizons: vec![false; n_hor],
             faults: vec![false; n_flt],
             point_sets: vec![false; n_pts],
+            polygons: Vec::new(),
             geobodies: Vec::new(),
             wells: vec![false; n_wells],
             well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
@@ -367,6 +383,7 @@ impl WindowVisibility {
             horizons: vec![false; n_hor],
             faults: vec![false; n_flt],
             point_sets: vec![false; n_pts],
+            polygons: Vec::new(),
             geobodies: Vec::new(),
             wells: vec![false; n_wells],
             well_log_curves: well_curve_counts.iter().map(|&n| vec![false; n]).collect(),
@@ -426,6 +443,12 @@ impl WindowVisibility {
     pub fn remove_pointset(&mut self, idx: usize) {
         if idx < self.point_sets.len() {
             self.point_sets.remove(idx);
+        }
+    }
+
+    pub fn remove_polygon(&mut self, idx: usize) {
+        if idx < self.polygons.len() {
+            self.polygons.remove(idx);
         }
     }
 
@@ -658,6 +681,7 @@ impl SeisWorkstation {
                 default_new_wells_on,
             );
             tab.vis.geobodies.resize(self.geobodies.len(), tab.kind != VizWindowKind::WellLogs);
+            tab.vis.polygons.resize(self.polygons.len(), tab.kind != VizWindowKind::WellLogs);
             tab.vis.extra_slices.resize(self.extra_slices.len(), tab.kind == VizWindowKind::Scene3D);
             if n_wells > 0 && tab.active_well >= n_wells {
                 tab.active_well = 0;
@@ -687,6 +711,7 @@ impl SeisWorkstation {
         for (i, w) in self.wells.iter().enumerate() {
             vis.wells[i] = w.visible;
         }
+        vis.polygons = self.polygons.iter().map(|p| p.visible).collect();
         vis.extra_slices = self.extra_slices.iter().map(|s| s.visible).collect();
         vis
     }
@@ -784,6 +809,13 @@ impl SeisWorkstation {
                         interp_changed = true;
                     }
                 }
+                for (i, poly) in self.polygons.iter_mut().enumerate() {
+                    let v = tab.vis.polygons.get(i).copied().unwrap_or(poly.visible);
+                    if poly.visible != v {
+                        poly.visible = v;
+                        interp_changed = true;
+                    }
+                }
 
                 if interp_changed {
                     self.dirty_interp = true;
@@ -826,6 +858,7 @@ impl SeisWorkstation {
         let pts_vis: Vec<bool> = self.point_sets.iter().map(|p| p.visible).collect();
         let well_vis: Vec<bool> = self.wells.iter().map(|w| w.visible).collect();
         let gb_vis: Vec<bool> = self.geobodies.iter().map(|g| g.visible).collect();
+        let poly_vis: Vec<bool> = self.polygons.iter().map(|p| p.visible).collect();
         let ax = self.section_2d_axis;
         let wig = self.section_2d_show_wiggles;
         let ovl = self.section_2d_show_overlays;
@@ -847,6 +880,7 @@ impl SeisWorkstation {
                     tab.vis.point_sets = pts_vis;
                     tab.vis.wells = well_vis;
                     tab.vis.geobodies = gb_vis;
+                    tab.vis.polygons = poly_vis;
                 }
                 VizWindowKind::Section2D => {
                     tab.section_axis = ax;
@@ -876,6 +910,7 @@ impl SeisWorkstation {
         }
         if idx != self.active_viz_tab {
             let prev = self.active_viz_tab;
+            self.cancel_active_drags();
             self.sync_runtime_into_active_tab();
             if self.tile_split_mode {
                 let (l, r) = self.resolved_split_slots();

@@ -1016,11 +1016,600 @@ impl SeisWorkstation {
                 div()
             });
 
+        // Grid-Constrained Surface Interpretation Card
+        let s_dim = self.volume.survey();
+        let max_il = s_dim.n_il().saturating_sub(1);
+        let max_xl = s_dim.n_xl().saturating_sub(1);
+        let max_z = s_dim.n_z().saturating_sub(1);
+        let gr = self.interp_grid.clamped(s_dim.n_il(), s_dim.n_xl(), s_dim.n_z());
+        let grid_step_il = (s_dim.n_il() / 16).max(1);
+        let grid_step_xl = (s_dim.n_xl() / 16).max(1);
+        let grid_step_z = (s_dim.n_z() / 16).max(1);
+        let grid_stepper = |id_base: &'static str,
+                            label: &'static str,
+                            val_txt: String,
+                            on_dec: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>,
+                            on_inc: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>|
+         -> AnyElement {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id((id_base, 0usize))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_dec(ev, w, cx))
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(58.))
+                                .text_center()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(val_txt),
+                        )
+                        .child(
+                            div()
+                                .id((id_base, 1usize))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(c(BG_CONTROL))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(c(TEXT_PRIMARY))
+                                .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_inc(ev, w, cx))
+                                .child("+"),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let grid_card = card("GRID SURFACE INTERPRETATION")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(toggle_switch(
+                                "sw-interp-grid-box",
+                                self.show_interp_grid_box,
+                                0x38bdf8,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_interp_grid_box = !this.show_interp_grid_box;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Show Grid Box"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("btn-grid-from-poly")
+                                    .px(px(5.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(c(0x38bdf8))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_interp_grid_from_active_polygon();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("From Poly"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-grid-full")
+                                    .px(px(5.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.interp_grid = seis_interp::InterpGridRegion::full_survey(
+                                                this.volume.survey(),
+                                            );
+                                            this.show_interp_grid_box = true;
+                                            this.dirty_interp = true;
+                                            this.mark_frame_dirty();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Full"),
+                            ),
+                    ),
+            )
+            .child(grid_stepper(
+                "gs-il-min",
+                "IL Min",
+                format!("{} (..{})", gr.il_min, gr.il_max),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.il_min = this.interp_grid.il_min.saturating_sub(grid_step_il);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.il_min = (this.interp_grid.il_min + grid_step_il).min(this.interp_grid.il_max);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(grid_stepper(
+                "gs-il-max",
+                "IL Max",
+                format!("{} / {max_il}", gr.il_max),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.il_max = this.interp_grid.il_max.saturating_sub(grid_step_il).max(this.interp_grid.il_min);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.il_max = (this.interp_grid.il_max + grid_step_il).min(max_il);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(grid_stepper(
+                "gs-xl-min",
+                "XL Min",
+                format!("{} (..{})", gr.xl_min, gr.xl_max),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.xl_min = this.interp_grid.xl_min.saturating_sub(grid_step_xl);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.xl_min = (this.interp_grid.xl_min + grid_step_xl).min(this.interp_grid.xl_max);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(grid_stepper(
+                "gs-xl-max",
+                "XL Max",
+                format!("{} / {max_xl}", gr.xl_max),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.xl_max = this.interp_grid.xl_max.saturating_sub(grid_step_xl).max(this.interp_grid.xl_min);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.xl_max = (this.interp_grid.xl_max + grid_step_xl).min(max_xl);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(grid_stepper(
+                "gs-z-min",
+                "Z Window",
+                format!("{}..{} / {max_z}", gr.z_min, gr.z_max),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.interp_grid.z_min = this.interp_grid.z_min.saturating_sub(grid_step_z);
+                    this.interp_grid.z_max = (this.interp_grid.z_max + grid_step_z).min(max_z);
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    if this.interp_grid.z_max > this.interp_grid.z_min + grid_step_z * 2 {
+                        this.interp_grid.z_min += grid_step_z;
+                        this.interp_grid.z_max -= grid_step_z;
+                    }
+                    this.show_interp_grid_box = true;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(grid_stepper(
+                "gs-step",
+                "Grid Step",
+                format!("{}×{}", gr.il_step, gr.xl_step),
+                Box::new(cx.listener(|this, _, _, cx| {
+                    let s = (this.interp_grid.il_step / 2).max(1);
+                    this.interp_grid.il_step = s;
+                    this.interp_grid.xl_step = s;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+                Box::new(cx.listener(|this, _, _, cx| {
+                    let s = (this.interp_grid.il_step * 2).min(16);
+                    this.interp_grid.il_step = s;
+                    this.interp_grid.xl_step = s;
+                    this.dirty_interp = true;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                })),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(toggle_switch(
+                                "sw-grid-mask-poly",
+                                self.interp_grid_use_polygon_mask,
+                                0x38bdf8,
+                                cx.listener(|this, _, _, cx| {
+                                    this.interp_grid_use_polygon_mask =
+                                        !this.interp_grid_use_polygon_mask;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child("Mask by Polygon"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(toggle_switch(
+                                "sw-grid-snap-after",
+                                self.interp_grid_snap_after_interp,
+                                ACCENT_HORIZON,
+                                cx.listener(|this, _, _, cx| {
+                                    this.interp_grid_snap_after_interp =
+                                        !this.interp_grid_snap_after_interp;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child("Snap Interp"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(icon_action_button(
+                        "btn-grid-select-2d",
+                        Icon::GridBox,
+                        0x38bdf8,
+                        if self.interaction_mode == InteractionMode::SelectInterpGrid {
+                            "Selecting..."
+                        } else {
+                            "Select 2D"
+                        },
+                        self.interaction_mode == InteractionMode::SelectInterpGrid,
+                        cx.listener(|this, _, _, cx| {
+                            this.interaction_mode =
+                                if this.interaction_mode == InteractionMode::SelectInterpGrid {
+                                    InteractionMode::Navigate
+                                } else {
+                                    this.show_interp_grid_box = true;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    InteractionMode::SelectInterpGrid
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-grid-run-track",
+                        Icon::Horizon,
+                        0xffffff,
+                        "Track Grid",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_grid_interpretation(seis_interp::GridInterpMode::Track);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(icon_action_button(
+                        "btn-grid-run-snap",
+                        Icon::Bolt,
+                        ACCENT_HORIZON,
+                        "Snap",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_grid_interpretation(seis_interp::GridInterpMode::SnapWindow);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-grid-run-interp",
+                        Icon::Layers,
+                        0x34d399,
+                        "Interp",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_grid_interpretation(seis_interp::GridInterpMode::Interpolate);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-grid-run-smooth",
+                        Icon::Sliders,
+                        0xa78bfa,
+                        "Smooth",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_grid_interpretation(seis_interp::GridInterpMode::Smooth);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-grid-run-clear",
+                        Icon::Trash,
+                        TEXT_SECONDARY,
+                        "Clear",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_grid_interpretation(seis_interp::GridInterpMode::Clear);
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        // Polygons Card
+        let active_pi = self.active_polygon.min(self.polygons.len().saturating_sub(1));
+        let poly_opt = self.polygons.get(active_pi);
+        let poly_name = poly_opt
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "None".into());
+        let poly_vis = poly_opt.is_some_and(|p| p.visible);
+        let poly_closed = poly_opt.is_some_and(|p| p.closed);
+        let poly_filled = poly_opt.is_some_and(|p| p.filled);
+        let poly_meta_txt = poly_opt
+            .map(|p| {
+                let m = p.metrics(s_dim);
+                format!("{}v · {:.2} km² · {}", m.vertex_count, m.area_km2, p.category)
+            })
+            .unwrap_or_else(|| "Click + New or Draw to delineate".into());
+        let polygon_card = card("POLYGON DELINEATION")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(toggle_switch(
+                                "sw-poly-vis",
+                                poly_vis,
+                                0x38bdf8,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.polygons.get_mut(active_pi) {
+                                        p.visible = !p.visible;
+                                        this.sync_runtime_into_active_tab();
+                                        this.dirty_interp = true;
+                                        this.dirty_section_2d = true;
+                                        this.mark_frame_dirty();
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(poly_name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-add-poly-insp")
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(0x38bdf8))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.add_new_polygon("General");
+                                    this.interaction_mode = InteractionMode::PickPolygon;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ New"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_MUTED))
+                    .child(poly_meta_txt),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(icon_action_button(
+                        "btn-draw-poly",
+                        Icon::Polygon,
+                        0x38bdf8,
+                        if self.interaction_mode == InteractionMode::PickPolygon {
+                            "Drawing..."
+                        } else {
+                            "Draw"
+                        },
+                        self.interaction_mode == InteractionMode::PickPolygon,
+                        cx.listener(|this, _, _, cx| {
+                            if this.interaction_mode == InteractionMode::PickPolygon {
+                                this.interaction_mode = InteractionMode::Navigate;
+                            } else {
+                                if this.polygons.is_empty() {
+                                    this.add_new_polygon("General");
+                                }
+                                this.interaction_mode = InteractionMode::PickPolygon;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-poly-close",
+                        Icon::Layers,
+                        if poly_closed { 0x34d399 } else { TEXT_SECONDARY },
+                        if poly_closed { "Closed" } else { "Open" },
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.polygons.get_mut(active_pi) {
+                                p.closed = !p.closed;
+                                this.has_unsaved_changes = true;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-poly-fill",
+                        Icon::Palette,
+                        if poly_filled { 0x38bdf8 } else { TEXT_SECONDARY },
+                        if poly_filled { "Filled" } else { "Line" },
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.polygons.get_mut(active_pi) {
+                                p.filled = !p.filled;
+                                if p.filled {
+                                    p.closed = true;
+                                }
+                                this.has_unsaved_changes = true;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(icon_action_button(
+                        "btn-poly-stats",
+                        Icon::Gauge,
+                        0x34d399,
+                        "Stats",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.compute_active_polygon_stats();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-poly-geojson",
+                        Icon::Export,
+                        0x38bdf8,
+                        "GeoJSON",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.export_polygon_geojson_dialog(active_pi);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "btn-poly-ascii",
+                        Icon::Export,
+                        TEXT_SECONDARY,
+                        "ASCII",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.export_polygon_ascii_dialog(active_pi);
+                            cx.notify();
+                        }),
+                    )),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(hor_card)
+            .child(grid_card)
+            .child(polygon_card)
             .child(qc_geobody_card)
             .child(fault_card)
             .child(point_card)
@@ -2405,6 +2994,11 @@ impl SeisWorkstation {
                 "Clear Active Fault?",
                 "This removes all fault sticks and points from the active fault.",
                 "Clear Fault",
+            ),
+            crate::state::PendingConfirm::ClearPolygon(_) => (
+                "Clear Active Polygon?",
+                "This removes all vertices from the selected polygon.",
+                "Clear Polygon",
             ),
             crate::state::PendingConfirm::QuitApp => (
                 "Unsaved Changes — Exit SeisTect?",

@@ -5956,6 +5956,7 @@ dependencies = [
  "seis-core",
  "seis-io",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

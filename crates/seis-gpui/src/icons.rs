@@ -40,6 +40,8 @@ pub enum Icon {
     Drawer,
     Sliders,
     Pin,
+    Polygon,
+    GridBox,
 }
 
 /// Render a vector icon at `size_px` in the given `0xRRGGBB` color.
@@ -521,6 +523,30 @@ pub fn icon(kind: Icon, size_px: f32, color: u32) -> AnyElement {
                                 window,
                             );
                             stroke_poly(&[(0.42, 0.58), (0.14, 0.86)], false, window);
+                        }
+                        Icon::Polygon => {
+                            // Irregular geological delineation polygon
+                            stroke_poly(
+                                &[
+                                    (0.22, 0.18),
+                                    (0.76, 0.14),
+                                    (0.88, 0.54),
+                                    (0.62, 0.86),
+                                    (0.16, 0.72),
+                                ],
+                                true,
+                                window,
+                            );
+                        }
+                        Icon::GridBox => {
+                            // Sub-grid selection rectangle with 2x2 internal lattice
+                            stroke_poly(
+                                &[(0.14, 0.14), (0.86, 0.14), (0.86, 0.86), (0.14, 0.86)],
+                                true,
+                                window,
+                            );
+                            stroke_poly(&[(0.50, 0.14), (0.50, 0.86)], false, window);
+                            stroke_poly(&[(0.14, 0.50), (0.86, 0.50)], false, window);
                         }
                     }
                 },

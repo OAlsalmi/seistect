@@ -14,9 +14,10 @@ use seis_attrib::{
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
-    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonOracleReport,
-    HorizonTracker, PointSet3D, RgtOracleReport, SeedPoint, TrackerConfig, WellBore, WellTieReport,
-    build_interp_geometry_with_geobodies, generate_synthetic_pointsets, generate_synthetic_wells,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GridInterpMode, Horizon3D,
+    HorizonOracleReport, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, RgtOracleReport,
+    SeedPoint, TrackerConfig, WellBore, WellTieReport, build_interp_geometry_full,
+    compute_polygon_roi_stats, generate_synthetic_pointsets, generate_synthetic_wells,
     parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
@@ -56,6 +57,8 @@ pub enum InteractionMode {
     PickHorizonSeed,
     PickFaultStick,
     PickPoint,
+    PickPolygon,
+    SelectInterpGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,7 @@ pub enum TreeSelection {
     Horizon(usize),
     Fault(usize),
     PointSet(usize),
+    Polygon(usize),
     Well(usize),
     WellLog(usize, usize),
     Geobody(usize),
@@ -95,6 +99,7 @@ pub enum PendingConfirm {
     OpenProject,
     ClearHorizon(usize),
     ClearFault(usize),
+    ClearPolygon(usize),
     QuitApp,
 }
 
@@ -105,6 +110,7 @@ pub enum TreeContextTarget {
     Horizon(usize),
     Fault(usize),
     PointSet(usize),
+    Polygon(usize),
     Well(usize),
     Geobody(usize),
 }
@@ -302,6 +308,14 @@ pub struct SeisWorkstation {
     pub active_fault: usize,
     pub point_sets: Vec<PointSet3D>,
     pub active_pointset: usize,
+    pub polygons: Vec<Polygon3D>,
+    pub active_polygon: usize,
+    pub interp_grid: InterpGridRegion,
+    pub show_interp_grid_box: bool,
+    pub interp_grid_use_polygon_mask: bool,
+    pub interp_grid_snap_after_interp: bool,
+    pub interp_grid_smooth_passes: usize,
+    pub grid_drag_start: Option<(SliceAxis, f32, f32, f32)>,
     pub wells: Vec<WellBore>,
     pub active_well: usize,
     pub geobodies: Vec<Geobody3D>,
@@ -361,6 +375,7 @@ pub struct SeisWorkstation {
     pub tree_open_surfaces: bool,
     pub tree_open_faults: bool,
     pub tree_open_points: bool,
+    pub tree_open_polygons: bool,
     pub tree_open_wells: bool,
     pub tree_open_geobodies: bool,
     pub tree_open_hypotheses: bool,
@@ -509,6 +524,17 @@ impl SeisWorkstation {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (worker, wake_rx) = RenderWorker::spawn();
         let renderer_err = worker.init_error.clone();
+
+        // Cancel any in-progress mouse drags when the OS window loses or regains focus
+        // (critical on Wayland/Hyprland, Windows, and macOS when switching windows mid-drag).
+        cx.observe_window_activation(window, |this, window, cx| {
+            let cleared = this.cancel_active_drags();
+            if cleared || window.is_window_active() {
+                this.mark_frame_dirty();
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Spawn a zero-polling foreground task that wakes GPUI whenever the GPU thread finishes a frame.
         cx.spawn_in(window, async move |this, cx| {
@@ -810,6 +836,14 @@ impl SeisWorkstation {
             active_fault: 0,
             point_sets,
             active_pointset: 0,
+            polygons: Vec::new(),
+            active_polygon: 0,
+            interp_grid: InterpGridRegion::full_survey(&survey),
+            show_interp_grid_box: false,
+            interp_grid_use_polygon_mask: false,
+            interp_grid_snap_after_interp: true,
+            interp_grid_smooth_passes: 1,
+            grid_drag_start: None,
             wells,
             active_well: 0,
             geobodies: Vec::new(),
@@ -863,6 +897,7 @@ impl SeisWorkstation {
             tree_open_surfaces: true,
             tree_open_faults: true,
             tree_open_points: true,
+            tree_open_polygons: true,
             tree_open_wells: true,
             tree_open_geobodies: true,
             tree_open_hypotheses: true,
@@ -1015,6 +1050,9 @@ impl SeisWorkstation {
             PendingConfirm::ClearFault(fi) => {
                 self.faults.get(fi).is_some_and(|f| f.total_points() > 0)
             }
+            PendingConfirm::ClearPolygon(pi) => {
+                self.polygons.get(pi).is_some_and(|p| !p.vertices.is_empty())
+            }
             PendingConfirm::LoadF3
             | PendingConfirm::LoadSynthetic
             | PendingConfirm::OpenSegy
@@ -1055,6 +1093,17 @@ impl SeisWorkstation {
                     self.dirty_section_2d = true;
                     self.mark_frame_dirty();
                     self.push_toast(ToastLevel::Warning, format!("Cleared all sticks on '{name}'"));
+                }
+            }
+            PendingConfirm::ClearPolygon(pi) => {
+                if let Some(p) = self.polygons.get_mut(pi) {
+                    let name = p.name.clone();
+                    p.clear();
+                    self.has_unsaved_changes = true;
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.push_toast(ToastLevel::Warning, format!("Cleared all vertices on '{name}'"));
                 }
             }
             PendingConfirm::QuitApp => {
@@ -1130,8 +1179,61 @@ impl SeisWorkstation {
         }
     }
 
+    /// Cancel all in-progress interactive mouse drags/scrubs cleanly (used on window blur,
+    /// tab switches, mouse-up-out, and MCP camera overrides).
+    pub fn cancel_active_drags(&mut self) -> bool {
+        let was_active = self.drag_action.is_some()
+            || self.colorbar_dragging
+            || self.pending_pick_down.is_some()
+            || self.rmb_down_pos.is_some()
+            || self.active_resize.is_some()
+            || self.pan_2d_last_pos.is_some()
+            || self.xplot_dragging
+            || self.log_scrubbing
+            || self.grid_drag_start.is_some();
+        self.drag_action = None;
+        self.colorbar_dragging = false;
+        self.pending_pick_down = None;
+        self.rmb_down_pos = None;
+        self.last_mouse_pos = None;
+        self.active_resize = None;
+        self.pan_2d_last_pos = None;
+        self.xplot_dragging = false;
+        self.log_scrubbing = false;
+        self.grid_drag_start = None;
+        self.last_interact_at = None;
+        was_active
+    }
+
+    /// Persist `self.camera` into the currently active tab if it is a `Scene3D` window.
+    pub fn sync_camera_to_active_3d_tab(&mut self) {
+        if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
+            && tab.kind == VizWindowKind::Scene3D
+        {
+            tab.camera = Some(self.camera.clone());
+        }
+    }
+
+    /// Persist `self.camera` into the active 3D tab (or all open 3D tabs when a non-3D tab is
+    /// currently focused, e.g. during MCP 2-Up orchestration).
+    pub fn sync_camera_to_3d_tabs(&mut self) {
+        if self.active_viz_kind() == Some(VizWindowKind::Scene3D) {
+            self.sync_camera_to_active_3d_tab();
+        } else {
+            let cam = self.camera.clone();
+            for tab in &mut self.viz_tabs {
+                if tab.kind == VizWindowKind::Scene3D {
+                    tab.camera = Some(cam.clone());
+                }
+            }
+        }
+    }
+
     pub fn mark_frame_dirty(&mut self) {
         self.dirty_frame = true;
+        for tab in &self.viz_tabs {
+            self.tab_caches.entry(tab.id).or_default().dirty_frame = true;
+        }
         for c in self.tab_caches.values_mut() {
             c.dirty_frame = true;
         }
@@ -1303,7 +1405,7 @@ impl SeisWorkstation {
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {
-            let geom = build_interp_geometry_with_geobodies(
+            let geom = build_interp_geometry_full(
                 self.volume.survey(),
                 self.z_exaggeration,
                 &self.horizons,
@@ -1312,6 +1414,8 @@ impl SeisWorkstation {
                 &self.wells,
                 &self.point_sets,
                 &self.geobodies,
+                &self.polygons,
+                self.show_interp_grid_box.then_some(self.interp_grid),
             );
             let mesh_verts = geom
                 .mesh_vertices
@@ -1922,6 +2026,10 @@ impl SeisWorkstation {
         self.active_fault = 0;
         self.point_sets = vec![PointSet3D::new("Picked Points", [0.22, 0.95, 0.88, 1.0])];
         self.active_pointset = 0;
+        self.polygons.clear();
+        self.active_polygon = 0;
+        self.interp_grid = InterpGridRegion::full_survey(&survey);
+        self.show_interp_grid_box = false;
         self.extra_slices.clear();
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
@@ -2130,6 +2238,218 @@ impl SeisWorkstation {
                 flt.total_points()
             );
         }
+    }
+
+    pub fn add_new_polygon(&mut self, category: impl Into<String>) {
+        let idx = self.polygons.len() + 1;
+        let palette: &[[f32; 4]] = &[
+            [0.22, 0.85, 0.96, 0.92],
+            [0.98, 0.62, 0.22, 0.92],
+            [0.34, 0.90, 0.56, 0.92],
+            [0.95, 0.36, 0.68, 0.92],
+            [0.76, 0.52, 1.00, 0.92],
+            [0.98, 0.84, 0.24, 0.92],
+        ];
+        let color = palette[(idx - 1) % palette.len()];
+        let cat = category.into();
+        let name = format!("Polygon-{idx}");
+        self.polygons.push(Polygon3D::new(name.clone(), cat, color));
+        let active_p = self.polygons.len() - 1;
+        self.active_polygon = active_p;
+        self.normalize_all_window_vis();
+        if let Some(tab) = self.active_viz_window_mut()
+            && let Some(slot) = tab.vis.polygons.get_mut(active_p)
+        {
+            *slot = true;
+        }
+        self.has_unsaved_changes = true;
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.mark_frame_dirty();
+        self.status_msg = format!("Created {name} — click on any 3D slice or 2D section/map to place vertices");
+    }
+
+    pub fn pick_polygon_vertex_at(&mut self, il_f: f32, xl_f: f32, z_f: f32) {
+        if self.polygons.is_empty() {
+            self.add_new_polygon("General");
+        }
+        let p_idx = self.active_polygon.min(self.polygons.len().saturating_sub(1));
+        self.active_polygon = p_idx;
+        if let Some(tab) = self.active_viz_window_mut()
+            && let Some(slot) = tab.vis.polygons.get_mut(p_idx)
+        {
+            *slot = true;
+        }
+        let survey = self.volume.survey().clone();
+        let added = if let Some(poly) = self.polygons.get_mut(p_idx) {
+            poly.visible = true;
+            poly.add_vertex(il_f, xl_f, z_f);
+            let m = poly.metrics(&survey);
+            Some((poly.name.clone(), m.vertex_count, m.area_km2))
+        } else {
+            None
+        };
+        if let Some((name, vcount, area_km2)) = added {
+            self.pick_undo_stack.push(PickUndoEntry::PolygonVertex(p_idx));
+            self.pick_redo_stack.clear();
+            self.has_unsaved_changes = true;
+            self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.mark_frame_dirty();
+            self.status_msg = format!(
+                "Polygon '{name}' · {vcount} vertices · area {area_km2:.4} km² (Enter to finish & start new)"
+            );
+        }
+    }
+
+    pub fn finish_or_new_polygon(&mut self) {
+        let p_idx = self.active_polygon.min(self.polygons.len().saturating_sub(1));
+        if let Some(poly) = self.polygons.get_mut(p_idx)
+            && !poly.vertices.is_empty()
+        {
+            poly.closed = true;
+            let cat = poly.category.clone();
+            let prev_name = poly.name.clone();
+            let count = poly.vertices.len();
+            self.add_new_polygon(cat);
+            self.status_msg = format!("Closed '{prev_name}' ({count} pts) & started new polygon");
+        }
+    }
+
+    pub fn set_interp_grid_from_active_polygon(&mut self) {
+        let survey = self.volume.survey().clone();
+        let Some((poly_name, reg_opt)) = self
+            .polygons
+            .get(self.active_polygon)
+            .map(|p| (p.name.clone(), InterpGridRegion::from_polygon(p, &survey, 8)))
+        else {
+            self.push_toast(ToastLevel::Warning, "No polygon available");
+            return;
+        };
+        let Some(reg) = reg_opt else {
+            self.push_toast(ToastLevel::Warning, format!("Polygon '{poly_name}' has no vertices"));
+            return;
+        };
+        self.interp_grid = InterpGridRegion {
+            il_step: self.interp_grid.il_step,
+            xl_step: self.interp_grid.xl_step,
+            ..reg
+        };
+        self.show_interp_grid_box = true;
+        self.interp_grid_use_polygon_mask = true;
+        self.dirty_interp = true;
+        self.mark_frame_dirty();
+        self.push_toast(
+            ToastLevel::Info,
+            format!(
+                "Interp grid set from '{poly_name}': IL[{}..{}] XL[{}..{}] Z[{}..{}]",
+                self.interp_grid.il_min,
+                self.interp_grid.il_max,
+                self.interp_grid.xl_min,
+                self.interp_grid.xl_max,
+                self.interp_grid.z_min,
+                self.interp_grid.z_max
+            ),
+        );
+    }
+
+    pub fn compute_active_polygon_stats(&mut self) {
+        let Some(poly) = self.polygons.get(self.active_polygon).cloned() else {
+            self.push_toast(ToastLevel::Warning, "No polygon selected");
+            return;
+        };
+        let survey = self.volume.survey().clone();
+        let brick = self.volume.read_brick(survey.full_sampling());
+        let z_range = if self.show_interp_grid_box {
+            Some((self.interp_grid.z_min, self.interp_grid.z_max))
+        } else {
+            None
+        };
+        match compute_polygon_roi_stats(&brick, &survey, &poly, z_range, None) {
+            Ok(st) => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!(
+                        "{}: {:.4} km² · {} traces · mean {:+.3} · RMS {:.3} · [p05 {:+.2}, p95 {:+.2}]",
+                        st.polygon_name, st.area_km2, st.trace_count, st.mean, st.rms, st.p05, st.p95
+                    ),
+                );
+            }
+            Err(e) => self.push_toast(ToastLevel::Warning, e),
+        }
+    }
+
+    /// Execute grid-constrained surface interpretation (`Track`, `SnapWindow`, `Interpolate`, `Smooth`, `Clear`)
+    /// on the active horizon using `self.interp_grid` and optional active polygon mask.
+    pub fn run_grid_interpretation(&mut self, mode: GridInterpMode) {
+        let survey = self.volume.survey().clone();
+        if self.horizons.is_empty() {
+            self.horizons.push(Horizon3D::new(
+                "Grid Horizon-1",
+                survey.n_il(),
+                survey.n_xl(),
+                [1.0, 0.78, 0.22, 0.96],
+            ));
+            self.active_horizon = 0;
+            self.normalize_all_window_vis();
+        }
+        let h_idx = self.active_horizon.min(self.horizons.len() - 1);
+        if let Some(tab) = self.active_viz_window_mut()
+            && let Some(slot) = tab.vis.horizons.get_mut(h_idx)
+        {
+            *slot = true;
+        }
+        let brick = self.volume.read_brick(survey.full_sampling());
+        let poly_mask = if self.interp_grid_use_polygon_mask {
+            self.polygons.get(self.active_polygon).cloned()
+        } else {
+            None
+        };
+        let dip_pair = if self.dip_guided_tracking && matches!(mode, GridInterpMode::Track) {
+            match (
+                self.volumes.get_by_role(VolumeRole::DipInline),
+                self.volumes.get_by_role(VolumeRole::DipCrossline),
+            ) {
+                (Some(dil), Some(dxl)) => Some((
+                    dil.store.read_brick(survey.full_sampling()),
+                    dxl.store.read_brick(survey.full_sampling()),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let t0 = Instant::now();
+        let hor = &mut self.horizons[h_idx];
+        hor.visible = true;
+        let rep = HorizonTracker::interpret_grid(
+            &brick,
+            hor,
+            self.interp_grid,
+            mode,
+            &self.tracker_cfg,
+            poly_mask.as_ref(),
+            dip_pair.as_ref().map(|(a, b)| (a, b)),
+            self.interp_grid_snap_after_interp,
+            self.interp_grid_smooth_passes,
+        );
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let h_name = hor.name.clone();
+        self.has_unsaved_changes = true;
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.map_attr_cache_key = None;
+        self.mark_frame_dirty();
+        self.record_compute_duration(format!("Grid {}", rep.mode), ms);
+        self.push_toast(
+            ToastLevel::Success,
+            format!(
+                "Grid {} '{}': {} / {} cells ({:.1}%) in {ms:.0} ms",
+                rep.mode, h_name, rep.picked_in_grid, rep.total_grid_cells, rep.coverage_pct
+            ),
+        );
     }
 
     pub fn sample_volume_at_hit(&self, hit: &SlicePickHit) -> f32 {
@@ -2818,7 +3138,7 @@ impl SeisWorkstation {
         self.refresh_all_slices();
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
-        self.dirty_frame = true;
+        self.mark_frame_dirty();
         self.status_msg = format!(
             "Focused IL {} · XL {} · Z {:.0} {}",
             s.inline.value_at(self.il_idx),

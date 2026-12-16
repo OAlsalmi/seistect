@@ -1641,6 +1641,174 @@ impl SeisWorkstation {
         }
 
         // ---------------------------------------------------------------------
+        // 4b. POLYGONS (General-purpose 2D/3D delineation & ROI boundaries)
+        //     (MultiToggle in 3D, 2D Section, 2D Map; UNSUPPORTED in Well Log)
+        // ---------------------------------------------------------------------
+        let poly_sup = support_of(TreeObjectKind::Polygon);
+        if poly_sup.is_supported() || !filter_compat {
+            let mut poly_sec = tree_section_header(
+                "tree-sec-polygons",
+                Icon::Polygon,
+                "POLYGONS",
+                format!("{}", self.polygons.len()),
+                self.tree_open_polygons,
+                0x38bdf8,
+                poly_sup.is_supported(),
+                active_kind.map(|k| k.badge()),
+                Some((
+                    "tree-add-polygon",
+                    "+ Poly",
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.add_new_polygon("General");
+                        this.interaction_mode = InteractionMode::PickPolygon;
+                        cx.notify();
+                    })),
+                )),
+                cx.listener(|this, _, _, cx| {
+                    this.tree_open_polygons = !this.tree_open_polygons;
+                    cx.notify();
+                }),
+            );
+
+            if self.tree_open_polygons {
+                let mut list = div().flex().flex_col().gap(px(2.)).pl(px(4.));
+                let mut rendered_poly = 0usize;
+                for (p_idx, poly) in self.polygons.iter().enumerate() {
+                    if !matches_query(&poly.name) && !matches_query(&poly.category) {
+                        continue;
+                    }
+                    rendered_poly += 1;
+                    let checked = active_tab
+                        .as_ref()
+                        .and_then(|t| t.vis.polygons.get(p_idx).copied())
+                        .unwrap_or(poly.visible);
+                    let col_hex = ((poly.color[0] * 255.0) as u32) << 16
+                        | ((poly.color[1] * 255.0) as u32) << 8
+                        | ((poly.color[2] * 255.0) as u32);
+                    let name = poly.name.clone();
+                    let vcount = poly.vertices.len();
+                    let area_km2 = poly.metrics(s).area_km2;
+                    let badge_txt = if poly.closed && vcount >= 3 {
+                        format!("{vcount}v · {area_km2:.2} km²")
+                    } else {
+                        format!("{vcount}v")
+                    };
+
+                    let ctrl: AnyElement = if poly_sup.is_supported() {
+                        checkbox(
+                            ("tcb-poly", p_idx),
+                            checked,
+                            col_hex,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.normalize_all_window_vis();
+                                if let Some(tab) = this.active_viz_window_mut()
+                                    && tab.kind.can_display(TreeObjectKind::Polygon)
+                                    && let Some(slot) = tab.vis.polygons.get_mut(p_idx)
+                                {
+                                    *slot = !*slot;
+                                }
+                                let active_idx = this.active_viz_tab;
+                                this.apply_tab_to_runtime(active_idx);
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        unsupported_slot()
+                    };
+
+                    let right_el: AnyElement = if poly_sup.is_supported() {
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(c(col_hex))
+                            .child(badge_txt)
+                            .into_any_element()
+                    } else {
+                        compat_open_badge(
+                            ("open-compat-poly", p_idx),
+                            TreeObjectKind::Polygon.compatible_hint(),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_compatible_window_for(TreeObjectKind::Polygon);
+                                cx.notify();
+                            }),
+                        )
+                    };
+
+                    list = list.child(
+                        div()
+                            .id(("tree-poly", p_idx))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(if self.selected_node == TreeSelection::Polygon(p_idx) {
+                                c(BG_ACTIVE_TINT)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_polygon = p_idx;
+                                    this.selected_node = TreeSelection::Polygon(p_idx);
+                                    this.tree_context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.active_polygon = p_idx;
+                                    this.selected_node = TreeSelection::Polygon(p_idx);
+                                    this.tree_context_menu = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        TreeContextTarget::Polygon(p_idx),
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(ctrl)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(if checked && poly_sup.is_supported() {
+                                                c(TEXT_PRIMARY)
+                                            } else {
+                                                c(TEXT_MUTED)
+                                            })
+                                            .child(name),
+                                    ),
+                            )
+                            .child(right_el),
+                    );
+                }
+                if rendered_poly == 0 {
+                    list = list.child(empty_tree_hint(if self.polygons.is_empty() {
+                        "No polygons yet — click + Poly to draw"
+                    } else {
+                        "No matching polygons"
+                    }));
+                }
+                poly_sec = poly_sec.child(list);
+            }
+            root = root.child(poly_sec);
+        }
+
+        // ---------------------------------------------------------------------
         // 5. WELLS & LOGS
         //    - Wells: MultiToggle in 3D, 2D Section, 2D Map, AND Well Log (multi-well section)!
         //    - Log Curves / Seismic Tie / Synthetic: MultiToggle ONLY in Well Log (explicit unless pinned!);
@@ -2683,6 +2851,11 @@ impl SeisWorkstation {
                 .get(i)
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
+            TreeContextTarget::Polygon(i) => self
+                .polygons
+                .get(i)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
             TreeContextTarget::Well(i) => self
                 .wells
                 .get(i)
@@ -2729,6 +2902,11 @@ impl SeisWorkstation {
             }
             TreeContextTarget::PointSet(i) => {
                 if let Some(p) = self.point_sets.get_mut(i) {
+                    p.name = trimmed.clone();
+                }
+            }
+            TreeContextTarget::Polygon(i) => {
+                if let Some(p) = self.polygons.get_mut(i) {
                     p.name = trimmed.clone();
                 }
             }
@@ -2834,6 +3012,24 @@ impl SeisWorkstation {
                     self.status_msg = format!("Deleted point set '{name}'");
                 } else {
                     self.status_msg = "Cannot delete the last remaining point set".into();
+                }
+            }
+            TreeContextTarget::Polygon(i) => {
+                if i < self.polygons.len() {
+                    let name = self.polygons.remove(i).name;
+                    for tab in &mut self.viz_tabs {
+                        tab.vis.remove_polygon(i);
+                    }
+                    self.active_polygon = self.active_polygon.min(self.polygons.len().saturating_sub(1));
+                    self.pick_undo_stack.clear();
+                    self.pick_redo_stack.clear();
+                    self.tree_rename_target = None;
+                    self.has_unsaved_changes = true;
+                    self.normalize_all_window_vis();
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.status_msg = format!("Deleted polygon '{name}'");
                 }
             }
             TreeContextTarget::Well(i) => {
@@ -3049,6 +3245,98 @@ impl SeisWorkstation {
                             tab.map_mode = crate::viz_tabs::Map2DMode::HorizonRms;
                         }
                         this.map_attr_cache_key = None;
+                        cx.notify();
+                    })),
+                ));
+            }
+            TreeContextTarget::Polygon(pi) => {
+                items.push(make_item(
+                    "tctx-poly-focus",
+                    "Focus Polygon in 3D",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(poly) = this.polygons.get(pi)
+                            && let Some(c3) = poly.centroid()
+                        {
+                            this.focus_grid_point([
+                                c3[0].round() as usize,
+                                c3[1].round() as usize,
+                                c3[2].round() as usize,
+                            ]);
+                        }
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-grid",
+                    "Use as Interp Grid",
+                    0x38bdf8,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.active_polygon = pi;
+                        this.set_interp_grid_from_active_polygon();
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-stats",
+                    "Compute ROI Stats",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.active_polygon = pi;
+                        this.compute_active_polygon_stats();
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-toggle-fill",
+                    "Toggle Fill / Closed",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        if let Some(p) = this.polygons.get_mut(pi) {
+                            p.filled = !p.filled;
+                            if p.filled {
+                                p.closed = true;
+                            }
+                            this.has_unsaved_changes = true;
+                            this.dirty_interp = true;
+                            this.mark_frame_dirty();
+                        }
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-geojson",
+                    "Export GeoJSON...",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.active_polygon = pi;
+                        this.export_polygon_geojson_dialog(pi);
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-ascii",
+                    "Export ASCII...",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.active_polygon = pi;
+                        this.export_polygon_ascii_dialog(pi);
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-poly-clear",
+                    "Clear Vertices",
+                    0xfbbf24,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.request_confirm_or_run(crate::state::PendingConfirm::ClearPolygon(pi));
                         cx.notify();
                     })),
                 ));

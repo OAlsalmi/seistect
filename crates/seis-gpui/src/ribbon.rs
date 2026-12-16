@@ -898,6 +898,38 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ),
+                ribbon_btn(
+                    "ri-poly",
+                    Icon::Polygon,
+                    0x38bdf8,
+                    "Polygon",
+                    mode == InteractionMode::PickPolygon,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        if this.polygons.is_empty() {
+                            this.add_new_polygon("General");
+                        }
+                        this.interaction_mode = InteractionMode::PickPolygon;
+                        this.status_msg = "Click slices or 2D Map to add polygon vertices (Enter/Dbl-Click to finish)".into();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "ri-grid-sel",
+                    Icon::GridBox,
+                    0x38bdf8,
+                    "Select Grid",
+                    mode == InteractionMode::SelectInterpGrid,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.interaction_mode = InteractionMode::SelectInterpGrid;
+                        this.show_interp_grid_box = true;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                        this.status_msg = "Drag a rectangle in a 2D Map/Section or adjust bounds in Inspector".into();
+                        cx.notify();
+                    })),
+                ),
                 ribbon_btn_enabled(
                     "ri-undo",
                     Icon::Undo,
@@ -1022,6 +1054,64 @@ impl SeisWorkstation {
             true,
         );
 
+        let grid_poly_grp = ribbon_group(
+            "GRID & POLYGONS",
+            vec![
+                ribbon_btn(
+                    "ri-new-poly",
+                    Icon::Plus,
+                    0x38bdf8,
+                    "+ Polygon",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.add_new_polygon("General");
+                        this.interaction_mode = InteractionMode::PickPolygon;
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "ri-grid-box",
+                    Icon::GridBox,
+                    0x38bdf8,
+                    "Grid Box",
+                    self.show_interp_grid_box,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.show_interp_grid_box = !this.show_interp_grid_box;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "ri-grid-track",
+                    Icon::Horizon,
+                    ACCENT_HORIZON,
+                    "Track Grid",
+                    false,
+                    true,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.run_grid_interpretation(seis_interp::GridInterpMode::Track);
+                        cx.notify();
+                    })),
+                ),
+                ribbon_btn(
+                    "ri-grid-interp",
+                    Icon::Layers,
+                    0x34d399,
+                    "Interp Grid",
+                    false,
+                    false,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.run_grid_interpretation(seis_interp::GridInterpMode::Interpolate);
+                        cx.notify();
+                    })),
+                ),
+            ],
+            true,
+        );
+
         let qc_grp = ribbon_group(
             "GEOBODIES & ORACLES QC",
             vec![
@@ -1072,6 +1162,7 @@ impl SeisWorkstation {
             .items_center()
             .child(picking_grp)
             .child(mpe_grp)
+            .child(grid_poly_grp)
             .child(qc_grp)
             .into_any_element()
     }

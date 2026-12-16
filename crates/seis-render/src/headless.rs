@@ -225,6 +225,12 @@ impl HeadlessSeismicRenderer {
                 }
             }
             staging.unmap();
+        } else {
+            // Reset staging buffer if readback failed/timed out so the next frame allocates a
+            // fresh unmapped buffer instead of tripping a wgpu mapped-buffer validation error.
+            self.staging_buf = None;
+            self.staging_bytes_per_row = 0;
+            self.staging_height = 0;
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;

@@ -42,6 +42,7 @@ impl SeisWorkstation {
             InteractionMode::PickHorizonSeed
                 | InteractionMode::PickFaultStick
                 | InteractionMode::PickPoint
+                | InteractionMode::PickPolygon
         );
         let is_dragging = self.drag_action.is_some();
 
@@ -79,8 +80,13 @@ impl SeisWorkstation {
                     this.hovered_slice = mhit.map(|m| m.slice);
                     this.hovered_hit = mhit.map(|m| m.hit);
 
-                    // Double-click focuses camera target on clicked 3D geological feature!
+                    // Double-click finishes polygon in PickPolygon mode; otherwise focuses camera!
                     if ev.click_count >= 2 {
+                        if this.interaction_mode == InteractionMode::PickPolygon {
+                            this.finish_or_new_polygon();
+                            cx.notify();
+                            return;
+                        }
                         if let Some(m) = mhit {
                             let h = m.hit;
                             this.camera.target = seis_interp::grid_to_scene(
@@ -110,13 +116,15 @@ impl SeisWorkstation {
                         InteractionMode::PickHorizonSeed
                             | InteractionMode::PickFaultStick
                             | InteractionMode::PickPoint
+                            | InteractionMode::PickPolygon
                     );
                     if is_pick_mode || ev.modifiers.shift {
                         if let Some(m) = mhit {
                             this.pending_pick_down =
                                 Some((ev.position, m.hit, !is_pick_mode && ev.modifiers.shift));
-                        } else if is_pick_mode {
-                            // Dragging empty space in pick mode orbits smoothly
+                        } else {
+                            // Dragging empty space always orbits smoothly (even in pick mode or
+                            // if Wayland left Shift stale after a workspace hotkey switch).
                             this.drag_action = Some(DragAction::Orbit);
                         }
                         return;
@@ -198,6 +206,8 @@ impl SeisWorkstation {
                                 this.pick_fault_at_hit(hit);
                             } else if this.interaction_mode == InteractionMode::PickPoint {
                                 this.pick_point_at(hit.il_f, hit.xl_f, hit.z_f);
+                            } else if this.interaction_mode == InteractionMode::PickPolygon {
+                                this.pick_polygon_vertex_at(hit.il_f, hit.xl_f, hit.z_f);
                             }
                             cx.notify();
                             return;
@@ -246,6 +256,50 @@ impl SeisWorkstation {
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
                     if this.drag_action.is_some() {
                         this.drag_action = None;
+                        this.last_mouse_pos = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    let was_busy = this.drag_action.is_some()
+                        || this.colorbar_dragging
+                        || this.pending_pick_down.is_some();
+                    this.drag_action = None;
+                    this.colorbar_dragging = false;
+                    this.pending_pick_down = None;
+                    this.last_mouse_pos = None;
+                    if was_busy {
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    let was_busy = this.drag_action.is_some() || this.rmb_down_pos.is_some();
+                    this.drag_action = None;
+                    this.rmb_down_pos = None;
+                    this.last_mouse_pos = None;
+                    if was_busy {
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.drag_action.is_some() {
+                        this.drag_action = None;
+                        this.last_mouse_pos = None;
                         this.last_interact_at = None;
                         this.mark_frame_dirty();
                         cx.notify();
@@ -253,6 +307,22 @@ impl SeisWorkstation {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                // Promote a dragged Shift-click / pick-down (>5 px) into smooth camera Orbit
+                // so a stale Shift modifier or accidental slice drag never locks the camera.
+                if let Some((down_pos, _, _)) = this.pending_pick_down {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let dx = f32::from(ev.position.x - down_pos.x);
+                        let dy = f32::from(ev.position.y - down_pos.y);
+                        if dx * dx + dy * dy > 25.0 {
+                            this.pending_pick_down = None;
+                            this.last_mouse_pos = Some(ev.position);
+                            this.drag_action = Some(DragAction::Orbit);
+                        }
+                    } else {
+                        this.pending_pick_down = None;
+                    }
+                }
+
                 // Handle colorbar vertical gain drag if active
                 if this.colorbar_dragging && ev.pressed_button == Some(MouseButton::Left) {
                     let y = f32::from(ev.position.y);
@@ -291,8 +361,18 @@ impl SeisWorkstation {
 
                 // Active camera / 3D slice drag
                 if let Some(action) = this.drag_action {
-                    if ev.pressed_button.is_none() {
+                    let expected_btn = match action {
+                        DragAction::Orbit | DragAction::SlideSlice { .. } => {
+                            ev.pressed_button == Some(MouseButton::Left)
+                        }
+                        DragAction::Pan => matches!(
+                            ev.pressed_button,
+                            Some(MouseButton::Right) | Some(MouseButton::Middle)
+                        ),
+                    };
+                    if !expected_btn {
                         this.drag_action = None;
+                        this.last_mouse_pos = None;
                         this.last_interact_at = None;
                         this.mark_frame_dirty();
                         cx.notify();
@@ -303,12 +383,14 @@ impl SeisWorkstation {
                         match action {
                             DragAction::Orbit => {
                                 this.camera.orbit(dx, dy);
+                                this.sync_camera_to_active_3d_tab();
                                 this.note_interactive_motion();
                                 cx.notify();
                             }
                             DragAction::Pan => {
                                 let bh = f32::from(this.viewport_bounds.get().size.height);
                                 this.camera.pan_viewport(dx, dy, bh);
+                                this.sync_camera_to_active_3d_tab();
                                 this.note_interactive_motion();
                                 cx.notify();
                             }
@@ -335,6 +417,9 @@ impl SeisWorkstation {
                                 cx.notify();
                             }
                         }
+                        return;
+                    } else {
+                        this.last_mouse_pos = Some(ev.position);
                         return;
                     }
                 }
@@ -378,13 +463,16 @@ impl SeisWorkstation {
                     }
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, cx| {
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _window, cx| {
                 let (dy_lines, dy_px) = match ev.delta {
                     ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
                     ScrollDelta::Pixels(p) => (f32::from(p.y) / 28.0, f32::from(p.y)),
                 };
                 if dy_px.abs() < 0.01 {
                     return;
+                }
+                if this.active_viz_tab != tab_idx {
+                    this.focus_viz_tab(tab_idx);
                 }
                 if (ev.modifiers.shift || ev.modifiers.alt)
                     && let Some(sl_ref) = this.hovered_slice
@@ -416,6 +504,7 @@ impl SeisWorkstation {
                         )
                     });
                     this.camera.zoom_toward(dy_px, cursor_world);
+                    this.sync_camera_to_active_3d_tab();
                     this.note_interactive_motion();
                 }
                 cx.notify();
@@ -473,6 +562,8 @@ impl SeisWorkstation {
             || self.horizons.iter().any(|h| h.visible)
             || self.faults.iter().any(|f| f.visible)
             || self.point_sets.iter().any(|p| p.visible)
+            || self.polygons.iter().any(|p| p.visible)
+            || self.show_interp_grid_box
             || self.wells.iter().any(|w| w.visible)
             || self.geobodies.iter().any(|g| g.visible);
         if !anything_visible && self.renderer_err.is_none() {
@@ -539,7 +630,7 @@ impl SeisWorkstation {
         }
 
         // Active Pick Mode target badge (top-center)
-        if in_pick_mode {
+        if in_pick_mode || self.interaction_mode == InteractionMode::SelectInterpGrid {
             let pick_label = match self.interaction_mode {
                 InteractionMode::PickHorizonSeed => {
                     let h_name = self
@@ -568,6 +659,23 @@ impl SeisWorkstation {
                         .unwrap_or("Points");
                     format!("Picking 3D Point: {p_name}  ·  Alt+Drag: Orbit  ·  Esc: Done")
                 }
+                InteractionMode::PickPolygon => {
+                    let p_name = self
+                        .polygons
+                        .get(self.active_polygon)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("Polygon");
+                    format!(
+                        "Drawing Polygon: {p_name}  ·  Click Slice: Vertex  ·  Enter/Dbl-Click: Finish  ·  Esc: Done"
+                    )
+                }
+                InteractionMode::SelectInterpGrid => {
+                    let r = self.interp_grid;
+                    format!(
+                        "Grid Select: IL {}..{} · XL {}..{} · Z {}..{}  ·  Drag box in 2D Map/Section or run in Inspector  ·  Esc: Done",
+                        r.il_min, r.il_max, r.xl_min, r.xl_max, r.z_min, r.z_max
+                    )
+                }
                 _ => String::new(),
             };
             container = container.child(
@@ -595,7 +703,7 @@ impl SeisWorkstation {
             .child(self.render_hud_right_colorbar(cx))
             .child(self.render_hud_orientation_triad())
             .child(self.render_hud_bottom_left())
-            .child(self.render_hud_bottom_right(cx));
+            .child(self.render_hud_bottom_right(tab_idx, cx));
 
         if let Some(menu) = self.render_context_menu(cx) {
             container = container.child(menu);
@@ -940,6 +1048,8 @@ impl SeisWorkstation {
             .child(self.mode_chip("mode-seed", InteractionMode::PickHorizonSeed, Icon::Horizon, "Seed", cx))
             .child(self.mode_chip("mode-fault", InteractionMode::PickFaultStick, Icon::Fault, "Fault", cx))
             .child(self.mode_chip("mode-point", InteractionMode::PickPoint, Icon::TargetPin, "Point", cx))
+            .child(self.mode_chip("mode-polygon", InteractionMode::PickPolygon, Icon::Polygon, "Polygon", cx))
+            .child(self.mode_chip("mode-grid", InteractionMode::SelectInterpGrid, Icon::GridBox, "Grid", cx))
             .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_STRONG)).mx(px(2.)))
             .child(
                 div()
@@ -1050,6 +1160,12 @@ impl SeisWorkstation {
                         if let Some(f) = this.faults.get_mut(fi) {
                             f.start_new_stick();
                         }
+                    } else if mode == InteractionMode::PickPolygon && this.polygons.is_empty() {
+                        this.add_new_polygon("General");
+                    } else if mode == InteractionMode::SelectInterpGrid {
+                        this.show_interp_grid_box = true;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
                     }
                     this.interaction_mode = mode;
                     cx.notify();
@@ -1314,7 +1430,7 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    fn render_hud_bottom_right(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_hud_bottom_right(&self, tab_idx: usize, cx: &mut Context<Self>) -> AnyElement {
         let cam_btn = |id: &'static str,
                        label: &'static str,
                        cb: Box<dyn Fn(&mut SeisWorkstation)>| {
@@ -1332,7 +1448,11 @@ impl SeisWorkstation {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        if this.active_viz_tab != tab_idx {
+                            this.focus_viz_tab(tab_idx);
+                        }
                         cb(this);
+                        this.sync_camera_to_active_3d_tab();
                         this.mark_frame_dirty();
                         cx.notify();
                     }),

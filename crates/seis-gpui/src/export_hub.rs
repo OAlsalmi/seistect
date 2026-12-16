@@ -24,6 +24,7 @@ pub enum PickUndoEntry {
     HorizonSeed(usize),
     FaultPick(usize),
     PointPick(usize),
+    PolygonVertex(usize),
 }
 
 /// Redoable interpretation pick payload (powers `Ctrl+Shift+Z` / `Ctrl+Y`).
@@ -32,6 +33,7 @@ pub enum PickRedoEntry {
     HorizonSeed(usize, seis_interp::SeedPoint),
     FaultPick(usize, [f32; 3], bool),
     PointPick(usize, seis_interp::PickPoint3D),
+    PolygonVertex(usize, [f32; 3]),
 }
 
 /// Render a 2D `SliceData` with a `ColorMapper` into an RGBA image for PNG export.
@@ -157,6 +159,23 @@ impl SeisWorkstation {
                     self.status_msg = format!("Undid point '{label}' from '{}'", ps.name);
                 }
             }
+            PickUndoEntry::PolygonVertex(p_idx) => {
+                let undone = if let Some(poly) = self.polygons.get_mut(p_idx)
+                    && let Some(removed) = poly.pop_vertex()
+                {
+                    Some((removed, poly.name.clone(), poly.vertices.len()))
+                } else {
+                    None
+                };
+                if let Some((removed, name, left)) = undone {
+                    self.pick_redo_stack
+                        .push(PickRedoEntry::PolygonVertex(p_idx, removed));
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.status_msg = format!("Undid vertex on '{name}' ({left} vertices left)");
+                }
+            }
         }
     }
 
@@ -208,6 +227,74 @@ impl SeisWorkstation {
                     self.dirty_frame = true;
                     self.status_msg = format!("Redid point '{lbl}' in '{}'", ps.name);
                 }
+            }
+            PickRedoEntry::PolygonVertex(p_idx, pt) => {
+                let redone = if let Some(poly) = self.polygons.get_mut(p_idx) {
+                    poly.visible = true;
+                    poly.add_vertex(pt[0], pt[1], pt[2]);
+                    Some((poly.name.clone(), poly.vertices.len()))
+                } else {
+                    None
+                };
+                if let Some((name, count)) = redone {
+                    self.pick_undo_stack.push(PickUndoEntry::PolygonVertex(p_idx));
+                    self.dirty_interp = true;
+                    self.dirty_section_2d = true;
+                    self.mark_frame_dirty();
+                    self.status_msg = format!("Redid vertex on '{name}' ({count} vertices)");
+                }
+            }
+        }
+    }
+
+    /// Export a delineated polygon to standard seismic ASCII.
+    pub fn export_polygon_ascii_dialog(&mut self, poly_idx: usize) {
+        let Some(poly) = self.polygons.get(poly_idx) else {
+            self.status_msg = "No polygon selected to export".into();
+            return;
+        };
+        let fname = format!("{}_polygon.txt", sanitize_filename(&poly.name));
+        let txt = poly.export_ascii(self.volume.survey());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&fname)
+            .add_filter("ASCII Polygon", &["txt", "xyz", "dat"])
+            .save_file()
+        {
+            match std::fs::write(&path, txt) {
+                Ok(()) => self.push_toast(
+                    crate::state::ToastLevel::Success,
+                    format!("Exported polygon ASCII -> {}", path.display()),
+                ),
+                Err(e) => self.push_toast(
+                    crate::state::ToastLevel::Error,
+                    format!("Polygon ASCII export failed: {e}"),
+                ),
+            }
+        }
+    }
+
+    /// Export a delineated polygon to RFC 7946 GeoJSON.
+    pub fn export_polygon_geojson_dialog(&mut self, poly_idx: usize) {
+        let Some(poly) = self.polygons.get(poly_idx) else {
+            self.status_msg = "No polygon selected to export".into();
+            return;
+        };
+        let fname = format!("{}.geojson", sanitize_filename(&poly.name));
+        let txt = poly.export_geojson(self.volume.survey());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&fname)
+            .add_filter("GeoJSON", &["geojson", "json"])
+            .save_file()
+        {
+            match std::fs::write(&path, txt) {
+                Ok(()) => self.push_toast(
+                    crate::state::ToastLevel::Success,
+                    format!("Exported polygon GeoJSON -> {}", path.display()),
+                ),
+                Err(e) => self.push_toast(
+                    crate::state::ToastLevel::Error,
+                    format!("Polygon GeoJSON export failed: {e}"),
+                ),
             }
         }
     }

@@ -824,6 +824,85 @@ impl SeisWorkstation {
             }
         }
 
+        // Precompute visible Polygon3D overlays (all polygons projected in plan-view on Map/ZSlice,
+        // or vertices near the current Inline/Crossline section).
+        let mut polygon_overlays: Vec<(u32, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
+        if show_overlays && !well_composite {
+            for (p_i, poly) in self.polygons.iter().enumerate() {
+                let vis = tab_vis
+                    .as_ref()
+                    .and_then(|v| v.polygons.get(p_i).copied())
+                    .unwrap_or(poly.visible);
+                if !vis || poly.vertices.is_empty() {
+                    continue;
+                }
+                let col = rgba_f32_to_hex(poly.color);
+                let mut pts = Vec::with_capacity(poly.vertices.len());
+                if axis == SliceAxis::ZSlice {
+                    for v in &poly.vertices {
+                        pts.push((v[1] / n_xl_m1, v[0] / n_il_m1));
+                    }
+                } else {
+                    for v in &poly.vertices {
+                        if let Some((u, vv)) = project_point_to_2d(
+                            axis,
+                            idx as f32,
+                            v[0],
+                            v[1],
+                            v[2],
+                            n_il_m1,
+                            n_xl_m1,
+                            n_z_m1,
+                            6.0,
+                        ) {
+                            pts.push((u, vv));
+                        }
+                    }
+                }
+                if !pts.is_empty() {
+                    polygon_overlays.push((col, poly.closed, poly.filled, pts, poly.name.clone()));
+                }
+            }
+        }
+
+        // Precompute 2D projection of the selected surface-interpretation grid region
+        let grid_box_uv: Option<(f32, f32, f32, f32, usize, usize)> = if !well_composite
+            && (self.show_interp_grid_box
+                || self.interaction_mode == InteractionMode::SelectInterpGrid)
+        {
+            let r = self
+                .interp_grid
+                .clamped(survey.n_il(), survey.n_xl(), survey.n_z());
+            Some(match axis {
+                SliceAxis::ZSlice => (
+                    r.xl_min as f32 / n_xl_m1,
+                    r.il_min as f32 / n_il_m1,
+                    r.xl_max as f32 / n_xl_m1,
+                    r.il_max as f32 / n_il_m1,
+                    r.xl_step,
+                    r.il_step,
+                ),
+                SliceAxis::Inline => (
+                    r.xl_min as f32 / n_xl_m1,
+                    r.z_min as f32 / n_z_m1,
+                    r.xl_max as f32 / n_xl_m1,
+                    r.z_max as f32 / n_z_m1,
+                    r.xl_step,
+                    1,
+                ),
+                SliceAxis::Crossline => (
+                    r.il_min as f32 / n_il_m1,
+                    r.z_min as f32 / n_z_m1,
+                    r.il_max as f32 / n_il_m1,
+                    r.z_max as f32 / n_z_m1,
+                    r.il_step,
+                    1,
+                ),
+            })
+        } else {
+            None
+        };
+
         // Natural data aspect ratio for 1:1 mode
         let natural_aspect = if well_composite {
             (self.well_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
@@ -1179,6 +1258,21 @@ impl SeisWorkstation {
                     this.pan_2d_last_pos = None;
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.grid_drag_start.take().is_some() {
+                        let r = this.interp_grid;
+                        this.status_msg = format!(
+                            "Interp Grid selected: IL {}..{} · XL {}..{} · Z {}..{}",
+                            r.il_min, r.il_max, r.xl_min, r.xl_max, r.z_min, r.z_max
+                        );
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 // Handle Right / Middle drag panning when zoomed in
                 if matches!(
@@ -1210,6 +1304,68 @@ impl SeisWorkstation {
                     }
                 } else if this.pan_2d_last_pos.is_some() {
                     this.pan_2d_last_pos = None;
+                }
+
+                // Live left-drag rectangle update for SelectInterpGrid mode
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some((drag_axis, il0, xl0, z0)) = this.grid_drag_start
+                        && drag_axis == axis
+                        && !well_composite
+                        && let Some((u, v)) = screen_to_2d_uv(
+                            bounds_move.get(),
+                            ev.position,
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_2d,
+                            pan_2d,
+                        )
+                        && let Some((il1, xl1, z1)) =
+                            this.uv_to_2d_grid(axis, well_composite, u, v)
+                    {
+                        let s = this.volume.survey();
+                        let n_il_m = s.n_il().saturating_sub(1);
+                        let n_xl_m = s.n_xl().saturating_sub(1);
+                        let n_z_m = s.n_z().saturating_sub(1);
+                        match axis {
+                            SliceAxis::ZSlice => {
+                                this.interp_grid.il_min =
+                                    (il0.min(il1).round().max(0.0) as usize).min(n_il_m);
+                                this.interp_grid.il_max =
+                                    (il0.max(il1).round().max(0.0) as usize).min(n_il_m);
+                                this.interp_grid.xl_min =
+                                    (xl0.min(xl1).round().max(0.0) as usize).min(n_xl_m);
+                                this.interp_grid.xl_max =
+                                    (xl0.max(xl1).round().max(0.0) as usize).min(n_xl_m);
+                            }
+                            SliceAxis::Inline => {
+                                this.interp_grid.xl_min =
+                                    (xl0.min(xl1).round().max(0.0) as usize).min(n_xl_m);
+                                this.interp_grid.xl_max =
+                                    (xl0.max(xl1).round().max(0.0) as usize).min(n_xl_m);
+                                this.interp_grid.z_min =
+                                    (z0.min(z1).round().max(0.0) as usize).min(n_z_m);
+                                this.interp_grid.z_max =
+                                    (z0.max(z1).round().max(0.0) as usize).min(n_z_m);
+                            }
+                            SliceAxis::Crossline => {
+                                this.interp_grid.il_min =
+                                    (il0.min(il1).round().max(0.0) as usize).min(n_il_m);
+                                this.interp_grid.il_max =
+                                    (il0.max(il1).round().max(0.0) as usize).min(n_il_m);
+                                this.interp_grid.z_min =
+                                    (z0.min(z1).round().max(0.0) as usize).min(n_z_m);
+                                this.interp_grid.z_max =
+                                    (z0.max(z1).round().max(0.0) as usize).min(n_z_m);
+                            }
+                        }
+                        this.show_interp_grid_box = true;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                        return;
+                    }
+                } else if this.grid_drag_start.is_some() {
+                    this.grid_drag_start = None;
                 }
 
                 if let Some((u, v)) = screen_to_2d_uv(
@@ -1299,6 +1455,43 @@ impl SeisWorkstation {
                         this.pick_fault_at_hit(hit);
                     } else if this.interaction_mode == InteractionMode::PickPoint {
                         this.pick_point_at(il_f, xl_f, z_f);
+                    } else if this.interaction_mode == InteractionMode::PickPolygon {
+                        if ev.click_count >= 2 {
+                            this.finish_or_new_polygon();
+                        } else {
+                            this.pick_polygon_vertex_at(il_f, xl_f, z_f);
+                        }
+                    } else if this.interaction_mode == InteractionMode::SelectInterpGrid
+                        && !well_composite
+                    {
+                        let s = this.volume.survey();
+                        let il_i = (il_f.round().max(0.0) as usize).min(s.n_il().saturating_sub(1));
+                        let xl_i = (xl_f.round().max(0.0) as usize).min(s.n_xl().saturating_sub(1));
+                        let z_i = (z_f.round().max(0.0) as usize).min(s.n_z().saturating_sub(1));
+                        match axis {
+                            SliceAxis::ZSlice => {
+                                this.interp_grid.il_min = il_i;
+                                this.interp_grid.il_max = il_i;
+                                this.interp_grid.xl_min = xl_i;
+                                this.interp_grid.xl_max = xl_i;
+                            }
+                            SliceAxis::Inline => {
+                                this.interp_grid.xl_min = xl_i;
+                                this.interp_grid.xl_max = xl_i;
+                                this.interp_grid.z_min = z_i;
+                                this.interp_grid.z_max = z_i;
+                            }
+                            SliceAxis::Crossline => {
+                                this.interp_grid.il_min = il_i;
+                                this.interp_grid.il_max = il_i;
+                                this.interp_grid.z_min = z_i;
+                                this.interp_grid.z_max = z_i;
+                            }
+                        }
+                        this.grid_drag_start = Some((axis, il_f, xl_f, z_f));
+                        this.show_interp_grid_box = true;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
                     } else {
                         // Move orthogonal slices to clicked 2D position!
                         this.set_slice_index(SliceAxis::Inline, il_f.round() as usize);
@@ -1518,6 +1711,118 @@ impl SeisWorkstation {
                                 )
                                 .corner_radii(px(4.5)),
                             );
+                        }
+
+                        // Projected 3D/2D General Polygons (translucent fill + crisp outline + vertex nodes)
+                        for (col, closed, filled, pts, _) in &polygon_overlays {
+                            if *closed && *filled && pts.len() >= 3 {
+                                let mut fpb = PathBuilder::fill();
+                                for (i, &(u, v)) in pts.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        fpb.move_to(p);
+                                    } else {
+                                        fpb.line_to(p);
+                                    }
+                                }
+                                fpb.close();
+                                if let Ok(path) = fpb.build() {
+                                    let fill_rgba = ((*col) << 8) | 0x36;
+                                    window.paint_path(path, rgba(fill_rgba));
+                                }
+                            }
+                            if pts.len() >= 2 {
+                                let mut pb = PathBuilder::stroke(px(2.2));
+                                for (i, &(u, v)) in pts.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        pb.move_to(p);
+                                    } else {
+                                        pb.line_to(p);
+                                    }
+                                }
+                                if *closed && pts.len() >= 3 {
+                                    pb.line_to(point(px(ox + pts[0].0 * w), px(oy + pts[0].1 * h)));
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, rgb(*col));
+                                }
+                            }
+                            for &(u, v) in pts {
+                                let px_x = ox + u * w;
+                                let px_y = oy + v * h;
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 3.5), px(px_y - 3.5)),
+                                            gpui::size(px(7.), px(7.)),
+                                        ),
+                                        rgba(0x0b0e14dd),
+                                    )
+                                    .corner_radii(px(3.5)),
+                                );
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 2.3), px(px_y - 2.3)),
+                                            gpui::size(px(4.6), px(4.6)),
+                                        ),
+                                        rgb(*col),
+                                    )
+                                    .corner_radii(px(2.3)),
+                                );
+                            }
+                        }
+
+                        // Selected Surface-Interpretation Grid Region Box
+                        if let Some((gu0, gv0, gu1, gv1, step_u, step_v)) = grid_box_uv {
+                            let x0 = ox + gu0.min(gu1) * w;
+                            let x1 = ox + gu0.max(gu1) * w;
+                            let y0 = oy + gv0.min(gv1) * h;
+                            let y1 = oy + gv0.max(gv1) * h;
+                            let bw_g = (x1 - x0).max(2.0);
+                            let bh_g = (y1 - y0).max(2.0);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(px(x0), px(y0)), gpui::size(px(bw_g), px(bh_g))),
+                                rgba(0x38bdf824),
+                            ));
+                            // Internal coarse interpretation lattice preview
+                            if step_u > 1 || step_v > 1 {
+                                let cols = (bw_g / 18.0).clamp(2.0, 12.0) as usize;
+                                let rows = (bh_g / 18.0).clamp(2.0, 12.0) as usize;
+                                for ci in 1..cols {
+                                    let lx = x0 + (ci as f32 / cols as f32) * bw_g;
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(point(px(lx), px(y0)), gpui::size(px(1.0), px(bh_g))),
+                                        rgba(0x38bdf844),
+                                    ));
+                                }
+                                for ri in 1..rows {
+                                    let ly = y0 + (ri as f32 / rows as f32) * bh_g;
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(point(px(x0), px(ly)), gpui::size(px(bw_g), px(1.0))),
+                                        rgba(0x38bdf844),
+                                    ));
+                                }
+                            }
+                            let mut pb = PathBuilder::stroke(px(2.0));
+                            pb.move_to(point(px(x0), px(y0)));
+                            pb.line_to(point(px(x1), px(y0)));
+                            pb.line_to(point(px(x1), px(y1)));
+                            pb.line_to(point(px(x0), px(y1)));
+                            pb.line_to(point(px(x0), px(y0)));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(0x38bdf8));
+                            }
+                            for (cx_p, cy_p) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_p - 3.5), px(cy_p - 3.5)),
+                                        gpui::size(px(7.), px(7.)),
+                                    ),
+                                    rgb(0x38bdf8),
+                                ));
+                            }
                         }
                     },
                 )

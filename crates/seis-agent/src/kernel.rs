@@ -9,8 +9,9 @@ use seis_attrib::{
 };
 use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
-    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, Horizon3D, HorizonAttrMode,
-    HorizonTracker, PointSet3D, SeedPoint, TrackerConfig, WellBore, compute_isopach,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GridInterpMode, Horizon3D,
+    HorizonAttrMode, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint,
+    TrackEvent, TrackerConfig, WellBore, compute_isopach, compute_polygon_roi_stats,
     compute_well_tie_oracle, evaluate_attribute_qc_stop_gate, extract_geobodies,
     extract_horizon_attribute, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
     generate_synthetic_pointsets, generate_synthetic_wells, parse_las_2_0, parse_well_markers_txt,
@@ -240,6 +241,8 @@ pub enum AgentCommand {
         geobody_visible: Option<bool>,
         pointset_name: Option<String>,
         pointset_visible: Option<bool>,
+        polygon_name: Option<String>,
+        polygon_visible: Option<bool>,
         pin_well_names: Option<Vec<String>>,
         pin_log_tracks: Option<Vec<String>>,
     },
@@ -262,6 +265,47 @@ pub enum AgentCommand {
         z: f32,
         label: String,
     },
+    ManagePolygon {
+        action: String,
+        name: String,
+        category: Option<String>,
+        color_hex: Option<String>,
+        closed: Option<bool>,
+        filled: Option<bool>,
+        visible: Option<bool>,
+        notes: Option<String>,
+        vertices: Option<Vec<[f32; 3]>>,
+    },
+    StatsPolygon {
+        name: String,
+        volume_id: Option<usize>,
+        z_min: Option<usize>,
+        z_max: Option<usize>,
+        horizon_name: Option<String>,
+        half_window: Option<usize>,
+    },
+    InterpretGrid {
+        horizon_name: String,
+        mode: String,
+        volume_id: Option<usize>,
+        il_min: Option<usize>,
+        il_max: Option<usize>,
+        xl_min: Option<usize>,
+        xl_max: Option<usize>,
+        z_min: Option<usize>,
+        z_max: Option<usize>,
+        il_step: Option<usize>,
+        xl_step: Option<usize>,
+        polygon_name: Option<String>,
+        seeds: Option<Vec<[f32; 3]>>,
+        event: Option<String>,
+        min_correlation: Option<f32>,
+        max_dip: Option<usize>,
+        dip_guided: Option<bool>,
+        snap_after_interpolate: Option<bool>,
+        smooth_passes: Option<usize>,
+        show_grid_box: Option<bool>,
+    },
     SetCrossplot {
         x_curve: Option<String>,
         y_curve: Option<String>,
@@ -279,6 +323,7 @@ pub enum AgentCommand {
         volume_id: Option<usize>,
         horizon_name: Option<String>,
         pointset_name: Option<String>,
+        polygon_name: Option<String>,
     },
     ManageSlices {
         action: String,
@@ -307,9 +352,11 @@ impl AgentCommand {
         match self {
             Self::ManageSlices { action, .. } => !action.eq_ignore_ascii_case("list"),
             Self::ManageHorizon { action, .. } => !action.eq_ignore_ascii_case("isopach"),
+            Self::ManagePolygon { action, .. } => !action.eq_ignore_ascii_case("list"),
             Self::ComputeDipVolumes
             | Self::ComputeSweetnessDag
             | Self::SeedAndTrackHorizon { .. }
+            | Self::InterpretGrid { .. }
             | Self::ExtractGeobodies { .. }
             | Self::RunDiscoveryScan
             | Self::ReviewHypothesis { .. }
@@ -366,6 +413,9 @@ impl AgentCommand {
             Self::ManageHorizon { .. } => "manage_horizon",
             Self::AddFaultStick { .. } => "add_fault_stick",
             Self::AddPointPick { .. } => "add_point_pick",
+            Self::ManagePolygon { .. } => "manage_polygon",
+            Self::StatsPolygon { .. } => "stats_polygon",
+            Self::InterpretGrid { .. } => "interpret_grid",
             Self::SetCrossplot { .. } => "set_crossplot",
             Self::BuildHorizonRgt { .. } => "build_horizon_rgt",
             Self::ExportArtifact { .. } => "export_artifact",
@@ -395,6 +445,7 @@ pub struct DomainViewMut<'a> {
     pub horizons: &'a mut Vec<Horizon3D>,
     pub faults: &'a mut Vec<FaultSurface>,
     pub point_sets: &'a mut Vec<PointSet3D>,
+    pub polygons: &'a mut Vec<Polygon3D>,
     pub wells: &'a mut Vec<WellBore>,
     pub geobodies: &'a mut Vec<Geobody3D>,
     pub hypotheses: &'a mut Vec<GeologicalHypothesis>,
@@ -410,6 +461,7 @@ pub struct WorkspaceKernel {
     pub horizons: Vec<Horizon3D>,
     pub faults: Vec<FaultSurface>,
     pub point_sets: Vec<PointSet3D>,
+    pub polygons: Vec<Polygon3D>,
     pub wells: Vec<WellBore>,
     pub geobodies: Vec<Geobody3D>,
     pub hypotheses: Vec<GeologicalHypothesis>,
@@ -456,6 +508,7 @@ impl WorkspaceKernel {
             horizons: vec![hor],
             faults,
             point_sets,
+            polygons: Vec::new(),
             wells,
             geobodies: Vec::new(),
             hypotheses: Vec::new(),
@@ -510,6 +563,7 @@ impl WorkspaceKernel {
                 horizons: Vec::new(),
                 faults: Vec::new(),
                 point_sets: Vec::new(),
+                polygons: Vec::new(),
                 wells,
                 geobodies: Vec::new(),
                 hypotheses: Vec::new(),
@@ -540,6 +594,7 @@ impl WorkspaceKernel {
             horizons: &mut self.horizons,
             faults: &mut self.faults,
             point_sets: &mut self.point_sets,
+            polygons: &mut self.polygons,
             wells: &mut self.wells,
             geobodies: &mut self.geobodies,
             hypotheses: &mut self.hypotheses,
@@ -602,6 +657,23 @@ impl<'a> DomainViewMut<'a> {
                         "pick_count": h.pick_count(),
                         "z_bounds": h.z_bounds(),
                     })).collect::<Vec<_>>(),
+                    "polygons": self.polygons.iter().map(|p| {
+                        let m = p.metrics(s);
+                        json!({
+                            "name": p.name,
+                            "category": p.category,
+                            "vertex_count": m.vertex_count,
+                            "closed": p.closed,
+                            "filled": p.filled,
+                            "visible": p.visible,
+                            "area_km2": m.area_km2,
+                            "perimeter_m": m.perimeter_m,
+                            "centroid_grid": m.centroid_grid,
+                            "il_bounds": m.il_bounds,
+                            "xl_bounds": m.xl_bounds,
+                            "z_bounds": m.z_bounds,
+                        })
+                    }).collect::<Vec<_>>(),
                     "wells": self.wells.iter().map(|w| json!({
                         "name": w.name,
                         "curves": w.logs.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
@@ -2009,6 +2081,7 @@ impl<'a> DomainViewMut<'a> {
                 volume_id,
                 horizon_name,
                 pointset_name,
+                polygon_name,
             } => {
                 let p = Path::new(&output_path);
                 if let Some(parent) = p.parent()
@@ -2069,8 +2142,429 @@ impl<'a> DomainViewMut<'a> {
                         std::fs::write(p, text).map_err(|e| e.to_string())?;
                         json!({ "kind": "pointset", "pointset": ps.name, "path": output_path })
                     }
-                    other => return Err(format!("Unsupported export kind '{other}' (use segy, horizon, pointset)")),
+                    "polygon_ascii" | "polygon" => {
+                        let pname = polygon_name
+                            .as_deref()
+                            .ok_or_else(|| "polygon_name required for polygon export".to_string())?;
+                        let poly = self
+                            .polygons
+                            .iter()
+                            .find(|pl| pl.name.eq_ignore_ascii_case(pname))
+                            .ok_or_else(|| format!("Polygon '{pname}' not found"))?;
+                        let pl_label = poly.name.clone();
+                        let text = poly.export_ascii(self.volumes.active().store.survey());
+                        std::fs::write(p, text).map_err(|e| e.to_string())?;
+                        self.record_provenance(
+                            actor,
+                            "export_artifact",
+                            format!("Exported polygon ASCII '{pl_label}' -> {output_path}"),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({ "kind": "polygon_ascii", "polygon": pl_label, "path": output_path })
+                    }
+                    "polygon_geojson" | "geojson" => {
+                        let pname = polygon_name
+                            .as_deref()
+                            .ok_or_else(|| "polygon_name required for GeoJSON export".to_string())?;
+                        let poly = self
+                            .polygons
+                            .iter()
+                            .find(|pl| pl.name.eq_ignore_ascii_case(pname))
+                            .ok_or_else(|| format!("Polygon '{pname}' not found"))?;
+                        let pl_label = poly.name.clone();
+                        let text = poly.export_geojson(self.volumes.active().store.survey());
+                        std::fs::write(p, text).map_err(|e| e.to_string())?;
+                        self.record_provenance(
+                            actor,
+                            "export_artifact",
+                            format!("Exported polygon GeoJSON '{pl_label}' -> {output_path}"),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({ "kind": "polygon_geojson", "polygon": pl_label, "path": output_path })
+                    }
+                    other => return Err(format!("Unsupported export kind '{other}' (use segy, horizon, pointset, polygon_ascii, polygon_geojson)")),
                 }
+            }
+
+            AgentCommand::ManagePolygon {
+                action,
+                name,
+                category,
+                color_hex,
+                closed,
+                filled,
+                visible,
+                notes,
+                vertices,
+            } => {
+                let s = self.volumes.active_store().survey().clone();
+                let act = action.to_ascii_lowercase();
+                let clamp_v = |v: [f32; 3]| -> [f32; 3] {
+                    [
+                        v[0].clamp(0.0, s.n_il().saturating_sub(1) as f32),
+                        v[1].clamp(0.0, s.n_xl().saturating_sub(1) as f32),
+                        v[2].clamp(0.0, s.n_z().saturating_sub(1) as f32),
+                    ]
+                };
+                match act.as_str() {
+                    "list" => {
+                        let list: Vec<_> = self
+                            .polygons
+                            .iter()
+                            .map(|p| {
+                                let m = p.metrics(&s);
+                                json!({
+                                    "name": p.name,
+                                    "category": p.category,
+                                    "visible": p.visible,
+                                    "closed": p.closed,
+                                    "filled": p.filled,
+                                    "notes": p.notes,
+                                    "vertices": p.vertices,
+                                    "metrics": m,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "execution_mode": execution_mode,
+                            "action": "list",
+                            "count": list.len(),
+                            "polygons": list,
+                        })
+                    }
+                    "delete" => {
+                        let before = self.polygons.len();
+                        self.polygons.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+                        if self.polygons.len() == before {
+                            return Err(format!("Polygon '{name}' not found"));
+                        }
+                        flags.interp_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(actor, "manage_polygon", format!("Deleted polygon '{name}'"), ms);
+                        json!({ "execution_mode": execution_mode, "action": "delete", "deleted": name })
+                    }
+                    "clear" => {
+                        let poly = self
+                            .polygons
+                            .iter_mut()
+                            .find(|p| p.name.eq_ignore_ascii_case(&name))
+                            .ok_or_else(|| format!("Polygon '{name}' not found"))?;
+                        poly.clear();
+                        flags.interp_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(actor, "manage_polygon", format!("Cleared vertices on polygon '{name}'"), ms);
+                        json!({ "execution_mode": execution_mode, "action": "clear", "name": name })
+                    }
+                    _ => {
+                        // create | add_vertices | set_vertices | update
+                        let existing_idx = self
+                            .polygons
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(&name));
+                        let idx = if let Some(i) = existing_idx {
+                            i
+                        } else {
+                            let palette: [[f32; 4]; 6] = [
+                                [0.22, 0.85, 0.96, 0.92],
+                                [0.98, 0.62, 0.22, 0.92],
+                                [0.34, 0.90, 0.56, 0.92],
+                                [0.95, 0.36, 0.68, 0.92],
+                                [0.76, 0.52, 1.00, 0.92],
+                                [0.98, 0.84, 0.24, 0.92],
+                            ];
+                            let col = color_hex
+                                .as_deref()
+                                .and_then(parse_hex_rgba)
+                                .unwrap_or(palette[self.polygons.len() % palette.len()]);
+                            let cat = category.clone().unwrap_or_else(|| "General".into());
+                            self.polygons.push(Polygon3D::new(name.clone(), cat, col));
+                            self.polygons.len() - 1
+                        };
+                        let poly = &mut self.polygons[idx];
+                        if let Some(cat) = category {
+                            poly.category = cat;
+                        }
+                        if let Some(hex) = color_hex.as_deref().and_then(parse_hex_rgba) {
+                            poly.color = hex;
+                        }
+                        if let Some(c) = closed {
+                            poly.closed = c;
+                        }
+                        if let Some(f) = filled {
+                            poly.filled = f;
+                        }
+                        if let Some(v) = visible {
+                            poly.visible = v;
+                        }
+                        if let Some(n) = notes {
+                            poly.notes = n;
+                        }
+                        if let Some(verts) = vertices {
+                            if act == "set_vertices" || act == "create" {
+                                poly.vertices.clear();
+                            }
+                            for v in verts {
+                                let cv = clamp_v(v);
+                                poly.add_vertex(cv[0], cv[1], cv[2]);
+                            }
+                        }
+                        let m = poly.metrics(&s);
+                        let pname = poly.name.clone();
+                        let pcat = poly.category.clone();
+                        let pclosed = poly.closed;
+                        let pfilled = poly.filled;
+                        let pvis = poly.visible;
+                        flags.interp_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(
+                            actor,
+                            "manage_polygon",
+                            format!(
+                                "Polygon '{}' [{}] ({} pts, area={:.4} km², closed={})",
+                                pname, pcat, m.vertex_count, m.area_km2, pclosed
+                            ),
+                            ms,
+                        );
+                        json!({
+                            "execution_mode": execution_mode,
+                            "action": act,
+                            "name": pname,
+                            "category": pcat,
+                            "closed": pclosed,
+                            "filled": pfilled,
+                            "visible": pvis,
+                            "metrics": m,
+                            "elapsed_ms": ms,
+                        })
+                    }
+                }
+            }
+
+            AgentCommand::StatsPolygon {
+                name,
+                volume_id,
+                z_min,
+                z_max,
+                horizon_name,
+                half_window,
+            } => {
+                let poly = self
+                    .polygons
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                    .ok_or_else(|| format!("Polygon '{name}' not found"))?
+                    .clone();
+                let entry = match volume_id {
+                    Some(id) => self
+                        .volumes
+                        .get(VolumeId(id))
+                        .ok_or_else(|| format!("VolumeId({id}) not found"))?
+                        .clone(),
+                    None => self.volumes.active().clone(),
+                };
+                let s = entry.store.survey().clone();
+                let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+                let z_range = match (z_min, z_max) {
+                    (Some(lo), Some(hi)) => Some((lo, hi)),
+                    _ => None,
+                };
+                let hor_grid = if let Some(hname) = horizon_name.as_deref() {
+                    let h = self
+                        .horizons
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(hname))
+                        .ok_or_else(|| format!("Horizon '{hname}' not found"))?;
+                    Some((h.z_grid.as_slice(), half_window.unwrap_or(4)))
+                } else {
+                    None
+                };
+                let stats = compute_polygon_roi_stats(&brick, &s, &poly, z_range, hor_grid)?;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "stats_polygon",
+                    format!(
+                        "Stats inside '{}' ({} traces, area={:.4} km², mean={:+.3}, rms={:.3})",
+                        stats.polygon_name, stats.trace_count, stats.area_km2, stats.mean, stats.rms
+                    ),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "volume": entry.meta.name,
+                    "stats": stats,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::InterpretGrid {
+                horizon_name,
+                mode,
+                volume_id,
+                il_min,
+                il_max,
+                xl_min,
+                xl_max,
+                z_min,
+                z_max,
+                il_step,
+                xl_step,
+                polygon_name,
+                seeds,
+                event,
+                min_correlation,
+                max_dip,
+                dip_guided,
+                snap_after_interpolate,
+                smooth_passes,
+                ..
+            } => {
+                let grid_mode = GridInterpMode::parse(&mode).ok_or_else(|| {
+                    format!(
+                        "Unknown grid interpretation mode '{mode}'. Use: track, snap_window, interpolate, smooth, clear"
+                    )
+                })?;
+                let entry = match volume_id {
+                    Some(id) => self
+                        .volumes
+                        .get(VolumeId(id))
+                        .ok_or_else(|| format!("VolumeId({id}) not found"))?
+                        .clone(),
+                    None => self.volumes.active().clone(),
+                };
+                let s = entry.store.survey().clone();
+                let poly_mask = if let Some(pname) = polygon_name.as_deref() {
+                    let p = self
+                        .polygons
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(pname))
+                        .ok_or_else(|| format!("Polygon '{pname}' not found"))?
+                        .clone();
+                    Some(p)
+                } else {
+                    None
+                };
+
+                let base_region = poly_mask
+                    .as_ref()
+                    .and_then(|p| InterpGridRegion::from_polygon(p, &s, 8))
+                    .unwrap_or_else(|| InterpGridRegion::full_survey(&s));
+                let region = InterpGridRegion {
+                    il_min: il_min.unwrap_or(base_region.il_min),
+                    il_max: il_max.unwrap_or(base_region.il_max),
+                    xl_min: xl_min.unwrap_or(base_region.xl_min),
+                    xl_max: xl_max.unwrap_or(base_region.xl_max),
+                    z_min: z_min.unwrap_or(base_region.z_min),
+                    z_max: z_max.unwrap_or(base_region.z_max),
+                    il_step: il_step.unwrap_or(1).max(1),
+                    xl_step: xl_step.unwrap_or(1).max(1),
+                }
+                .clamped(s.n_il(), s.n_xl(), s.n_z());
+
+                let track_event = match event.as_deref().unwrap_or("peak").to_ascii_lowercase().as_str() {
+                    "trough" | "negative" | "-" => TrackEvent::Trough,
+                    "zero_pos" | "zero_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+                    "zero_neg" | "zero_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+                    _ => TrackEvent::Peak,
+                };
+                let cfg = TrackerConfig {
+                    event: track_event,
+                    min_correlation: min_correlation.unwrap_or(0.68).clamp(0.25, 0.99),
+                    max_dip_samples: max_dip.unwrap_or(4).clamp(1, 16),
+                    ..Default::default()
+                };
+
+                let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+                let dip_pair = if dip_guided.unwrap_or(false) {
+                    let d_il = self
+                        .volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::DipInline)
+                        .map(|e| e.store.read_brick(TrcKeyZSampling::full(&s)));
+                    let d_xl = self
+                        .volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::DipCrossline)
+                        .map(|e| e.store.read_brick(TrcKeyZSampling::full(&s)));
+                    d_il.zip(d_xl)
+                } else {
+                    None
+                };
+
+                let h_idx = if let Some(pos) = self
+                    .horizons
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(&horizon_name))
+                {
+                    pos
+                } else {
+                    let cols: [[f32; 4]; 5] = [
+                        [1.0, 0.78, 0.22, 0.96],
+                        [0.35, 0.78, 1.0, 0.92],
+                        [0.34, 0.92, 0.62, 0.92],
+                        [0.98, 0.45, 0.72, 0.92],
+                        [0.78, 0.56, 1.0, 0.92],
+                    ];
+                    let col = cols[self.horizons.len() % cols.len()];
+                    self.horizons
+                        .push(Horizon3D::new(horizon_name.clone(), s.n_il(), s.n_xl(), col));
+                    self.horizons.len() - 1
+                };
+
+                let hor = &mut self.horizons[h_idx];
+                if let Some(seed_list) = seeds {
+                    for pt in seed_list {
+                        let si = (pt[0].round().max(0.0) as usize).min(s.n_il().saturating_sub(1));
+                        let sx = (pt[1].round().max(0.0) as usize).min(s.n_xl().saturating_sub(1));
+                        let sz = pt[2].clamp(0.0, s.n_z().saturating_sub(1) as f32);
+                        hor.seeds.push(SeedPoint {
+                            il_idx: si,
+                            xl_idx: sx,
+                            z_idx: sz,
+                        });
+                    }
+                }
+                let report = HorizonTracker::interpret_grid(
+                    &brick,
+                    hor,
+                    region,
+                    grid_mode,
+                    &cfg,
+                    poly_mask.as_ref(),
+                    dip_pair.as_ref().map(|(a, b)| (a, b)),
+                    snap_after_interpolate.unwrap_or(false),
+                    smooth_passes.unwrap_or(0),
+                );
+                let h_name = hor.name.clone();
+                flags.interp_changed = true;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "interpret_grid",
+                    format!(
+                        "Grid {} '{}' on IL[{}..{}] XL[{}..{}] Z[{}..{}] -> {} picks ({:.1}%)",
+                        report.mode,
+                        h_name,
+                        region.il_min,
+                        region.il_max,
+                        region.xl_min,
+                        region.xl_max,
+                        region.z_min,
+                        region.z_max,
+                        report.picked_in_grid,
+                        report.coverage_pct
+                    ),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "horizon_name": h_name,
+                    "volume": entry.meta.name,
+                    "report": report,
+                    "elapsed_ms": ms,
+                })
             }
 
             // Headless graceful handlers for desktop-UI-specific commands
@@ -2190,5 +2684,28 @@ impl<'a> DomainViewMut<'a> {
             }),
         };
         Ok((val, flags))
+    }
+}
+
+fn parse_hex_rgba(raw: &str) -> Option<[f32; 4]> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.92])
+    } else if s.len() == 8 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+        Some([
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+            a as f32 / 255.0,
+        ])
+    } else {
+        None
     }
 }

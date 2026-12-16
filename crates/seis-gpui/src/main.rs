@@ -110,6 +110,22 @@ impl Render for SeisWorkstation {
             }
         }
 
+        // Fan out any global 3D dirty flags into every open tab cache once per render pass and
+        // clear `dirty_frame` so a non-active 3D pane in 2-Up split mode never triggers an
+        // infinite GPU re-render loop.
+        if self.dirty_frame
+            || self.dirty_luts
+            || self.dirty_inline
+            || self.dirty_crossline
+            || self.dirty_zslice
+            || self.dirty_extra_slices
+            || self.dirty_interp
+            || self.dirty_geom
+        {
+            self.mark_frame_dirty();
+            self.dirty_frame = false;
+        }
+
         let tab_bar = self.render_viz_tab_bar(cx);
         let stage = self.render_viz_stage(window, cx);
 
@@ -303,6 +319,32 @@ impl Render for SeisWorkstation {
             .bg(c(BG_APP))
             .text_color(c(TEXT_PRIMARY))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                // If an active 3D drag left the viewport onto a neighboring pane, keep it
+                // responsive or cleanly release it if the mouse button is no longer held.
+                if let Some(action) = this.drag_action {
+                    let expected_btn = match action {
+                        state::DragAction::Orbit | state::DragAction::SlideSlice { .. } => {
+                            ev.pressed_button == Some(MouseButton::Left)
+                        }
+                        state::DragAction::Pan => matches!(
+                            ev.pressed_button,
+                            Some(MouseButton::Right) | Some(MouseButton::Middle)
+                        ),
+                    };
+                    if !expected_btn {
+                        this.drag_action = None;
+                        this.last_mouse_pos = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }
+                if this.colorbar_dragging && ev.pressed_button != Some(MouseButton::Left) {
+                    this.colorbar_dragging = false;
+                    this.last_interact_at = None;
+                    this.mark_frame_dirty();
+                    cx.notify();
+                }
                 let Some(handle) = this.active_resize else {
                     return;
                 };
@@ -348,8 +390,42 @@ impl Render for SeisWorkstation {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.active_resize.is_some() {
+                    let was_busy = this.active_resize.is_some()
+                        || this.drag_action.is_some()
+                        || this.colorbar_dragging
+                        || this.pending_pick_down.is_some();
+                    if was_busy {
                         this.active_resize = None;
+                        this.drag_action = None;
+                        this.colorbar_dragging = false;
+                        this.pending_pick_down = None;
+                        this.last_mouse_pos = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.drag_action.is_some() || this.rmb_down_pos.is_some() {
+                        this.drag_action = None;
+                        this.rmb_down_pos = None;
+                        this.last_mouse_pos = None;
+                        this.last_interact_at = None;
+                        this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.drag_action.is_some() {
+                        this.drag_action = None;
+                        this.last_mouse_pos = None;
+                        this.last_interact_at = None;
                         this.mark_frame_dirty();
                         cx.notify();
                     }
@@ -574,6 +650,7 @@ impl Render for SeisWorkstation {
                     }
                     "r" => {
                         this.camera.reset_isometric();
+                        this.sync_camera_to_active_3d_tab();
                         this.mark_frame_dirty();
                         cx.notify();
                     }
@@ -611,6 +688,12 @@ impl Render for SeisWorkstation {
                             this.status_msg = format!("Started new stick on '{}'", f.name);
                             cx.notify();
                         }
+                    }
+                    "enter" | "return"
+                        if this.interaction_mode == InteractionMode::PickPolygon =>
+                    {
+                        this.finish_or_new_polygon();
+                        cx.notify();
                     }
                     "escape" => {
                         // Layered Escape: close one overlay/state per press

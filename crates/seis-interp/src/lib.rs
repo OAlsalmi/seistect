@@ -6,11 +6,15 @@ pub mod hypothesis;
 pub mod mesh;
 pub mod oracles;
 pub mod pointset;
+pub mod polygon;
 pub mod well;
 
 pub use fault::{FaultStick, FaultSurface};
 pub use geobody::{Geobody3D, extract_geobodies};
-pub use horizon::{Horizon3D, HorizonTracker, SeedPoint, TrackEvent, TrackerConfig};
+pub use horizon::{
+    GridInterpMode, GridInterpReport, Horizon3D, HorizonTracker, InterpGridRegion, SeedPoint,
+    TrackEvent, TrackerConfig,
+};
 pub use horizon_ops::{
     HorizonAttrMode, HorizonAttributeMap, StratalRgbProbe, WheelerSection, build_wheeler_section,
     compute_derived_normalized_amplitude, compute_isopach, extract_horizon_attribute,
@@ -30,9 +34,12 @@ pub use oracles::{
 };
 pub use mesh::{
     InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry,
-    build_interp_geometry_with_geobodies, grid_to_scene,
+    build_interp_geometry_full, build_interp_geometry_with_geobodies, grid_to_scene,
 };
 pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
+pub use polygon::{
+    Polygon3D, PolygonMetrics, PolygonRoiStats, compute_polygon_roi_stats, triangulate_polygon_3d,
+};
 pub use well::{
     WellBore, WellLogCurve, WellMarker, generate_synthetic_well, generate_synthetic_wells,
     parse_las_2_0, parse_well_markers_txt,

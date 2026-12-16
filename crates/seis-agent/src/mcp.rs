@@ -549,6 +549,8 @@ impl McpServer {
                 geobody_visible: args.get("geobody_visible").and_then(|v| v.as_bool()),
                 pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 pointset_visible: args.get("pointset_visible").and_then(|v| v.as_bool()),
+                polygon_name: args.get("polygon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                polygon_visible: args.get("polygon_visible").and_then(|v| v.as_bool()),
                 pin_well_names: args.get("pin_well_names").and_then(|v| v.as_array()).map(|a| {
                     a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
                 }),
@@ -597,6 +599,83 @@ impl McpServer {
                 z: args["z"].as_f64().unwrap_or(0.0) as f32,
                 label: args["label"].as_str().unwrap_or("Target").to_string(),
             },
+            "seistect_manage_polygon" => {
+                let vertices = args.get("vertices").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let pa = p.as_array()?;
+                            if pa.len() >= 3 {
+                                Some([
+                                    pa[0].as_f64()? as f32,
+                                    pa[1].as_f64()? as f32,
+                                    pa[2].as_f64()? as f32,
+                                ])
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+                AgentCommand::ManagePolygon {
+                    action: args["action"].as_str().unwrap_or("list").to_string(),
+                    name: args["name"].as_str().unwrap_or("Polygon-1").to_string(),
+                    category: args.get("category").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    color_hex: args.get("color").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    closed: args.get("closed").and_then(|v| v.as_bool()),
+                    filled: args.get("filled").and_then(|v| v.as_bool()),
+                    visible: args.get("visible").and_then(|v| v.as_bool()),
+                    notes: args.get("notes").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    vertices,
+                }
+            }
+            "seistect_stats_polygon" => AgentCommand::StatsPolygon {
+                name: args["name"].as_str().unwrap_or("").to_string(),
+                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                z_min: args.get("z_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                z_max: args.get("z_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                half_window: args.get("half_window").and_then(|v| v.as_u64()).map(|v| v as usize),
+            },
+            "seistect_interpret_grid" => {
+                let seeds = args.get("seeds").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let pa = p.as_array()?;
+                            if pa.len() >= 3 {
+                                Some([
+                                    pa[0].as_f64()? as f32,
+                                    pa[1].as_f64()? as f32,
+                                    pa[2].as_f64()? as f32,
+                                ])
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+                AgentCommand::InterpretGrid {
+                    horizon_name: args["horizon_name"].as_str().unwrap_or("Grid Horizon").to_string(),
+                    mode: args["mode"].as_str().unwrap_or("track").to_string(),
+                    volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    il_min: args.get("il_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    il_max: args.get("il_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    xl_min: args.get("xl_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    xl_max: args.get("xl_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    z_min: args.get("z_min").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    z_max: args.get("z_max").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    il_step: args.get("il_step").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    xl_step: args.get("xl_step").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    polygon_name: args.get("polygon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    seeds,
+                    event: args.get("event").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    min_correlation: args.get("min_correlation").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    max_dip: args.get("max_dip").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    dip_guided: args.get("dip_guided").and_then(|v| v.as_bool()),
+                    snap_after_interpolate: args.get("snap_after_interpolate").and_then(|v| v.as_bool()),
+                    smooth_passes: args.get("smooth_passes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    show_grid_box: args.get("show_grid_box").and_then(|v| v.as_bool()),
+                }
+            }
             "seistect_set_crossplot" => {
                 let brush = args.get("brush").and_then(|v| v.as_array()).and_then(|a| {
                     if a.len() == 4 {
@@ -632,6 +711,7 @@ impl McpServer {
                 volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
                 horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 pointset_name: args.get("pointset_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                polygon_name: args.get("polygon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
             },
             "seistect_manage_slices" => AgentCommand::ManageSlices {
                 action: args["action"].as_str().unwrap_or("list").to_string(),
@@ -1164,6 +1244,8 @@ impl McpServer {
                         "geobody_visible": { "type": "boolean" },
                         "pointset_name": { "type": "string" },
                         "pointset_visible": { "type": "boolean" },
+                        "polygon_name": { "type": "string" },
+                        "polygon_visible": { "type": "boolean" },
                         "pin_well_names": { "type": "array", "items": { "type": "string" } },
                         "pin_log_tracks": { "type": "array", "items": { "type": "string" } }
                     }
@@ -1213,6 +1295,71 @@ impl McpServer {
                 }
             }),
             json!({
+                "name": "seistect_manage_polygon",
+                "description": "Delineate, draw, update, list, or delete general-purpose 3D polygons/polylines (salt domes, channels, bright spots, prospects, fault polygons, ROIs) in exact vertex order [il, xl, z] and render them live in 3D, 2D sections, and 2D maps.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["create", "add_vertices", "set_vertices", "update", "clear", "delete", "list"] },
+                        "name": { "type": "string", "description": "Polygon name (required except for action='list')" },
+                        "category": { "type": "string", "description": "Freeform tag, e.g. Salt, Channel, Prospect, Anomaly, ROI, FaultPolygon" },
+                        "color": { "type": "string", "description": "Optional hex color like '#38bdf8' or '#f59e0b'" },
+                        "closed": { "type": "boolean", "description": "True for closed polygon loop, false for open polyline" },
+                        "filled": { "type": "boolean", "description": "Render concave-safe translucent interior fill in 3D and 2D" },
+                        "visible": { "type": "boolean" },
+                        "notes": { "type": "string" },
+                        "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "Ordered [[il, xl, z], ...] survey grid coordinates" }
+                    },
+                    "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_stats_polygon",
+                "description": "Compute seismic or attribute amplitude statistics (mean, std, rms, p05/p95, area km², trace/voxel count) strictly inside a delineated Polygon3D footprint over [z_min..z_max] or around a horizon stratal window.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Name of an existing polygon" },
+                        "volume_id": { "type": "integer" },
+                        "z_min": { "type": "integer" },
+                        "z_max": { "type": "integer" },
+                        "horizon_name": { "type": "string", "description": "Optional horizon to extract a ±half_window stratal slice inside the polygon" },
+                        "half_window": { "type": "integer" }
+                    },
+                    "required": ["name"]
+                }
+            }),
+            json!({
+                "name": "seistect_interpret_grid",
+                "description": "Grid-based surface/horizon interpretation: select a 3D sub-grid [il_min..il_max, xl_min..xl_max, z_min..z_max] (and optional coarse il_step/xl_step or polygon_name mask) and run constrained tracking, windowed event snapping, harmonic grid interpolation (with optional seismic snap), localized smoothing, or localized clearing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string", "description": "Target horizon name (created automatically if it does not exist)" },
+                        "mode": { "type": "string", "enum": ["track", "snap_window", "interpolate", "smooth", "clear"] },
+                        "volume_id": { "type": "integer" },
+                        "il_min": { "type": "integer" },
+                        "il_max": { "type": "integer" },
+                        "xl_min": { "type": "integer" },
+                        "xl_max": { "type": "integer" },
+                        "z_min": { "type": "integer" },
+                        "z_max": { "type": "integer" },
+                        "il_step": { "type": "integer", "description": "Inline grid step (default 1; e.g. 10 for coarse interpretation grid)" },
+                        "xl_step": { "type": "integer", "description": "Crossline grid step (default 1)" },
+                        "polygon_name": { "type": "string", "description": "Optional polygon name to mask interpretation strictly inside the polygon" },
+                        "seeds": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "Optional control picks [[il, xl, z], ...]" },
+                        "event": { "type": "string", "enum": ["peak", "trough", "zero_pos", "zero_neg"] },
+                        "min_correlation": { "type": "number" },
+                        "max_dip": { "type": "integer" },
+                        "dip_guided": { "type": "boolean" },
+                        "snap_after_interpolate": { "type": "boolean" },
+                        "smooth_passes": { "type": "integer" },
+                        "show_grid_box": { "type": "boolean", "description": "Display the selected grid wireframe box in the live 3D/2D GUI" }
+                    },
+                    "required": ["horizon_name", "mode"]
+                }
+            }),
+            json!({
                 "name": "seistect_set_crossplot",
                 "description": "Configure petrophysical well-log crossplot X/Y curves and optional 2D highlight brush [x_min, x_max, y_min, y_max] (and optionally open the Crossplot window).",
                 "inputSchema": {
@@ -1239,15 +1386,16 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_export_artifact",
-                "description": "Export a 3D seismic volume to SEG-Y (.sgy), an interpreted horizon to ASCII XYZ (.txt), or a PointSet to ASCII.",
+                "description": "Export a 3D seismic volume to SEG-Y (.sgy), an interpreted horizon to ASCII XYZ (.txt), a PointSet to ASCII, or a delineated Polygon to ASCII/GeoJSON.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["segy", "horizon", "pointset"] },
+                        "kind": { "type": "string", "enum": ["segy", "horizon", "pointset", "polygon_ascii", "polygon_geojson"] },
                         "output_path": { "type": "string" },
                         "volume_id": { "type": "integer" },
                         "horizon_name": { "type": "string" },
-                        "pointset_name": { "type": "string" }
+                        "pointset_name": { "type": "string" },
+                        "polygon_name": { "type": "string" }
                     },
                     "required": ["kind", "output_path"]
                 }
@@ -1454,8 +1602,40 @@ mod tests {
             .unwrap();
         assert!(ver_rgt.contains("monotonicity_violation_pct"));
 
+        // 8b. Exercise Polygon delineation, polygon ROI stats, and Grid Surface Interpretation via MCP
+        let poly_resp = srv
+            .handle_line(
+                r##"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"seistect_manage_polygon","arguments":{"action":"create","name":"Salt-Pod","category":"Salt","color":"#38bdf8","closed":true,"filled":true,"vertices":[[4,4,18],[18,4,18],[18,18,18],[4,18,18]]}}}"##,
+            )
+            .unwrap();
+        assert!(poly_resp.contains("Salt-Pod"));
+        assert!(poly_resp.contains("area_km2"));
+
+        let poly_stats = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"seistect_stats_polygon","arguments":{"name":"Salt-Pod","z_min":12,"z_max":24}}}"#,
+            )
+            .unwrap();
+        assert!(poly_stats.contains("trace_count"));
+
+        let grid_snap = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"seistect_interpret_grid","arguments":{"horizon_name":"Grid-Top","mode":"snap_window","il_min":4,"il_max":20,"xl_min":4,"xl_max":20,"z_min":12,"z_max":26,"il_step":4,"xl_step":4,"event":"peak"}}}"#,
+            )
+            .unwrap();
+        assert!(grid_snap.contains("Grid-Top"));
+        assert!(grid_snap.contains("picked_in_grid"));
+
+        let grid_interp = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"seistect_interpret_grid","arguments":{"horizon_name":"Grid-Top","mode":"interpolate","il_min":4,"il_max":20,"xl_min":4,"xl_max":20,"z_min":12,"z_max":26,"polygon_name":"Salt-Pod","snap_after_interpolate":true,"smooth_passes":1}}}"#,
+            )
+            .unwrap();
+        assert!(grid_interp.contains("Salt-Pod"));
+        assert!(grid_interp.contains("coverage_pct"));
+
         // 9. Verify provenance log captured all autonomous steps
-        assert!(srv.headless_kernel().unwrap().provenance.len() >= 14);
+        assert!(srv.headless_kernel().unwrap().provenance.len() >= 18);
     }
 
     #[test]
@@ -1491,6 +1671,7 @@ mod tests {
                             horizons: &mut g.horizons,
                             faults: &mut g.faults,
                             point_sets: &mut g.point_sets,
+                            polygons: &mut g.polygons,
                             wells: &mut g.wells,
                             geobodies: &mut g.geobodies,
                             hypotheses: &mut g.hypotheses,

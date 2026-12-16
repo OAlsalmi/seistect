@@ -12,7 +12,10 @@ use seis_agent::{
     LiveBridgeShutdown, MutationFlags, ProvenanceEntry, default_socket_path,
     render_section_probe_png, serve_connection,
 };
-use seis_attrib::{DipConfig, compute_structure_tensor_dip};
+use seis_attrib::{
+    AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode,
+    compute_structure_tensor_dip, dip_steered_median_filter,
+};
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::run_autonomous_discovery_scan;
 use seis_io::{InMemoryVolume, SharedVolume, VolumeId, VolumeRole};
@@ -459,6 +462,477 @@ impl SeisWorkstation {
                 cx.notify();
                 return;
             }
+            AgentCommand::ComputeSweetnessDag => {
+                let store = self.volumes.primary_raw().store.clone();
+                let survey = store.survey().clone();
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Computing Sweetness (DAG)"),
+                    window,
+                    cx,
+                );
+                let (tx, rx) =
+                    async_channel::bounded::<Result<(seis_core::VolumeBrick, f32), String>>(1);
+                let reply_tx = call.reply_tx;
+                let s_bg = survey.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
+                    let dag = AttributeDag::preset_sweetness("raw");
+                    let mut map = std::collections::HashMap::new();
+                    map.insert("raw".to_string(), &brick);
+                    let mut engine = AttributeEngine::default();
+                    let res = dag
+                        .execute(&map, s_bg.z.step, &mut engine)
+                        .map(|out| (out, t_bg.elapsed().as_secs_f32() * 1000.0));
+                    let _ = tx.send_blocking(res);
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((out, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let id = this.register_or_spill_volume(
+                                    "Sweetness (DAG)",
+                                    VolumeRole::Attribute,
+                                    "RAM DAG",
+                                    "Envelope / sqrt(|InstFreq|)",
+                                    InMemoryVolume::new(survey, out),
+                                );
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Sweetness (Agent)", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "compute_sweetness_dag",
+                                    format!("Computed Sweetness volume (id={}) in {ms:.1} ms", id.0),
+                                    ms,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        volumes_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "compute_sweetness_dag",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({ "volume_id": id.0, "elapsed_ms": ms }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Sweetness background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::ComputeAttributeVolume {
+                input_volume_id,
+                operator,
+                output_name,
+                activate,
+                half_window,
+                low_hz,
+                high_hz,
+                freq_hz,
+                cycles,
+                phase_deg,
+                correlation,
+                max_filter_len,
+                il_stepout,
+                xl_stepout,
+                radius_xy,
+                smooth_xy,
+                smooth_z,
+                max_dip,
+            } => {
+                let in_entry = match *input_volume_id {
+                    Some(id) => match self.volumes.get(VolumeId(id)) {
+                        Some(e) => e.clone(),
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Input VolumeId({id}) not found"),
+                            ));
+                            return;
+                        }
+                    },
+                    None => self.volumes.active().clone(),
+                };
+                let s = in_entry.store.survey().clone();
+                let dt_ms = s.z.step.max(1.0);
+                let op_lc = operator.to_ascii_lowercase();
+                let in_name = in_entry.meta.name.clone();
+                let pfx = if in_name.contains("F3") {
+                    "F3".to_string()
+                } else {
+                    in_name
+                        .split('(')
+                        .next()
+                        .unwrap_or("Seis")
+                        .trim()
+                        .replace(' ', "_")
+                };
+                let output_name_c = output_name.clone();
+                let activate_c = *activate;
+                let (half_window, low_hz, high_hz, freq_hz, cycles, phase_deg, correlation) = (
+                    *half_window,
+                    *low_hz,
+                    *high_hz,
+                    *freq_hz,
+                    *cycles,
+                    *phase_deg,
+                    *correlation,
+                );
+                let (max_filter_len, il_stepout, xl_stepout, radius_xy, smooth_xy, smooth_z, max_dip) = (
+                    *max_filter_len,
+                    *il_stepout,
+                    *xl_stepout,
+                    *radius_xy,
+                    *smooth_xy,
+                    *smooth_z,
+                    *max_dip,
+                );
+
+                enum BgAttrResult {
+                    GstDipSet {
+                        base: String,
+                        prov: String,
+                        dip: seis_attrib::DipVolumeSet,
+                        ms: f32,
+                    },
+                    Single {
+                        name: String,
+                        role: VolumeRole,
+                        storage_tag: &'static str,
+                        prov: String,
+                        op_label: String,
+                        default_cmap: &'static str,
+                        symmetric: bool,
+                        brick: seis_core::VolumeBrick,
+                        ms: f32,
+                    },
+                }
+
+                // Validate operator eagerly before spawning background thread.
+                let single_spec = if op_lc == "gst_dip_set"
+                    || op_lc == "dip_set"
+                    || op_lc == "dip_steered_median"
+                    || op_lc == "dip_filter"
+                {
+                    None
+                } else {
+                    let parsed = match op_lc.as_str() {
+                        "envelope" => Ok((AttributeKind::Envelope, "Envelope".to_string(), VolumeRole::Attribute)),
+                        "rms" | "rms_energy" => {
+                            let hw = half_window.unwrap_or(6).clamp(1, 64);
+                            Ok((AttributeKind::RmsEnergy { half_window: hw }, format!("RMS_w{hw}"), VolumeRole::Attribute))
+                        }
+                        "sweetness" => Ok((AttributeKind::Sweetness, "Sweetness".to_string(), VolumeRole::Attribute)),
+                        "rai" | "relative_acoustic_impedance" => {
+                            let lc = low_hz.unwrap_or(6.0).clamp(2.0, 25.0);
+                            Ok((AttributeKind::RelativeAcousticImpedance { low_cut_hz: lc }, format!("RAI_{lc:.0}Hz"), VolumeRole::Attribute))
+                        }
+                        "gsd" | "spectral" => {
+                            let f = freq_hz.unwrap_or(20.0).clamp(2.0, 125.0);
+                            let c = cycles.unwrap_or(3.0).clamp(1.0, 20.0);
+                            let ph = phase_deg.unwrap_or(0.0).clamp(-180.0, 180.0);
+                            let corr = correlation.unwrap_or(false);
+                            let m = if corr { GsdMode::Correlation } else { GsdMode::Convolution };
+                            let mf = max_filter_len.unwrap_or(0.5).clamp(0.0, 2.0);
+                            let tag = if corr { "Corr" } else { "Conv" };
+                            Ok((
+                                AttributeKind::Gsd { freq_hz: f, cycles: c, phase_deg: ph, mode: m, max_filter_len: mf },
+                                format!("GSD_{f:.0}Hz_{c:.0}c_{tag}"),
+                                VolumeRole::Attribute,
+                            ))
+                        }
+                        "bandpass" | "bp" => {
+                            let lo = low_hz.unwrap_or(10.0).clamp(1.0, 120.0);
+                            let hi = high_hz.unwrap_or(45.0).clamp(lo + 2.0, 125.0);
+                            Ok((AttributeKind::Bandpass { low_hz: lo, high_hz: hi }, format!("BP_{lo:.0}_{hi:.0}Hz"), VolumeRole::Attribute))
+                        }
+                        "inst_freq" | "instantaneous_frequency" => Ok((AttributeKind::InstantaneousFrequency, "InstFreq".to_string(), VolumeRole::Attribute)),
+                        "inst_phase" | "instantaneous_phase" => Ok((AttributeKind::InstantaneousPhase, "InstPhase".to_string(), VolumeRole::Attribute)),
+                        "apparent_polarity" | "polarity" => Ok((AttributeKind::ApparentPolarity, "AppPolarity".to_string(), VolumeRole::Attribute)),
+                        "deriv1" | "first_derivative" => Ok((AttributeKind::FirstDerivative, "Deriv1".to_string(), VolumeRole::Attribute)),
+                        "deriv2" | "second_derivative" => Ok((AttributeKind::SecondDerivative, "Deriv2".to_string(), VolumeRole::Attribute)),
+                        "similarity" | "coherence" => {
+                            let il = il_stepout.unwrap_or(1).clamp(1, 4);
+                            let xl = xl_stepout.unwrap_or(1).clamp(1, 4);
+                            let zw = half_window.unwrap_or(6).clamp(1, 32);
+                            Ok((AttributeKind::Similarity { il_stepout: il, xl_stepout: xl, z_half_window: zw }, format!("Sim_{il}x{xl}x{zw}"), VolumeRole::StructureCoherence))
+                        }
+                        "dip_guided_variance" | "dip_var" => {
+                            let r = radius_xy.unwrap_or(1).clamp(1, 2);
+                            let zw = half_window.unwrap_or(4).clamp(1, 24);
+                            Ok((AttributeKind::DipGuidedVariance { radius_xy: r, z_half_window: zw }, format!("DipVar_r{r}_w{zw}"), VolumeRole::StructureCoherence))
+                        }
+                        "sobel" | "sobel_3d" => {
+                            let zw = half_window.unwrap_or(2).clamp(0, 16);
+                            Ok((AttributeKind::Sobel { z_half_window: zw }, format!("Sobel_w{zw}"), VolumeRole::StructureCoherence))
+                        }
+                        "chaos" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(4).clamp(1, 16);
+                            Ok((AttributeKind::Chaos { smooth_xy: sxy, smooth_z: sz }, format!("Chaos_{sxy}x{sz}"), VolumeRole::Attribute))
+                        }
+                        "curv_pos" | "curvature_pos" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
+                            Ok((AttributeKind::CurvatureMostPos { smooth_xy: sxy, smooth_z: sz }, format!("CurvPos_{sxy}x{sz}"), VolumeRole::Attribute))
+                        }
+                        "curv_neg" | "curvature_neg" => {
+                            let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                            let sz = smooth_z.unwrap_or(2).clamp(1, 16);
+                            Ok((AttributeKind::CurvatureMostNeg { smooth_xy: sxy, smooth_z: sz }, format!("CurvNeg_{sxy}x{sz}"), VolumeRole::Attribute))
+                        }
+                        other => Err(format!(
+                            "Unknown operator '{other}'. Supported: envelope, rms, sweetness, rai, gsd, bandpass, inst_freq, inst_phase, apparent_polarity, deriv1, deriv2, similarity, dip_guided_variance, sobel, chaos, curv_pos, curv_neg, dip_steered_median, gst_dip_set"
+                        )),
+                    };
+                    match parsed {
+                        Ok(spec) => Some(spec),
+                        Err(e) => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                            return;
+                        }
+                    }
+                };
+
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Computing 3D {op_lc}"),
+                    window,
+                    cx,
+                );
+                let (tx, rx) = async_channel::bounded::<BgAttrResult>(1);
+                let reply_tx = call.reply_tx;
+                let store = in_entry.store.clone();
+                let s_bg = s.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let in_brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
+                    let out = if op_lc == "gst_dip_set" || op_lc == "dip_set" {
+                        let sxy = smooth_xy.unwrap_or(2).clamp(1, 8);
+                        let sz = smooth_z.unwrap_or(4).clamp(1, 16);
+                        let md = max_dip.unwrap_or(3.0).clamp(0.5, 10.0);
+                        let base = output_name_c.unwrap_or_else(|| format!("{pfx}_GST_{sxy}x{sz}"));
+                        let dip = compute_structure_tensor_dip(
+                            &in_brick,
+                            &DipConfig {
+                                smooth_xy: sxy,
+                                smooth_z: sz,
+                                max_dip: md,
+                            },
+                        );
+                        BgAttrResult::GstDipSet {
+                            base,
+                            prov: format!("GST ({sxy}x{sz}) from {in_name}"),
+                            dip,
+                            ms: t_bg.elapsed().as_secs_f32() * 1000.0,
+                        }
+                    } else if op_lc == "dip_steered_median" || op_lc == "dip_filter" {
+                        let r = radius_xy.unwrap_or(1).clamp(1, 3);
+                        let out_name = output_name_c.unwrap_or_else(|| format!("{pfx}_DipMedian_r{r}"));
+                        let dip = compute_structure_tensor_dip(&in_brick, &DipConfig::default());
+                        let filtered = dip_steered_median_filter(&in_brick, &dip.dip_il, &dip.dip_xl, r);
+                        BgAttrResult::Single {
+                            name: out_name,
+                            role: VolumeRole::Attribute,
+                            storage_tag: "RAM DSM",
+                            prov: format!("Dip-Steered Median (r={r}) from {in_name}"),
+                            op_label: "dip_steered_median".into(),
+                            default_cmap: ColormapPreset::SeismicRwb.name(),
+                            symmetric: true,
+                            brick: filtered,
+                            ms: t_bg.elapsed().as_secs_f32() * 1000.0,
+                        }
+                    } else {
+                        let (kind, default_suffix, role) = single_spec.unwrap();
+                        let out_name = output_name_c.unwrap_or_else(|| format!("{pfx}_{default_suffix}"));
+                        let mut engine = AttributeEngine::default();
+                        let (out_brick, ms) = engine.compute_full_brick(&in_brick, &kind, dt_ms);
+                        BgAttrResult::Single {
+                            name: out_name,
+                            role,
+                            storage_tag: "RAM ATTR",
+                            prov: format!("{} from {in_name}", kind.display_name()),
+                            op_label: kind.display_name().to_string(),
+                            default_cmap: kind.default_colormap().name(),
+                            symmetric: kind.is_symmetric(),
+                            brick: out_brick,
+                            ms,
+                        }
+                    };
+                    let _ = tx.send_blocking(out);
+                });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(res) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let data = match res {
+                                    BgAttrResult::GstDipSet { base, prov, dip, ms } => {
+                                        let id_il = this.register_or_spill_volume(
+                                            format!("{base}_DipIL"),
+                                            VolumeRole::DipInline,
+                                            "RAM GST",
+                                            &prov,
+                                            InMemoryVolume::new(s.clone(), dip.dip_il),
+                                        );
+                                        let id_xl = this.register_or_spill_volume(
+                                            format!("{base}_DipXL"),
+                                            VolumeRole::DipCrossline,
+                                            "RAM GST",
+                                            &prov,
+                                            InMemoryVolume::new(s.clone(), dip.dip_xl),
+                                        );
+                                        let id_mag = this.register_or_spill_volume(
+                                            format!("{base}_DipMag"),
+                                            VolumeRole::DipMagnitude,
+                                            "RAM GST",
+                                            &prov,
+                                            InMemoryVolume::new(s.clone(), dip.dip_magnitude),
+                                        );
+                                        let id_coh = this.register_or_spill_volume(
+                                            format!("{base}_Coherence"),
+                                            VolumeRole::StructureCoherence,
+                                            "RAM GST",
+                                            &prov,
+                                            InMemoryVolume::new(s.clone(), dip.coherence),
+                                        );
+                                        let id_ch = this.register_or_spill_volume(
+                                            format!("{base}_Chaos"),
+                                            VolumeRole::Attribute,
+                                            "RAM GST",
+                                            &prov,
+                                            InMemoryVolume::new(s, dip.chaos),
+                                        );
+                                        if activate_c {
+                                            this.volumes.set_active(id_mag);
+                                        }
+                                        this.agent_ops_count += 1;
+                                        this.record_compute_duration("gst_dip_set", ms);
+                                        this.push_agent_provenance(
+                                            &actor,
+                                            "compute_attribute",
+                                            format!("Created 5 GST volumes '{base}_*'"),
+                                            ms,
+                                        );
+                                        json!({
+                                            "operator": "gst_dip_set",
+                                            "dip_il_id": id_il.0,
+                                            "dip_xl_id": id_xl.0,
+                                            "dip_mag_id": id_mag.0,
+                                            "coherence_id": id_coh.0,
+                                            "chaos_id": id_ch.0,
+                                            "activated": activate_c,
+                                            "elapsed_ms": ms,
+                                        })
+                                    }
+                                    BgAttrResult::Single {
+                                        name,
+                                        role,
+                                        storage_tag,
+                                        prov,
+                                        op_label,
+                                        default_cmap,
+                                        symmetric,
+                                        brick,
+                                        ms,
+                                    } => {
+                                        let id = this.register_or_spill_volume(
+                                            name.clone(),
+                                            role,
+                                            storage_tag,
+                                            &prov,
+                                            InMemoryVolume::new(s, brick),
+                                        );
+                                        if activate_c {
+                                            this.volumes.set_active(id);
+                                        }
+                                        this.agent_ops_count += 1;
+                                        this.record_compute_duration(&op_label, ms);
+                                        this.push_agent_provenance(
+                                            &actor,
+                                            "compute_attribute",
+                                            format!("Created '{name}' ({op_label})"),
+                                            ms,
+                                        );
+                                        json!({
+                                            "volume_id": id.0,
+                                            "name": name,
+                                            "operator": op_label,
+                                            "default_colormap": default_cmap,
+                                            "symmetric": symmetric,
+                                            "activated": activate_c,
+                                            "elapsed_ms": ms,
+                                        })
+                                    }
+                                };
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        volumes_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "compute_attribute",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(req_id, data));
+                                cx.notify();
+                            });
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Attribute background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             _ => {}
         }
 
@@ -504,19 +978,21 @@ impl SeisWorkstation {
                 distance,
                 reset,
             } => {
+                self.cancel_active_drags();
                 if reset {
                     self.camera.reset_isometric();
                 }
-                if let Some(y) = yaw_deg {
+                if let Some(y) = yaw_deg.filter(|v| v.is_finite()) {
                     self.camera.yaw = y.to_radians();
                 }
-                if let Some(p) = pitch_deg {
+                if let Some(p) = pitch_deg.filter(|v| v.is_finite()) {
                     self.camera.pitch = p.clamp(-85.0, 85.0).to_radians();
                 }
-                if let Some(d) = distance {
+                if let Some(d) = distance.filter(|v| v.is_finite()) {
                     self.camera.distance = d.clamp(0.4, 8.0);
                 }
-                self.dirty_frame = true;
+                self.sync_camera_to_3d_tabs();
+                self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
                     &actor,
@@ -608,7 +1084,7 @@ impl SeisWorkstation {
                     self.tile_split_mode = tile && self.viz_tabs.len() >= 2;
                 }
                 self.dirty_section_2d = true;
-                self.dirty_frame = true;
+                self.mark_frame_dirty();
 
                 let title = self
                     .active_viz_window()
@@ -838,7 +1314,7 @@ impl SeisWorkstation {
                 if let Some(dr) = drawer_open {
                     self.drawer_open = dr;
                 }
-                self.dirty_frame = true;
+                self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
                     &actor,
@@ -937,7 +1413,7 @@ impl SeisWorkstation {
                 self.dirty_luts = true;
                 self.dirty_section_2d = true;
                 self.section_2d_dirty_axes = [true, true, true];
-                self.dirty_frame = true;
+                self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
                     &actor,
@@ -980,6 +1456,8 @@ impl SeisWorkstation {
                 geobody_visible,
                 pointset_name,
                 pointset_visible,
+                polygon_name,
+                polygon_visible,
                 pin_well_names,
                 pin_log_tracks,
             } => {
@@ -1032,6 +1510,14 @@ impl SeisWorkstation {
                 {
                     p.visible = vis;
                 }
+                if let (Some(pln), Some(vis)) = (polygon_name.as_deref(), polygon_visible)
+                    && let Some(pl) = self
+                        .polygons
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(pln))
+                {
+                    pl.visible = vis;
+                }
                 if let Some(pwells) = pin_well_names {
                     let mut idxs = Vec::new();
                     for name in &pwells {
@@ -1051,7 +1537,7 @@ impl SeisWorkstation {
                 self.sync_runtime_into_active_tab();
                 self.dirty_interp = true;
                 self.dirty_section_2d = true;
-                self.dirty_frame = true;
+                self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
                     &actor,
@@ -1097,7 +1583,7 @@ impl SeisWorkstation {
                     self.add_crossplot_tab();
                 }
                 self.dirty_interp = true;
-                self.dirty_frame = true;
+                self.mark_frame_dirty();
                 let ms = t0.elapsed().as_secs_f32() * 1000.0;
                 self.push_agent_provenance(
                     &actor,
@@ -1153,6 +1639,7 @@ impl SeisWorkstation {
                     horizons: &mut self.horizons,
                     faults: &mut self.faults,
                     point_sets: &mut self.point_sets,
+                    polygons: &mut self.polygons,
                     wells: &mut self.wells,
                     geobodies: &mut self.geobodies,
                     hypotheses: &mut self.hypotheses,
@@ -1284,7 +1771,7 @@ impl SeisWorkstation {
                             sl.visible = vis;
                             self.sync_runtime_into_active_tab();
                             self.dirty_extra_slices = true;
-                            self.dirty_frame = true;
+                            self.mark_frame_dirty();
                             json!({
                                 "execution_mode": "live_desktop",
                                 "action": "set_visible",
@@ -1499,6 +1986,9 @@ impl SeisWorkstation {
                             "elapsed_ms": ms,
                         })),
                         "extra_slice_count": self.extra_slices.len(),
+                        "polygon_count": self.polygons.len(),
+                        "interp_grid": self.interp_grid,
+                        "show_interp_grid_box": self.show_interp_grid_box,
                     }),
                     MutationFlags::default(),
                 ))
@@ -1538,6 +2028,7 @@ impl SeisWorkstation {
                     horizons: &mut self.horizons,
                     faults: &mut self.faults,
                     point_sets: &mut self.point_sets,
+                    polygons: &mut self.polygons,
                     wells: &mut self.wells,
                     geobodies: &mut self.geobodies,
                     hypotheses: &mut self.hypotheses,
@@ -1575,6 +2066,7 @@ impl SeisWorkstation {
                 volume_id,
                 horizon_name,
                 pointset_name,
+                polygon_name,
             } => {
                 let resolved_path = {
                     let p = Path::new(&output_path);
@@ -1594,6 +2086,7 @@ impl SeisWorkstation {
                     horizons: &mut self.horizons,
                     faults: &mut self.faults,
                     point_sets: &mut self.point_sets,
+                    polygons: &mut self.polygons,
                     wells: &mut self.wells,
                     geobodies: &mut self.geobodies,
                     hypotheses: &mut self.hypotheses,
@@ -1608,9 +2101,100 @@ impl SeisWorkstation {
                         volume_id,
                         horizon_name,
                         pointset_name,
+                        polygon_name,
                     },
                     "live_desktop",
                 )
+            }
+
+            AgentCommand::InterpretGrid {
+                horizon_name,
+                mode,
+                volume_id,
+                il_min,
+                il_max,
+                xl_min,
+                xl_max,
+                z_min,
+                z_max,
+                il_step,
+                xl_step,
+                polygon_name,
+                seeds,
+                event,
+                min_correlation,
+                max_dip,
+                dip_guided,
+                snap_after_interpolate,
+                smooth_passes,
+                show_grid_box,
+            } => {
+                let mut view = DomainViewMut {
+                    volumes: &mut self.volumes,
+                    engine: &mut self.engine,
+                    horizons: &mut self.horizons,
+                    faults: &mut self.faults,
+                    point_sets: &mut self.point_sets,
+                    polygons: &mut self.polygons,
+                    wells: &mut self.wells,
+                    geobodies: &mut self.geobodies,
+                    hypotheses: &mut self.hypotheses,
+                    provenance: &mut self.agent_provenance,
+                    next_seq: &mut self.agent_next_seq,
+                };
+                let res = view.execute(
+                    &actor,
+                    AgentCommand::InterpretGrid {
+                        horizon_name,
+                        mode,
+                        volume_id,
+                        il_min,
+                        il_max,
+                        xl_min,
+                        xl_max,
+                        z_min,
+                        z_max,
+                        il_step,
+                        xl_step,
+                        polygon_name,
+                        seeds,
+                        event,
+                        min_correlation,
+                        max_dip,
+                        dip_guided,
+                        snap_after_interpolate,
+                        smooth_passes,
+                        show_grid_box,
+                    },
+                    "live_desktop",
+                );
+                if let Ok((ref val, _)) = res {
+                    if let Some(rep) = val.get("report") {
+                        let il_r = rep["il_range"].as_array();
+                        let xl_r = rep["xl_range"].as_array();
+                        let z_r = rep["z_range"].as_array();
+                        if let (Some(ir), Some(xr), Some(zr)) = (il_r, xl_r, z_r)
+                            && ir.len() == 2
+                            && xr.len() == 2
+                            && zr.len() == 2
+                        {
+                            self.interp_grid = seis_interp::InterpGridRegion {
+                                il_min: ir[0].as_u64().unwrap_or(0) as usize,
+                                il_max: ir[1].as_u64().unwrap_or(0) as usize,
+                                xl_min: xr[0].as_u64().unwrap_or(0) as usize,
+                                xl_max: xr[1].as_u64().unwrap_or(0) as usize,
+                                z_min: zr[0].as_u64().unwrap_or(0) as usize,
+                                z_max: zr[1].as_u64().unwrap_or(0) as usize,
+                                il_step: rep["il_step"].as_u64().unwrap_or(1) as usize,
+                                xl_step: rep["xl_step"].as_u64().unwrap_or(1) as usize,
+                            };
+                        }
+                    }
+                    if let Some(show_box) = show_grid_box {
+                        self.show_interp_grid_box = show_box;
+                    }
+                }
+                res
             }
 
             // Delegate all core geophysical / oracle / geobody / hypothesis / probe commands to shared DomainViewMut!
@@ -1621,6 +2205,7 @@ impl SeisWorkstation {
                     horizons: &mut self.horizons,
                     faults: &mut self.faults,
                     point_sets: &mut self.point_sets,
+                    polygons: &mut self.polygons,
                     wells: &mut self.wells,
                     geobodies: &mut self.geobodies,
                     hypotheses: &mut self.hypotheses,
@@ -1705,7 +2290,7 @@ impl SeisWorkstation {
             self.refresh_all_slices();
             self.dirty_section_2d = true;
             self.section_2d_dirty_axes = [true, true, true];
-            self.dirty_frame = true;
+            self.mark_frame_dirty();
         }
         if flags.interp_changed {
             self.has_unsaved_changes = true;
@@ -1723,14 +2308,14 @@ impl SeisWorkstation {
             self.normalize_all_window_vis();
             self.dirty_interp = true;
             self.dirty_section_2d = true;
-            self.dirty_frame = true;
+            self.mark_frame_dirty();
         }
         if flags.geobodies_changed {
             self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
             self.tree_open_geobodies = true;
             self.dirty_interp = true;
-            self.dirty_frame = true;
+            self.mark_frame_dirty();
         }
         if flags.hypotheses_changed {
             self.has_unsaved_changes = true;

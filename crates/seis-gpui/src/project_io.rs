@@ -7,8 +7,8 @@ use glam::Vec3;
 use seis_attrib::{AttributeKind, GsdMode};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SurvInfo};
 use seis_interp::{
-    FaultSurface, Geobody3D, GeologicalHypothesis, Horizon3D, PointSet3D, SeedPoint,
-    TrackerConfig, WellBore,
+    FaultSurface, Geobody3D, GeologicalHypothesis, Horizon3D, InterpGridRegion, PointSet3D,
+    Polygon3D, SeedPoint, TrackerConfig, WellBore,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RecentProjectEntry,
@@ -190,6 +190,8 @@ pub struct ProjectManifest {
     pub active_horizon: usize,
     pub active_fault: usize,
     pub active_pointset: usize,
+    #[serde(default)]
+    pub active_polygon: usize,
     pub active_well: usize,
     pub xplot_x_curve: String,
     pub xplot_y_curve: String,
@@ -234,12 +236,18 @@ pub struct WorkspaceLayoutState {
     pub tree_open_surfaces: bool,
     pub tree_open_faults: bool,
     pub tree_open_points: bool,
+    #[serde(default)]
+    pub tree_open_polygons: bool,
     pub tree_open_wells: bool,
     pub tree_open_geobodies: bool,
     pub tree_open_hypotheses: bool,
     pub tree_filter_compatible: bool,
     #[serde(default)]
     pub expanded_wells: Vec<bool>,
+    #[serde(default)]
+    pub interp_grid: Option<InterpGridRegion>,
+    #[serde(default)]
+    pub show_interp_grid_box: bool,
 }
 
 /// Compact horizon metadata written to `interp/horizons.json`; dense `z_grid` lives in a binary `.f32` file.
@@ -318,6 +326,8 @@ pub struct AutosaveSnapshot {
     pub z_idx: usize,
     pub faults: Vec<FaultSurface>,
     pub point_sets: Vec<PointSet3D>,
+    #[serde(default)]
+    pub polygons: Vec<Polygon3D>,
     pub hypotheses: Vec<GeologicalHypothesis>,
 }
 
@@ -735,11 +745,14 @@ impl SeisWorkstation {
             tree_open_surfaces: self.tree_open_surfaces,
             tree_open_faults: self.tree_open_faults,
             tree_open_points: self.tree_open_points,
+            tree_open_polygons: self.tree_open_polygons,
             tree_open_wells: self.tree_open_wells,
             tree_open_geobodies: self.tree_open_geobodies,
             tree_open_hypotheses: self.tree_open_hypotheses,
             tree_filter_compatible: self.tree_filter_compatible,
             expanded_wells: self.expanded_wells.clone(),
+            interp_grid: Some(self.interp_grid),
+            show_interp_grid_box: self.show_interp_grid_box,
         }
     }
 
@@ -816,6 +829,7 @@ impl SeisWorkstation {
             active_horizon: self.active_horizon,
             active_fault: self.active_fault,
             active_pointset: self.active_pointset,
+            active_polygon: self.active_polygon,
             active_well: self.active_well,
             xplot_x_curve: self.xplot_x_curve.clone(),
             xplot_y_curve: self.xplot_y_curve.clone(),
@@ -843,6 +857,11 @@ impl SeisWorkstation {
         write_json_atomic(
             &self.project.interp_dir().join("pointsets.json"),
             &self.point_sets,
+        )
+        .map_err(|e| e.to_string())?;
+        write_json_atomic(
+            &self.project.interp_dir().join("polygons.json"),
+            &self.polygons,
         )
         .map_err(|e| e.to_string())?;
         write_json_atomic(&self.project.interp_dir().join("wells.json"), &self.wells)
@@ -1030,6 +1049,8 @@ impl SeisWorkstation {
         let faults: Vec<FaultSurface> = read_json_or_default(&ws.interp_dir().join("faults.json"));
         let point_sets: Vec<PointSet3D> =
             read_json_or_default(&ws.interp_dir().join("pointsets.json"));
+        let polygons: Vec<Polygon3D> =
+            read_json_or_default(&ws.interp_dir().join("polygons.json"));
         let wells: Vec<WellBore> = read_json_or_default(&ws.interp_dir().join("wells.json"));
         let geobodies: Vec<Geobody3D> =
             read_json_or_default(&ws.interp_dir().join("geobodies.json"));
@@ -1117,6 +1138,7 @@ impl SeisWorkstation {
         } else {
             point_sets
         };
+        self.polygons = polygons;
         self.wells = wells;
         self.geobodies = geobodies;
         self.hypotheses = hypotheses;
@@ -1129,6 +1151,9 @@ impl SeisWorkstation {
         self.active_pointset = manifest
             .active_pointset
             .min(self.point_sets.len().saturating_sub(1));
+        self.active_polygon = manifest
+            .active_polygon
+            .min(self.polygons.len().saturating_sub(1));
         self.active_well = manifest
             .active_well
             .min(self.wells.len().saturating_sub(1));
@@ -1203,6 +1228,7 @@ impl SeisWorkstation {
             self.tree_open_surfaces = lay.tree_open_surfaces;
             self.tree_open_faults = lay.tree_open_faults;
             self.tree_open_points = lay.tree_open_points;
+            self.tree_open_polygons = lay.tree_open_polygons;
             self.tree_open_wells = lay.tree_open_wells;
             self.tree_open_geobodies = lay.tree_open_geobodies;
             self.tree_open_hypotheses = lay.tree_open_hypotheses;
@@ -1212,8 +1238,15 @@ impl SeisWorkstation {
             } else {
                 vec![true; self.wells.len()]
             };
+            self.interp_grid = lay
+                .interp_grid
+                .unwrap_or_else(|| InterpGridRegion::full_survey(&s))
+                .clamped(s.n_il(), s.n_xl(), s.n_z());
+            self.show_interp_grid_box = lay.show_interp_grid_box;
         } else {
             self.expanded_wells = vec![true; self.wells.len()];
+            self.interp_grid = InterpGridRegion::full_survey(&s);
+            self.show_interp_grid_box = false;
         }
 
         // Restore Agent Chat history & provenance
@@ -1293,6 +1326,7 @@ impl SeisWorkstation {
             z_idx: self.z_idx,
             faults: self.faults.clone(),
             point_sets: self.point_sets.clone(),
+            polygons: self.polygons.clone(),
             hypotheses: self.hypotheses.clone(),
         };
         let _ = write_json_atomic(&self.project.autosave_path(), &snap);
@@ -1316,6 +1350,13 @@ impl SeisWorkstation {
             if !snap.point_sets.is_empty() {
                 self.point_sets = snap.point_sets;
             }
+            if !snap.polygons.is_empty() {
+                self.polygons = snap.polygons;
+            }
+            if let Some(ig) = snap.layout.interp_grid {
+                self.interp_grid = ig.clamped(s.n_il(), s.n_xl(), s.n_z());
+            }
+            self.show_interp_grid_box = snap.layout.show_interp_grid_box;
             self.hypotheses = snap.hypotheses;
             if !snap.layout.viz_tabs.is_empty() {
                 self.viz_tabs = snap.layout.viz_tabs;
@@ -1522,6 +1563,20 @@ mod tests {
             }
             _ => panic!("expected assistant message"),
         }
+
+        // 3b. Polygons JSON roundtrip
+        let mut poly = Polygon3D::new("Salt Dome Outline", "Salt", [0.22, 0.74, 0.97, 0.95]);
+        poly.add_vertex(4.0, 4.0, 20.0);
+        poly.add_vertex(16.0, 4.0, 20.0);
+        poly.add_vertex(16.0, 14.0, 20.0);
+        poly.add_vertex(4.0, 14.0, 20.0);
+        write_json_atomic(&ws.interp_dir().join("polygons.json"), &vec![poly.clone()]).unwrap();
+        let reloaded_polys: Vec<Polygon3D> =
+            read_json_or_default(&ws.interp_dir().join("polygons.json"));
+        assert_eq!(reloaded_polys.len(), 1);
+        assert_eq!(reloaded_polys[0].name, "Salt Dome Outline");
+        assert_eq!(reloaded_polys[0].category, "Salt");
+        assert_eq!(reloaded_polys[0].vertices.len(), 4);
 
         drop(ws);
         let _ = fs::remove_dir_all(&tmp);

@@ -55,7 +55,7 @@ impl ToolCategory {
         match s.trim().to_ascii_lowercase().as_str() {
             "core" => Some(Self::Core),
             "attributes" | "attrib" | "spectral" | "gsd" | "rgb" => Some(Self::Attributes),
-            "interpretation" | "interp" | "horizons" | "faults" | "picks" => {
+            "interpretation" | "interp" | "horizons" | "faults" | "picks" | "polygons" | "grid" => {
                 Some(Self::Interpretation)
             }
             "wells" | "logs" | "petrophysics" | "crossplot" => Some(Self::Wells),
@@ -91,11 +91,14 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_check_attribute_qc_gate" => ToolCategory::Attributes,
 
         "seistect_track_horizon"
+        | "seistect_interpret_grid"
         | "seistect_extract_horizon_attribute"
         | "seistect_verify_horizon"
         | "seistect_manage_horizon"
         | "seistect_add_fault_stick"
-        | "seistect_add_point_pick" => ToolCategory::Interpretation,
+        | "seistect_add_point_pick"
+        | "seistect_manage_polygon"
+        | "seistect_stats_polygon" => ToolCategory::Interpretation,
 
         "seistect_sample_along_well"
         | "seistect_verify_well_tie"

@@ -5,8 +5,9 @@ use seis_core::{ColormapPreset, SurvInfo};
 
 use crate::fault::FaultSurface;
 use crate::geobody::Geobody3D;
-use crate::horizon::Horizon3D;
+use crate::horizon::{Horizon3D, InterpGridRegion};
 use crate::pointset::PointSet3D;
+use crate::polygon::{Polygon3D, triangulate_polygon_3d};
 use crate::well::WellBore;
 
 /// Lit 3D mesh vertex (matches `seis-render`'s `vs_mesh` layout).
@@ -91,6 +92,33 @@ pub fn build_interp_geometry_with_geobodies(
     point_sets: &[PointSet3D],
     geobodies: &[Geobody3D],
 ) -> InterpSceneGeometry {
+    build_interp_geometry_full(
+        survey,
+        z_exaggeration,
+        horizons,
+        max_fault_tear,
+        faults,
+        wells,
+        point_sets,
+        geobodies,
+        &[],
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_interp_geometry_full(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    max_fault_tear: f32,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    point_sets: &[PointSet3D],
+    geobodies: &[Geobody3D],
+    polygons: &[Polygon3D],
+    interp_grid_box: Option<InterpGridRegion>,
+) -> InterpSceneGeometry {
     let mut out = InterpSceneGeometry::default();
 
     for h in horizons {
@@ -117,6 +145,14 @@ pub fn build_interp_geometry_with_geobodies(
         if gb.visible {
             append_geobody_geometry(survey, z_exaggeration, gb, &mut out);
         }
+    }
+    for poly in polygons {
+        if poly.visible {
+            append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
+        }
+    }
+    if let Some(grid_box) = interp_grid_box {
+        append_interp_grid_box_geometry(survey, z_exaggeration, grid_box, &mut out);
     }
     out
 }
@@ -576,6 +612,143 @@ fn append_geobody_geometry(
             out.mesh_indices
                 .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
+    }
+}
+
+fn append_polygon_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    poly: &Polygon3D,
+    out: &mut InterpSceneGeometry,
+) {
+    let n = poly.vertices.len();
+    if n == 0 {
+        return;
+    }
+    let pts: Vec<Vec3> = poly
+        .vertices
+        .iter()
+        .map(|&[il, xl, z]| grid_to_scene(survey, il, xl, z, z_exag))
+        .collect();
+    let line_col = [poly.color[0], poly.color[1], poly.color[2], 1.0];
+    let fill_col = [poly.color[0], poly.color[1], poly.color[2], (poly.color[3] * 0.42).clamp(0.18, 0.55)];
+
+    // Crisp outline segments
+    if n >= 2 {
+        let segs = if poly.closed && n >= 3 { n } else { n - 1 };
+        for i in 0..segs {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            out.line_vertices.push(InterpLineVertex {
+                pos: a.to_array(),
+                color: line_col,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: b.to_array(),
+                color: line_col,
+            });
+        }
+    }
+
+    // Small 3D crosshairs at vertices
+    let r = 0.015;
+    for &p in &pts {
+        for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p - axis).to_array(),
+                color: line_col,
+            });
+            out.line_vertices.push(InterpLineVertex {
+                pos: (p + axis).to_array(),
+                color: line_col,
+            });
+        }
+    }
+
+    // Concave-safe ear-clipped translucent fill mesh when closed & filled
+    if poly.closed && poly.filled && n >= 3 {
+        let (normal, tris) = triangulate_polygon_3d(&pts);
+        if !tris.is_empty() {
+            let base = out.mesh_vertices.len() as u32;
+            for &p in &pts {
+                out.mesh_vertices.push(InterpMeshVertex {
+                    pos: p.to_array(),
+                    normal: normal.to_array(),
+                    color: fill_col,
+                });
+            }
+            for [a, b, c] in tris {
+                out.mesh_indices.extend_from_slice(&[
+                    base + a as u32,
+                    base + b as u32,
+                    base + c as u32,
+                ]);
+            }
+        }
+    }
+}
+
+fn append_interp_grid_box_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    reg: InterpGridRegion,
+    out: &mut InterpSceneGeometry,
+) {
+    let reg = reg.clamped(survey.n_il(), survey.n_xl(), survey.n_z());
+    let il0 = reg.il_min as f32;
+    let il1 = reg.il_max as f32;
+    let xl0 = reg.xl_min as f32;
+    let xl1 = reg.xl_max as f32;
+    let z0 = reg.z_min as f32;
+    let z1 = reg.z_max as f32;
+
+    let c = [
+        grid_to_scene(survey, il0, xl0, z0, z_exag), // 0
+        grid_to_scene(survey, il1, xl0, z0, z_exag), // 1
+        grid_to_scene(survey, il1, xl1, z0, z_exag), // 2
+        grid_to_scene(survey, il0, xl1, z0, z_exag), // 3
+        grid_to_scene(survey, il0, xl0, z1, z_exag), // 4
+        grid_to_scene(survey, il1, xl0, z1, z_exag), // 5
+        grid_to_scene(survey, il1, xl1, z1, z_exag), // 6
+        grid_to_scene(survey, il0, xl1, z1, z_exag), // 7
+    ];
+    let box_col = [0.22, 0.88, 1.0, 0.95];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    for (a, b) in edges {
+        out.line_vertices.push(InterpLineVertex {
+            pos: c[a].to_array(),
+            color: box_col,
+        });
+        out.line_vertices.push(InterpLineVertex {
+            pos: c[b].to_array(),
+            color: box_col,
+        });
+    }
+
+    // Draw subtle mid-Z grid lattice lines when coarse stepping is configured
+    let z_mid = 0.5 * (z0 + z1);
+    let lattice_col = [0.22, 0.88, 1.0, 0.42];
+    let il_step = reg.il_step.max(((reg.il_max - reg.il_min) / 10).max(1));
+    let xl_step = reg.xl_step.max(((reg.xl_max - reg.xl_min) / 10).max(1));
+    let mut il = reg.il_min + il_step;
+    while il < reg.il_max {
+        let a = grid_to_scene(survey, il as f32, xl0, z_mid, z_exag);
+        let b = grid_to_scene(survey, il as f32, xl1, z_mid, z_exag);
+        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: lattice_col });
+        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: lattice_col });
+        il += il_step;
+    }
+    let mut xl = reg.xl_min + xl_step;
+    while xl < reg.xl_max {
+        let a = grid_to_scene(survey, il0, xl as f32, z_mid, z_exag);
+        let b = grid_to_scene(survey, il1, xl as f32, z_mid, z_exag);
+        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: lattice_col });
+        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: lattice_col });
+        xl += xl_step;
     }
 }
 
