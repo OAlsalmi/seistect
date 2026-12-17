@@ -42,11 +42,11 @@ pub struct SavedVolumeEntry {
 }
 
 fn default_grad_weight() -> f32 {
-    0.42
+    0.0
 }
 
 fn default_shadow_strength() -> f32 {
-    0.55
+    0.22
 }
 
 fn default_true() -> bool {
@@ -1159,7 +1159,7 @@ impl SeisWorkstation {
         self.vol_render.enabled = manifest.vol_render.enabled;
         self.vol_render.deadband = manifest.vol_render.deadband.clamp(0.0, 0.95);
         self.vol_render.density = manifest.vol_render.density.clamp(0.1, 10.0);
-        self.vol_render.steps = manifest.vol_render.steps.clamp(32, 1024);
+        self.vol_render.steps = manifest.vol_render.steps.clamp(64, 2048);
         self.vol_render.crop_il = manifest.vol_render.crop_il;
         self.vol_render.crop_xl = manifest.vol_render.crop_xl;
         self.vol_render.crop_z = manifest.vol_render.crop_z;

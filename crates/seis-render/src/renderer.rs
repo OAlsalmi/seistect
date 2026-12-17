@@ -158,16 +158,16 @@ impl Default for VolumeRenderParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            deadband: 0.38,
-            density: 2.4,
-            steps: 512,
+            deadband: 0.44,
+            density: 1.65,
+            steps: 1024,
             crop_il: [0.0, 1.0],
             crop_xl: [0.0, 1.0],
             crop_z: [0.0, 1.0],
             survey_half: Vec3::new(0.5, 0.35, 0.5),
             opacity_mode: VolumeOpacityMode::BrightSpotsVCurve,
-            gradient_weight: 0.25,
-            shadow_strength: 0.62,
+            gradient_weight: 0.0,
+            shadow_strength: 0.22,
             tricubic: true,
             empty_space_skipping: true,
         }
@@ -1783,7 +1783,7 @@ impl SeismicRenderer {
 
             // Adaptive sub-voxel step size: 0.5 voxel on refined frames (2x Nyquist!), 0.9 voxel in fast preview
             let voxel_step_mult = if params.volume.steps <= 160 { 0.90 } else { 0.50 };
-            let max_steps = params.volume.steps.clamp(96, 960) as f32;
+            let max_steps = params.volume.steps.clamp(96, 2048) as f32;
 
             let (use_pool, pool_params, survey_voxels) = match &self.brick_pool {
                 Some(pool) if pool.resident_count() > 0 => {
@@ -1943,7 +1943,7 @@ impl SeismicRenderer {
     }
 }
 
-const PREINT_DIM: usize = 128;
+const PREINT_DIM: usize = 256;
 const PREINT_REF_STEP_WORLD: f32 = 0.004;
 
 /// Exact 8-substep front-to-back analytical slab pre-integration table (`128x128` `Rgba16Float`)
@@ -1957,8 +1957,12 @@ fn build_preint_table_f16(
     let lut = mapper.build_lut_256();
     let db = deadband.clamp(0.0, 0.96);
     let inv_d = 1.0 / (1.0 - db).max(0.04);
-    let dens = density.max(0.05) * 24.0;
+    // OpendTect-calibrated volumetric extinction: translucent enough to inspect multi-horizon
+    // 3D geology without clogging into an opaque solid brick of fog.
+    let dens = density.max(0.05) * 9.0;
     let is_sym = mapper.symmetric;
+    let lift_petrel_peaks = matches!(mapper.preset, seis_core::ColormapPreset::PetrelRwb)
+        && mode != VolumeOpacityMode::SolidSubvolume;
 
     // Precompute linear RGB + extinction tau(u) over 256 table points
     let mut tf_rgb = [[0.0f32; 3]; 256];
@@ -1966,17 +1970,32 @@ fn build_preint_table_f16(
     for i in 0..256 {
         let t = i as f32 / 255.0;
         let px = lut[i];
-        tf_rgb[i] = [
-            (px[0] as f32 / 255.0).powf(2.2),
-            (px[1] as f32 / 255.0).powf(2.2),
-            (px[2] as f32 / 255.0).powf(2.2),
-        ];
+        let mut r = (px[0] as f32 / 255.0).powf(2.2);
+        let mut g = (px[1] as f32 / 255.0).powf(2.2);
+        let mut b = (px[2] as f32 / 255.0).powf(2.2);
+
+        // In PetrelRwb, positive peaks are jet charcoal (0.02, 0.03, 0.05) which read crisply
+        // against white zero-crossings on 2D slices & SolidSubvolume, but become invisible
+        // black-on-black mud in transparent 3D clouds on a dark studio canvas. Map dark peaks
+        // smoothly onto luminous ice-steel-blue in transparent volumetric modes!
+        if lift_petrel_peaks {
+            let peak_t = if mapper.reverse { 1.0 - t } else { t };
+            if peak_t > 0.54 {
+                let p = ((peak_t - 0.54) / 0.46).clamp(0.0, 1.0);
+                // Smooth crisp Ice-Cyan -> Electric Cobalt-Ice luminance ramp (linear light)
+                r = (0.48 - 0.34 * p).max(0.06);
+                g = (0.64 - 0.14 * p).max(0.28);
+                b = 0.88 + 0.12 * p;
+            }
+        }
+        tf_rgb[i] = [r, g, b];
         let lut_a = px[3] as f32 / 255.0;
         let op = match mode {
             VolumeOpacityMode::BrightSpotsVCurve => {
                 let mag = if is_sym { (2.0 * t - 1.0).abs() } else { t };
                 let s = ((mag - db) * inv_d).clamp(0.0, 1.0);
-                s * s * (3.0 - 2.0 * s)
+                // OpendTect-style gentle power ramp: smooth fade at reflector flanks, crisp peaks!
+                s * s * s
             }
             VolumeOpacityMode::PeaksOnly => {
                 let s = (((2.0 * t - 1.0) - db) * inv_d).clamp(0.0, 1.0);
@@ -1989,7 +2008,7 @@ fn build_preint_table_f16(
             VolumeOpacityMode::SculptedAnomalies => {
                 let mag = if is_sym { (2.0 * t - 1.0).abs() } else { t };
                 let s = ((mag - db) * inv_d).clamp(0.0, 1.0);
-                s * s * s
+                s * s * s * s
             }
             VolumeOpacityMode::SolidSubvolume => 1.0,
         };

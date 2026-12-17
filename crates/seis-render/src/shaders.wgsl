@@ -154,9 +154,41 @@ fn normalize_seismic_val(val: f32, clip_min: f32, clip_max: f32, soft: f32, is_s
     return clamp((val - clip_min) / span, 0.0, 1.0);
 }
 
+fn eval_slice_color_at(uv: vec2<f32>) -> vec4<f32> {
+    let val = sample_r32_bicubic(u_prim_tex, uv, u_slice.smooth_interp);
+    let t = normalize_seismic_val(
+        val,
+        u_slice.prim_clip_min,
+        u_slice.prim_clip_max,
+        u_slice.gain_params.x,
+        u_slice.gain_params.y,
+    );
+    // u_slice_lut & u_ovl_lut use Rgba8UnormSrgb -> hardware decodes straight to linear light!
+    var col = textureSampleLevel(u_slice_lut, u_lut_sampler, vec2<f32>(t, 0.5), 0.0);
+    col.a = col.a * u_slice.prim_opacity;
+
+    if (u_slice.ovl_enabled != 0u && u_slice.ovl_opacity > 0.001) {
+        let ov = sample_r32_bicubic(u_ovl_tex, uv, u_slice.smooth_interp);
+        let ot = normalize_seismic_val(
+            ov,
+            u_slice.ovl_clip_min,
+            u_slice.ovl_clip_max,
+            u_slice.gain_params.z,
+            u_slice.gain_params.w,
+        );
+        let ocol = textureSampleLevel(u_ovl_lut, u_lut_sampler, vec2<f32>(ot, 0.5), 0.0);
+        let alpha = clamp(ocol.a * u_slice.ovl_opacity, 0.0, 1.0);
+        let rgb = mix(col.rgb, ocol.rgb, alpha);
+        col = vec4<f32>(rgb, max(col.a, alpha));
+    }
+    return col;
+}
+
 @fragment
 fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
-    let duv = max(fwidth(in.uv), vec2<f32>(1e-5));
+    let d_uv_x = dpdx(in.uv);
+    let d_uv_y = dpdy(in.uv);
+    let duv = max(abs(d_uv_x) + abs(d_uv_y), vec2<f32>(1e-5));
     let px_edge = min(
         min(in.uv.x, 1.0 - in.uv.x) / duv.x,
         min(in.uv.y, 1.0 - in.uv.y) / duv.y,
@@ -166,31 +198,32 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb_to_linear(u_slice.border_color.rgb), 1.0);
     }
 
-    let val = sample_r32_bicubic(u_prim_tex, in.uv, u_slice.smooth_interp);
-    let t = normalize_seismic_val(
-        val,
-        u_slice.prim_clip_min,
-        u_slice.prim_clip_max,
-        u_slice.gain_params.x,
-        u_slice.gain_params.y,
-    );
-    // u_slice_lut & u_ovl_lut use Rgba8UnormSrgb -> hardware decodes straight to linear light!
-    var col = textureSample(u_slice_lut, u_lut_sampler, vec2<f32>(t, 0.5));
-    col.a = col.a * u_slice.prim_opacity;
+    // Screen-space anisotropic RGSS supersampling in linear HDR light when minified at oblique
+    // 3D angles (eliminates sub-pixel dotted moire on thin dipping seismic reflectors while
+    // preserving full reflector polarity contrast!).
+    let tex_dims = vec2<f32>(textureDimensions(u_prim_tex, 0));
+    let footprint = max(length(d_uv_x * tex_dims), length(d_uv_y * tex_dims));
 
-    if (u_slice.ovl_enabled != 0u && u_slice.ovl_opacity > 0.001) {
-        let ov = sample_r32_bicubic(u_ovl_tex, in.uv, u_slice.smooth_interp);
-        let ot = normalize_seismic_val(
-            ov,
-            u_slice.ovl_clip_min,
-            u_slice.ovl_clip_max,
-            u_slice.gain_params.z,
-            u_slice.gain_params.w,
+    var col: vec4<f32>;
+    if (footprint > 0.78 && u_slice.smooth_interp != 0u) {
+        let offs = array<vec2<f32>, 4>(
+            vec2<f32>(-0.375, -0.125),
+            vec2<f32>( 0.125, -0.375),
+            vec2<f32>( 0.375,  0.125),
+            vec2<f32>(-0.125,  0.375),
         );
-        let ocol = textureSample(u_ovl_lut, u_lut_sampler, vec2<f32>(ot, 0.5));
-        let alpha = clamp(ocol.a * u_slice.ovl_opacity, 0.0, 1.0);
-        let rgb = mix(col.rgb, ocol.rgb, alpha);
-        col = vec4<f32>(rgb, max(col.a, alpha));
+        var acc = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            let suv = clamp(
+                in.uv + d_uv_x * offs[i].x + d_uv_y * offs[i].y,
+                vec2<f32>(0.0),
+                vec2<f32>(1.0),
+            );
+            acc = acc + eval_slice_color_at(suv);
+        }
+        col = acc * 0.25;
+    } else {
+        col = eval_slice_color_at(in.uv);
     }
 
     if (col.a < 0.01) {
@@ -560,6 +593,12 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
     let hit = intersect_aabb(ro, rd, u_vol.crop_min.xyz, u_vol.crop_max.xyz);
     let t_start = max(hit.x, 0.0);
 
+    // Precompute screen-space entry-point derivatives in uniform control flow for anisotropic
+    // RGSS anti-aliasing of SolidSubvolume (Mode 4) chair-cut faces!
+    let entry_pos = ro + rd * (t_start + 1e-4);
+    let d_entry_x = dpdx(entry_pos);
+    let d_entry_y = dpdy(entry_pos);
+
     // Clamp ray exit cleanly against opaque Pass-1 scene depth (slices, horizons, wells).
     let px = clamp(
         vec2<i32>(floor(in.clip_pos.xy)),
@@ -598,13 +637,37 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
     let key_dir = normalize(vec3<f32>(0.50, 0.80, 0.34));
     let view_dir = -rd;
 
-    // Mode 4: Petrel Solid Subvolume / Chair-Cut Block -> razor-sharp tricubic cut faces with studio lighting!
+    // Mode 4: OpendTect/Petrel Solid Subvolume / Chair-Cut Block -> razor-sharp tricubic +
+    // anisotropic RGSS anti-aliased cut faces with clean studio lighting!
     if (opacity_mode == 4u) {
-        let pos = ro + rd * (t_start + 1e-4);
-        let suvw = world_to_survey_uvw(pos);
-        let val = sample_volume_at(suvw, vol_dims, use_tricubic, use_pool);
-        let t_norm = eval_scalar_norm(val);
-        let base_lin = textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(t_norm, 0.5), 0.0).rgb;
+        let pos = entry_pos;
+        let eff_dims = select(vol_dims, max(u_vol.survey_voxels.xyz, vec3<f32>(2.0)), use_pool);
+        let suvw0 = world_to_survey_uvw(pos);
+        let duvw_x = world_to_survey_uvw(pos + d_entry_x) - suvw0;
+        let duvw_y = world_to_survey_uvw(pos + d_entry_y) - suvw0;
+        let footprint = max(length(duvw_x * eff_dims), length(duvw_y * eff_dims));
+
+        var base_lin = vec3<f32>(0.0);
+        // Clamp upper footprint (< 3.5) so 2x2 quads straddling box corners never blur across faces!
+        if (footprint > 0.78 && footprint < 3.5) {
+            let offs = array<vec2<f32>, 4>(
+                vec2<f32>(-0.375, -0.125),
+                vec2<f32>( 0.125, -0.375),
+                vec2<f32>( 0.375,  0.125),
+                vec2<f32>(-0.125,  0.375),
+            );
+            for (var i = 0; i < 4; i = i + 1) {
+                let sp = pos + d_entry_x * offs[i].x + d_entry_y * offs[i].y;
+                let sv = sample_volume_at(world_to_survey_uvw(sp), vol_dims, use_tricubic, use_pool);
+                let tn = eval_scalar_norm(sv);
+                base_lin = base_lin + textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(tn, 0.5), 0.0).rgb;
+            }
+            base_lin = base_lin * 0.25;
+        } else {
+            let val = sample_volume_at(suvw0, vol_dims, use_tricubic, use_pool);
+            let t_norm = eval_scalar_norm(val);
+            base_lin = textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(t_norm, 0.5), 0.0).rgb;
+        }
 
         // Compute exact outward normal of the cropped box face we entered
         let d_min = abs(pos - u_vol.crop_min.xyz);
@@ -623,12 +686,13 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         if (dot(n_face, view_dir) < 0.0) {
             n_face = -n_face;
         }
-        let diff = clamp((dot(n_face, key_dir) + 0.55) / 1.55, 0.0, 1.0);
-        let lit = base_lin * (0.48 + 0.58 * diff);
+        let diff = clamp((dot(n_face, key_dir) + 0.65) / 1.65, 0.0, 1.0);
+        let lit = base_lin * (0.58 + 0.48 * diff);
         return vec4<f32>(lit, 1.0);
     }
 
-    // Constant physical voxel-space step size along ray direction (exact Nyquist 0.5-voxel stepping!).
+    // OpendTect-style guaranteed full-ray traversal: compute exact voxel span across [t_start..t_end]
+    // and adapt `dt = ray_len / num_steps` up to 2048 steps so rays NEVER terminate mid-volume!
     let tex_span_uvw = max(u_vol.tex_max.xyz - u_vol.tex_min.xyz, vec3<f32>(1e-5));
     let tex_span_world = max(tex_span_uvw * (2.0 * u_vol.survey_half.xyz), vec3<f32>(1e-4));
     let voxel_world = select(
@@ -640,13 +704,15 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         tex_span_uvw / vol_dims,
         vec3<f32>(1.0) / max(u_vol.survey_voxels.xyz, vec3<f32>(2.0)),
         use_pool,
-    ) * 1.35;
+    ) * 1.80;
     let ray_voxels_per_world = length(rd / max(voxel_world, vec3<f32>(1e-5)));
     let step_voxels = clamp(u_vol.tex_min.w, 0.35, 1.5);
-    let dt = step_voxels / max(ray_voxels_per_world, 1.0);
+    let max_steps = clamp(u32(u_vol.crop_max.w), 96u, 2048u);
+    let ray_len_world = t_end - t_start;
+    let desired_steps = ceil((ray_len_world * ray_voxels_per_world) / step_voxels);
+    let num_steps_f = clamp(desired_steps, 32.0, f32(max_steps));
+    let dt = ray_len_world / num_steps_f;
     let ref_dt = max(u_vol.survey_half.w, 1e-4);
-    let dt_ratio = dt / ref_dt;
-    let max_steps = clamp(u32(u_vol.crop_max.w), 64u, 960u);
 
     let val_span = max(u_vol.clip_max - u_vol.clip_min, 1e-6);
     let grad_weight = clamp(u_vol.viewport_size.z, 0.0, 1.0);
@@ -658,45 +724,50 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Prime front scalar sample for Pre-Integrated slab rendering
+    // Prime front scalar sample with the same reconstruction filter used inside the loop.
     var prev_suvw = world_to_survey_uvw(ro + rd * t);
-    var prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, false, use_pool));
+    var prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, use_tricubic, use_pool));
     var accum_rgb = vec3<f32>(0.0); // Premultiplied linear HDR color
     var accum_a = 0.0;
 
-    // World-space macro-cell size for fast 3D DDA empty-space leaping
-    let cell_world = tex_span_world / mm_dims_f;
-    let tex_origin_world = vec3<f32>(
-        (u_vol.tex_min.x * 2.0 - 1.0) * u_vol.survey_half.x,
-        (1.0 - u_vol.tex_max.y * 2.0) * u_vol.survey_half.y,
-        (u_vol.tex_min.z * 2.0 - 1.0) * u_vol.survey_half.z,
-    );
+    // Exact CELL = 16.0 macro-cell dimensions matching CPU `upload_volume_3d_subregion` bit-for-bit
+    // even when `vol_dims` is NOT a multiple of 16 (e.g. F3 Netherlands 151 x 226 x 255)!
+    let cell_uv_step = vec3<f32>(16.0) / vol_dims;
+    let sh = u_vol.survey_half.xyz;
     let safe_rd = select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
 
-    for (var step_i = 0u; step_i < max_steps; step_i = step_i + 1u) {
-        let t_next = t + dt;
-        if (t_next > t_end) {
+    for (var step_i = 0u; step_i < max_steps + 2u; step_i = step_i + 1u) {
+        let t_next = min(t + dt, t_end);
+        let seg_dt = t_next - t;
+        if (seg_dt <= 1e-6) {
             break;
         }
         let pos_mid = ro + rd * (0.5 * (t + t_next));
         let suvw_next = world_to_survey_uvw(ro + rd * t_next);
 
-        // 3D DDA Empty-Space Skipping across 16^3 min-max macro-cells!
+        // Exact 16^3 Min-Max Macro-Cell 3D DDA Empty-Space Skipping (zero drift on non-mod-16 cubes!)
         if (use_ess) {
             let vol_uvw_mid = survey_to_vol_uvw(world_to_survey_uvw(pos_mid));
-            let cell = clamp(vec3<i32>(floor(vol_uvw_mid * mm_dims_f)), vec3<i32>(0), mm_dims_i - vec3<i32>(1));
+            let cell = clamp(
+                vec3<i32>(floor((vol_uvw_mid * vol_dims) / 16.0)),
+                vec3<i32>(0),
+                mm_dims_i - vec3<i32>(1),
+            );
             let mm = textureLoad(u_minmax_tex, cell, 0).rg;
             if (macro_cell_is_empty(mm, opacity_mode, ess_margin)) {
-                // Leap directly to the exit boundary of this empty 16^3 macro-cell in 1 step!
+                let cell_uv0 = vec3<f32>(cell) * cell_uv_step;
+                let cell_uv1 = min(cell_uv0 + cell_uv_step, vec3<f32>(1.0));
+                let s_uv0 = u_vol.tex_min.xyz + cell_uv0 * tex_span_uvw;
+                let s_uv1 = u_vol.tex_min.xyz + cell_uv1 * tex_span_uvw;
                 let cmin = vec3<f32>(
-                    tex_origin_world.x + f32(cell.x) * cell_world.x,
-                    (1.0 - (u_vol.tex_min.y + (f32(cell.y) + 1.0) * tex_span_uvw.y / mm_dims_f.y) * 2.0) * u_vol.survey_half.y,
-                    tex_origin_world.z + f32(cell.z) * cell_world.z,
+                    (s_uv0.x * 2.0 - 1.0) * sh.x,
+                    (1.0 - s_uv1.y * 2.0) * sh.y,
+                    (s_uv0.z * 2.0 - 1.0) * sh.z,
                 );
                 let cmax = vec3<f32>(
-                    cmin.x + cell_world.x,
-                    cmin.y + cell_world.y,
-                    cmin.z + cell_world.z,
+                    (s_uv1.x * 2.0 - 1.0) * sh.x,
+                    (1.0 - s_uv0.y * 2.0) * sh.y,
+                    (s_uv1.z * 2.0 - 1.0) * sh.z,
                 );
                 let t_box = intersect_aabb(ro, safe_rd, cmin, cmax);
                 let leap_t = max(t_next, t_box.y + 0.15 * dt);
@@ -705,7 +776,7 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
                     break;
                 }
                 prev_suvw = world_to_survey_uvw(ro + rd * t);
-                prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, false, use_pool));
+                prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, use_tricubic, use_pool));
                 continue;
             }
         }
@@ -718,67 +789,73 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         let pre = textureSampleLevel(u_preint_tex, u_lut_sampler, vec2<f32>(prev_s, cur_s), 0.0);
         var slab_a = pre.a;
 
-        if (slab_a > 0.0006) {
+        if (slab_a > 0.0005) {
             // Exact physical opacity step-length correction (invariant across view angles & resolutions)
-            let corr_a = 1.0 - pow(max(1.0 - clamp(slab_a, 0.0, 0.9999), 1e-5), dt_ratio);
+            let seg_ratio = seg_dt / ref_dt;
+            let corr_a = 1.0 - pow(max(1.0 - clamp(slab_a, 0.0, 0.9999), 1e-5), seg_ratio);
             var col_lin = pre.rgb / max(slab_a, 1e-4);
             slab_a = corr_a;
 
-            // Smooth 1.35-voxel central-difference gradient (seamlessly crosses 68^3 pool aprons!)
-            let suvw_mid = 0.5 * (prev_suvw + suvw_next);
-            let gs = survey_grad_step;
-            let gx = sample_volume_at(suvw_mid + vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool)
-                   - sample_volume_at(suvw_mid - vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool);
-            let gy = sample_volume_at(suvw_mid - vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool)
-                   - sample_volume_at(suvw_mid + vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool);
-            let gz = sample_volume_at(suvw_mid + vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool)
-                   - sample_volume_at(suvw_mid - vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool);
-            let g = vec3<f32>(gx, gy, gz);
-            let glen = length(g);
-            let grad_norm = glen / val_span;
+            // Only evaluate 3D gradients when sculpting or directional shading is active
+            var grad_norm = 0.0;
+            var g = vec3<f32>(0.0);
+            var glen = 0.0;
+            if (grad_weight > 0.01 || shadow_str > 0.01) {
+                let suvw_mid = 0.5 * (prev_suvw + suvw_next);
+                let gs = survey_grad_step;
+                let gx = sample_volume_at(suvw_mid + vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool)
+                       - sample_volume_at(suvw_mid - vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool);
+                let gy = sample_volume_at(suvw_mid - vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool)
+                       - sample_volume_at(suvw_mid + vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool);
+                let gz = sample_volume_at(suvw_mid + vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool)
+                       - sample_volume_at(suvw_mid - vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool);
+                g = vec3<f32>(gx, gy, gz);
+                glen = length(g);
+                grad_norm = glen / val_span;
+            }
 
-            // 2D Opacity Sculpting: weight opacity by 3D gradient magnitude to silence flat noise haze
+            // Optional 2D Gradient-Magnitude Boundary Sculpting (off by default on oscillating seismic
+            // amplitudes so peak/trough crests stay continuous; ideal for Envelope/Sweetness geobodies)
             if (grad_weight > 0.01) {
                 let gw = smoothstep(0.025, 0.28, grad_norm);
                 slab_a = slab_a * mix(1.0, gw, grad_weight);
             }
 
-            if (slab_a > 0.0005) {
-                // 5-Step Exponentially-Spaced Volumetric Directional Self-Shadowing toward Key Light!
-                var shadow_t = 1.0;
-                if (shadow_str > 0.01 && slab_a > 0.008) {
-                    let vox_len = min(voxel_world.x, min(voxel_world.y, voxel_world.z));
-                    let offs = array<f32, 5>(1.8, 4.0, 7.5, 13.0, 21.0);
-                    var occ = 0.0;
-                    for (var si = 0; si < 5; si = si + 1) {
-                        let sp = pos_mid + key_dir * (offs[si] * vox_len);
-                        if (any(sp < u_vol.crop_min.xyz) || any(sp > u_vol.crop_max.xyz)) {
-                            break;
+            if (slab_a > 0.0004) {
+                // Gentle seismic-aware volumetric depth shading & optional 5-step self-shadowing
+                // (never crushes luminous reflectors into dark charcoal mud like harsh CT shading!)
+                if (shadow_str > 0.01) {
+                    var shadow_t = 1.0;
+                    if (slab_a > 0.012) {
+                        let vox_len = min(voxel_world.x, min(voxel_world.y, voxel_world.z));
+                        let offs = array<f32, 5>(2.0, 4.5, 8.5, 14.0, 22.0);
+                        var occ = 0.0;
+                        for (var si = 0; si < 5; si = si + 1) {
+                            let sp = pos_mid + key_dir * (offs[si] * vox_len);
+                            if (any(sp < u_vol.crop_min.xyz) || any(sp > u_vol.crop_max.xyz)) {
+                                break;
+                            }
+                            let suvw = world_to_survey_uvw(sp);
+                            let sv = sample_volume_at(suvw, vol_dims, false, use_pool);
+                            occ = occ + shadow_extinction(eval_scalar_norm(sv), opacity_mode);
                         }
-                        let suvw = world_to_survey_uvw(sp);
-                        let sv = sample_volume_at(suvw, vol_dims, false, use_pool);
-                        occ = occ + shadow_extinction(eval_scalar_norm(sv), opacity_mode);
+                        shadow_t = mix(1.0, exp(-occ * u_vol.density * 0.16), shadow_str);
                     }
-                    shadow_t = mix(1.0, exp(-occ * u_vol.density * 0.28), shadow_str);
-                }
 
-                // Linear-space Blinn-Phong + Hemisphere Ambient + Subtle Fresnel Silhouette Rim
-                if (grad_norm > 0.012) {
-                    var n_v = g / max(glen, 1e-6);
-                    if (dot(n_v, view_dir) < 0.0) {
-                        n_v = -n_v;
+                    if (grad_norm > 0.015) {
+                        var n_v = g / max(glen, 1e-6);
+                        if (dot(n_v, view_dir) < 0.0) {
+                            n_v = -n_v;
+                        }
+                        let shade_w = smoothstep(0.015, 0.16, grad_norm) * clamp(shadow_str * 1.4, 0.0, 0.65);
+                        let diff = clamp((dot(n_v, key_dir) + 0.55) / 1.55, 0.0, 1.0);
+                        let half_v = normalize(key_dir + view_dir);
+                        let spec = pow(max(dot(n_v, half_v), 0.0), 28.0) * 0.16 * shadow_t;
+                        let lit = col_lin * (0.64 + 0.44 * diff * shadow_t) + vec3<f32>(spec);
+                        col_lin = mix(col_lin * (0.72 + 0.28 * shadow_t), lit, shade_w);
+                    } else {
+                        col_lin = col_lin * (0.72 + 0.28 * shadow_t);
                     }
-                    let shade_w = smoothstep(0.012, 0.14, grad_norm);
-                    let hemi = mix(vec3<f32>(0.12, 0.15, 0.22), vec3<f32>(0.34, 0.36, 0.40), n_v.y * 0.5 + 0.5);
-                    let diff = clamp((dot(n_v, key_dir) + 0.28) / 1.28, 0.0, 1.0);
-                    let half_v = normalize(key_dir + view_dir);
-                    let spec = pow(max(dot(n_v, half_v), 0.0), 36.0) * 0.22 * shadow_t;
-                    let rim = pow(1.0 - clamp(dot(n_v, view_dir), 0.0, 1.0), 3.0) * 0.10;
-                    let lit = col_lin * (hemi + vec3<f32>(0.96, 0.92, 0.88) * (0.95 * diff * shadow_t))
-                            + vec3<f32>(spec) + mix(col_lin, vec3<f32>(0.85, 0.92, 1.0), 0.5) * rim;
-                    col_lin = mix(col_lin * (0.45 + 0.55 * shadow_t), lit, shade_w * 0.90);
-                } else {
-                    col_lin = col_lin * (0.45 + 0.55 * shadow_t);
                 }
 
                 // Front-to-back premultiplied linear HDR compositing
