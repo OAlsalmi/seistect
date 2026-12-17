@@ -1187,6 +1187,7 @@ impl SeisWorkstation {
         let (lo, hi) = self.primary_mapper.effective_range();
         let lut = self.primary_mapper.build_lut_256();
         let preset_short = match self.primary_mapper.preset {
+            ColormapPreset::PetrelRwb => "Petrel",
             ColormapPreset::SeismicRwb => "RWB",
             ColormapPreset::SeismicBwr => "BWR",
             ColormapPreset::Grayscale => "Gray",
@@ -2412,7 +2413,10 @@ impl SeisWorkstation {
                                             this.extra_slices.iter_mut().find(|s| s.id == id)
                                         {
                                             if sl.mapper.symmetric {
-                                                let m = sl.data.p98_abs.max(1e-5);
+                                                let m = seis_core::ColorMapper::recommended_symmetric_clip(
+                                                    sl.data.rms,
+                                                    sl.data.p98_abs,
+                                                );
                                                 sl.mapper.clip_min = -m;
                                                 sl.mapper.clip_max = m;
                                             } else {
@@ -2429,7 +2433,66 @@ impl SeisWorkstation {
                                     cx.notify();
                                 }),
                             )
-                            .child("Auto Clip"),
+                            .child("RMS Clip"),
+                    )
+                    .child(
+                        div()
+                            .id("pal-softgain-btn")
+                            .flex_1()
+                            .py(px(4.5))
+                            .rounded(px(5.))
+                            .bg(if self.primary_mapper.gain_softness > 0.05 {
+                                c(ACCENT_BLUE)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let next_soft = |cur: f32| -> f32 {
+                                        if cur < 0.05 {
+                                            0.32
+                                        } else if cur < 0.55 {
+                                            0.72
+                                        } else {
+                                            0.0
+                                        }
+                                    };
+                                    if let Some(id) = extra_id_opt {
+                                        if let Some(sl) =
+                                            this.extra_slices.iter_mut().find(|s| s.id == id)
+                                        {
+                                            sl.mapper.gain_softness =
+                                                next_soft(sl.mapper.gain_softness);
+                                            this.dirty_extra_slices = true;
+                                            this.dirty_frame = true;
+                                        }
+                                    } else {
+                                        this.primary_mapper.gain_softness =
+                                            next_soft(this.primary_mapper.gain_softness);
+                                        this.dirty_luts = true;
+                                        this.dirty_section_2d = true;
+                                        this.dirty_random_img = true;
+                                        this.dirty_frame = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if self.primary_mapper.gain_softness < 0.05 {
+                                "Gain: Lin"
+                            } else if self.primary_mapper.gain_softness < 0.55 {
+                                "Gain: Petrel"
+                            } else {
+                                "Gain: AGC"
+                            }),
                     ),
             );
 

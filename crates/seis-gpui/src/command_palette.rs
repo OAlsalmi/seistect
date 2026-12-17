@@ -39,6 +39,9 @@ enum PaletteAction {
     ToggleGpuCompute,
     ClearSpotlight,
     InterpretFullSurvey,
+    MakeHorizonSurface,
+    DipHorizonSurface,
+    CycleHorizonColorMode,
     FindClosures,
     ExportReport,
     Undo,
@@ -66,6 +69,30 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             subtitle: "Runs Spectrum QC -> GST Dip/Coherence -> 3D Faults -> Salt -> Gas DHIs -> Closures -> Synthesis",
             accent: 0x34d399,
             action: PaletteAction::InterpretFullSurvey,
+        },
+        PaletteCommand {
+            id: "cmd-make-surface",
+            category: "SURFACE & HORIZONS",
+            title: "Make Surface (Petrel Biharmonic Hole-Free Gridding)",
+            subtitle: "Despikes cycle skips & closes holes via fault-aware Minimum Curvature (∇⁴z = 0)",
+            accent: 0x34d399,
+            action: PaletteAction::MakeHorizonSurface,
+        },
+        PaletteCommand {
+            id: "cmd-dip-surface",
+            category: "SURFACE & HORIZONS",
+            title: "Solve Global Dip-Guided Surface (100% Hole-Free)",
+            subtitle: "Integrates GST structural dip from horizon seeds across the full 3D cube",
+            accent: 0x38bdf8,
+            action: PaletteAction::DipHorizonSurface,
+        },
+        PaletteCommand {
+            id: "cmd-horizon-color-mode",
+            category: "SURFACE & HORIZONS",
+            title: "Cycle Horizon Surface Color Mode (Depth / Amplitude / Dip / Azimuth)",
+            subtitle: "Drape live seismic amplitude, structural dip, or azimuth relief onto the 3D horizon",
+            accent: ACCENT_HORIZON,
+            action: PaletteAction::CycleHorizonColorMode,
         },
         PaletteCommand {
             id: "cmd-find-closures",
@@ -586,6 +613,15 @@ impl SeisWorkstation {
             }
             PaletteAction::InterpretFullSurvey => {
                 self.run_full_survey_interpretation_async(window, cx);
+            }
+            PaletteAction::MakeHorizonSurface => {
+                self.make_active_horizon_surface();
+            }
+            PaletteAction::DipHorizonSurface => {
+                self.solve_active_horizon_dip_surface();
+            }
+            PaletteAction::CycleHorizonColorMode => {
+                self.cycle_horizon_color_mode(self.active_horizon);
             }
             PaletteAction::FindClosures => {
                 self.run_horizon_closures_now();

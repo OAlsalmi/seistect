@@ -89,18 +89,19 @@ pub fn render_section_probe_png(
 ) -> Result<VisualProbeMeta, String> {
     let slice = store.read_slice(axis, index);
     let stats = store.stats();
-    let p98 = stats.p98_abs.max(1e-4);
+    let clip_b = ColorMapper::recommended_symmetric_clip(stats.rms, stats.p98_abs);
     let mapper = ColorMapper {
         preset: colormap,
-        clip_min: if symmetric { -p98 } else { stats.min },
+        clip_min: if symmetric { -clip_b } else { stats.min },
         clip_max: if symmetric {
-            p98
+            clip_b
         } else {
             stats.max.max(stats.min + 1e-5)
         },
         symmetric,
         reverse: false,
         opacity: 1.0,
+        gain_softness: if symmetric { 0.32 } else { 0.0 },
     };
 
     // Upscale cleanly to >= 512px wide for crisp agent vision inspection
@@ -254,6 +255,7 @@ pub fn render_horizon_map_probe_png(
         symmetric: map.symmetric,
         reverse: false,
         opacity: 1.0,
+        gain_softness: 0.0,
     };
 
     let scale = ((512 / map.n_xl.max(map.n_il).max(1)) as u32).clamp(1, 4);
@@ -335,14 +337,16 @@ pub fn render_well_composite_probe_png(
         ];
     }
     let sec = extract_random_line(store, &waypoints);
-    let p98 = store.stats().p98_abs.max(1e-4);
+    let stats = store.stats();
+    let clip_b = ColorMapper::recommended_symmetric_clip(stats.rms, stats.p98_abs);
     let mapper = ColorMapper {
-        preset: ColormapPreset::SeismicRwb,
-        clip_min: -p98,
-        clip_max: p98,
+        preset: ColormapPreset::PetrelRwb,
+        clip_min: -clip_b,
+        clip_max: clip_b,
         symmetric: true,
         reverse: false,
         opacity: 1.0,
+        gain_softness: 0.32,
     };
 
     let scale_x = ((512 / sec.slice.width.max(1)) as u32).clamp(1, 3);
@@ -393,9 +397,9 @@ pub fn render_well_composite_probe_png(
         kind: "WellCompositeSection".into(),
         width_px: img.width(),
         height_px: img.height(),
-        clip_min: -p98,
-        clip_max: p98,
-        colormap: ColormapPreset::SeismicRwb.name().to_string(),
+        clip_min: -clip_b,
+        clip_max: clip_b,
+        colormap: ColormapPreset::PetrelRwb.name().to_string(),
         summary: format!(
             "Composite traverse across {} wells ({} traces x {} samples)",
             wells.len(),

@@ -676,6 +676,7 @@ impl SeisWorkstation {
                         let hname = h.name.clone();
                         let hname_ask = h.name.clone();
                         let picks = h.pick_count();
+                        let cmode_lbl = h.effective_color_mode().label();
                         let h_card = card("SELECTED HORIZON")
                             .child(
                                 div()
@@ -701,6 +702,46 @@ impl SeisWorkstation {
                                     .flex()
                                     .gap(px(5.))
                                     .child(icon_action_button(
+                                        "obj-hor-make-surf",
+                                        Icon::Layers,
+                                        0x34d399,
+                                        "Make Surface",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.active_horizon = hi;
+                                            this.make_active_horizon_surface();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
+                                        "obj-hor-dip-surf",
+                                        Icon::GridBox,
+                                        0x38bdf8,
+                                        "Dip Surface",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.active_horizon = hi;
+                                            this.solve_active_horizon_dip_surface();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.))
+                                    .child(icon_action_button(
+                                        "obj-hor-cmode",
+                                        Icon::Palette,
+                                        ACCENT_HORIZON,
+                                        format!("Color: {cmode_lbl}"),
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cycle_horizon_color_mode(hi);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
                                         "obj-hor-map",
                                         Icon::Map2D,
                                         ACCENT_HORIZON,
@@ -721,7 +762,7 @@ impl SeisWorkstation {
                                         "obj-hor-ask",
                                         Icon::Bolt,
                                         0xa78bfa,
-                                        "✦ Ask Agent",
+                                        "✦ Ask",
                                         false,
                                         cx.listener(move |this, _, window, cx| {
                                             this.insert_text_into_chat_composer(
@@ -1010,7 +1051,7 @@ impl SeisWorkstation {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(look_tile("lk-0", "Raw Seismic", "Classic RWB", ACCENT_INLINE, 0))
+                    .child(look_tile("lk-0", "Raw Seismic", "Petrel RWB", ACCENT_INLINE, 0))
                     .child(look_tile("lk-1", "Faults", "Coherence blend", ACCENT_FAULT, 1)),
             )
             .child(

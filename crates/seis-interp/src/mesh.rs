@@ -5,7 +5,7 @@ use seis_core::{ColormapPreset, SliceAxis, SurvInfo};
 
 use crate::fault::FaultSurface;
 use crate::geobody::Geobody3D;
-use crate::horizon::{Horizon3D, InterpGridRegion};
+use crate::horizon::{Horizon3D, HorizonColorMode, InterpGridRegion};
 use crate::pointset::PointSet3D;
 use crate::polygon::{Polygon3D, triangulate_polygon_3d};
 use crate::structure::{
@@ -766,13 +766,64 @@ fn append_horizon_mesh(
         return;
     }
 
-    // Build a fault-tear-preserving visually smoothed Z surface (never mutates raw picks).
-    // Two gentle bilateral Gaussian passes eliminate 1-sample seismic staircase jitter while
-    // keeping fault scarps razor-sharp wherever neighbor jumps exceed `max_tear * 0.72`.
-    let smooth_z = smooth_horizon_grid_visual(&horizon.z_grid, n_il, n_xl, max_tear, 2);
+    // Fault-tear-preserving non-shrinking Taubin (lambda/mu) visual Z fairing (never mutates raw picks).
+    // Strips trace-to-trace crumpled-foil jitter while keeping dome crests at exact height and fault scarps crisp!
+    let smooth_z = smooth_horizon_grid_visual(&horizon.z_grid, n_il, n_xl, max_tear, 3);
 
     let (z_lo, z_hi) = horizon.z_bounds().unwrap_or((0.0, 1.0));
     let z_span = (z_hi - z_lo).max(1e-4);
+    let color_mode = horizon.effective_color_mode();
+
+    // Compute robust symmetric amplitude clip if rendering AmplitudeDraped mode
+    let amp_clip = if color_mode == HorizonColorMode::AmplitudeDraped
+        && horizon.draped_attr.len() == n_il * n_xl
+    {
+        let mut sum_sq = 0.0f64;
+        let mut cnt = 0usize;
+        let mut max_abs = 0.0f32;
+        for &v in &horizon.draped_attr {
+            if v.is_finite() {
+                sum_sq += (v as f64) * (v as f64);
+                cnt += 1;
+                max_abs = max_abs.max(v.abs());
+            }
+        }
+        let rms = if cnt > 0 {
+            (sum_sq / cnt as f64).sqrt() as f32
+        } else {
+            1.0
+        };
+        seis_core::ColorMapper::recommended_symmetric_clip(rms, max_abs.max(1e-5))
+    } else {
+        1.0
+    };
+
+    let tear_lim = (max_tear * 0.72).max(0.25);
+    let local_dip = |il: usize, xl: usize, zc: f32| -> (f32, f32) {
+        let get_ok = |qi: usize, qx: usize| -> Option<f32> {
+            let v = smooth_z[qi * n_xl + qx];
+            (v.is_finite() && (v - zc).abs() <= tear_lim).then_some(v)
+        };
+        let d_il = match (
+            il.checked_sub(1).and_then(|i| get_ok(i, xl)),
+            (il + 1 < n_il).then(|| get_ok(il + 1, xl)).flatten(),
+        ) {
+            (Some(a), Some(b)) => 0.5 * (b - a),
+            (Some(a), None) => zc - a,
+            (None, Some(b)) => b - zc,
+            (None, None) => 0.0,
+        };
+        let d_xl = match (
+            xl.checked_sub(1).and_then(|x| get_ok(il, x)),
+            (xl + 1 < n_xl).then(|| get_ok(il, xl + 1)).flatten(),
+        ) {
+            (Some(a), Some(b)) => 0.5 * (b - a),
+            (Some(a), None) => zc - a,
+            (None, Some(b)) => b - zc,
+            (None, None) => 0.0,
+        };
+        (d_il, d_xl)
+    };
 
     let mut vert_map = vec![u32::MAX; n_il * n_xl];
     let base_v = out.mesh_vertices.len();
@@ -788,13 +839,43 @@ fn append_horizon_mesh(
             let z = smooth_z[idx_cell];
             let pos = grid_to_scene(survey, il as f32, xl as f32, z, z_exag);
 
-            let color = if horizon.color_by_depth {
-                // Shallow = warm/red-yellow, deep = cool/blue (standard seismic depth spectrum)
-                let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
-                let c = ColormapPreset::Turbo.sample_rgba(t);
-                [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
-            } else {
-                [horizon.color[0], horizon.color[1], horizon.color[2], horizon.color[3].max(0.95)]
+            let color = match color_mode {
+                HorizonColorMode::DepthSpectrum => {
+                    let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
+                    let c = ColormapPreset::Turbo.sample_rgba(t);
+                    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
+                }
+                HorizonColorMode::SolidColor => {
+                    [horizon.color[0], horizon.color[1], horizon.color[2], horizon.color[3].max(0.95)]
+                }
+                HorizonColorMode::AmplitudeDraped => {
+                    let v = horizon.draped_attr.get(idx_cell).copied().unwrap_or(0.0);
+                    if v.is_finite() {
+                        let x = (v / amp_clip.max(1e-5)).clamp(-3.0, 3.0);
+                        let k = 1.75f32;
+                        let t = (0.5 + 0.5 * ((x * k).tanh() / k.tanh())).clamp(0.0, 1.0);
+                        let c = ColormapPreset::PetrelRwb.sample_rgba(t);
+                        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
+                    } else {
+                        [0.55, 0.58, 0.64, 0.98]
+                    }
+                }
+                HorizonColorMode::DipMagnitude => {
+                    let (di, dx) = local_dip(il, xl, z);
+                    let mag = (di * di + dx * dx).sqrt();
+                    let t = (mag / 1.4).clamp(0.0, 1.0);
+                    let c = ColormapPreset::Viridis.sample_rgba(t);
+                    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
+                }
+                HorizonColorMode::AzimuthRelief => {
+                    let (di, dx) = local_dip(il, xl, z);
+                    let mag = (di * di + dx * dx).sqrt();
+                    let sat = (mag / 0.65).clamp(0.0, 1.0);
+                    let ang = dx.atan2(di); // [-pi, pi]
+                    let hue = (ang / (2.0 * std::f32::consts::PI)).rem_euclid(1.0);
+                    let rgb = hsv_to_rgb(hue, 0.78 * sat, 0.88 - 0.14 * sat);
+                    [rgb[0], rgb[1], rgb[2], 0.98]
+                }
             };
 
             vert_map[idx_cell] = out.mesh_vertices.len() as u32;
@@ -806,7 +887,10 @@ fn append_horizon_mesh(
         }
     }
 
-    // Triangulate cells whose corners are valid and don't jump across a fault tear (checked on raw Z).
+    // Dual-diagonal adaptive triangulation:
+    // - Full 4-corner quads split along the smoother (smaller Z-jump) diagonal to eliminate ridge kinks.
+    // - 3-corner boundary quads check ALL 4 valid corner triangles, halving sawtooth edges along diagonal faults/holes!
+    let edge_ok = |za: f32, zb: f32| -> bool { (za - zb).abs() <= max_tear };
     for il in 0..(n_il - 1) {
         for xl in 0..(n_xl - 1) {
             let v00 = vert_map[il * n_xl + xl];
@@ -819,23 +903,54 @@ fn append_horizon_mesh(
             let z01 = horizon.z_grid[(il + 1) * n_xl + xl];
             let z11 = horizon.z_grid[(il + 1) * n_xl + xl + 1];
 
-            if v00 != u32::MAX
-                && v10 != u32::MAX
-                && v11 != u32::MAX
-                && (z00 - z10).abs() <= max_tear
-                && (z10 - z11).abs() <= max_tear
-                && (z00 - z11).abs() <= max_tear
-            {
-                out.mesh_indices.extend_from_slice(&[v00, v10, v11]);
-            }
-            if v00 != u32::MAX
-                && v11 != u32::MAX
-                && v01 != u32::MAX
-                && (z00 - z01).abs() <= max_tear
-                && (z01 - z11).abs() <= max_tear
-                && (z00 - z11).abs() <= max_tear
-            {
-                out.mesh_indices.extend_from_slice(&[v00, v11, v01]);
+            let ok00 = v00 != u32::MAX;
+            let ok10 = v10 != u32::MAX;
+            let ok01 = v01 != u32::MAX;
+            let ok11 = v11 != u32::MAX;
+
+            if ok00 && ok10 && ok01 && ok11 {
+                let d_main = (z00 - z11).abs();
+                let d_anti = (z10 - z01).abs();
+                let perim_top = edge_ok(z00, z10);
+                let perim_bot = edge_ok(z01, z11);
+                let perim_left = edge_ok(z00, z01);
+                let perim_right = edge_ok(z10, z11);
+
+                // Prefer splitting along the smoother diagonal (smaller elevation jump across quad)
+                let use_anti = d_anti < d_main && edge_ok(z10, z01);
+                if use_anti {
+                    if perim_top && perim_left {
+                        out.mesh_indices.extend_from_slice(&[v00, v10, v01]);
+                    }
+                    if perim_right && perim_bot {
+                        out.mesh_indices.extend_from_slice(&[v10, v11, v01]);
+                    }
+                } else if edge_ok(z00, z11) {
+                    if perim_top && perim_right {
+                        out.mesh_indices.extend_from_slice(&[v00, v10, v11]);
+                    }
+                    if perim_left && perim_bot {
+                        out.mesh_indices.extend_from_slice(&[v00, v11, v01]);
+                    }
+                } else if edge_ok(z10, z01) {
+                    if perim_top && perim_left {
+                        out.mesh_indices.extend_from_slice(&[v00, v10, v01]);
+                    }
+                    if perim_right && perim_bot {
+                        out.mesh_indices.extend_from_slice(&[v10, v11, v01]);
+                    }
+                }
+            } else {
+                // 3-corner boundary quad: test all 4 corner combinations so diagonal edges stay smooth!
+                if ok00 && ok10 && ok11 && edge_ok(z00, z10) && edge_ok(z10, z11) && edge_ok(z00, z11) {
+                    out.mesh_indices.extend_from_slice(&[v00, v10, v11]);
+                } else if ok00 && ok11 && ok01 && edge_ok(z00, z01) && edge_ok(z01, z11) && edge_ok(z00, z11) {
+                    out.mesh_indices.extend_from_slice(&[v00, v11, v01]);
+                } else if ok00 && ok10 && ok01 && edge_ok(z00, z10) && edge_ok(z00, z01) && edge_ok(z10, z01) {
+                    out.mesh_indices.extend_from_slice(&[v00, v10, v01]);
+                } else if ok10 && ok11 && ok01 && edge_ok(z10, z11) && edge_ok(z01, z11) && edge_ok(z10, z01) {
+                    out.mesh_indices.extend_from_slice(&[v10, v11, v01]);
+                }
             }
         }
     }
@@ -856,7 +971,25 @@ fn append_horizon_mesh(
     }
 }
 
-/// Fault-tear-aware 3x3 Gaussian visual smoothing on a temporary copy of a horizon `z_grid`.
+#[inline]
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
+}
+
+/// Fault-tear-aware non-shrinking Taubin (lambda / mu) Z fairing on a temporary visual grid.
+/// Eliminates high-frequency crumpled-foil normal jitter without shrinking dome crests or blurring faults!
 fn smooth_horizon_grid_visual(
     raw: &[f32],
     n_il: usize,
@@ -868,18 +1001,18 @@ fn smooth_horizon_grid_visual(
     let mut next = vec![f32::NAN; raw.len()];
     let tear_thresh = (max_tear * 0.72).max(0.25);
 
-    for _ in 0..passes {
+    let taubin_step = |src: &[f32], dst: &mut [f32], factor: f32| {
         for il in 0..n_il {
             for xl in 0..n_xl {
                 let idx = il * n_xl + xl;
-                let zc = cur[idx];
+                let zc = src[idx];
                 if !zc.is_finite() {
-                    next[idx] = f32::NAN;
+                    dst[idx] = f32::NAN;
                     continue;
                 }
                 let raw_c = raw[idx];
-                let mut sum = zc * 4.0;
-                let mut wsum = 4.0f32;
+                let mut sum_d = 0.0f32;
+                let mut wsum = 0.0f32;
                 let il0 = il.saturating_sub(1);
                 let il1 = (il + 1).min(n_il - 1);
                 let xl0 = xl.saturating_sub(1);
@@ -890,7 +1023,7 @@ fn smooth_horizon_grid_visual(
                             continue;
                         }
                         let nidx = ni * n_xl + nx;
-                        let zn = cur[nidx];
+                        let zn = src[nidx];
                         let raw_n = raw[nidx];
                         if !zn.is_finite() || !raw_n.is_finite() {
                             continue;
@@ -898,16 +1031,29 @@ fn smooth_horizon_grid_visual(
                         if (raw_n - raw_c).abs() > tear_thresh {
                             continue;
                         }
-                        let w = if ni == il || nx == xl { 2.0 } else { 1.0 };
-                        sum += zn * w;
+                        let w = if ni == il || nx == xl { 1.0 } else { 0.5 };
+                        sum_d += (zn - zc) * w;
                         wsum += w;
                     }
                 }
-                next[idx] = sum / wsum;
+                dst[idx] = if wsum > 1e-6 {
+                    zc + factor * (sum_d / wsum)
+                } else {
+                    zc
+                };
             }
         }
+    };
+
+    for _ in 0..passes {
+        taubin_step(&cur, &mut next, 0.50);
+        std::mem::swap(&mut cur, &mut next);
+        taubin_step(&cur, &mut next, -0.52);
         std::mem::swap(&mut cur, &mut next);
     }
+    // Final gentle smoothing half-step crushes Nyquist trace checkerboard cleanly without flattening crests.
+    taubin_step(&cur, &mut next, 0.50);
+    std::mem::swap(&mut cur, &mut next);
     cur
 }
 
@@ -1916,5 +2062,42 @@ mod tests {
         // Fault throw across xl=3 -> xl=4 must stay sharp (not smeared across the fault!)
         assert!(smooth[3 * 8 + 3] < 10.8);
         assert!(smooth[3 * 8 + 4] > 21.5);
+    }
+
+    #[test]
+    fn dual_diagonal_horizon_triangulation_fills_all_three_corner_boundary_quads_and_color_modes() {
+        let survey = SurvInfo {
+            name: "TriTest".into(),
+            inline: RangeStep::new(1, 4, 1),
+            crossline: RangeStep::new(1, 4, 1),
+            z: ZRange::new(0.0, 4.0, 16),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        // A 2x2 quad missing v11 (so v00-v10-v01 uses the anti-diagonal v10-v01!)
+        let mut hor = Horizon3D::new("DiagBorder", 4, 4, [1.0, 0.7, 0.2, 1.0]);
+        hor.set(0, 0, 6.0);
+        hor.set(0, 1, 6.2);
+        hor.set(1, 0, 6.3);
+        hor.draped_attr = vec![0.4f32; 16];
+
+        for mode in [
+            HorizonColorMode::DepthSpectrum,
+            HorizonColorMode::SolidColor,
+            HorizonColorMode::AmplitudeDraped,
+            HorizonColorMode::DipMagnitude,
+            HorizonColorMode::AzimuthRelief,
+        ] {
+            hor.color_mode = mode;
+            let geom = build_interp_geometry(&survey, 1.0, &[hor.clone()], 5.0, &[], &[], &[]);
+            assert_eq!(
+                geom.mesh_indices.len(),
+                3,
+                "anti-diagonal 3-corner boundary quad must emit 1 triangle for mode {mode:?}"
+            );
+        }
     }
 }

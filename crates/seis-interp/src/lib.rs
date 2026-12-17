@@ -18,8 +18,9 @@ pub use detectors::{
 pub use fault::{FaultStick, FaultSurface};
 pub use geobody::{Geobody3D, extract_geobodies};
 pub use horizon::{
-    GridInterpMode, GridInterpReport, Horizon3D, HorizonTracker, InterpGridRegion, SeedPoint,
-    TrackEvent, TrackerConfig,
+    GridInterpMode, GridInterpReport, Horizon3D, HorizonColorMode, HorizonTracker,
+    InterpGridRegion, SeedPoint, TrackEvent, TrackerConfig, despike_horizon_grid,
+    make_surface_biharmonic,
 };
 pub use horizon_ops::{
     HorizonAttrMode, HorizonAttributeMap, StratalRgbProbe, WheelerSection, build_wheeler_section,

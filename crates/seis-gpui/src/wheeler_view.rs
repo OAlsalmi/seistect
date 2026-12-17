@@ -131,14 +131,16 @@ impl SeisWorkstation {
                     let rgt_sl = rgt_e.store.read_slice(axis, slice_idx);
                     let (w, n_gt, vals, rmin, rmax, hpct) =
                         build_wheeler_from_slices(&raw_sl, &rgt_sl, survey.n_z());
-                    let p98 = raw_e.meta.stats.p98_abs.max(1e-4);
+                    let st = raw_e.meta.stats;
+                    let clip_b = ColorMapper::recommended_symmetric_clip(st.rms, st.p98_abs);
                     let mapper = ColorMapper {
                         preset: self.wheeler_cmap,
-                        clip_min: -p98,
-                        clip_max: p98,
+                        clip_min: -clip_b,
+                        clip_max: clip_b,
                         symmetric: true,
                         reverse: false,
                         opacity: 1.0,
+                        gain_softness: 0.30,
                     };
                     let mut rgba = RgbaImage::new(w as u32, n_gt as u32);
                     for gt in 0..n_gt {

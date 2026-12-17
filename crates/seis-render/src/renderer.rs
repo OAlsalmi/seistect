@@ -31,6 +31,7 @@ struct SliceUniform {
     ovl_opacity: f32,
     ovl_enabled: u32,
     border_color: [f32; 4],
+    gain_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -1284,6 +1285,12 @@ impl SeismicRenderer {
                 ovl_opacity: params.overlay_mapper.opacity,
                 ovl_enabled: u32::from(params.overlay_enabled),
                 border_color,
+                gain_params: [
+                    params.primary_mapper.gain_softness.clamp(0.0, 1.0),
+                    if params.primary_mapper.symmetric { 1.0 } else { 0.0 },
+                    params.overlay_mapper.gain_softness.clamp(0.0, 1.0),
+                    if params.overlay_mapper.symmetric { 1.0 } else { 0.0 },
+                ],
             };
             queue.write_buffer(&plane.uniform_buffer, 0, bytemuck::bytes_of(&su));
         }
@@ -1309,6 +1316,12 @@ impl SeismicRenderer {
                 ovl_opacity: 0.0,
                 ovl_enabled: 0,
                 border_color,
+                gain_params: [
+                    extra.mapper.gain_softness.clamp(0.0, 1.0),
+                    if extra.mapper.symmetric { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
             };
             queue.write_buffer(&extra.plane.uniform_buffer, 0, bytemuck::bytes_of(&su));
         }

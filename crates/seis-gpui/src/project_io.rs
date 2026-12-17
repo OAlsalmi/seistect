@@ -379,6 +379,12 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             color: m.color,
             visible: m.visible,
             color_by_depth: m.color_by_depth,
+            color_mode: if m.color_by_depth {
+                seis_interp::HorizonColorMode::DepthSpectrum
+            } else {
+                seis_interp::HorizonColorMode::SolidColor
+            },
+            draped_attr: Vec::new(),
             n_il: m.n_il,
             n_xl: m.n_xl,
             z_grid,

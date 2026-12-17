@@ -351,13 +351,14 @@ impl SeisWorkstation {
     pub fn cycle_extra_slice_colormap(&mut self, id: u64) {
         if let Some(sl) = self.extra_slices.iter_mut().find(|s| s.id == id) {
             sl.mapper.preset = match sl.mapper.preset {
+                ColormapPreset::PetrelRwb => ColormapPreset::SeismicRwb,
                 ColormapPreset::SeismicRwb => ColormapPreset::SeismicBwr,
                 ColormapPreset::SeismicBwr => ColormapPreset::Grayscale,
                 ColormapPreset::Grayscale => ColormapPreset::Coherence,
                 ColormapPreset::Coherence => ColormapPreset::Viridis,
                 ColormapPreset::Viridis => ColormapPreset::Spectrum,
                 ColormapPreset::Spectrum => ColormapPreset::Turbo,
-                ColormapPreset::Turbo => ColormapPreset::SeismicRwb,
+                ColormapPreset::Turbo => ColormapPreset::PetrelRwb,
             };
             self.dirty_extra_slices = true;
             self.dirty_frame = true;

@@ -84,7 +84,7 @@ impl VolumeRole {
 
     pub fn default_colormap(self) -> ColormapPreset {
         match self {
-            Self::SeismicRaw | Self::Flattened => ColormapPreset::SeismicRwb,
+            Self::SeismicRaw | Self::Flattened => ColormapPreset::PetrelRwb,
             Self::RelativeGeologicTime => ColormapPreset::Spectrum,
             Self::DipInline | Self::DipCrossline => ColormapPreset::SeismicRwb,
             Self::DipMagnitude | Self::Attribute | Self::FaultProbability => ColormapPreset::Turbo,

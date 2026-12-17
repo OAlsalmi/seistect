@@ -782,14 +782,16 @@ impl SeisWorkstation {
             primary_arc.clone(),
         );
         let volume: Box<dyn VolumeStore> = Box::new(SharedVolume(primary_arc));
-        let p98 = volume.stats().p98_abs.max(1e-4);
+        let st = volume.stats();
+        let clip_b = ColorMapper::recommended_symmetric_clip(st.rms, st.p98_abs);
         let primary_mapper = ColorMapper {
-            preset: ColormapPreset::SeismicRwb,
-            clip_min: -p98,
-            clip_max: p98,
+            preset: ColormapPreset::PetrelRwb,
+            clip_min: -clip_b,
+            clip_max: clip_b,
             symmetric: true,
             reverse: false,
             opacity: 1.0,
+            gain_softness: 0.32,
         };
         let overlay_mapper = ColorMapper {
             preset: ColormapPreset::Coherence,
@@ -798,6 +800,7 @@ impl SeisWorkstation {
             symmetric: false,
             reverse: false,
             opacity: 0.85,
+            gain_softness: 0.0,
         };
 
         let inline_prim =
@@ -1691,27 +1694,58 @@ impl SeisWorkstation {
             SliceAxis::ZSlice => (&self.zslice_prim, self.zslice_ovl.as_ref()),
         };
 
-        let w = (prim.width as u32).max(1);
-        let h = (prim.height as u32).max(1);
-        let p_lut = self.primary_mapper.build_lut_256();
-        let (p_lo, p_hi) = self.primary_mapper.effective_range();
-        let p_span = (p_hi - p_lo).max(1e-6);
+        let sw = prim.width.max(1);
+        let sh = prim.height.max(1);
+        // Petrel-grade separable Bicubic Catmull-Rom upsampling for crisp, smooth 2D seismic sections
+        let (w_usize, h_usize, prim_vals, ovl_vals) = if self.smooth_interp && sw >= 4 && sh >= 4 {
+            let dw = if sw < 420 { (sw * 2).min(960) } else { sw.min(1400) };
+            let dh = if sh < 420 { (sh * 2).min(960) } else { sh.min(1200) };
+            let p_up = if dw != sw || dh != sh {
+                resample_slice_bicubic(&prim.values, sw, sh, dw, dh)
+            } else {
+                prim.values.clone()
+            };
+            let o_up = if self.overlay_enabled {
+                ovl.map(|ov| {
+                    if dw != ov.width || dh != ov.height {
+                        resample_slice_bicubic(&ov.values, ov.width.max(1), ov.height.max(1), dw, dh)
+                    } else {
+                        ov.values.clone()
+                    }
+                })
+            } else {
+                None
+            };
+            (dw, dh, p_up, o_up)
+        } else {
+            (
+                sw,
+                sh,
+                prim.values.clone(),
+                if self.overlay_enabled {
+                    ovl.map(|ov| ov.values.clone())
+                } else {
+                    None
+                },
+            )
+        };
 
+        let w = w_usize as u32;
+        let h = h_usize as u32;
+        let p_lut = self.primary_mapper.build_lut_256();
         let o_lut = self.overlay_mapper.build_lut_256();
-        let (o_lo, o_hi) = self.overlay_mapper.effective_range();
-        let o_span = (o_hi - o_lo).max(1e-6);
         let o_op = self.overlay_mapper.opacity;
 
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for (idx, &v) in prim.values.iter().enumerate() {
-            let t = ((v - p_lo) / p_span).clamp(0.0, 1.0);
+        for (idx, &v) in prim_vals.iter().enumerate() {
+            let t = self.primary_mapper.normalize_value(v);
             let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
 
             if self.overlay_enabled
-                && let Some(ov) = ovl
-                && let Some(&ov_val) = ov.values.get(idx)
+                && let Some(ref ov) = ovl_vals
+                && let Some(&ov_val) = ov.get(idx)
             {
-                let ot = ((ov_val - o_lo) / o_span).clamp(0.0, 1.0);
+                let ot = self.overlay_mapper.normalize_value(ov_val);
                 let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
                 let a = (ocol[3] as f32 / 255.0) * o_op;
                 for ch in 0..3 {
@@ -1903,16 +1937,27 @@ impl SeisWorkstation {
             return;
         }
         let s = &self.random_section.slice;
-        let w = (s.width as u32).max(1);
-        let h = (s.height as u32).max(1);
+        let sw = s.width.max(1);
+        let sh = s.height.max(1);
+        let (dw, dh, vals) = if self.smooth_interp && sw >= 4 && sh >= 4 {
+            let dw = if sw < 420 { (sw * 2).min(900) } else { sw.min(1200) };
+            let dh = if sh < 420 { (sh * 2).min(760) } else { sh.min(1000) };
+            if dw != sw || dh != sh {
+                (dw, dh, resample_slice_bicubic(&s.values, sw, sh, dw, dh))
+            } else {
+                (sw, sh, s.values.clone())
+            }
+        } else {
+            (sw, sh, s.values.clone())
+        };
+        let w = dw as u32;
+        let h = dh as u32;
         let lut = self.primary_mapper.build_lut_256();
-        let (lo, hi) = self.primary_mapper.effective_range();
-        let span = (hi - lo).max(1e-6);
 
         // Build BGRA bytes directly for GPUI RenderImage
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for &v in &s.values {
-            let t = ((v - lo) / span).clamp(0.0, 1.0);
+        for &v in &vals {
+            let t = self.primary_mapper.normalize_value(v);
             let idx = (t * 255.0).round() as usize;
             let c = lut[idx.min(255)];
             bgra.extend_from_slice(&[c[2], c[1], c[0], 255]);
@@ -2033,7 +2078,7 @@ impl SeisWorkstation {
     pub fn auto_clip_primary(&mut self) {
         let s = &self.inline_prim;
         if self.primary_attrib.is_symmetric() {
-            let b = s.p98_abs.max(1e-5);
+            let b = ColorMapper::recommended_symmetric_clip(s.rms, s.p98_abs);
             self.primary_mapper.symmetric = true;
             self.primary_mapper.clip_min = -b;
             self.primary_mapper.clip_max = b;
@@ -2227,6 +2272,122 @@ impl SeisWorkstation {
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
         self.dirty_frame = true;
+    }
+
+    /// Petrel-style **"Make Surface"** on the active horizon: despikes cycle-skips and runs
+    /// fault-aware Convergent Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`)
+    /// so tracking holes disappear cleanly while preserving dome curvature & fault scarps!
+    pub fn make_active_horizon_surface(&mut self) {
+        if self.active_horizon >= self.horizons.len() {
+            return;
+        }
+        self.push_undo_checkpoint("Make Surface (Biharmonic)", None);
+        let survey = self.volume.survey().clone();
+        let brick = self.volume.read_brick(survey.full_sampling());
+        let before = self.horizons[self.active_horizon].pick_count();
+        let max_radius = (survey.n_il().max(survey.n_xl()) / 3).clamp(16, 48);
+        let t0 = Instant::now();
+        let after = HorizonTracker::make_surface(
+            &brick,
+            &mut self.horizons[self.active_horizon],
+            &self.faults,
+            &self.tracker_cfg,
+            max_radius,
+            false,
+        );
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let hname = self.horizons[self.active_horizon].name.clone();
+        let filled = after.saturating_sub(before);
+        self.has_unsaved_changes = true;
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.invalidate_all_tab_2d_caches();
+        self.mark_frame_dirty();
+        self.record_compute_duration("Make Surface", ms);
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Make Surface '{hname}': sealed {filled} holes -> {after} traces in {ms:.0} ms"),
+        );
+    }
+
+    /// Global **Dip-Guided Surface Solver** on the active horizon: auto-computes GST dip cubes if needed
+    /// and solves the weighted dip-integration PDE from seeds + faults -> 100% hole-free smooth surface!
+    pub fn solve_active_horizon_dip_surface(&mut self) {
+        if self.active_horizon >= self.horizons.len() {
+            return;
+        }
+        if self.horizons[self.active_horizon].seeds.is_empty() {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Drop at least 1 seed on the active horizon (Shift+Click) first.",
+            );
+            return;
+        }
+        self.push_undo_checkpoint("Dip-Guided Surface", None);
+        if self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
+            let active_before = self.volumes.active_id();
+            self.compute_and_register_dip_volumes();
+            self.select_volume(active_before);
+        }
+        let survey = self.volume.survey().clone();
+        let brick = self.volume.read_brick(survey.full_sampling());
+        let Some((dil, dxl)) = self
+            .volumes
+            .get_by_role(VolumeRole::DipInline)
+            .zip(self.volumes.get_by_role(VolumeRole::DipCrossline))
+            .map(|(a, b)| {
+                (
+                    a.store.read_brick(survey.full_sampling()),
+                    b.store.read_brick(survey.full_sampling()),
+                )
+            })
+        else {
+            self.make_active_horizon_surface();
+            return;
+        };
+        let t0 = Instant::now();
+        let cnt = HorizonTracker::solve_surface_from_dip(
+            &brick,
+            &dil,
+            &dxl,
+            &mut self.horizons[self.active_horizon],
+            &self.faults,
+            &self.tracker_cfg,
+            true,
+        );
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let hname = self.horizons[self.active_horizon].name.clone();
+        self.has_unsaved_changes = true;
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.section_2d_dirty_axes = [true, true, true];
+        self.invalidate_all_tab_2d_caches();
+        self.mark_frame_dirty();
+        self.record_compute_duration("Dip Surface", ms);
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Dip Surface '{hname}': {cnt} hole-free traces solved in {ms:.0} ms"),
+        );
+    }
+
+    /// Cycle Petrel-style 3D surface coloring on horizon `hi` (`Depth -> Amplitude -> Dip -> Azimuth -> Solid`).
+    pub fn cycle_horizon_color_mode(&mut self, hi: usize) {
+        if hi >= self.horizons.len() {
+            return;
+        }
+        let next = self.horizons[hi].effective_color_mode().cycle_next();
+        self.horizons[hi].color_mode = next;
+        self.horizons[hi].color_by_depth = next == seis_interp::HorizonColorMode::DepthSpectrum;
+        if next == seis_interp::HorizonColorMode::AmplitudeDraped {
+            let s = self.volume.survey().clone();
+            let brick = self.volume.read_brick(s.full_sampling());
+            self.horizons[hi].refresh_draped_amplitude(&brick);
+        }
+        let hname = self.horizons[hi].name.clone();
+        self.dirty_interp = true;
+        self.mark_frame_dirty();
+        self.status_msg = format!("Horizon '{hname}' shading -> {}", next.label());
     }
 
     /// Debounced horizon retrack for interactive parameter sliders (e.g., Fault Stop Strictness)
@@ -2803,9 +2964,10 @@ impl SeisWorkstation {
     pub fn apply_quick_look(&mut self, look: usize) {
         match look {
             0 => {
-                // Raw Seismic
+                // Raw Seismic (Petrel Red-White-Black + balanced soft-knee gain)
                 self.primary_attrib = AttributeKind::RawAmplitude;
-                self.primary_mapper.preset = ColormapPreset::SeismicRwb;
+                self.primary_mapper.preset = ColormapPreset::PetrelRwb;
+                self.primary_mapper.gain_softness = 0.32;
                 self.overlay_enabled = false;
             }
             1 => {
@@ -4176,4 +4338,83 @@ pub fn default_synthetic_notes() -> &'static str {
      - Step Hovered Slice: Shift/Alt + Scroll\n\
      - Quick-Pick Horizon Seed: Shift + Left-Click (or select Seed / Fault / Point mode)\n\
      - Right-Click on slice: Context menu  |  Double-Click: Focus camera"
+}
+
+#[inline]
+fn catmull_rom_w(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Fast 2-pass separable Bicubic Catmull-Rom 2D slice upsampler for razor-sharp 2D seismic sections.
+pub fn resample_slice_bicubic(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<f32> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh {
+        return vec![0.0; dw * dh];
+    }
+    if sw == dw && sh == dh {
+        return src[..sw * sh].to_vec();
+    }
+
+    // Pass 1: Horizontal Catmull-Rom (sw x sh -> dw x sh)
+    let mut horiz = vec![0.0f32; dw * sh];
+    let sx_scale = if dw > 1 && sw > 1 {
+        (sw - 1) as f32 / (dw - 1) as f32
+    } else {
+        0.0
+    };
+    let max_x = (sw - 1) as isize;
+    for dx in 0..dw {
+        let fx = dx as f32 * sx_scale;
+        let bx = fx.floor() as isize;
+        let w = catmull_rom_w(fx - bx as f32);
+        let x0 = (bx - 1).clamp(0, max_x) as usize;
+        let x1 = bx.clamp(0, max_x) as usize;
+        let x2 = (bx + 1).clamp(0, max_x) as usize;
+        let x3 = (bx + 2).clamp(0, max_x) as usize;
+        for y in 0..sh {
+            let row = y * sw;
+            horiz[y * dw + dx] = src[row + x0] * w[0]
+                + src[row + x1] * w[1]
+                + src[row + x2] * w[2]
+                + src[row + x3] * w[3];
+        }
+    }
+
+    // Pass 2: Vertical Catmull-Rom (dw x sh -> dw x dh)
+    let mut out = vec![0.0f32; dw * dh];
+    let sy_scale = if dh > 1 && sh > 1 {
+        (sh - 1) as f32 / (dh - 1) as f32
+    } else {
+        0.0
+    };
+    let max_y = (sh - 1) as isize;
+    for dy in 0..dh {
+        let fy = dy as f32 * sy_scale;
+        let by = fy.floor() as isize;
+        let w = catmull_rom_w(fy - by as f32);
+        let r0 = (by - 1).clamp(0, max_y) as usize * dw;
+        let r1 = by.clamp(0, max_y) as usize * dw;
+        let r2 = (by + 1).clamp(0, max_y) as usize * dw;
+        let r3 = (by + 2).clamp(0, max_y) as usize * dw;
+        let dst_row = dy * dw;
+        for dx in 0..dw {
+            out[dst_row + dx] = horiz[r0 + dx] * w[0]
+                + horiz[r1 + dx] * w[1]
+                + horiz[r2 + dx] * w[2]
+                + horiz[r3 + dx] * w[3];
+        }
+    }
+    out
 }

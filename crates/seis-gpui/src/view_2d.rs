@@ -2876,6 +2876,7 @@ impl SeisWorkstation {
             symmetric: map.symmetric,
             reverse: false,
             opacity: 1.0,
+            gain_softness: if map.symmetric { 0.25 } else { 0.0 },
         };
         let mut rgba = RgbaImage::new(map.n_xl as u32, map.n_il as u32);
         for il in 0..map.n_il {

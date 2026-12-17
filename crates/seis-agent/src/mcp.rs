@@ -1542,12 +1542,12 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_interpret_grid",
-                "description": "Grid-based surface/horizon interpretation: select a 3D sub-grid [il_min..il_max, xl_min..xl_max, z_min..z_max] (and optional coarse il_step/xl_step or polygon_name mask) and run constrained tracking, windowed event snapping, harmonic grid interpolation (with optional seismic snap), localized smoothing, or localized clearing.",
+                "description": "Grid-based surface/horizon interpretation: select a 3D sub-grid [il_min..il_max, xl_min..xl_max, z_min..z_max] (and optional coarse il_step/xl_step or polygon_name mask) and run 8-way multi-pass tracking, windowed event snapping, Petrel-style biharmonic Make Surface / minimum-curvature gridding ('make_surface' / 'interpolate'), global dip-guided surface solving ('dip_surface'), localized smoothing, or clearing.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "horizon_name": { "type": "string", "description": "Target horizon name (created automatically if it does not exist)" },
-                        "mode": { "type": "string", "enum": ["track", "snap_window", "interpolate", "smooth", "clear"] },
+                        "mode": { "type": "string", "enum": ["track", "snap_window", "interpolate", "make_surface", "dip_surface", "smooth", "clear"] },
                         "volume_id": { "type": "integer" },
                         "il_min": { "type": "integer" },
                         "il_max": { "type": "integer" },
@@ -1623,7 +1623,7 @@ impl McpServer {
                         "slice_id": { "type": "integer" },
                         "volume_id": { "type": "integer" },
                         "attribute": { "type": "string", "description": "Optional on-the-fly attribute: raw, envelope, rms, sweetness, similarity, dip_variance, sobel, chaos, gsd, inst_freq, inst_phase, curv_pos" },
-                        "colormap": { "type": "string", "enum": ["rwb", "bwr", "grayscale", "coherence", "viridis", "spectrum", "turbo"] },
+                        "colormap": { "type": "string", "enum": ["petrel", "rwb", "bwr", "grayscale", "coherence", "viridis", "spectrum", "turbo"] },
                         "name": { "type": "string" },
                         "visible": { "type": "boolean" }
                     },
