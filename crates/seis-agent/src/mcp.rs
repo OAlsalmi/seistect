@@ -519,21 +519,37 @@ impl McpServer {
                 inspector_open: args.get("inspector_open").and_then(|v| v.as_bool()),
                 drawer_open: args.get("drawer_open").and_then(|v| v.as_bool()),
             },
-            "seistect_set_display" => AgentCommand::SetDisplay {
-                colormap: args.get("colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                clip_min: args.get("clip_min").and_then(|v| v.as_f64()).map(|v| v as f32),
-                clip_max: args.get("clip_max").and_then(|v| v.as_f64()).map(|v| v as f32),
-                auto_clip: args.get("auto_clip").and_then(|v| v.as_bool()),
-                symmetric: args.get("symmetric").and_then(|v| v.as_bool()),
-                reverse: args.get("reverse").and_then(|v| v.as_bool()),
-                z_exaggeration: args.get("z_exaggeration").and_then(|v| v.as_f64()).map(|v| v as f32),
-                overlay_enabled: args.get("overlay_enabled").and_then(|v| v.as_bool()),
-                overlay_colormap: args.get("overlay_colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                overlay_opacity: args.get("overlay_opacity").and_then(|v| v.as_f64()).map(|v| v as f32),
-                cloud_enabled: args.get("cloud_enabled").and_then(|v| v.as_bool()),
-                cloud_deadband: args.get("cloud_deadband").and_then(|v| v.as_f64()).map(|v| v as f32),
-                cloud_density: args.get("cloud_density").and_then(|v| v.as_f64()).map(|v| v as f32),
-            },
+            "seistect_set_display" => {
+                let parse_pair = |key: &str| -> Option<[f32; 2]> {
+                    let arr = args.get(key)?.as_array()?;
+                    if arr.len() < 2 {
+                        return None;
+                    }
+                    Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32])
+                };
+                AgentCommand::SetDisplay {
+                    colormap: args.get("colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    clip_min: args.get("clip_min").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    clip_max: args.get("clip_max").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    auto_clip: args.get("auto_clip").and_then(|v| v.as_bool()),
+                    symmetric: args.get("symmetric").and_then(|v| v.as_bool()),
+                    reverse: args.get("reverse").and_then(|v| v.as_bool()),
+                    z_exaggeration: args.get("z_exaggeration").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    overlay_enabled: args.get("overlay_enabled").and_then(|v| v.as_bool()),
+                    overlay_colormap: args.get("overlay_colormap").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    overlay_opacity: args.get("overlay_opacity").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    cloud_enabled: args.get("cloud_enabled").and_then(|v| v.as_bool()),
+                    cloud_deadband: args.get("cloud_deadband").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    cloud_density: args.get("cloud_density").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    cloud_opacity_mode: args.get("cloud_opacity_mode").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    cloud_gradient_weight: args.get("cloud_gradient_weight").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    cloud_shadow_strength: args.get("cloud_shadow_strength").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    cloud_tricubic: args.get("cloud_tricubic").and_then(|v| v.as_bool()),
+                    cloud_crop_il: parse_pair("cloud_crop_il"),
+                    cloud_crop_xl: parse_pair("cloud_crop_xl"),
+                    cloud_crop_z: parse_pair("cloud_crop_z"),
+                }
+            }
             "seistect_set_object_visibility" => AgentCommand::SetObjectVisibility {
                 show_inline: args.get("show_inline").and_then(|v| v.as_bool()),
                 show_crossline: args.get("show_crossline").and_then(|v| v.as_bool()),
@@ -1415,11 +1431,11 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_set_display",
-                "description": "Control primary colormap, amplitude clipping, Z-exaggeration, secondary attribute overlay, and 3D ray-marched volumetric cloud settings in the live desktop app.",
+                "description": "Control primary colormap, amplitude clipping, Z-exaggeration, secondary attribute overlay, and Petrel-grade HDR 3D volume raymarching (opacity mode, deadband, density, gradient boundary sculpting, volumetric self-shadowing, 8-fetch tricubic filtering, and chair-cut crop bounds) in the live desktop app.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "colormap": { "type": "string", "enum": ["rwb", "bwr", "grayscale", "spectrum", "viridis", "turbo", "coherence"] },
+                        "colormap": { "type": "string", "enum": ["petrel", "rwb", "bwr", "grayscale", "spectrum", "viridis", "turbo", "coherence"] },
                         "clip_min": { "type": "number" },
                         "clip_max": { "type": "number" },
                         "auto_clip": { "type": "boolean" },
@@ -1430,8 +1446,15 @@ impl McpServer {
                         "overlay_colormap": { "type": "string" },
                         "overlay_opacity": { "type": "number" },
                         "cloud_enabled": { "type": "boolean" },
-                        "cloud_deadband": { "type": "number" },
-                        "cloud_density": { "type": "number" }
+                        "cloud_deadband": { "type": "number", "description": "Transparent center deadband [0.0..0.95]" },
+                        "cloud_density": { "type": "number", "description": "Volumetric opacity extinction multiplier [0.1..10.0]" },
+                        "cloud_opacity_mode": { "type": "string", "enum": ["v_curve", "peaks", "troughs", "sculpt", "solid"], "description": "Petrel volumetric transfer function mode" },
+                        "cloud_gradient_weight": { "type": "number", "description": "3D gradient-magnitude boundary sculpting strength [0.0..1.0]" },
+                        "cloud_shadow_strength": { "type": "number", "description": "Volumetric directional self-shadowing strength [0.0..1.0]" },
+                        "cloud_tricubic": { "type": "boolean", "description": "Enable 8-fetch zero-ringing C2 tricubic B-spline volume reconstruction" },
+                        "cloud_crop_il": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized inline subvolume crop [min, max] in 0..1" },
+                        "cloud_crop_xl": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized crossline subvolume crop [min, max] in 0..1" },
+                        "cloud_crop_z": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized depth/time subvolume crop [min, max] in 0..1" }
                     }
                 }
             }),

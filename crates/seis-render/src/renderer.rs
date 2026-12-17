@@ -6,6 +6,9 @@ use half::f16;
 use rayon::prelude::*;
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 
+use crate::brick_pool::{
+    BrickPoolBatch, DEFAULT_POOL_SLOT_GRID, POOL_APRON, POOL_BRICK_INNER, VirtualBrickPool,
+};
 use crate::camera::OrbitCamera;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -38,21 +41,95 @@ struct SliceUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VolumeUniform {
     inv_view_proj: [[f32; 4]; 4],
-    camera_eye: [f32; 4],
-    survey_half: [f32; 4],
-    crop_min: [f32; 4],
-    crop_max: [f32; 4],
+    camera_eye: [f32; 4],    // xyz = eye, w = gain_softness
+    survey_half: [f32; 4],   // xyz = full survey half-extents, w = ref_step_world
+    crop_min: [f32; 4],      // xyz = cropped AABB min in scene space, w = symmetric (0/1)
+    crop_max: [f32; 4],      // xyz = cropped AABB max in scene space, w = max_steps
+    tex_min: [f32; 4],       // xyz = survey UVW min covered by u_vol_tex, w = voxel_step_mult
+    tex_max: [f32; 4],       // xyz = survey UVW max covered by u_vol_tex, w = opacity_mode
     clip_min: f32,
     clip_max: f32,
     deadband: f32,
     density: f32,
-    viewport_size: [f32; 4],
+    viewport_size: [f32; 4], // xy = offscreen w/h, z = gradient_weight, w = shadow_strength
+    flags: [f32; 4],         // x = tricubic, y = empty_space_skip, z = use_brick_pool, w = reserved
+    pool_params: [f32; 4],   // xyz = pool slot grid (sx, sy, sz), w = brick_inner (64.0)
+    survey_voxels: [f32; 4], // xyz = native survey voxels (n_xl, n_z, n_il), w = apron (2.0)
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VolVertex {
     unit_pos: [f32; 3],
+}
+
+/// Petrel-grade 3D seismic volume opacity sculpting modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum VolumeOpacityMode {
+    /// Classic V-curve: suppresses mid-amplitude background, isolates strong peaks & troughs.
+    #[default]
+    BrightSpotsVCurve,
+    /// Positive seismic peaks only (peels back alternating negative half-cycles for crisp horizons).
+    PeaksOnly,
+    /// Negative seismic troughs only (isolates soft-kick gas sands & low-impedance anomalies).
+    TroughsOnly,
+    /// High-contrast cubic anomaly ramp + gradient-magnitude sculpting.
+    SculptedAnomalies,
+    /// Opaque sculpted seismic subvolume / chair-cut block with crisp lit outer faces.
+    SolidSubvolume,
+}
+
+impl VolumeOpacityMode {
+    pub const ALL: [Self; 5] = [
+        Self::BrightSpotsVCurve,
+        Self::PeaksOnly,
+        Self::TroughsOnly,
+        Self::SculptedAnomalies,
+        Self::SolidSubvolume,
+    ];
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::BrightSpotsVCurve => 0,
+            Self::PeaksOnly => 1,
+            Self::TroughsOnly => 2,
+            Self::SculptedAnomalies => 3,
+            Self::SolidSubvolume => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrightSpotsVCurve => "V-Curve",
+            Self::PeaksOnly => "Peaks",
+            Self::TroughsOnly => "Troughs",
+            Self::SculptedAnomalies => "Sculpt",
+            Self::SolidSubvolume => "Solid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vcurve" | "v_curve" | "bright_spots" | "bright" | "default" => {
+                Some(Self::BrightSpotsVCurve)
+            }
+            "peaks" | "peaks_only" | "positive" => Some(Self::PeaksOnly),
+            "troughs" | "troughs_only" | "negative" => Some(Self::TroughsOnly),
+            "sculpt" | "sculpted" | "anomalies" | "gradient" => Some(Self::SculptedAnomalies),
+            "solid" | "block" | "chair" | "subvolume" => Some(Self::SolidSubvolume),
+            _ => None,
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::BrightSpotsVCurve => Self::PeaksOnly,
+            Self::PeaksOnly => Self::TroughsOnly,
+            Self::TroughsOnly => Self::SculptedAnomalies,
+            Self::SculptedAnomalies => Self::SolidSubvolume,
+            Self::SolidSubvolume => Self::BrightSpotsVCurve,
+        }
+    }
 }
 
 /// 3D volume raymarching parameters (`visSurvey::VolumeDisplay`).
@@ -66,19 +143,33 @@ pub struct VolumeRenderParams {
     pub crop_xl: [f32; 2],
     pub crop_z: [f32; 2],
     pub survey_half: Vec3,
+    pub opacity_mode: VolumeOpacityMode,
+    /// Gradient-magnitude boundary sculpting weight `[0.0..1.0]`.
+    pub gradient_weight: f32,
+    /// 5-step directional volumetric self-shadowing strength `[0.0..1.0]`.
+    pub shadow_strength: f32,
+    /// Fast 8-fetch Sigg-Hadwiger Tricubic B-Spline filtering (zero ringing, C2 smooth).
+    pub tricubic: bool,
+    /// 16^3 Min-Max Macro-Cell 3D DDA Empty-Space Skipping.
+    pub empty_space_skipping: bool,
 }
 
 impl Default for VolumeRenderParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            deadband: 0.42,
-            density: 2.2,
-            steps: 128,
+            deadband: 0.38,
+            density: 2.4,
+            steps: 512,
             crop_il: [0.0, 1.0],
             crop_xl: [0.0, 1.0],
             crop_z: [0.0, 1.0],
             survey_half: Vec3::new(0.5, 0.35, 0.5),
+            opacity_mode: VolumeOpacityMode::BrightSpotsVCurve,
+            gradient_weight: 0.25,
+            shadow_strength: 0.62,
+            tricubic: true,
+            empty_space_skipping: true,
         }
     }
 }
@@ -189,8 +280,16 @@ pub struct SeismicRenderer {
     vol_cube_vb: wgpu::Buffer,
     vol_uniform_buf: wgpu::Buffer,
     vol_tex: wgpu::Texture,
+    vol_minmax_tex: wgpu::Texture,
+    vol_preint_tex: wgpu::Texture,
+    vol_preint_key: Option<u64>,
+    vol_tex_min: [f32; 3],
+    vol_tex_max: [f32; 3],
     vol_bg: wgpu::BindGroup,
     vol_value_scale: f32,
+    dummy_pool_tex: wgpu::Texture,
+    dummy_page_table_tex: wgpu::Texture,
+    brick_pool: Option<VirtualBrickPool>,
 
     bbox_vertex_buffer: wgpu::Buffer,
     bbox_vertex_count: u32,
@@ -232,12 +331,9 @@ impl SeismicRenderer {
             mapped_at_creation: false,
         });
 
-        let offscreen_format = target_format;
-        let lut_format = if target_format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
+        // True 16-bit Linear HDR offscreen rendering + hardware exact sRGB->Linear LUT decoding!
+        let offscreen_format = wgpu::TextureFormat::Rgba16Float;
+        let lut_format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
         let prim_lut_tex = create_lut_texture(device, "primary_lut", lut_format);
         let ovl_lut_tex = create_lut_texture(device, "overlay_lut", lut_format);
@@ -703,6 +799,46 @@ impl SeismicRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -731,7 +867,7 @@ impl SeismicRenderer {
                 entry_point: Some("fs_volume"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: offscreen_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -764,6 +900,8 @@ impl SeismicRenderer {
         });
 
         let vol_tex = create_r16_volume_texture(device, 2, 2, 2);
+        let vol_minmax_tex = create_rg16_minmax_texture(device, 1, 1, 1);
+        let vol_preint_tex = create_preint_texture(device);
 
         let inline_plane =
             create_slice_plane(device, &slice_bgl, &prim_lut_tex, [0.95, 0.35, 0.30, 1.0]);
@@ -789,6 +927,8 @@ impl SeismicRenderer {
             blit_bg,
         ) = create_offscreen_targets(device, &blit_bgl, &scene_sampler, offscreen_format, 256, 256);
 
+        let dummy_pool_tex = create_r16_volume_texture(device, 1, 1, 1);
+        let dummy_page_table_tex = create_dummy_page_table_texture(device);
         let vol_bg = build_volume_bind_group(
             device,
             &volume_bgl,
@@ -796,6 +936,10 @@ impl SeismicRenderer {
             &vol_sampler,
             &vol_uniform_buf,
             &offscreen_depth_view,
+            &vol_preint_tex,
+            &vol_minmax_tex,
+            &dummy_pool_tex,
+            &dummy_page_table_tex,
         );
 
         let mut renderer = Self {
@@ -823,8 +967,16 @@ impl SeismicRenderer {
             vol_cube_vb,
             vol_uniform_buf,
             vol_tex,
+            vol_minmax_tex,
+            vol_preint_tex,
+            vol_preint_key: None,
+            vol_tex_min: [0.0, 0.0, 0.0],
+            vol_tex_max: [1.0, 1.0, 1.0],
             vol_bg,
             vol_value_scale: 1.0,
+            dummy_pool_tex,
+            dummy_page_table_tex,
+            brick_pool: None,
             bbox_vertex_buffer,
             bbox_vertex_count: 0,
             interp_mesh_vb: None,
@@ -984,10 +1136,28 @@ impl SeismicRenderer {
         queue: &wgpu::Queue,
         brick: &VolumeBrick,
     ) {
-        if brick.layout.n_il == 0 || brick.layout.n_xl == 0 || brick.layout.n_z == 0 || brick.data.is_empty() {
+        self.upload_volume_3d_subregion(device, queue, brick, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    }
+
+    /// Upload a full-survey or ROI-cropped 3D volume into the GPU `R16Float` texture up to `512³`
+    /// using anti-aliased box-filter downsampling (NEVER nearest-neighbor point decimation!), and
+    /// build the halo-dilated `16³` Min-Max Macro-Cell 3D acceleration texture for 3D DDA empty-space skipping.
+    pub fn upload_volume_3d_subregion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brick: &VolumeBrick,
+        tex_min: [f32; 3],
+        tex_max: [f32; 3],
+    ) {
+        if brick.layout.n_il == 0
+            || brick.layout.n_xl == 0
+            || brick.layout.n_z == 0
+            || brick.data.is_empty()
+        {
             return;
         }
-        const MAX_DIM: usize = 256;
+        const MAX_DIM: usize = 512;
         let src_il = brick.layout.n_il;
         let src_xl = brick.layout.n_xl;
         let src_z = brick.layout.n_z;
@@ -1010,27 +1180,59 @@ impl SeismicRenderer {
             1.0
         };
         self.vol_value_scale = scale;
+        self.vol_tex_min = tex_min;
+        self.vol_tex_max = tex_max;
         let inv_scale = 1.0 / scale;
 
-        // Pack into 3D texture order in parallel via rayon: width = XL, height = Z, depth = IL
-        let mut f16_bits = vec![0u16; dst_il * dst_z * dst_xl];
+        // Pack into 3D texture order [IL][Z][XL] with anti-aliased area/box averaging whenever downsampling!
+        let needs_aa = dst_il < src_il || dst_xl < src_xl || dst_z < src_z;
+        let mut f32_vol = vec![0.0f32; dst_il * dst_z * dst_xl];
         let plane_len = dst_z * dst_xl;
-        f16_bits
+        f32_vol
             .par_chunks_mut(plane_len)
             .enumerate()
             .for_each(|(il, plane)| {
-                let s_il = (il * src_il) / dst_il;
+                let il_lo = (il * src_il) / dst_il;
+                let il_hi = (((il + 1) * src_il) / dst_il).max(il_lo + 1).min(src_il);
                 for z in 0..dst_z {
-                    let s_z = (z * src_z) / dst_z;
+                    let z_lo = (z * src_z) / dst_z;
+                    let z_hi = (((z + 1) * src_z) / dst_z).max(z_lo + 1).min(src_z);
                     let row_off = z * dst_xl;
                     for xl in 0..dst_xl {
-                        let s_xl = (xl * src_xl) / dst_xl;
-                        let raw = brick.get(s_il, s_xl, s_z);
-                        let v = if raw.is_finite() { raw * inv_scale } else { 0.0 };
-                        plane[row_off + xl] = f16::from_f32(v).to_bits();
+                        let v = if !needs_aa {
+                            let raw = brick.get(il_lo, xl, z_lo);
+                            if raw.is_finite() { raw * inv_scale } else { 0.0 }
+                        } else {
+                            let xl_lo = (xl * src_xl) / dst_xl;
+                            let xl_hi = (((xl + 1) * src_xl) / dst_xl).max(xl_lo + 1).min(src_xl);
+                            let mut sum = 0.0f32;
+                            let mut cnt = 0u32;
+                            for si in il_lo..il_hi {
+                                for sx in xl_lo..xl_hi {
+                                    let trc = brick.trace(si, sx);
+                                    for &raw in &trc[z_lo..z_hi] {
+                                        if raw.is_finite() {
+                                            sum += raw;
+                                            cnt += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if cnt > 0 {
+                                (sum / cnt as f32) * inv_scale
+                            } else {
+                                0.0
+                            }
+                        };
+                        plane[row_off + xl] = v;
                     }
                 }
             });
+
+        let f16_bits: Vec<u16> = f32_vol
+            .par_iter()
+            .map(|&v| f16::from_f32(v).to_bits())
+            .collect();
 
         self.vol_tex = create_r16_volume_texture(device, dst_xl as u32, dst_z as u32, dst_il as u32);
         queue.write_texture(
@@ -1053,6 +1255,84 @@ impl SeismicRenderer {
             },
         );
 
+        // Build halo-dilated 16^3 Min-Max Macro-Cell 3D acceleration texture (Rg16Float) for 3D DDA empty-space skipping.
+        const CELL: usize = 16;
+        let mx = dst_xl.div_ceil(CELL).max(1);
+        let my = dst_z.div_ceil(CELL).max(1);
+        let mz = dst_il.div_ceil(CELL).max(1);
+        let mut mm_bits = vec![0u16; mz * my * mx * 2];
+        let mm_plane = my * mx * 2;
+        mm_bits
+            .par_chunks_mut(mm_plane)
+            .enumerate()
+            .for_each(|(cz, plane)| {
+                // 2-voxel halo ensures 8-fetch tricubic B-spline footprints never clip across cell boundaries!
+                let i0 = (cz * CELL).saturating_sub(2);
+                let i1 = ((cz + 1) * CELL + 2).min(dst_il);
+                for cy in 0..my {
+                    let z0 = (cy * CELL).saturating_sub(2);
+                    let z1 = ((cy + 1) * CELL + 2).min(dst_z);
+                    for cx in 0..mx {
+                        let x0 = (cx * CELL).saturating_sub(2);
+                        let x1 = ((cx + 1) * CELL + 2).min(dst_xl);
+                        let mut lo = f32::INFINITY;
+                        let mut hi = f32::NEG_INFINITY;
+                        for ii in i0..i1 {
+                            let i_off = ii * plane_len;
+                            for zz in z0..z1 {
+                                let row = i_off + zz * dst_xl;
+                                for &v in &f32_vol[row + x0..row + x1] {
+                                    if v < lo {
+                                        lo = v;
+                                    }
+                                    if v > hi {
+                                        hi = v;
+                                    }
+                                }
+                            }
+                        }
+                        if !lo.is_finite() {
+                            lo = 0.0;
+                            hi = 0.0;
+                        }
+                        let dst_idx = (cy * mx + cx) * 2;
+                        plane[dst_idx] = f16::from_f32(lo).to_bits();
+                        plane[dst_idx + 1] = f16::from_f32(hi).to_bits();
+                    }
+                }
+            });
+
+        self.vol_minmax_tex =
+            create_rg16_minmax_texture(device, mx as u32, my as u32, mz as u32);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.vol_minmax_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&mm_bits),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((mx * 4) as u32),
+                rows_per_image: Some(my as u32),
+            },
+            wgpu::Extent3d {
+                width: mx as u32,
+                height: my as u32,
+                depth_or_array_layers: mz as u32,
+            },
+        );
+
+        self.rebuild_volume_bind_group(device);
+    }
+
+    fn rebuild_volume_bind_group(&mut self, device: &wgpu::Device) {
+        let (pool_tex, pt_tex) = if let Some(ref pool) = self.brick_pool {
+            (pool.pool_texture(), pool.page_table_texture())
+        } else {
+            (&self.dummy_pool_tex, &self.dummy_page_table_tex)
+        };
         self.vol_bg = build_volume_bind_group(
             device,
             &self.volume_bgl,
@@ -1060,7 +1340,73 @@ impl SeismicRenderer {
             &self.vol_sampler,
             &self.vol_uniform_buf,
             &self.offscreen_depth_view,
+            &self.vol_preint_tex,
+            &self.vol_minmax_tex,
+            pool_tex,
+            pt_tex,
         );
+    }
+
+    /// Upload a batch of padded `68³` native LOD-0 bricks into the GPU `VirtualBrickPool` and
+    /// update the 3D `Rgba8Uint` page table. Lazily allocates the fixed-budget pool on first use.
+    pub fn upload_brick_pool_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BrickPoolBatch,
+    ) {
+        let scale = if batch.value_scale.is_finite() && batch.value_scale > 0.0 {
+            batch.value_scale
+        } else {
+            self.vol_value_scale
+        };
+        let requested_grid = batch.slot_grid.unwrap_or(DEFAULT_POOL_SLOT_GRID);
+        let mut needs_rebind = false;
+
+        let recreate = self.brick_pool.as_ref().is_none_or(|p| {
+            batch.slot_grid.is_some_and(|sg| p.slot_grid() != sg)
+        });
+        if recreate {
+            self.brick_pool = Some(VirtualBrickPool::new(
+                device,
+                queue,
+                requested_grid,
+                batch.survey_dims,
+                scale,
+            ));
+            needs_rebind = true;
+        } else if let Some(ref mut pool) = self.brick_pool
+            && (batch.reset
+                || pool.survey_dims() != batch.survey_dims
+                || (pool.value_scale() - scale).abs() > 1e-6)
+        {
+            if pool.reconfigure_survey(device, queue, batch.survey_dims, scale) {
+                needs_rebind = true;
+            }
+        }
+
+        if let Some(ref mut pool) = self.brick_pool {
+            for up in &batch.bricks {
+                let _ = pool.upload_brick(queue, up.brick_coord, &up.padded_f32);
+            }
+        }
+        if needs_rebind {
+            self.rebuild_volume_bind_group(device);
+        }
+    }
+
+    /// Release the out-of-core GPU virtual brick pool and revert to single-texture `u_vol_tex`.
+    pub fn clear_brick_pool(&mut self, device: &wgpu::Device) {
+        if self.brick_pool.take().is_some() {
+            self.rebuild_volume_bind_group(device);
+        }
+    }
+
+    /// Number of `64³` native LOD-0 bricks currently resident in GPU VRAM.
+    pub fn brick_pool_resident_count(&self) -> usize {
+        self.brick_pool
+            .as_ref()
+            .map_or(0, |p| p.resident_count())
     }
 
     pub fn upload_interp_geometry(
@@ -1236,14 +1582,7 @@ impl SeismicRenderer {
             self.offscreen_depth_view = dv;
             self.blit_bg = bg;
             self.offscreen_size = (w, h);
-            self.vol_bg = build_volume_bind_group(
-                device,
-                &self.volume_bgl,
-                &self.vol_tex,
-                &self.vol_sampler,
-                &self.vol_uniform_buf,
-                &self.offscreen_depth_view,
-            );
+            self.rebuild_volume_bind_group(device);
         }
 
         let aspect = w as f32 / h as f32;
@@ -1424,8 +1763,10 @@ impl SeismicRenderer {
         }
         drop(pass);
 
-        // Pass 2: Translucent 3D Volume Raymarching (depth-clamped against opaque Pass 1!)
+        // Pass 2: Pre-Integrated Tricubic Shaded 3D Volume Raymarching (depth-clamped against opaque Pass 1!)
         if params.volume.enabled {
+            self.ensure_preint_lut(queue, &params.primary_mapper, &params.volume);
+
             let sh = params.volume.survey_half;
             let xl0 = (params.volume.crop_xl[0].clamp(0.0, 0.99) * 2.0 - 1.0) * sh.x;
             let xl1 = (params.volume.crop_xl[1].clamp(0.01, 1.0) * 2.0 - 1.0) * sh.x;
@@ -1440,27 +1781,83 @@ impl SeismicRenderer {
             let eye = params.camera.eye();
             let inv_vp = vp.inverse();
 
+            // Adaptive sub-voxel step size: 0.5 voxel on refined frames (2x Nyquist!), 0.9 voxel in fast preview
+            let voxel_step_mult = if params.volume.steps <= 160 { 0.90 } else { 0.50 };
+            let max_steps = params.volume.steps.clamp(96, 960) as f32;
+
+            let (use_pool, pool_params, survey_voxels) = match &self.brick_pool {
+                Some(pool) if pool.resident_count() > 0 => {
+                    let sg = pool.slot_grid();
+                    let sd = pool.survey_dims();
+                    (
+                        1.0f32,
+                        [
+                            sg[0] as f32,
+                            sg[1] as f32,
+                            sg[2] as f32,
+                            POOL_BRICK_INNER as f32,
+                        ],
+                        [
+                            sd[0] as f32,
+                            sd[1] as f32,
+                            sd[2] as f32,
+                            POOL_APRON as f32,
+                        ],
+                    )
+                }
+                _ => (
+                    0.0f32,
+                    [0.0, 0.0, 0.0, POOL_BRICK_INNER as f32],
+                    [0.0, 0.0, 0.0, POOL_APRON as f32],
+                ),
+            };
+
             let vu = VolumeUniform {
                 inv_view_proj: inv_vp.to_cols_array_2d(),
-                camera_eye: [eye.x, eye.y, eye.z, 1.0],
-                survey_half: [sh.x, sh.y, sh.z, 0.0],
+                camera_eye: [
+                    eye.x,
+                    eye.y,
+                    eye.z,
+                    params.primary_mapper.gain_softness.clamp(0.0, 1.0),
+                ],
+                survey_half: [sh.x, sh.y, sh.z, PREINT_REF_STEP_WORLD],
                 crop_min: [
                     crop_min[0],
                     crop_min[1],
                     crop_min[2],
                     if params.primary_mapper.symmetric { 1.0 } else { 0.0 },
                 ],
-                crop_max: [
-                    crop_max[0],
-                    crop_max[1],
-                    crop_max[2],
-                    params.volume.steps.clamp(32, 256) as f32,
+                crop_max: [crop_max[0], crop_max[1], crop_max[2], max_steps],
+                tex_min: [
+                    self.vol_tex_min[0],
+                    self.vol_tex_min[1],
+                    self.vol_tex_min[2],
+                    voxel_step_mult,
+                ],
+                tex_max: [
+                    self.vol_tex_max[0],
+                    self.vol_tex_max[1],
+                    self.vol_tex_max[2],
+                    params.volume.opacity_mode.code() as f32,
                 ],
                 clip_min: p_min / self.vol_value_scale,
                 clip_max: p_max / self.vol_value_scale,
                 deadband: params.volume.deadband,
                 density: params.volume.density,
-                viewport_size: [w as f32, h as f32, 0.0, 0.0],
+                viewport_size: [
+                    w as f32,
+                    h as f32,
+                    params.volume.gradient_weight.clamp(0.0, 1.0),
+                    params.volume.shadow_strength.clamp(0.0, 1.0),
+                ],
+                flags: [
+                    if params.volume.tricubic { 1.0 } else { 0.0 },
+                    if params.volume.empty_space_skipping { 1.0 } else { 0.0 },
+                    use_pool,
+                    0.0,
+                ],
+                pool_params,
+                survey_voxels,
             };
             queue.write_buffer(&self.vol_uniform_buf, 0, bytemuck::bytes_of(&vu));
 
@@ -1501,6 +1898,150 @@ impl SeismicRenderer {
     pub fn offscreen_size(&self) -> (u32, u32) {
         self.offscreen_size
     }
+
+    /// Recompute and upload the `128x128` `Rgba16Float` 2D Pre-Integrated Transfer Function LUT
+    /// (Engel, Kraus & Ertl) whenever palette, opacity mode, deadband, or density changes (~0.15 ms).
+    fn ensure_preint_lut(
+        &mut self,
+        queue: &wgpu::Queue,
+        mapper: &ColorMapper,
+        vol: &VolumeRenderParams,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        mapper.preset.hash(&mut h);
+        mapper.symmetric.hash(&mut h);
+        mapper.reverse.hash(&mut h);
+        vol.opacity_mode.hash(&mut h);
+        ((vol.deadband * 1000.0).round() as i32).hash(&mut h);
+        ((vol.density * 1000.0).round() as i32).hash(&mut h);
+        let key = h.finish();
+        if self.vol_preint_key == Some(key) {
+            return;
+        }
+        self.vol_preint_key = Some(key);
+        let bits = build_preint_table_f16(mapper, vol.opacity_mode, vol.deadband, vol.density);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.vol_preint_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&bits),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((PREINT_DIM * 8) as u32),
+                rows_per_image: Some(PREINT_DIM as u32),
+            },
+            wgpu::Extent3d {
+                width: PREINT_DIM as u32,
+                height: PREINT_DIM as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+const PREINT_DIM: usize = 128;
+const PREINT_REF_STEP_WORLD: f32 = 0.004;
+
+/// Exact 8-substep front-to-back analytical slab pre-integration table (`128x128` `Rgba16Float`)
+/// storing premultiplied linear HDR `(R, G, B, A)` for every `(s_front, s_back)` pair in `[0, 1]^2`.
+fn build_preint_table_f16(
+    mapper: &ColorMapper,
+    mode: VolumeOpacityMode,
+    deadband: f32,
+    density: f32,
+) -> Vec<u16> {
+    let lut = mapper.build_lut_256();
+    let db = deadband.clamp(0.0, 0.96);
+    let inv_d = 1.0 / (1.0 - db).max(0.04);
+    let dens = density.max(0.05) * 24.0;
+    let is_sym = mapper.symmetric;
+
+    // Precompute linear RGB + extinction tau(u) over 256 table points
+    let mut tf_rgb = [[0.0f32; 3]; 256];
+    let mut tf_tau = [0.0f32; 256];
+    for i in 0..256 {
+        let t = i as f32 / 255.0;
+        let px = lut[i];
+        tf_rgb[i] = [
+            (px[0] as f32 / 255.0).powf(2.2),
+            (px[1] as f32 / 255.0).powf(2.2),
+            (px[2] as f32 / 255.0).powf(2.2),
+        ];
+        let lut_a = px[3] as f32 / 255.0;
+        let op = match mode {
+            VolumeOpacityMode::BrightSpotsVCurve => {
+                let mag = if is_sym { (2.0 * t - 1.0).abs() } else { t };
+                let s = ((mag - db) * inv_d).clamp(0.0, 1.0);
+                s * s * (3.0 - 2.0 * s)
+            }
+            VolumeOpacityMode::PeaksOnly => {
+                let s = (((2.0 * t - 1.0) - db) * inv_d).clamp(0.0, 1.0);
+                s * s * (3.0 - 2.0 * s)
+            }
+            VolumeOpacityMode::TroughsOnly => {
+                let s = (((1.0 - 2.0 * t) - db) * inv_d).clamp(0.0, 1.0);
+                s * s * (3.0 - 2.0 * s)
+            }
+            VolumeOpacityMode::SculptedAnomalies => {
+                let mag = if is_sym { (2.0 * t - 1.0).abs() } else { t };
+                let s = ((mag - db) * inv_d).clamp(0.0, 1.0);
+                s * s * s
+            }
+            VolumeOpacityMode::SolidSubvolume => 1.0,
+        };
+        tf_tau[i] = op * lut_a * dens;
+    }
+
+    let sample_tf = |u: f32| -> ([f32; 3], f32) {
+        let f = u.clamp(0.0, 1.0) * 255.0;
+        let i0 = (f.floor() as usize).min(255);
+        let i1 = (i0 + 1).min(255);
+        let frac = f - i0 as f32;
+        let rgb = [
+            tf_rgb[i0][0] + (tf_rgb[i1][0] - tf_rgb[i0][0]) * frac,
+            tf_rgb[i0][1] + (tf_rgb[i1][1] - tf_rgb[i0][1]) * frac,
+            tf_rgb[i0][2] + (tf_rgb[i1][2] - tf_rgb[i0][2]) * frac,
+        ];
+        let tau = tf_tau[i0] + (tf_tau[i1] - tf_tau[i0]) * frac;
+        (rgb, tau)
+    };
+
+    const SUBSTEPS: usize = 8;
+    let sub_dt = PREINT_REF_STEP_WORLD / SUBSTEPS as f32;
+    let mut out = vec![0u16; PREINT_DIM * PREINT_DIM * 4];
+    for sb_i in 0..PREINT_DIM {
+        let sb = sb_i as f32 / (PREINT_DIM - 1) as f32;
+        for sf_i in 0..PREINT_DIM {
+            let sf = sf_i as f32 / (PREINT_DIM - 1) as f32;
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+            for k in 0..SUBSTEPS {
+                let frac = (k as f32 + 0.5) / SUBSTEPS as f32;
+                let s = sf + (sb - sf) * frac;
+                let (rgb, tau) = sample_tf(s);
+                if tau > 1e-6 {
+                    let a = 1.0 - (-tau * sub_dt).exp();
+                    let w = (1.0 - acc_a) * a;
+                    acc_r += w * rgb[0];
+                    acc_g += w * rgb[1];
+                    acc_b += w * rgb[2];
+                    acc_a += w;
+                }
+            }
+            let base = (sb_i * PREINT_DIM + sf_i) * 4;
+            out[base] = f16::from_f32(acc_r).to_bits();
+            out[base + 1] = f16::from_f32(acc_g).to_bits();
+            out[base + 2] = f16::from_f32(acc_b).to_bits();
+            out[base + 3] = f16::from_f32(acc_a.clamp(0.0, 1.0)).to_bits();
+        }
+    }
+    out
 }
 
 fn write_slice_quad(
@@ -1934,6 +2475,63 @@ fn create_r16_volume_texture(
     })
 }
 
+fn create_rg16_minmax_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_volume_minmax_3d"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: depth.max(1),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_preint_texture(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_volume_preint_2d"),
+        size: wgpu::Extent3d {
+            width: PREINT_DIM as u32,
+            height: PREINT_DIM as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_dummy_page_table_texture(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dummy_page_table_rgba8u"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_volume_bind_group(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
@@ -1941,6 +2539,10 @@ fn build_volume_bind_group(
     sampler: &wgpu::Sampler,
     uniform_buf: &wgpu::Buffer,
     depth_view: &wgpu::TextureView,
+    preint_tex: &wgpu::Texture,
+    minmax_tex: &wgpu::Texture,
+    brick_pool_tex: &wgpu::Texture,
+    page_table_tex: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("volume_bg"),
@@ -1963,6 +2565,30 @@ fn build_volume_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(
+                    &preint_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(
+                    &minmax_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(
+                    &brick_pool_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(
+                    &page_table_tex.create_view(&Default::default()),
+                ),
             },
         ],
     })

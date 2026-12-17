@@ -6,7 +6,8 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 use seis_render::{
-    ExtraSliceUpload, HeadlessSeismicRenderer, LineVertex, MeshVertex, RenderFrameParams,
+    BrickPoolBatch, ExtraSliceUpload, HeadlessSeismicRenderer, LineVertex, MeshVertex,
+    RenderFrameParams,
 };
 use smallvec::SmallVec;
 
@@ -33,6 +34,13 @@ pub struct ExtraSlicesUpload {
     pub slices: Vec<ExtraSliceUpload>,
 }
 
+/// 3D seismic volume upload payload with normalized survey UVW bounds `[xl, z, il]`.
+pub struct Volume3dUpload {
+    pub brick: Arc<VolumeBrick>,
+    pub tex_min: [f32; 3],
+    pub tex_max: [f32; 3],
+}
+
 /// Pending GPU resource uploads. Merged across coalesced frames so no slice/LUT upload is ever lost.
 #[derive(Default)]
 pub struct GpuSyncDelta {
@@ -41,7 +49,9 @@ pub struct GpuSyncDelta {
     pub crossline: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub zslice: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub extra_slices: Option<ExtraSlicesUpload>,
-    pub volume_3d: Option<Arc<VolumeBrick>>,
+    pub volume_3d: Option<Volume3dUpload>,
+    pub brick_pool: Option<BrickPoolBatch>,
+    pub clear_brick_pool: bool,
     pub interp: Option<InterpUpload>,
     pub geometry: Option<GeometryUpload>,
 }
@@ -65,6 +75,18 @@ impl GpuSyncDelta {
         }
         if newer.volume_3d.is_some() {
             self.volume_3d = newer.volume_3d;
+        }
+        if newer.clear_brick_pool {
+            self.clear_brick_pool = true;
+            self.brick_pool = None;
+        }
+        if let Some(new_bp) = newer.brick_pool {
+            self.clear_brick_pool = false;
+            if new_bp.reset || self.brick_pool.is_none() {
+                self.brick_pool = Some(new_bp);
+            } else if let Some(ref mut cur) = self.brick_pool {
+                cur.bricks.extend(new_bp.bricks);
+            }
         }
         if newer.interp.is_some() {
             self.interp = newer.interp;
@@ -188,8 +210,14 @@ impl RenderWorker {
                     if let Some(es) = sync.extra_slices {
                         renderer.sync_extra_slices(&es.survey, es.z_exaggeration, &es.slices);
                     }
-                    if let Some(brick) = sync.volume_3d {
-                        renderer.upload_volume_3d(&brick);
+                    if let Some(vol) = sync.volume_3d {
+                        renderer.upload_volume_3d_subregion(&vol.brick, vol.tex_min, vol.tex_max);
+                    }
+                    if sync.clear_brick_pool {
+                        renderer.clear_brick_pool();
+                    }
+                    if let Some(bp) = sync.brick_pool {
+                        renderer.upload_brick_pool_batch(&bp);
                     }
                     if let Some(interp) = sync.interp {
                         renderer.upload_interp_geometry(

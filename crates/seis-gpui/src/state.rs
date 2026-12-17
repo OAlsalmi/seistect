@@ -33,8 +33,10 @@ use seis_io::{
 };
 use serde::{Deserialize, Serialize};
 use seis_render::{
-    ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera, RenderFrameParams, SlicePickHit,
-    SliceRef, VolumeRenderParams,
+    BrickPoolBatch, DEFAULT_POOL_SLOT_GRID, ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera,
+    PaddedBrickUpload, RenderFrameParams, SlicePickHit, SliceRef, VolumeOpacityMode,
+    VolumeRenderParams, pack_padded_brick_from_roi, padded_brick_sampling,
+    select_visible_bricks_by_priority,
 };
 use smallvec::SmallVec;
 
@@ -47,6 +49,7 @@ use crate::flattener_ui::{
 };
 use crate::render_worker::{
     ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker,
+    Volume3dUpload,
 };
 use crate::slice_dialog::SceneSliceObject;
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
@@ -298,6 +301,13 @@ pub struct SeisWorkstation {
     pub show_slice_intersections: bool,
     pub show_well_log_ribbons: bool,
     pub vol_render: VolumeRenderParams,
+    /// Last crop box `[crop_il, crop_xl, crop_z]` uploaded to the GPU 3D texture (for automatic
+    /// native LOD-0 crop streaming whenever the user narrows the 3D chair-cut/subvolume box).
+    pub vol_uploaded_crop: Option<([f32; 2], [f32; 2], [f32; 2])>,
+    /// Virtual `64³` brick coordinates `[bx, bz, bi]` currently streamed into the GPU brick pool
+    /// for multi-GB surveys exceeding the single-texture `512³` / `64M`-voxel budget.
+    pub vol_pool_resident: HashSet<[u32; 3]>,
+    pub vol_pool_needs_reset: bool,
 
     // Attributes & colormaps
     pub primary_attrib: AttributeKind,
@@ -892,6 +902,9 @@ impl SeisWorkstation {
             show_slice_intersections: true,
             show_well_log_ribbons: true,
             vol_render: VolumeRenderParams::default(),
+            vol_uploaded_crop: None,
+            vol_pool_resident: HashSet::new(),
+            vol_pool_needs_reset: false,
             primary_attrib,
             overlay_attrib,
             overlay_enabled: false,
@@ -1501,11 +1514,25 @@ impl SeisWorkstation {
         } else {
             tab.vis.show_cloud
         };
-        if self.dirty_volume_3d && tab_show_cloud {
-            // Bounded to <= 16.7M voxels (256^3, ~32 MiB R16Float VRAM), using precomputed
-            // SEISBRK2 2x/4x 3D LOD mipmaps instantaneously when available.
-            let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(16_777_216));
-            delta.volume_3d = Some(brick);
+        let is_preview = is_active_tab && self.is_actively_interacting();
+        let cur_crop = (
+            self.vol_render.crop_il,
+            self.vol_render.crop_xl,
+            self.vol_render.crop_z,
+        );
+        let crop_changed = self.vol_uploaded_crop.is_none_or(|prev| {
+            (prev.0[0] - cur_crop.0[0]).abs() > 0.008
+                || (prev.0[1] - cur_crop.0[1]).abs() > 0.008
+                || (prev.1[0] - cur_crop.1[0]).abs() > 0.008
+                || (prev.1[1] - cur_crop.1[1]).abs() > 0.008
+                || (prev.2[0] - cur_crop.2[0]).abs() > 0.008
+                || (prev.2[1] - cur_crop.2[1]).abs() > 0.008
+        });
+        if tab_show_cloud && (self.dirty_volume_3d || (!is_preview && crop_changed)) {
+            delta.volume_3d = Some(self.build_volume_3d_upload());
+            self.vol_uploaded_crop = Some(cur_crop);
+            self.vol_pool_resident.clear();
+            self.vol_pool_needs_reset = true;
             self.dirty_volume_3d = false;
         }
         let (show_il, show_xl, show_zs) = if is_active_tab {
@@ -1590,7 +1617,6 @@ impl SeisWorkstation {
             _ => None,
         };
 
-        let is_preview = is_active_tab && self.is_actively_interacting();
         let (target_w, target_h, scale_pct) = if is_preview {
             let pw = ((full_w as f32 * 0.65).round() as u32).max(128);
             let ph = ((full_h as f32 * 0.65).round() as u32).max(128);
@@ -1603,7 +1629,8 @@ impl SeisWorkstation {
         vol_params.enabled = tab_show_cloud;
         vol_params.survey_half = self.volume.survey().scene_half_extents(self.z_exaggeration);
         if is_preview && vol_params.enabled {
-            vol_params.steps = vol_params.steps.min(84);
+            vol_params.steps = vol_params.steps.min(140);
+            vol_params.tricubic = false;
         }
 
         let tab_camera = if is_active_tab {
@@ -1611,6 +1638,21 @@ impl SeisWorkstation {
         } else {
             tab.camera.clone().unwrap_or_else(|| self.camera.clone())
         };
+
+        let mut vol_pool_has_more = false;
+        if tab_show_cloud && !is_preview {
+            if self.needs_virtual_brick_pool() {
+                if let Some((batch, has_more)) = self.build_virtual_brick_pool_batch(&tab_camera, 6)
+                {
+                    delta.brick_pool = Some(batch);
+                    vol_pool_has_more = has_more;
+                }
+            } else if self.vol_pool_needs_reset || !self.vol_pool_resident.is_empty() {
+                delta.clear_brick_pool = true;
+                self.vol_pool_resident.clear();
+                self.vol_pool_needs_reset = false;
+            }
+        }
 
         let params = RenderFrameParams {
             camera: tab_camera,
@@ -1643,9 +1685,9 @@ impl SeisWorkstation {
             },
         );
 
-        // Schedule automatic crisp 100% HiDPI + LOD-0 slice refinement pass once interaction pauses!
+        // Schedule automatic crisp 100% HiDPI + LOD-0 slice & virtual brick refinement pass!
         let has_preview_lod = self.slice_preview_lod_axes.iter().any(|&v| v);
-        if is_preview || has_preview_lod {
+        if is_preview || has_preview_lod || vol_pool_has_more {
             self.refine_task = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(145))
@@ -2209,8 +2251,230 @@ impl SeisWorkstation {
         self.dirty_luts = true;
         self.dirty_geom = true;
         self.dirty_volume_3d = true;
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
         self.dirty_interp = true;
         self.dirty_frame = true;
+    }
+
+    /// Build a GPU 3D volume upload with automatic native LOD-0 crop streaming.
+    ///
+    /// - When the user crops / chair-cuts into a subvolume whose native voxel count fits inside
+    ///   the `64M`-voxel (`~400^3`, `~128 MiB R16Float`) budget, streams the exact **100% native
+    ///   LOD-0** ROI brick with a 2-voxel tricubic apron and exact sub-texel UVW bounds.
+    /// - Otherwise uploads the highest-resolution anti-aliased whole-survey representation up to
+    ///   `64M` voxels (`512^3` max per axis in `SeismicRenderer`).
+    pub fn build_volume_3d_upload(&self) -> Volume3dUpload {
+        const MAX_CLOUD_VOXELS: usize = 67_108_864; // ~406^3 (~128 MiB R16Float)
+        let s = self.volume.survey();
+        let n_il = s.n_il().max(1);
+        let n_xl = s.n_xl().max(1);
+        let n_z = s.n_z().max(1);
+        let full_voxels = n_il.saturating_mul(n_xl).saturating_mul(n_z);
+
+        let cil = [
+            self.vol_render.crop_il[0].clamp(0.0, 0.98),
+            self.vol_render.crop_il[1].clamp(0.02, 1.0),
+        ];
+        let cxl = [
+            self.vol_render.crop_xl[0].clamp(0.0, 0.98),
+            self.vol_render.crop_xl[1].clamp(0.02, 1.0),
+        ];
+        let cz = [
+            self.vol_render.crop_z[0].clamp(0.0, 0.98),
+            self.vol_render.crop_z[1].clamp(0.02, 1.0),
+        ];
+        let is_cropped = cil[0] > 0.004
+            || cil[1] < 0.996
+            || cxl[0] > 0.004
+            || cxl[1] < 0.996
+            || cz[0] > 0.004
+            || cz[1] < 0.996;
+
+        // If full survey exceeds GPU cloud budget and user cropped into a smaller ROI, stream native LOD-0!
+        if is_cropped && full_voxels > MAX_CLOUD_VOXELS {
+            let pad = 2usize;
+            let i0 = ((cil[0] * n_il as f32).floor() as usize).saturating_sub(pad);
+            let i1 = (((cil[1] * n_il as f32).ceil() as usize) + pad).clamp(i0 + 1, n_il);
+            let x0 = ((cxl[0] * n_xl as f32).floor() as usize).saturating_sub(pad);
+            let x1 = (((cxl[1] * n_xl as f32).ceil() as usize) + pad).clamp(x0 + 1, n_xl);
+            let z0 = ((cz[0] * n_z as f32).floor() as usize).saturating_sub(pad);
+            let z1 = (((cz[1] * n_z as f32).ceil() as usize) + pad).clamp(z0 + 1, n_z);
+            let roi_voxels = (i1 - i0)
+                .saturating_mul(x1 - x0)
+                .saturating_mul(z1 - z0);
+            if roi_voxels <= MAX_CLOUD_VOXELS {
+                let sampling = TrcKeyZSampling {
+                    il_start: i0,
+                    il_end: i1,
+                    xl_start: x0,
+                    xl_end: x1,
+                    z_start: z0,
+                    z_end: z1,
+                };
+                let brick = Arc::new(self.volume.read_brick(sampling));
+                return Volume3dUpload {
+                    brick,
+                    tex_min: [
+                        x0 as f32 / n_xl as f32,
+                        z0 as f32 / n_z as f32,
+                        i0 as f32 / n_il as f32,
+                    ],
+                    tex_max: [
+                        x1 as f32 / n_xl as f32,
+                        z1 as f32 / n_z as f32,
+                        i1 as f32 / n_il as f32,
+                    ],
+                };
+            }
+        }
+
+        let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(MAX_CLOUD_VOXELS));
+        Volume3dUpload {
+            brick,
+            tex_min: [0.0, 0.0, 0.0],
+            tex_max: [1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Returns `true` when the currently visible 3D volume crop exceeds the single-texture
+    /// native LOD-0 budget (`512` per axis / `64M` voxels) and should stream native `64³`
+    /// padded bricks via the GPU `VirtualBrickPool` + 3D page table.
+    pub fn needs_virtual_brick_pool(&self) -> bool {
+        const MAX_CLOUD_VOXELS: usize = 67_108_864;
+        const MAX_SINGLE_AXIS: usize = 512;
+        let s = self.volume.survey();
+        let n_il = s.n_il().max(1);
+        let n_xl = s.n_xl().max(1);
+        let n_z = s.n_z().max(1);
+
+        let cil = self.vol_render.crop_il;
+        let cxl = self.vol_render.crop_xl;
+        let cz = self.vol_render.crop_z;
+        let roi_il = (((cil[1] - cil[0]).clamp(0.02, 1.0) * n_il as f32).ceil() as usize).max(1);
+        let roi_xl = (((cxl[1] - cxl[0]).clamp(0.02, 1.0) * n_xl as f32).ceil() as usize).max(1);
+        let roi_z = (((cz[1] - cz[0]).clamp(0.02, 1.0) * n_z as f32).ceil() as usize).max(1);
+        let roi_vox = roi_il.saturating_mul(roi_xl).saturating_mul(roi_z);
+        roi_vox > MAX_CLOUD_VOXELS
+            || roi_il > MAX_SINGLE_AXIS
+            || roi_xl > MAX_SINGLE_AXIS
+            || roi_z > MAX_SINGLE_AXIS
+    }
+
+    /// Stream up to `max_bricks` closest-to-camera native LOD-0 `68³` padded bricks from
+    /// `self.volume` (`InMemoryVolume` or out-of-core `SEISBRK2`) into the GPU `VirtualBrickPool`.
+    pub fn build_virtual_brick_pool_batch(
+        &mut self,
+        camera: &OrbitCamera,
+        max_bricks: usize,
+    ) -> Option<(BrickPoolBatch, bool)> {
+        let s = self.volume.survey();
+        let dims = [s.n_xl().max(1), s.n_z().max(1), s.n_il().max(1)];
+        let pool_cap = (DEFAULT_POOL_SLOT_GRID[0] as usize)
+            * (DEFAULT_POOL_SLOT_GRID[1] as usize)
+            * (DEFAULT_POOL_SLOT_GRID[2] as usize);
+        if self.vol_pool_resident.len() >= pool_cap {
+            return None;
+        }
+
+        let sh = s.scene_half_extents(self.z_exaggeration);
+        let eye = camera.eye();
+        let camera_uvw = [
+            ((eye.x / sh.x.max(1e-4)) * 0.5 + 0.5).clamp(0.0, 1.0),
+            (0.5 - (eye.y / sh.y.max(1e-4)) * 0.5).clamp(0.0, 1.0),
+            ((eye.z / sh.z.max(1e-4)) * 0.5 + 0.5).clamp(0.0, 1.0),
+        ];
+        let crop_min_uvw = [
+            self.vol_render.crop_xl[0].clamp(0.0, 0.99),
+            self.vol_render.crop_z[0].clamp(0.0, 0.99),
+            self.vol_render.crop_il[0].clamp(0.0, 0.99),
+        ];
+        let crop_max_uvw = [
+            self.vol_render.crop_xl[1].clamp(0.01, 1.0),
+            self.vol_render.crop_z[1].clamp(0.01, 1.0),
+            self.vol_render.crop_il[1].clamp(0.01, 1.0),
+        ];
+
+        let remaining_cap = pool_cap.saturating_sub(self.vol_pool_resident.len());
+        let want = max_bricks.min(remaining_cap);
+        let candidates = select_visible_bricks_by_priority(
+            dims,
+            crop_min_uvw,
+            crop_max_uvw,
+            camera_uvw,
+            &self.vol_pool_resident,
+            want + 1,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
+        let has_more = candidates.len() > want && remaining_cap > want;
+        let to_upload = &candidates[..candidates.len().min(want)];
+
+        let mut bricks = Vec::with_capacity(to_upload.len());
+        for &coord in to_upload {
+            let sampling = padded_brick_sampling(dims, coord);
+            let roi = self.volume.read_brick(sampling);
+            let padded_f32 = pack_padded_brick_from_roi(&roi, sampling, coord);
+            self.vol_pool_resident.insert(coord);
+            bricks.push(PaddedBrickUpload {
+                brick_coord: coord,
+                padded_f32,
+            });
+        }
+
+        let reset = std::mem::take(&mut self.vol_pool_needs_reset);
+        Some((
+            BrickPoolBatch {
+                survey_dims: dims,
+                value_scale: 0.0, // inherit exact `vol_value_scale` from `SeismicRenderer`
+                reset,
+                slot_grid: None,
+                bricks,
+            },
+            has_more,
+        ))
+    }
+
+    pub fn set_volume_opacity_mode(&mut self, mode: VolumeOpacityMode) {
+        self.vol_render.opacity_mode = mode;
+        if !self.vol_render.enabled {
+            self.vol_render.enabled = true;
+            self.sync_runtime_into_active_tab();
+        }
+        self.status_msg = format!("3D Volume Mode: {}", mode.label());
+        self.mark_frame_dirty();
+    }
+
+    pub fn cycle_volume_opacity_mode(&mut self) {
+        let next = self.vol_render.opacity_mode.cycle_next();
+        self.set_volume_opacity_mode(next);
+    }
+
+    pub fn toggle_volume_tricubic(&mut self) {
+        self.vol_render.tricubic = !self.vol_render.tricubic;
+        self.status_msg = format!(
+            "3D Volume Filtering: {}",
+            if self.vol_render.tricubic {
+                "8-Fetch Tricubic B-Spline (C²)"
+            } else {
+                "Hardware Trilinear"
+            }
+        );
+        self.mark_frame_dirty();
+    }
+
+    pub fn reset_volume_crop(&mut self) {
+        self.vol_render.crop_il = [0.0, 1.0];
+        self.vol_render.crop_xl = [0.0, 1.0];
+        self.vol_render.crop_z = [0.0, 1.0];
+        self.dirty_volume_3d = true;
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
+        self.status_msg = "Reset 3D volume crop bounds to full survey".into();
+        self.mark_frame_dirty();
     }
 
     pub fn retrack_active_horizon(&mut self) {
@@ -3075,6 +3339,9 @@ impl SeisWorkstation {
         self.dirty_luts = true;
         self.dirty_geom = true;
         self.dirty_volume_3d = true;
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
         self.dirty_interp = true;
         self.dirty_frame = true;
     }
@@ -3137,6 +3404,9 @@ impl SeisWorkstation {
         self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
         self.dirty_random_img = true;
         self.dirty_volume_3d = true;
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
@@ -3708,9 +3978,15 @@ impl SeisWorkstation {
             });
             self.dirty_extra_slices = false;
         }
-        if self.dirty_volume_3d && self.vol_render.enabled {
-            let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(16_777_216));
-            delta.volume_3d = Some(brick);
+        let cur_crop = (
+            self.vol_render.crop_il,
+            self.vol_render.crop_xl,
+            self.vol_render.crop_z,
+        );
+        let crop_changed = self.vol_uploaded_crop != Some(cur_crop);
+        if self.vol_render.enabled && (self.dirty_volume_3d || crop_changed) {
+            delta.volume_3d = Some(self.build_volume_3d_upload());
+            self.vol_uploaded_crop = Some(cur_crop);
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {

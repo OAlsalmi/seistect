@@ -3,6 +3,7 @@ use gpui::{
     MouseDownEvent, ParentElement, SharedString, Styled, div, px, rgb, rgba,
 };
 use seis_core::SliceAxis;
+use seis_render::VolumeOpacityMode;
 
 use crate::icons::{Icon, icon};
 use crate::state::{DrawerTab, InteractionMode, SeisWorkstation, TreeContextTarget, TreeSelection};
@@ -1285,20 +1286,54 @@ impl SeisWorkstation {
 
                 if is_3d && cloud_checked {
                     let db_f = (self.vol_render.deadband / 0.92).clamp(0.0, 1.0);
+                    let den_f = ((self.vol_render.density - 0.2) / 5.8).clamp(0.0, 1.0);
+                    let mode_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(3.))
+                        .children(VolumeOpacityMode::ALL.into_iter().enumerate().map(|(mi, mode)| {
+                            let active = self.vol_render.opacity_mode == mode;
+                            div()
+                                .id(("tree-vmode", mi))
+                                .px(px(5.5))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(if active { c(ACCENT_CLOUD) } else { c(BG_CONTROL) })
+                                .hover(move |s| {
+                                    if active {
+                                        s.bg(c(ACCENT_CLOUD))
+                                    } else {
+                                        s.bg(c(BG_HOVER))
+                                    }
+                                })
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_volume_opacity_mode(mode);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(mode.label())
+                        }));
                     surveys_sec = surveys_sec.child(
                         div()
                             .pl(px(14.))
                             .pr(px(4.))
+                            .pt(px(2.))
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(4.))
+                            .child(mode_row)
                             .child(
                                 div()
                                     .flex()
                                     .justify_between()
                                     .text_size(px(10.5))
                                     .text_color(c(TEXT_MUTED))
-                                    .child("Cloud Threshold")
+                                    .child("Opacity Deadband")
                                     .child(format!("{:.0}%", self.vol_render.deadband * 100.0)),
                             )
                             .child(sleek_slider(
@@ -1307,6 +1342,25 @@ impl SeisWorkstation {
                                 ACCENT_CLOUD,
                                 cx.listener(|this, t: &f32, _, cx| {
                                     this.vol_render.deadband = (*t * 0.92).clamp(0.0, 0.92);
+                                    this.note_interactive_motion();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("Cloud Density")
+                                    .child(format!("{:.1}×", self.vol_render.density)),
+                            )
+                            .child(sleek_slider(
+                                "tree-sl-den",
+                                den_f,
+                                ACCENT_CLOUD,
+                                cx.listener(|this, t: &f32, _, cx| {
+                                    this.vol_render.density = (0.2 + *t * 5.8).clamp(0.2, 6.0);
                                     this.note_interactive_motion();
                                     cx.notify();
                                 }),

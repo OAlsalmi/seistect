@@ -19,6 +19,7 @@ use seis_attrib::{
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::run_autonomous_discovery_scan;
 use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, SharedVolume, VolumeBacking, VolumeId, VolumeRole};
+use seis_render::VolumeOpacityMode;
 use serde_json::json;
 
 use crate::export_hub::render_image_to_rgba;
@@ -1241,9 +1242,17 @@ impl SeisWorkstation {
                 cloud_enabled,
                 cloud_deadband,
                 cloud_density,
+                cloud_opacity_mode,
+                cloud_gradient_weight,
+                cloud_shadow_strength,
+                cloud_tricubic,
+                cloud_crop_il,
+                cloud_crop_xl,
+                cloud_crop_z,
             } => {
                 let parse_cmap = |s: &str| -> Option<ColormapPreset> {
                     match s.to_ascii_lowercase().as_str() {
+                        "petrel" | "petrel_rwb" => Some(ColormapPreset::PetrelRwb),
                         "rwb" | "seismic_rwb" => Some(ColormapPreset::SeismicRwb),
                         "bwr" | "seismic_bwr" => Some(ColormapPreset::SeismicBwr),
                         "gray" | "grayscale" => Some(ColormapPreset::Grayscale),
@@ -1295,6 +1304,46 @@ impl SeisWorkstation {
                 if let Some(dn) = cloud_density {
                     self.vol_render.density = dn.clamp(0.1, 10.0);
                 }
+                if let Some(mode) = cloud_opacity_mode
+                    .as_deref()
+                    .and_then(VolumeOpacityMode::parse)
+                {
+                    self.vol_render.opacity_mode = mode;
+                }
+                if let Some(gw) = cloud_gradient_weight {
+                    self.vol_render.gradient_weight = gw.clamp(0.0, 1.0);
+                }
+                if let Some(sh) = cloud_shadow_strength {
+                    self.vol_render.shadow_strength = sh.clamp(0.0, 1.0);
+                }
+                if let Some(tri) = cloud_tricubic {
+                    self.vol_render.tricubic = tri;
+                }
+                let mut crop_changed = false;
+                if let Some([a, b]) = cloud_crop_il {
+                    let lo = a.min(b).clamp(0.0, 0.98);
+                    let hi = a.max(b).clamp((lo + 0.02).min(1.0), 1.0);
+                    self.vol_render.crop_il = [lo, hi];
+                    crop_changed = true;
+                }
+                if let Some([a, b]) = cloud_crop_xl {
+                    let lo = a.min(b).clamp(0.0, 0.98);
+                    let hi = a.max(b).clamp((lo + 0.02).min(1.0), 1.0);
+                    self.vol_render.crop_xl = [lo, hi];
+                    crop_changed = true;
+                }
+                if let Some([a, b]) = cloud_crop_z {
+                    let lo = a.min(b).clamp(0.0, 0.98);
+                    let hi = a.max(b).clamp((lo + 0.02).min(1.0), 1.0);
+                    self.vol_render.crop_z = [lo, hi];
+                    crop_changed = true;
+                }
+                if crop_changed {
+                    self.dirty_volume_3d = true;
+                    self.vol_uploaded_crop = None;
+                    self.vol_pool_resident.clear();
+                    self.vol_pool_needs_reset = true;
+                }
                 self.dirty_luts = true;
                 self.dirty_section_2d = true;
                 self.section_2d_dirty_axes = [true, true, true];
@@ -1304,9 +1353,10 @@ impl SeisWorkstation {
                     &actor,
                     "set_display",
                     format!(
-                        "Display cmap={}, cloud={}, overlay={}",
+                        "Display cmap={}, cloud={} ({}), overlay={}",
                         self.primary_mapper.preset.name(),
                         self.vol_render.enabled,
+                        self.vol_render.opacity_mode.code(),
                         self.overlay_enabled
                     ),
                     ms,
@@ -1321,6 +1371,15 @@ impl SeisWorkstation {
                         "z_exaggeration": self.z_exaggeration,
                         "overlay_enabled": self.overlay_enabled,
                         "cloud_enabled": self.vol_render.enabled,
+                        "cloud_opacity_mode": self.vol_render.opacity_mode.code(),
+                        "cloud_deadband": self.vol_render.deadband,
+                        "cloud_density": self.vol_render.density,
+                        "cloud_gradient_weight": self.vol_render.gradient_weight,
+                        "cloud_shadow_strength": self.vol_render.shadow_strength,
+                        "cloud_tricubic": self.vol_render.tricubic,
+                        "cloud_crop_il": self.vol_render.crop_il,
+                        "cloud_crop_xl": self.vol_render.crop_xl,
+                        "cloud_crop_z": self.vol_render.crop_z,
                     }),
                     MutationFlags::default(),
                 ))
@@ -2311,6 +2370,9 @@ impl SeisWorkstation {
             self.storage_label = entry.meta.storage_label.clone();
             self.engine.invalidate();
             self.dirty_volume_3d = true;
+            self.vol_uploaded_crop = None;
+            self.vol_pool_resident.clear();
+            self.vol_pool_needs_reset = true;
             self.dirty_luts = true;
             self.refresh_all_slices();
             self.dirty_section_2d = true;

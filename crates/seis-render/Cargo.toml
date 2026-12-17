@@ -11,6 +11,7 @@ half.workspace = true
 pollster = "0.4"
 rayon.workspace = true
 seis-core.workspace = true
+serde.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]

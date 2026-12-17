@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div, px, rgb, rgba,
@@ -5,6 +6,7 @@ use gpui::{
 use seis_attrib::{AttributeFamily, AttributeKind};
 use seis_core::ColormapPreset;
 use seis_interp::TrackEvent;
+use seis_render::VolumeOpacityMode;
 
 use crate::attribute_dialog::AttributeDialogOp;
 use crate::icons::{Icon, icon};
@@ -12,9 +14,9 @@ use crate::state::{
     DrawerTab, InspectorView, InteractionMode, RibbonTab, SeisWorkstation, TreeSelection,
 };
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
-    ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BG_SIDEBAR, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
+    ACCENT_WELL, ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HEADER, BG_HOVER, BG_SIDEBAR,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 use crate::widgets::{
     card, icon_action_button, sleek_slider, toggle_switch, vector_line_plot,
@@ -1350,11 +1352,293 @@ impl SeisWorkstation {
                 }),
             ));
 
+        // Petrel-Grade 3D Volumetric Rendering & Chair-Cut Sculpting Card
+        let mut vol_card = card("3D VOLUME RENDERER (HDR)")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("3D Volume Cloud (Key 4)"),
+                    )
+                    .child(toggle_switch(
+                        "sw-vol-enabled",
+                        self.vol_render.enabled,
+                        ACCENT_CLOUD,
+                        cx.listener(|this, _, _, cx| {
+                            this.vol_render.enabled = !this.vol_render.enabled;
+                            this.sync_runtime_into_active_tab();
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(VolumeOpacityMode::ALL.into_iter().enumerate().map(|(i, mode)| {
+                        let active = self.vol_render.opacity_mode == mode;
+                        div()
+                            .id(("vol-mode", i))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(if active { c(ACCENT_CLOUD) } else { c(BG_CONTROL) })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(c(ACCENT_CLOUD))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_volume_opacity_mode(mode);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(mode.label())
+                    })),
+            );
+
+        if self.vol_render.enabled {
+            let db_f = (self.vol_render.deadband / 0.92).clamp(0.0, 1.0);
+            let den_f = ((self.vol_render.density - 0.2) / 5.8).clamp(0.0, 1.0);
+            let grad_f = self.vol_render.gradient_weight.clamp(0.0, 1.0);
+            let shd_f = self.vol_render.shadow_strength.clamp(0.0, 1.0);
+            let is_cropped = self.vol_render.crop_il[0] > 0.005
+                || self.vol_render.crop_il[1] < 0.995
+                || self.vol_render.crop_xl[0] > 0.005
+                || self.vol_render.crop_xl[1] < 0.995
+                || self.vol_render.crop_z[0] > 0.005
+                || self.vol_render.crop_z[1] < 0.995;
+
+            vol_card = vol_card
+                .child(labeled_slider(
+                    "Opacity Deadband",
+                    format!("{:.0}%", self.vol_render.deadband * 100.0),
+                    "sl-vol-db",
+                    db_f,
+                    ACCENT_CLOUD,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        this.vol_render.deadband = (*t * 0.92).clamp(0.0, 0.92);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Opacity Density",
+                    format!("{:.1}×", self.vol_render.density),
+                    "sl-vol-den",
+                    den_f,
+                    ACCENT_CLOUD,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        this.vol_render.density = (0.2 + *t * 5.8).clamp(0.2, 6.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Gradient Boundary Sculpt",
+                    format!("{:.0}%", grad_f * 100.0),
+                    "sl-vol-grad",
+                    grad_f,
+                    ACCENT_ZSLICE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        this.vol_render.gradient_weight = t.clamp(0.0, 1.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Volumetric Self-Shadow",
+                    format!("{:.0}%", shd_f * 100.0),
+                    "sl-vol-shadow",
+                    shd_f,
+                    ACCENT_HORIZON,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        this.vol_render.shadow_strength = t.clamp(0.0, 1.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("8-Fetch Tricubic B-Spline"),
+                        )
+                        .child(toggle_switch(
+                            "sw-vol-tricubic",
+                            self.vol_render.tricubic,
+                            ACCENT_BLUE,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_volume_tricubic();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("Empty-Space DDA Skipping"),
+                        )
+                        .child(toggle_switch(
+                            "sw-vol-ess",
+                            self.vol_render.empty_space_skipping,
+                            ACCENT_BLUE,
+                            cx.listener(|this, _, _, cx| {
+                                this.vol_render.empty_space_skipping =
+                                    !this.vol_render.empty_space_skipping;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_MUTED))
+                                .child("CHAIR-CUT / SUBVOLUME CROP (AUTO LOD-0)"),
+                        )
+                        .when(is_cropped, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-vol-crop-reset")
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(c(ACCENT_BLUE))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.reset_volume_crop();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Reset"),
+                            )
+                        }),
+                )
+                .child(labeled_slider(
+                    "Inline Min",
+                    format!("{:.0}%", self.vol_render.crop_il[0] * 100.0),
+                    "sl-crop-il0",
+                    self.vol_render.crop_il[0],
+                    ACCENT_INLINE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let hi = this.vol_render.crop_il[1];
+                        this.vol_render.crop_il[0] = t.clamp(0.0, (hi - 0.04).max(0.0));
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Inline Max",
+                    format!("{:.0}%", self.vol_render.crop_il[1] * 100.0),
+                    "sl-crop-il1",
+                    self.vol_render.crop_il[1],
+                    ACCENT_INLINE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let lo = this.vol_render.crop_il[0];
+                        this.vol_render.crop_il[1] = t.clamp((lo + 0.04).min(1.0), 1.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Crossline Min",
+                    format!("{:.0}%", self.vol_render.crop_xl[0] * 100.0),
+                    "sl-crop-xl0",
+                    self.vol_render.crop_xl[0],
+                    ACCENT_CROSSLINE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let hi = this.vol_render.crop_xl[1];
+                        this.vol_render.crop_xl[0] = t.clamp(0.0, (hi - 0.04).max(0.0));
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Crossline Max",
+                    format!("{:.0}%", self.vol_render.crop_xl[1] * 100.0),
+                    "sl-crop-xl1",
+                    self.vol_render.crop_xl[1],
+                    ACCENT_CROSSLINE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let lo = this.vol_render.crop_xl[0];
+                        this.vol_render.crop_xl[1] = t.clamp((lo + 0.04).min(1.0), 1.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Depth / Time Min",
+                    format!("{:.0}%", self.vol_render.crop_z[0] * 100.0),
+                    "sl-crop-z0",
+                    self.vol_render.crop_z[0],
+                    ACCENT_ZSLICE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let hi = this.vol_render.crop_z[1];
+                        this.vol_render.crop_z[0] = t.clamp(0.0, (hi - 0.04).max(0.0));
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ))
+                .child(labeled_slider(
+                    "Depth / Time Max",
+                    format!("{:.0}%", self.vol_render.crop_z[1] * 100.0),
+                    "sl-crop-z1",
+                    self.vol_render.crop_z[1],
+                    ACCENT_ZSLICE,
+                    cx.listener(|this, t: &f32, _, cx| {
+                        let lo = this.vol_render.crop_z[0];
+                        this.vol_render.crop_z[1] = t.clamp((lo + 0.04).min(1.0), 1.0);
+                        this.note_interactive_motion();
+                        cx.notify();
+                    }),
+                ));
+        }
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(looks_card)
+            .child(vol_card)
             .child(gsd_card)
             .child(attr_card)
             .child(derived_card)

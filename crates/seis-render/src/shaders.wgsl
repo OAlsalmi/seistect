@@ -1,5 +1,32 @@
 // ============================================================================
-// 1. Seismic 3D Slice Shader (Dual-Attribute R32Float + GPU ColTab LUT)
+// SeisTect Studio 3D Shaders (Linear HDR Rgba16Float Pipeline -> Final sRGB Blit)
+// ============================================================================
+// All scene passes (Backdrop, Bicubic Slices, Lit Interpretation Meshes, Lines,
+// and Pre-Integrated Tricubic Shaded 3D Volume Raycasting) operate in true
+// 16-bit floating-point linear light (Rgba16Float, 4x MSAA) and convert once
+// to display sRGB with gentle filmic highlight rolloff in `fs_blit`.
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(x, vec3<f32>(1.0 / 2.2));
+}
+
+// Gentle shoulder-only highlight rolloff: preserves exact seismic colormaps in [0..0.92]
+// while keeping bright specular/HDR volume peaks rich instead of flat-clipping to white.
+fn filmic_display_map(hdr: vec3<f32>) -> vec3<f32> {
+    let x = max(hdr, vec3<f32>(0.0));
+    let knee = vec3<f32>(0.90);
+    let over = max(x - knee, vec3<f32>(0.0));
+    let rolled = knee + (over / (vec3<f32>(1.0) + over * 1.65)) * 0.10;
+    return select(x, rolled, x > knee);
+}
+
+// ============================================================================
+// 1. Seismic 3D Slice Shader (16-Tap Bicubic Catmull-Rom + Linear LUT)
 // ============================================================================
 
 struct CameraUniform {
@@ -49,7 +76,7 @@ fn vs_slice(in: SliceVertIn) -> SliceVertOut {
     return out;
 }
 
-// 1D Catmull-Rom cubic interpolation weights (C1-smooth, exact peak/zero-crossing preservation).
+// 1D Catmull-Rom cubic weights (C1-smooth, exact peak/zero-crossing preservation).
 fn catmull_rom_weights(t: f32) -> vec4<f32> {
     let t2 = t * t;
     let t3 = t2 * t;
@@ -62,7 +89,6 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
 }
 
 // Portable 16-tap Bicubic Catmull-Rom interpolation for non-filterable R32Float seismic slices.
-// Eliminates bilinear blurring and diamond/staircase aliasing on dipping wavelets (Petrel-grade sharpness).
 fn sample_r32_bicubic(tex: texture_2d<f32>, uv: vec2<f32>, smooth_flag: u32) -> f32 {
     let dims = vec2<i32>(textureDimensions(tex, 0));
     let max_coord = max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
@@ -114,7 +140,7 @@ fn sample_r32_bicubic(tex: texture_2d<f32>, uv: vec2<f32>, smooth_flag: u32) -> 
     return acc;
 }
 
-// Matches ColorMapper::normalize_value exactly (linear or symmetric soft-knee tanh seismic gain).
+// Matches ColorMapper::normalize_value identically (linear or symmetric soft-knee tanh seismic gain).
 fn normalize_seismic_val(val: f32, clip_min: f32, clip_max: f32, soft: f32, is_sym: f32) -> f32 {
     let span = max(clip_max - clip_min, 1e-6);
     if (is_sym > 0.5 && soft > 0.005) {
@@ -130,7 +156,6 @@ fn normalize_seismic_val(val: f32, clip_min: f32, clip_max: f32, soft: f32, is_s
 
 @fragment
 fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
-    // Evaluate screen-space derivatives in uniform control flow for razor-sharp uniform-pixel borders.
     let duv = max(fwidth(in.uv), vec2<f32>(1e-5));
     let px_edge = min(
         min(in.uv.x, 1.0 - in.uv.x) / duv.x,
@@ -138,7 +163,7 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
     );
     let border_px = 1.55 * max(u_slice.border_color.a, 1.0);
     if (px_edge < border_px) {
-        return vec4<f32>(u_slice.border_color.rgb, 1.0);
+        return vec4<f32>(srgb_to_linear(u_slice.border_color.rgb), 1.0);
     }
 
     let val = sample_r32_bicubic(u_prim_tex, in.uv, u_slice.smooth_interp);
@@ -149,6 +174,7 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
         u_slice.gain_params.x,
         u_slice.gain_params.y,
     );
+    // u_slice_lut & u_ovl_lut use Rgba8UnormSrgb -> hardware decodes straight to linear light!
     var col = textureSample(u_slice_lut, u_lut_sampler, vec2<f32>(t, 0.5));
     col.a = col.a * u_slice.prim_opacity;
 
@@ -175,7 +201,7 @@ fn fs_slice(in: SliceVertOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 2. Wireframe Survey Bounding Box & Coordinate Triad Shader
+// 2. Wireframe Survey Bounding Box, Axes & Interpretation Curves Shader
 // ============================================================================
 
 struct LineVertIn {
@@ -198,11 +224,11 @@ fn vs_line(in: LineVertIn) -> LineVertOut {
 
 @fragment
 fn fs_line(in: LineVertOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(srgb_to_linear(in.color.rgb), in.color.a);
 }
 
 // ============================================================================
-// 3. Fullscreen Zero-Copy Blit Shader (Offscreen 3D Target -> Output Pass)
+// 3. Final HDR Linear -> Display sRGB Fullscreen Blit Shader
 // ============================================================================
 
 @group(0) @binding(0) var u_scene_tex: texture_2d<f32>;
@@ -229,33 +255,50 @@ fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
 
 @fragment
 fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
-    return textureSample(u_scene_tex, u_scene_sampler, in.uv);
+    let hdr = textureSample(u_scene_tex, u_scene_sampler, in.uv);
+    let mapped = filmic_display_map(hdr.rgb);
+    return vec4<f32>(linear_to_srgb(mapped), 1.0);
 }
 
 // ============================================================================
-// 4. 3D Volume Raymarching Shader (visSurvey::VolumeDisplay, Depth-Composited)
+// 4. Studio-Grade 3D Seismic Volume Raymarching Shader
+//    - 16^3 Min-Max Macro-Cell 3D DDA Empty-Space Skipping
+//    - Constant Sub-Voxel Stepping (0.5 voxel refined / 0.9 voxel preview)
+//    - Fast 8-Fetch Zero-Ringing Tricubic B-Spline Filtering (Sigg & Hadwiger)
+//    - 2D Pre-Integrated Transfer Function Lookup (Engel, Kraus & Ertl)
+//    - Smooth 3D Gradients + Gradient-Magnitude Sculpting
+//    - 5-Step Volumetric Directional Self-Shadowing + Solid Cut-Face Shading
 // ============================================================================
 
 struct VolumeUniform {
     inv_view_proj: mat4x4<f32>,
-    camera_eye: vec4<f32>,      // xyz = eye, w = unused
-    survey_half: vec4<f32>,     // xyz = full survey half-extents, w = unused
-    crop_min: vec4<f32>,        // xyz = cropped AABB min in scene space, w = symmetric (0/1)
-    crop_max: vec4<f32>,        // xyz = cropped AABB max in scene space, w = step_count
+    camera_eye: vec4<f32>,       // xyz = eye, w = gain_softness
+    survey_half: vec4<f32>,      // xyz = full survey half-extents, w = ref_step_world
+    crop_min: vec4<f32>,         // xyz = cropped AABB min in scene space, w = symmetric (0/1)
+    crop_max: vec4<f32>,         // xyz = cropped AABB max in scene space, w = max_steps
+    tex_min: vec4<f32>,          // xyz = survey UVW min covered by u_vol_tex, w = voxel_step_mult (0.5..1.0)
+    tex_max: vec4<f32>,          // xyz = survey UVW max covered by u_vol_tex, w = opacity_mode (0..4)
     clip_min: f32,
     clip_max: f32,
-    deadband: f32,              // [0..0.95] transparency deadband around 0 (or below threshold)
-    density: f32,               // opacity density gain
-    viewport_size: vec4<f32>,   // xy = offscreen width/height
+    deadband: f32,
+    density: f32,
+    viewport_size: vec4<f32>,    // xy = offscreen w/h, z = gradient_weight, w = shadow_strength
+    flags: vec4<f32>,            // x = tricubic (0/1), y = empty_space_skip (0/1), z = use_brick_pool (0/1), w = reserved
+    pool_params: vec4<f32>,      // xyz = pool slot grid (sx, sy, sz), w = brick_inner (64.0)
+    survey_voxels: vec4<f32>,    // xyz = native survey voxels (n_xl, n_z, n_il), w = apron (2.0)
 };
 
 @group(1) @binding(0) var u_vol_tex: texture_3d<f32>;
 @group(1) @binding(1) var u_vol_sampler: sampler;
 @group(1) @binding(2) var<uniform> u_vol: VolumeUniform;
 @group(1) @binding(3) var u_depth_tex: texture_depth_multisampled_2d;
+@group(1) @binding(4) var u_preint_tex: texture_2d<f32>;
+@group(1) @binding(5) var u_minmax_tex: texture_3d<f32>;
+@group(1) @binding(6) var u_brick_pool_tex: texture_3d<f32>;
+@group(1) @binding(7) var u_page_table_tex: texture_3d<u32>;
 
 struct VolVertIn {
-    @location(0) unit_pos: vec3<f32>, // [0, 1]^3 unit cube corner
+    @location(0) unit_pos: vec3<f32>,
 };
 
 struct VolVertOut {
@@ -284,17 +327,230 @@ fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>
     return vec2<f32>(t_enter, t_exit);
 }
 
-// Interleaved Gradient Noise (IGN) eliminates grainy white-noise dithering in volume clouds.
+// Interleaved Gradient Noise (IGN) — smooth high-frequency dithering with zero salt-and-pepper static.
 fn ign_dither(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+// Strictly non-negative C2 Cubic B-Spline weights (ZERO ringing / overshoot on sharp seismic contrasts).
+fn bspline_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        (1.0 - 3.0 * t + 3.0 * t2 - t3) * (1.0 / 6.0),
+        (4.0 - 6.0 * t2 + 3.0 * t3) * (1.0 / 6.0),
+        (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) * (1.0 / 6.0),
+        t3 * (1.0 / 6.0),
+    );
 }
 
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+// Fast 8-Fetch Tricubic B-Spline 3D Filtering (Sigg & Hadwiger, GPU Gems 2 Ch. 20).
+// Evaluates the full 4x4x4 = 64-voxel C2 cubic B-spline kernel via 8 hardware trilinear fetches!
+fn sample_vol_tricubic(uvw: vec3<f32>, dims: vec3<f32>) -> f32 {
+    let inv_dims = 1.0 / dims;
+    let tc = uvw * dims - vec3<f32>(0.5);
+    let base = floor(tc);
+    let f = tc - base;
+
+    let wx = bspline_weights(f.x);
+    let wy = bspline_weights(f.y);
+    let wz = bspline_weights(f.z);
+
+    let g0x = wx.x + wx.y;
+    let g1x = wx.z + wx.w;
+    let g0y = wy.x + wy.y;
+    let g1y = wy.z + wy.w;
+    let g0z = wz.x + wz.y;
+    let g1z = wz.z + wz.w;
+
+    let h0x = (base.x - 0.5 + wx.y / max(g0x, 1e-5)) * inv_dims.x;
+    let h1x = (base.x + 1.5 + wx.w / max(g1x, 1e-5)) * inv_dims.x;
+    let h0y = (base.y - 0.5 + wy.y / max(g0y, 1e-5)) * inv_dims.y;
+    let h1y = (base.y + 1.5 + wy.w / max(g1y, 1e-5)) * inv_dims.y;
+    let h0z = (base.z - 0.5 + wz.y / max(g0z, 1e-5)) * inv_dims.z;
+    let h1z = (base.z + 1.5 + wz.w / max(g1z, 1e-5)) * inv_dims.z;
+
+    let s000 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h0x, h0y, h0z), 0.0).r;
+    let s100 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h1x, h0y, h0z), 0.0).r;
+    let s010 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h0x, h1y, h0z), 0.0).r;
+    let s110 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h1x, h1y, h0z), 0.0).r;
+    let s001 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h0x, h0y, h1z), 0.0).r;
+    let s101 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h1x, h0y, h1z), 0.0).r;
+    let s011 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h0x, h1y, h1z), 0.0).r;
+    let s111 = textureSampleLevel(u_vol_tex, u_vol_sampler, vec3<f32>(h1x, h1y, h1z), 0.0).r;
+
+    let x00 = mix(s000, s100, g1x);
+    let x10 = mix(s010, s110, g1x);
+    let x01 = mix(s001, s101, g1x);
+    let x11 = mix(s011, s111, g1x);
+    let y0 = mix(x00, x10, g1y);
+    let y1 = mix(x01, x11, g1y);
+    return mix(y0, y1, g1z);
+}
+
+// Fast 8-Fetch Tricubic B-Spline directly inside a padded 68^3 Virtual Brick Pool slot.
+// With apron = 2, `pool_tc` in [slot_origin + 2, slot_origin + 66) guarantees all 8 hardware
+// trilinear fetches stay strictly inside [slot_origin + 0.5, slot_origin + 67.5] (ZERO cross-slot bleed!).
+fn sample_pool_tricubic(pool_tc: vec3<f32>, pool_dims: vec3<f32>) -> f32 {
+    let inv_dims = 1.0 / pool_dims;
+    let tc = pool_tc - vec3<f32>(0.5);
+    let base = floor(tc);
+    let f = tc - base;
+
+    let wx = bspline_weights(f.x);
+    let wy = bspline_weights(f.y);
+    let wz = bspline_weights(f.z);
+
+    let g0x = wx.x + wx.y;
+    let g1x = wx.z + wx.w;
+    let g0y = wy.x + wy.y;
+    let g1y = wy.z + wy.w;
+    let g0z = wz.x + wz.y;
+    let g1z = wz.z + wz.w;
+
+    let h0x = (base.x - 0.5 + wx.y / max(g0x, 1e-5)) * inv_dims.x;
+    let h1x = (base.x + 1.5 + wx.w / max(g1x, 1e-5)) * inv_dims.x;
+    let h0y = (base.y - 0.5 + wy.y / max(g0y, 1e-5)) * inv_dims.y;
+    let h1y = (base.y + 1.5 + wy.w / max(g1y, 1e-5)) * inv_dims.y;
+    let h0z = (base.z - 0.5 + wz.y / max(g0z, 1e-5)) * inv_dims.z;
+    let h1z = (base.z + 1.5 + wz.w / max(g1z, 1e-5)) * inv_dims.z;
+
+    let s000 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h0x, h0y, h0z), 0.0).r;
+    let s100 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h1x, h0y, h0z), 0.0).r;
+    let s010 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h0x, h1y, h0z), 0.0).r;
+    let s110 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h1x, h1y, h0z), 0.0).r;
+    let s001 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h0x, h0y, h1z), 0.0).r;
+    let s101 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h1x, h0y, h1z), 0.0).r;
+    let s011 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h0x, h1y, h1z), 0.0).r;
+    let s111 = textureSampleLevel(u_brick_pool_tex, u_vol_sampler, vec3<f32>(h1x, h1y, h1z), 0.0).r;
+
+    let x00 = mix(s000, s100, g1x);
+    let x10 = mix(s010, s110, g1x);
+    let x01 = mix(s001, s101, g1x);
+    let x11 = mix(s011, s111, g1x);
+    let y0 = mix(x00, x10, g1y);
+    let y1 = mix(x01, x11, g1y);
+    return mix(y0, y1, g1z);
+}
+
+fn world_to_survey_uvw(pos: vec3<f32>) -> vec3<f32> {
+    let half_ext = max(u_vol.survey_half.xyz, vec3<f32>(1e-4));
+    return clamp(
+        vec3<f32>(
+            (pos.x / half_ext.x) * 0.5 + 0.5,
+            0.5 - (pos.y / half_ext.y) * 0.5,
+            (pos.z / half_ext.z) * 0.5 + 0.5,
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn survey_to_vol_uvw(survey_uvw: vec3<f32>) -> vec3<f32> {
+    let span = max(u_vol.tex_max.xyz - u_vol.tex_min.xyz, vec3<f32>(1e-5));
+    return clamp((survey_uvw - u_vol.tex_min.xyz) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Unified volume sampler: resolves resident native LOD-0 bricks from the 64^3 virtual brick pool
+// via the 3D Rgba8Uint page table, falling back seamlessly to `u_vol_tex` for distant bricks.
+fn sample_volume_at(
+    survey_uvw: vec3<f32>,
+    vol_dims: vec3<f32>,
+    use_tricubic: bool,
+    use_pool: bool,
+) -> f32 {
+    if (use_pool) {
+        let sv = max(u_vol.survey_voxels.xyz, vec3<f32>(1.0));
+        let brick_inner = max(u_vol.pool_params.w, 1.0);
+        let apron = u_vol.survey_voxels.w;
+        let padded = brick_inner + 2.0 * apron;
+        let pt_dims = max(vec3<i32>(textureDimensions(u_page_table_tex, 0)), vec3<i32>(1));
+        let voxel_pos = clamp(survey_uvw * sv, vec3<f32>(0.0), sv - vec3<f32>(1e-4));
+        let brick_id = clamp(
+            vec3<i32>(floor(voxel_pos / brick_inner)),
+            vec3<i32>(0),
+            pt_dims - vec3<i32>(1),
+        );
+        let pt = textureLoad(u_page_table_tex, brick_id, 0);
+        if (pt.w >= 1u) {
+            let local_pos = clamp(
+                voxel_pos - vec3<f32>(brick_id) * brick_inner,
+                vec3<f32>(0.0),
+                vec3<f32>(brick_inner - 1e-4),
+            );
+            let slot_origin = vec3<f32>(pt.xyz) * padded;
+            let pool_tc = slot_origin + vec3<f32>(apron) + local_pos;
+            let pool_dims = max(vec3<f32>(textureDimensions(u_brick_pool_tex, 0)), vec3<f32>(2.0));
+            if (use_tricubic) {
+                return sample_pool_tricubic(pool_tc, pool_dims);
+            }
+            return textureSampleLevel(u_brick_pool_tex, u_vol_sampler, pool_tc / pool_dims, 0.0).r;
+        }
+    }
+    let vol_uvw = survey_to_vol_uvw(survey_uvw);
+    if (use_tricubic) {
+        return sample_vol_tricubic(vol_uvw, vol_dims);
+    }
+    return textureSampleLevel(u_vol_tex, u_vol_sampler, vol_uvw, 0.0).r;
+}
+
+fn eval_scalar_norm(raw_val: f32) -> f32 {
+    return normalize_seismic_val(
+        raw_val,
+        u_vol.clip_min,
+        u_vol.clip_max,
+        u_vol.camera_eye.w,
+        u_vol.crop_min.w,
+    );
+}
+
+// Fast conservative visibility test for a 16^3 macro-cell's (min_val, max_val) range.
+fn macro_cell_is_empty(mm: vec2<f32>, opacity_mode: u32, extra_margin: f32) -> bool {
+    if (opacity_mode == 4u) {
+        return false; // SolidSubvolume is always opaque
+    }
+    let t_lo = eval_scalar_norm(mm.x);
+    let t_hi = eval_scalar_norm(mm.y);
+    let db = clamp(u_vol.deadband, 0.0, 0.96) - extra_margin;
+    let is_sym = u_vol.crop_min.w > 0.5;
+
+    if (opacity_mode == 1u) {
+        // PeaksOnly: visible when (2*t - 1) > db
+        return (2.0 * t_hi - 1.0) <= db - 0.015;
+    }
+    if (opacity_mode == 2u) {
+        // TroughsOnly: visible when (1 - 2*t) > db
+        return (1.0 - 2.0 * t_lo) <= db - 0.015;
+    }
+    if (is_sym) {
+        let max_mag = max(abs(2.0 * t_lo - 1.0), abs(2.0 * t_hi - 1.0));
+        return max_mag <= db - 0.015;
+    }
+    return t_hi <= db - 0.015;
+}
+
+// Fast 1D scalar opacity approximation used strictly for the 5-step directional shadow ray.
+fn shadow_extinction(t_norm: f32, opacity_mode: u32) -> f32 {
+    let db = clamp(u_vol.deadband, 0.0, 0.96);
+    let inv_d = 1.0 / max(1.0 - db, 0.04);
+    if (opacity_mode == 4u) {
+        return 1.0;
+    }
+    if (opacity_mode == 1u) {
+        let s = clamp(((2.0 * t_norm - 1.0) - db) * inv_d, 0.0, 1.0);
+        return s * s;
+    }
+    if (opacity_mode == 2u) {
+        let s = clamp(((1.0 - 2.0 * t_norm) - db) * inv_d, 0.0, 1.0);
+        return s * s;
+    }
+    let is_sym = u_vol.crop_min.w > 0.5;
+    let mag = select(t_norm, abs(2.0 * t_norm - 1.0), is_sym);
+    let s = clamp((mag - db) * inv_d, 0.0, 1.0);
+    if (opacity_mode == 3u) {
+        return s * s * s;
+    }
+    return s * s * (3.0 - 2.0 * s);
 }
 
 @fragment
@@ -304,7 +560,7 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
     let hit = intersect_aabb(ro, rd, u_vol.crop_min.xyz, u_vol.crop_max.xyz);
     let t_start = max(hit.x, 0.0);
 
-    // Clamp ray exit against opaque scene depth (slices, horizons, wells, bbox)!
+    // Clamp ray exit cleanly against opaque Pass-1 scene depth (slices, horizons, wells).
     let px = clamp(
         vec2<i32>(floor(in.clip_pos.xy)),
         vec2<i32>(0, 0),
@@ -327,93 +583,229 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         t_end = min(t_end, t_opaque);
     }
 
-    if (t_end <= t_start) {
+    if (t_end <= t_start + 1e-5) {
         discard;
     }
 
-    let steps = max(u32(u_vol.crop_max.w), 16u);
-    let span_t = t_end - t_start;
-    let dt = span_t / f32(steps);
-    let jitter = ign_dither(in.clip_pos.xy) * dt;
-
-    let half_ext = max(u_vol.survey_half.xyz, vec3<f32>(1e-4));
-    let val_span = max(u_vol.clip_max - u_vol.clip_min, 1e-6);
-    let is_sym = u_vol.crop_min.w > 0.5;
-    let deadband = clamp(u_vol.deadband, 0.0, 0.96);
-    let vol_dims = max(vec3<f32>(textureDimensions(u_vol_tex, 0)), vec3<f32>(4.0));
-    let texel_step = 1.0 / vol_dims;
-    let key_dir = normalize(vec3<f32>(0.50, 0.78, 0.36));
+    let vol_dims = max(vec3<f32>(textureDimensions(u_vol_tex, 0)), vec3<f32>(2.0));
+    let mm_dims_i = max(vec3<i32>(textureDimensions(u_minmax_tex, 0)), vec3<i32>(1));
+    let mm_dims_f = vec3<f32>(mm_dims_i);
+    let opacity_mode = u32(round(u_vol.tex_max.w));
+    let use_pool = u_vol.flags.z > 0.5 && u_vol.pool_params.x >= 1.0 && u_vol.survey_voxels.x >= 2.0;
+    let use_tricubic = u_vol.flags.x > 0.5 && (use_pool || (vol_dims.x >= 4.0 && vol_dims.y >= 4.0 && vol_dims.z >= 4.0));
+    let use_ess = u_vol.flags.y > 0.5 && mm_dims_i.x >= 2 && opacity_mode != 4u;
+    let ess_margin = select(0.0, 0.08, use_pool);
+    let key_dir = normalize(vec3<f32>(0.50, 0.80, 0.34));
     let view_dir = -rd;
 
-    var accum_rgb = vec3<f32>(0.0);
+    // Mode 4: Petrel Solid Subvolume / Chair-Cut Block -> razor-sharp tricubic cut faces with studio lighting!
+    if (opacity_mode == 4u) {
+        let pos = ro + rd * (t_start + 1e-4);
+        let suvw = world_to_survey_uvw(pos);
+        let val = sample_volume_at(suvw, vol_dims, use_tricubic, use_pool);
+        let t_norm = eval_scalar_norm(val);
+        let base_lin = textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(t_norm, 0.5), 0.0).rgb;
+
+        // Compute exact outward normal of the cropped box face we entered
+        let d_min = abs(pos - u_vol.crop_min.xyz);
+        let d_max = abs(pos - u_vol.crop_max.xyz);
+        let m_x = min(d_min.x, d_max.x);
+        let m_y = min(d_min.y, d_max.y);
+        let m_z = min(d_min.z, d_max.z);
+        var n_face = vec3<f32>(0.0, 1.0, 0.0);
+        if (m_x <= m_y && m_x <= m_z) {
+            n_face = vec3<f32>(select(1.0, -1.0, d_min.x < d_max.x), 0.0, 0.0);
+        } else if (m_y <= m_x && m_y <= m_z) {
+            n_face = vec3<f32>(0.0, select(1.0, -1.0, d_min.y < d_max.y), 0.0);
+        } else {
+            n_face = vec3<f32>(0.0, 0.0, select(1.0, -1.0, d_min.z < d_max.z));
+        }
+        if (dot(n_face, view_dir) < 0.0) {
+            n_face = -n_face;
+        }
+        let diff = clamp((dot(n_face, key_dir) + 0.55) / 1.55, 0.0, 1.0);
+        let lit = base_lin * (0.48 + 0.58 * diff);
+        return vec4<f32>(lit, 1.0);
+    }
+
+    // Constant physical voxel-space step size along ray direction (exact Nyquist 0.5-voxel stepping!).
+    let tex_span_uvw = max(u_vol.tex_max.xyz - u_vol.tex_min.xyz, vec3<f32>(1e-5));
+    let tex_span_world = max(tex_span_uvw * (2.0 * u_vol.survey_half.xyz), vec3<f32>(1e-4));
+    let voxel_world = select(
+        tex_span_world / vol_dims,
+        (2.0 * u_vol.survey_half.xyz) / max(u_vol.survey_voxels.xyz, vec3<f32>(2.0)),
+        use_pool,
+    );
+    let survey_grad_step = select(
+        tex_span_uvw / vol_dims,
+        vec3<f32>(1.0) / max(u_vol.survey_voxels.xyz, vec3<f32>(2.0)),
+        use_pool,
+    ) * 1.35;
+    let ray_voxels_per_world = length(rd / max(voxel_world, vec3<f32>(1e-5)));
+    let step_voxels = clamp(u_vol.tex_min.w, 0.35, 1.5);
+    let dt = step_voxels / max(ray_voxels_per_world, 1.0);
+    let ref_dt = max(u_vol.survey_half.w, 1e-4);
+    let dt_ratio = dt / ref_dt;
+    let max_steps = clamp(u32(u_vol.crop_max.w), 64u, 960u);
+
+    let val_span = max(u_vol.clip_max - u_vol.clip_min, 1e-6);
+    let grad_weight = clamp(u_vol.viewport_size.z, 0.0, 1.0);
+    let shadow_str = clamp(u_vol.viewport_size.w, 0.0, 1.0);
+
+    // Sub-voxel IGN jitter breaks any residual regular sampling patterns cleanly.
+    var t = t_start + ign_dither(in.clip_pos.xy) * dt;
+    if (t >= t_end) {
+        discard;
+    }
+
+    // Prime front scalar sample for Pre-Integrated slab rendering
+    var prev_suvw = world_to_survey_uvw(ro + rd * t);
+    var prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, false, use_pool));
+    var accum_rgb = vec3<f32>(0.0); // Premultiplied linear HDR color
     var accum_a = 0.0;
 
-    for (var i = 0u; i < steps; i = i + 1u) {
-        let t = t_start + (f32(i) + 0.5) * dt + jitter;
-        if (t > t_end) {
+    // World-space macro-cell size for fast 3D DDA empty-space leaping
+    let cell_world = tex_span_world / mm_dims_f;
+    let tex_origin_world = vec3<f32>(
+        (u_vol.tex_min.x * 2.0 - 1.0) * u_vol.survey_half.x,
+        (1.0 - u_vol.tex_max.y * 2.0) * u_vol.survey_half.y,
+        (u_vol.tex_min.z * 2.0 - 1.0) * u_vol.survey_half.z,
+    );
+    let safe_rd = select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+
+    for (var step_i = 0u; step_i < max_steps; step_i = step_i + 1u) {
+        let t_next = t + dt;
+        if (t_next > t_end) {
             break;
         }
-        let pos = ro + rd * t;
-        let u = (pos.x / half_ext.x) * 0.5 + 0.5;
-        let v = 0.5 - (pos.y / half_ext.y) * 0.5;
-        let w = (pos.z / half_ext.z) * 0.5 + 0.5;
-        let uvw = vec3<f32>(u, v, w);
+        let pos_mid = ro + rd * (0.5 * (t + t_next));
+        let suvw_next = world_to_survey_uvw(ro + rd * t_next);
 
-        let val = textureSampleLevel(u_vol_tex, u_vol_sampler, uvw, 0.0).r;
-        let norm_v = clamp((val - u_vol.clip_min) / val_span, 0.0, 1.0);
-
-        var strength = 0.0;
-        if (is_sym) {
-            let mag = abs(norm_v * 2.0 - 1.0);
-            strength = clamp((mag - deadband) / max(1.0 - deadband, 0.04), 0.0, 1.0);
-        } else {
-            strength = clamp((norm_v - deadband) / max(1.0 - deadband, 0.04), 0.0, 1.0);
+        // 3D DDA Empty-Space Skipping across 16^3 min-max macro-cells!
+        if (use_ess) {
+            let vol_uvw_mid = survey_to_vol_uvw(world_to_survey_uvw(pos_mid));
+            let cell = clamp(vec3<i32>(floor(vol_uvw_mid * mm_dims_f)), vec3<i32>(0), mm_dims_i - vec3<i32>(1));
+            let mm = textureLoad(u_minmax_tex, cell, 0).rg;
+            if (macro_cell_is_empty(mm, opacity_mode, ess_margin)) {
+                // Leap directly to the exit boundary of this empty 16^3 macro-cell in 1 step!
+                let cmin = vec3<f32>(
+                    tex_origin_world.x + f32(cell.x) * cell_world.x,
+                    (1.0 - (u_vol.tex_min.y + (f32(cell.y) + 1.0) * tex_span_uvw.y / mm_dims_f.y) * 2.0) * u_vol.survey_half.y,
+                    tex_origin_world.z + f32(cell.z) * cell_world.z,
+                );
+                let cmax = vec3<f32>(
+                    cmin.x + cell_world.x,
+                    cmin.y + cell_world.y,
+                    cmin.z + cell_world.z,
+                );
+                let t_box = intersect_aabb(ro, safe_rd, cmin, cmax);
+                let leap_t = max(t_next, t_box.y + 0.15 * dt);
+                t = leap_t;
+                if (t >= t_end) {
+                    break;
+                }
+                prev_suvw = world_to_survey_uvw(ro + rd * t);
+                prev_s = eval_scalar_norm(sample_volume_at(prev_suvw, vol_dims, false, use_pool));
+                continue;
+            }
         }
 
-        if (strength > 0.002) {
-            let lut_col = textureSampleLevel(u_prim_lut, u_lut_sampler, vec2<f32>(norm_v, 0.5), 0.0);
-            var sample_rgb = srgb_to_linear(lut_col.rgb);
-            // Petrel-grade 3D gradient Blinn-Phong shading for visible voxels (sculptural depth, zero empty-space cost).
-            if (strength > 0.04) {
-                let gx = textureSampleLevel(u_vol_tex, u_vol_sampler, uvw + vec3<f32>(texel_step.x, 0.0, 0.0), 0.0).r
-                       - textureSampleLevel(u_vol_tex, u_vol_sampler, uvw - vec3<f32>(texel_step.x, 0.0, 0.0), 0.0).r;
-                let gy = textureSampleLevel(u_vol_tex, u_vol_sampler, uvw - vec3<f32>(0.0, texel_step.y, 0.0), 0.0).r
-                       - textureSampleLevel(u_vol_tex, u_vol_sampler, uvw + vec3<f32>(0.0, texel_step.y, 0.0), 0.0).r;
-                let gz = textureSampleLevel(u_vol_tex, u_vol_sampler, uvw + vec3<f32>(0.0, 0.0, texel_step.z), 0.0).r
-                       - textureSampleLevel(u_vol_tex, u_vol_sampler, uvw - vec3<f32>(0.0, 0.0, texel_step.z), 0.0).r;
-                let g = vec3<f32>(gx, gy, gz);
-                let glen = length(g);
-                if (glen > val_span * 0.015) {
-                    var n_v = g / glen;
+        // Active non-empty voxel: evaluate 8-fetch zero-ringing Tricubic B-Spline (or fast trilinear during drag)
+        let raw_next = sample_volume_at(suvw_next, vol_dims, use_tricubic, use_pool);
+        let cur_s = eval_scalar_norm(raw_next);
+
+        // Exact 2D Pre-Integrated Transfer Function slab lookup (Engel, Kraus & Ertl)!
+        let pre = textureSampleLevel(u_preint_tex, u_lut_sampler, vec2<f32>(prev_s, cur_s), 0.0);
+        var slab_a = pre.a;
+
+        if (slab_a > 0.0006) {
+            // Exact physical opacity step-length correction (invariant across view angles & resolutions)
+            let corr_a = 1.0 - pow(max(1.0 - clamp(slab_a, 0.0, 0.9999), 1e-5), dt_ratio);
+            var col_lin = pre.rgb / max(slab_a, 1e-4);
+            slab_a = corr_a;
+
+            // Smooth 1.35-voxel central-difference gradient (seamlessly crosses 68^3 pool aprons!)
+            let suvw_mid = 0.5 * (prev_suvw + suvw_next);
+            let gs = survey_grad_step;
+            let gx = sample_volume_at(suvw_mid + vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool)
+                   - sample_volume_at(suvw_mid - vec3<f32>(gs.x, 0.0, 0.0), vol_dims, false, use_pool);
+            let gy = sample_volume_at(suvw_mid - vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool)
+                   - sample_volume_at(suvw_mid + vec3<f32>(0.0, gs.y, 0.0), vol_dims, false, use_pool);
+            let gz = sample_volume_at(suvw_mid + vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool)
+                   - sample_volume_at(suvw_mid - vec3<f32>(0.0, 0.0, gs.z), vol_dims, false, use_pool);
+            let g = vec3<f32>(gx, gy, gz);
+            let glen = length(g);
+            let grad_norm = glen / val_span;
+
+            // 2D Opacity Sculpting: weight opacity by 3D gradient magnitude to silence flat noise haze
+            if (grad_weight > 0.01) {
+                let gw = smoothstep(0.025, 0.28, grad_norm);
+                slab_a = slab_a * mix(1.0, gw, grad_weight);
+            }
+
+            if (slab_a > 0.0005) {
+                // 5-Step Exponentially-Spaced Volumetric Directional Self-Shadowing toward Key Light!
+                var shadow_t = 1.0;
+                if (shadow_str > 0.01 && slab_a > 0.008) {
+                    let vox_len = min(voxel_world.x, min(voxel_world.y, voxel_world.z));
+                    let offs = array<f32, 5>(1.8, 4.0, 7.5, 13.0, 21.0);
+                    var occ = 0.0;
+                    for (var si = 0; si < 5; si = si + 1) {
+                        let sp = pos_mid + key_dir * (offs[si] * vox_len);
+                        if (any(sp < u_vol.crop_min.xyz) || any(sp > u_vol.crop_max.xyz)) {
+                            break;
+                        }
+                        let suvw = world_to_survey_uvw(sp);
+                        let sv = sample_volume_at(suvw, vol_dims, false, use_pool);
+                        occ = occ + shadow_extinction(eval_scalar_norm(sv), opacity_mode);
+                    }
+                    shadow_t = mix(1.0, exp(-occ * u_vol.density * 0.28), shadow_str);
+                }
+
+                // Linear-space Blinn-Phong + Hemisphere Ambient + Subtle Fresnel Silhouette Rim
+                if (grad_norm > 0.012) {
+                    var n_v = g / max(glen, 1e-6);
                     if (dot(n_v, view_dir) < 0.0) {
                         n_v = -n_v;
                     }
-                    let shade_w = smoothstep(val_span * 0.015, val_span * 0.14, glen);
-                    let diff = clamp((dot(n_v, key_dir) + 0.35) / 1.35, 0.0, 1.0);
+                    let shade_w = smoothstep(0.012, 0.14, grad_norm);
+                    let hemi = mix(vec3<f32>(0.12, 0.15, 0.22), vec3<f32>(0.34, 0.36, 0.40), n_v.y * 0.5 + 0.5);
+                    let diff = clamp((dot(n_v, key_dir) + 0.28) / 1.28, 0.0, 1.0);
                     let half_v = normalize(key_dir + view_dir);
-                    let spec = pow(max(dot(n_v, half_v), 0.0), 28.0) * 0.24;
-                    let lit_col = sample_rgb * (0.42 + 0.72 * diff) + vec3<f32>(spec);
-                    sample_rgb = mix(sample_rgb, lit_col, shade_w * 0.85);
+                    let spec = pow(max(dot(n_v, half_v), 0.0), 36.0) * 0.22 * shadow_t;
+                    let rim = pow(1.0 - clamp(dot(n_v, view_dir), 0.0, 1.0), 3.0) * 0.10;
+                    let lit = col_lin * (hemi + vec3<f32>(0.96, 0.92, 0.88) * (0.95 * diff * shadow_t))
+                            + vec3<f32>(spec) + mix(col_lin, vec3<f32>(0.85, 0.92, 1.0), 0.5) * rim;
+                    col_lin = mix(col_lin * (0.45 + 0.55 * shadow_t), lit, shade_w * 0.90);
+                } else {
+                    col_lin = col_lin * (0.45 + 0.55 * shadow_t);
+                }
+
+                // Front-to-back premultiplied linear HDR compositing
+                let weight = (1.0 - accum_a) * slab_a;
+                accum_rgb = accum_rgb + weight * col_lin;
+                accum_a = accum_a + weight;
+                if (accum_a >= 0.992) {
+                    accum_a = 1.0;
+                    break;
                 }
             }
-            let local_op = strength * strength * lut_col.a;
-            let step_a = 1.0 - exp(-local_op * u_vol.density * dt * 22.0);
-            accum_rgb = accum_rgb + (1.0 - accum_a) * sample_rgb * step_a;
-            accum_a = accum_a + (1.0 - accum_a) * step_a;
-            if (accum_a >= 0.985) {
-                break;
-            }
         }
+
+        t = t_next;
+        prev_suvw = suvw_next;
+        prev_s = cur_s;
     }
 
-    if (accum_a < 0.004) {
+    if (accum_a < 0.002) {
         discard;
     }
-    return vec4<f32>(linear_to_srgb(accum_rgb / max(accum_a, 1e-4)), accum_a);
+    // Output premultiplied linear HDR color (matched with BlendState::PREMULTIPLIED_ALPHA_BLENDING!)
+    return vec4<f32>(accum_rgb, accum_a);
 }
 
 // ============================================================================
-// 5. Lit 3D Interpretation Mesh Shader (Horizons, Fault Surfaces, Well Tubes)
+// 5. Lit 3D Interpretation Mesh Shader (Linear HDR -> Final Blit sRGB)
 // ============================================================================
 
 struct MeshVertIn {
@@ -443,35 +835,29 @@ fn vs_mesh(in: MeshVertIn) -> MeshVertOut {
 fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
     let view_dir = normalize(u_cam.camera_eye.xyz - in.world_pos);
-    // Flip normal for back-facing surfaces so undersides of horizons/faults catch clean studio light too.
     if (dot(n, view_dir) < 0.0) {
         n = -n;
     }
 
-    // True Linear-Light 3-Point Studio + Hemisphere Shading -> sRGB output (silky CAD/Petrel depth)
     let albedo = srgb_to_linear(in.color.rgb);
     let key_dir = normalize(vec3<f32>(0.50, 0.80, 0.32));
     let fill_dir = normalize(vec3<f32>(-0.68, 0.34, -0.56));
     let back_dir = normalize(vec3<f32>(-0.20, -0.62, 0.75));
 
-    // Hemisphere ambient in linear light: cool slate bounce below, neutral studio dome above
     let hemi_t = n.y * 0.5 + 0.5;
     let ambient = mix(vec3<f32>(0.08, 0.11, 0.17), vec3<f32>(0.26, 0.28, 0.32), hemi_t);
 
-    // Soft-wrapped key diffuse + subtle cool fill eliminates harsh shadow bands on curved domes
     let diff_key = clamp((dot(n, key_dir) + 0.25) / 1.25, 0.0, 1.0);
     let diff_fill = max(dot(n, fill_dir), 0.0) * 0.26;
     let diff_back = max(dot(n, back_dir), 0.0) * 0.12;
 
-    // Satin geological specular (broad micro-sheen + tight specular highlight)
     let half_key = normalize(key_dir + view_dir);
     let ndh = max(dot(n, half_key), 0.0);
     let spec_broad = pow(ndh, 22.0) * 0.09;
-    let spec_crisp = pow(ndh, 88.0) * 0.16;
+    let spec_crisp = pow(ndh, 88.0) * 0.18;
 
-    // Subtle Fresnel rim in linear space for clean silhouette separation
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndv, 3.2) * 0.14;
+    let fresnel = pow(1.0 - ndv, 3.2) * 0.15;
     let rim_tint = mix(albedo, vec3<f32>(0.85, 0.92, 1.0), 0.55);
 
     let key_tint = vec3<f32>(1.04, 0.99, 0.93);
@@ -480,8 +866,7 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
     let spec_col = mix(albedo, vec3<f32>(1.0), 0.80) * (spec_broad + spec_crisp);
     var rgb = lit + spec_col + rim_tint * fresnel;
 
-    // Crisp screen-space-derivative topographic elevation contour lines on gently-dipping surfaces
-    // (horizons, domes, closures, salt tops) with zero aliasing and zero vertical-tube striping!
+    // Anti-aliased topographic elevation contours in linear space
     if (u_cam.contour_params.x > 0.5 && in.color.a >= 0.80) {
         let horiz_w = smoothstep(0.35, 0.74, abs(n.y));
         let spacing = max(u_cam.contour_params.y, 0.005);
@@ -499,20 +884,20 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
         rgb = mix(rgb, rgb * 0.16, c_alpha);
     }
 
-    return vec4<f32>(linear_to_srgb(rgb), in.color.a);
+    // Output linear HDR (converted to sRGB once in fs_blit!)
+    return vec4<f32>(rgb, in.color.a);
 }
 
 // ============================================================================
-// 6. Studio Radial Gradient Backdrop Shader
+// 6. Studio Radial Gradient Backdrop Shader (Linear HDR)
 // ============================================================================
 
 @fragment
 fn fs_backdrop(in: BlitOut) -> @location(0) vec4<f32> {
     let center = vec2<f32>(0.5, 0.44);
     let d = length((in.uv - center) * vec2<f32>(1.35, 1.0));
-    let inner = vec3<f32>(0.095, 0.118, 0.158);
-    let outer = vec3<f32>(0.038, 0.046, 0.064);
+    let inner = srgb_to_linear(vec3<f32>(0.095, 0.118, 0.158));
+    let outer = srgb_to_linear(vec3<f32>(0.038, 0.046, 0.064));
     let t = smoothstep(0.0, 1.05, d);
     return vec4<f32>(mix(inner, outer, t), 1.0);
 }
-

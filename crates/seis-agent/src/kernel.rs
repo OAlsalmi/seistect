@@ -255,6 +255,20 @@ pub enum AgentCommand {
         cloud_enabled: Option<bool>,
         cloud_deadband: Option<f32>,
         cloud_density: Option<f32>,
+        #[serde(default)]
+        cloud_opacity_mode: Option<String>,
+        #[serde(default)]
+        cloud_gradient_weight: Option<f32>,
+        #[serde(default)]
+        cloud_shadow_strength: Option<f32>,
+        #[serde(default)]
+        cloud_tricubic: Option<bool>,
+        #[serde(default)]
+        cloud_crop_il: Option<[f32; 2]>,
+        #[serde(default)]
+        cloud_crop_xl: Option<[f32; 2]>,
+        #[serde(default)]
+        cloud_crop_z: Option<[f32; 2]>,
     },
     SetObjectVisibility {
         show_inline: Option<bool>,

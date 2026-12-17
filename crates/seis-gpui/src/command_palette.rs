@@ -3,6 +3,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 use seis_core::SliceAxis;
+use seis_render::VolumeOpacityMode;
 
 use crate::icons::{Icon, icon};
 use crate::state::{PendingConfirm, SeisWorkstation};
@@ -32,6 +33,9 @@ enum PaletteAction {
     OpenTab(&'static str),
     Toggle2Up,
     ToggleCloud,
+    CycleVolumeOpacityMode,
+    ToggleVolumeSolidMode,
+    ToggleVolumeTricubic,
     ToggleLabels,
     ToggleContours,
     ToggleSliceIntersections,
@@ -318,9 +322,33 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             id: "cmd-toggle-cloud",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Volume Cloud Raymarcher (Key 4)",
-            subtitle: "Volumetric seismic amplitude cloud",
+            subtitle: "HDR pre-integrated 3D seismic volume renderer",
             accent: ACCENT_ZSLICE,
             action: PaletteAction::ToggleCloud,
+        },
+        PaletteCommand {
+            id: "cmd-cycle-vol-opacity",
+            category: "CANVAS & VIEWS",
+            title: "Cycle 3D Volume Opacity Mode (V-Curve / Peaks / Troughs / Sculpt / Solid)",
+            subtitle: "Switch Petrel volumetric transfer function for bright spots, polarity & anomalies",
+            accent: ACCENT_HORIZON,
+            action: PaletteAction::CycleVolumeOpacityMode,
+        },
+        PaletteCommand {
+            id: "cmd-toggle-vol-solid",
+            category: "CANVAS & VIEWS",
+            title: "Toggle 3D Volume Solid Chair-Cut Subvolume",
+            subtitle: "Opaque lit seismic faces across cropped IL/XL/Z subvolume walls",
+            accent: ACCENT_INLINE,
+            action: PaletteAction::ToggleVolumeSolidMode,
+        },
+        PaletteCommand {
+            id: "cmd-toggle-vol-tricubic",
+            category: "CANVAS & VIEWS",
+            title: "Toggle 3D Volume 8-Fetch Tricubic B-Spline Filtering",
+            subtitle: "Zero-ringing C² cubic B-spline reconstruction vs fast trilinear",
+            accent: ACCENT_BLUE,
+            action: PaletteAction::ToggleVolumeTricubic,
         },
         PaletteCommand {
             id: "cmd-toggle-labels",
@@ -586,6 +614,21 @@ impl SeisWorkstation {
                 self.vol_render.enabled = !self.vol_render.enabled;
                 self.sync_runtime_into_active_tab();
                 self.mark_frame_dirty();
+            }
+            PaletteAction::CycleVolumeOpacityMode => {
+                self.cycle_volume_opacity_mode();
+            }
+            PaletteAction::ToggleVolumeSolidMode => {
+                let target = if self.vol_render.opacity_mode == VolumeOpacityMode::SolidSubvolume
+                {
+                    VolumeOpacityMode::BrightSpotsVCurve
+                } else {
+                    VolumeOpacityMode::SolidSubvolume
+                };
+                self.set_volume_opacity_mode(target);
+            }
+            PaletteAction::ToggleVolumeTricubic => {
+                self.toggle_volume_tricubic();
             }
             PaletteAction::ToggleLabels => {
                 self.highlight.show_labels = !self.highlight.show_labels;
@@ -1324,6 +1367,15 @@ impl SeisWorkstation {
                             t.vol_render.enabled = !t.vol_render.enabled;
                             t.sync_runtime_into_active_tab();
                             t.mark_frame_dirty();
+                        }),
+                    ))
+                    .child(item(
+                        "dm-vol-mode",
+                        ACCENT_HORIZON,
+                        "Cycle Volume Opacity Mode",
+                        self.vol_render.enabled,
+                        Box::new(|t| {
+                            t.cycle_volume_opacity_mode();
                         }),
                     )),
             )

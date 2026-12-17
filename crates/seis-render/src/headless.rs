@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 
+use crate::brick_pool::BrickPoolBatch;
 use crate::renderer::{
     ExtraSliceUpload, LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer,
 };
@@ -12,6 +13,7 @@ pub struct HeadlessSeismicRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: SeismicRenderer,
+    output_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     staging_buf: Option<wgpu::Buffer>,
     staging_bytes_per_row: u32,
     staging_height: u32,
@@ -53,6 +55,7 @@ impl HeadlessSeismicRenderer {
             device,
             queue,
             renderer,
+            output_tex: None,
             staging_buf: None,
             staging_bytes_per_row: 0,
             staging_height: 0,
@@ -91,6 +94,29 @@ impl HeadlessSeismicRenderer {
     pub fn upload_volume_3d(&mut self, brick: &VolumeBrick) {
         self.renderer
             .upload_volume_3d(&self.device, &self.queue, brick);
+    }
+
+    pub fn upload_volume_3d_subregion(
+        &mut self,
+        brick: &VolumeBrick,
+        tex_min: [f32; 3],
+        tex_max: [f32; 3],
+    ) {
+        self.renderer
+            .upload_volume_3d_subregion(&self.device, &self.queue, brick, tex_min, tex_max);
+    }
+
+    pub fn upload_brick_pool_batch(&mut self, batch: &BrickPoolBatch) {
+        self.renderer
+            .upload_brick_pool_batch(&self.device, &self.queue, batch);
+    }
+
+    pub fn clear_brick_pool(&mut self) {
+        self.renderer.clear_brick_pool(&self.device);
+    }
+
+    pub fn brick_pool_resident_count(&self) -> usize {
+        self.renderer.brick_pool_resident_count()
     }
 
     pub fn upload_interp_geometry(
@@ -151,6 +177,50 @@ impl HeadlessSeismicRenderer {
         self.renderer
             .render_offscreen(&self.device, &self.queue, &mut encoder, w, h, params);
 
+        // Final HDR Linear (Rgba16Float) -> Display sRGB (Bgra8Unorm) blit pass!
+        let needs_out = self
+            .output_tex
+            .as_ref()
+            .is_none_or(|(ow, oh, _, _)| *ow != w || *oh != h);
+        if needs_out {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("headless_bgra_output"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            self.output_tex = Some((w, h, tex, view));
+        }
+        let (_, _, out_tex, out_view) = self.output_tex.as_ref().unwrap();
+        {
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("headless_hdr_to_srgb_blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.renderer.paint_blit(&mut blit_pass);
+        }
+
         let bpr = padded_w * 4;
         debug_assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
 
@@ -172,7 +242,7 @@ impl HeadlessSeismicRenderer {
         let staging = self.staging_buf.as_ref().unwrap();
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: self.renderer.offscreen_color_texture(),
+                texture: out_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

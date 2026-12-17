@@ -16,6 +16,7 @@ use seis_io::{
     extract_random_line, format_bytes, load_recent_projects, load_segy_file, read_f32_vec,
     record_recent_project, sanitize_slug, unix_now, write_f32_slice_atomic, write_json_atomic,
 };
+use seis_render::VolumeOpacityMode;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_chat::{UiChatImage, UiChatMessage, UiToolCall};
@@ -40,6 +41,18 @@ pub struct SavedVolumeEntry {
     pub backing: VolumeBacking,
 }
 
+fn default_grad_weight() -> f32 {
+    0.42
+}
+
+fn default_shadow_strength() -> f32 {
+    0.55
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Serializable 3D volume raymarching parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedVolumeRenderParams {
@@ -50,6 +63,16 @@ pub struct SavedVolumeRenderParams {
     pub crop_il: [f32; 2],
     pub crop_xl: [f32; 2],
     pub crop_z: [f32; 2],
+    #[serde(default)]
+    pub opacity_mode: VolumeOpacityMode,
+    #[serde(default = "default_grad_weight")]
+    pub gradient_weight: f32,
+    #[serde(default = "default_shadow_strength")]
+    pub shadow_strength: f32,
+    #[serde(default = "default_true")]
+    pub tricubic: bool,
+    #[serde(default = "default_true")]
+    pub empty_space_skipping: bool,
 }
 
 /// Serializable user-added 3D extra slice object.
@@ -830,6 +853,11 @@ impl SeisWorkstation {
                 crop_il: self.vol_render.crop_il,
                 crop_xl: self.vol_render.crop_xl,
                 crop_z: self.vol_render.crop_z,
+                opacity_mode: self.vol_render.opacity_mode,
+                gradient_weight: self.vol_render.gradient_weight,
+                shadow_strength: self.vol_render.shadow_strength,
+                tricubic: self.vol_render.tricubic,
+                empty_space_skipping: self.vol_render.empty_space_skipping,
             },
             extra_slices,
             rgb_config: SavedRgbConfig::from_dialog(&self.rgb_dialog),
@@ -1131,10 +1159,16 @@ impl SeisWorkstation {
         self.vol_render.enabled = manifest.vol_render.enabled;
         self.vol_render.deadband = manifest.vol_render.deadband.clamp(0.0, 0.95);
         self.vol_render.density = manifest.vol_render.density.clamp(0.1, 10.0);
-        self.vol_render.steps = manifest.vol_render.steps.clamp(32, 256);
+        self.vol_render.steps = manifest.vol_render.steps.clamp(32, 1024);
         self.vol_render.crop_il = manifest.vol_render.crop_il;
         self.vol_render.crop_xl = manifest.vol_render.crop_xl;
         self.vol_render.crop_z = manifest.vol_render.crop_z;
+        self.vol_render.opacity_mode = manifest.vol_render.opacity_mode;
+        self.vol_render.gradient_weight = manifest.vol_render.gradient_weight.clamp(0.0, 1.0);
+        self.vol_render.shadow_strength = manifest.vol_render.shadow_strength.clamp(0.0, 1.0);
+        self.vol_render.tricubic = manifest.vol_render.tricubic;
+        self.vol_render.empty_space_skipping = manifest.vol_render.empty_space_skipping;
+        self.vol_uploaded_crop = None;
         manifest.rgb_config.apply_to_dialog(&mut self.rgb_dialog);
         self.tracker_cfg = manifest.tracker_cfg;
         self.dip_guided_tracking = manifest.dip_guided_tracking;
@@ -1314,6 +1348,9 @@ impl SeisWorkstation {
         self.dirty_interp = true;
         self.dirty_luts = true;
         self.dirty_volume_3d = true;
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
