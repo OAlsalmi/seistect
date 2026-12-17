@@ -9,6 +9,7 @@ use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 use crate::camera::OrbitCamera;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MSAA_SAMPLES: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -160,6 +161,7 @@ pub struct SeismicRenderer {
     slice_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
+    mesh_translucent_pipeline: wgpu::RenderPipeline,
     volume_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
 
@@ -192,11 +194,15 @@ pub struct SeismicRenderer {
     interp_mesh_vb: Option<wgpu::Buffer>,
     interp_mesh_ib: Option<wgpu::Buffer>,
     interp_mesh_index_count: u32,
+    interp_mesh_translucent_ib: Option<wgpu::Buffer>,
+    interp_mesh_translucent_index_count: u32,
     interp_line_vb: Option<wgpu::Buffer>,
     interp_line_count: u32,
 
     offscreen_format: wgpu::TextureFormat,
     offscreen_size: (u32, u32),
+    offscreen_msaa_color: wgpu::Texture,
+    offscreen_msaa_color_view: wgpu::TextureView,
     offscreen_color: wgpu::Texture,
     offscreen_color_view: wgpu::TextureView,
     offscreen_depth: wgpu::Texture,
@@ -362,6 +368,12 @@ impl SeismicRenderer {
                 immediate_size: 0,
             });
 
+        let msaa_state = wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
         let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("backdrop_pipeline"),
             layout: Some(&backdrop_pipeline_layout),
@@ -389,7 +401,7 @@ impl SeismicRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -436,7 +448,7 @@ impl SeismicRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -481,7 +493,7 @@ impl SeismicRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -525,10 +537,55 @@ impl SeismicRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
+
+        let mesh_translucent_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("interp_mesh_translucent_pipeline"),
+                layout: Some(&line_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x3,
+                            2 => Float32x4
+                        ],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: offscreen_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: msaa_state,
+                multiview_mask: None,
+                cache: None,
+            });
 
         // Zero-copy blit pipeline targeting the output texture format.
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -638,7 +695,7 @@ impl SeismicRenderer {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                        multisampled: true,
                     },
                     count: None,
                 },
@@ -718,8 +775,15 @@ impl SeismicRenderer {
             mapped_at_creation: false,
         });
 
-        let (offscreen_color, offscreen_color_view, offscreen_depth, offscreen_depth_view, blit_bg) =
-            create_offscreen_targets(device, &blit_bgl, &scene_sampler, offscreen_format, 256, 256);
+        let (
+            offscreen_msaa_color,
+            offscreen_msaa_color_view,
+            offscreen_color,
+            offscreen_color_view,
+            offscreen_depth,
+            offscreen_depth_view,
+            blit_bg,
+        ) = create_offscreen_targets(device, &blit_bgl, &scene_sampler, offscreen_format, 256, 256);
 
         let vol_bg = build_volume_bind_group(
             device,
@@ -735,6 +799,7 @@ impl SeismicRenderer {
             slice_pipeline,
             line_pipeline,
             mesh_pipeline,
+            mesh_translucent_pipeline,
             volume_pipeline,
             blit_pipeline,
             slice_bgl,
@@ -761,10 +826,14 @@ impl SeismicRenderer {
             interp_mesh_vb: None,
             interp_mesh_ib: None,
             interp_mesh_index_count: 0,
+            interp_mesh_translucent_ib: None,
+            interp_mesh_translucent_index_count: 0,
             interp_line_vb: None,
             interp_line_count: 0,
             offscreen_format,
             offscreen_size: (256, 256),
+            offscreen_msaa_color,
+            offscreen_msaa_color_view,
             offscreen_color,
             offscreen_color_view,
             offscreen_depth,
@@ -1007,21 +1076,65 @@ impl SeismicRenderer {
             });
             queue.write_buffer(&vb, 0, bytemuck::cast_slice(mesh_verts));
 
-            let ib = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("interp_mesh_ib"),
-                size: std::mem::size_of_val(mesh_indices) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&ib, 0, bytemuck::cast_slice(mesh_indices));
+            // Partition triangles into opaque (depth-writing) vs translucent (depth-read-only)
+            // so translucent faults, polygons & dimmed layers never punch Z-buffer holes!
+            let mut opaque_idx: Vec<u32> = Vec::with_capacity(mesh_indices.len());
+            let mut trans_idx: Vec<u32> = Vec::new();
+            for tri in mesh_indices.chunks_exact(3) {
+                let a0 = mesh_verts
+                    .get(tri[0] as usize)
+                    .map(|v| v.color[3])
+                    .unwrap_or(1.0);
+                let a1 = mesh_verts
+                    .get(tri[1] as usize)
+                    .map(|v| v.color[3])
+                    .unwrap_or(1.0);
+                let a2 = mesh_verts
+                    .get(tri[2] as usize)
+                    .map(|v| v.color[3])
+                    .unwrap_or(1.0);
+                if (a0 + a1 + a2) >= 2.55 {
+                    opaque_idx.extend_from_slice(tri);
+                } else {
+                    trans_idx.extend_from_slice(tri);
+                }
+            }
 
             self.interp_mesh_vb = Some(vb);
-            self.interp_mesh_ib = Some(ib);
-            self.interp_mesh_index_count = mesh_indices.len() as u32;
+            if !opaque_idx.is_empty() {
+                let ib = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("interp_mesh_ib"),
+                    size: std::mem::size_of_val(opaque_idx.as_slice()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&ib, 0, bytemuck::cast_slice(&opaque_idx));
+                self.interp_mesh_ib = Some(ib);
+                self.interp_mesh_index_count = opaque_idx.len() as u32;
+            } else {
+                self.interp_mesh_ib = None;
+                self.interp_mesh_index_count = 0;
+            }
+            if !trans_idx.is_empty() {
+                let tib = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("interp_mesh_translucent_ib"),
+                    size: std::mem::size_of_val(trans_idx.as_slice()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&tib, 0, bytemuck::cast_slice(&trans_idx));
+                self.interp_mesh_translucent_ib = Some(tib);
+                self.interp_mesh_translucent_index_count = trans_idx.len() as u32;
+            } else {
+                self.interp_mesh_translucent_ib = None;
+                self.interp_mesh_translucent_index_count = 0;
+            }
         } else {
             self.interp_mesh_vb = None;
             self.interp_mesh_ib = None;
             self.interp_mesh_index_count = 0;
+            self.interp_mesh_translucent_ib = None;
+            self.interp_mesh_translucent_index_count = 0;
         }
 
         if !line_verts.is_empty() {
@@ -1103,7 +1216,7 @@ impl SeismicRenderer {
         let w = width.clamp(16, 4096);
         let h = height.clamp(16, 4096);
         if self.offscreen_size != (w, h) {
-            let (c, cv, d, dv, bg) = create_offscreen_targets(
+            let (mc, mcv, c, cv, d, dv, bg) = create_offscreen_targets(
                 device,
                 &self.blit_bgl,
                 &self.scene_sampler,
@@ -1111,6 +1224,8 @@ impl SeismicRenderer {
                 w,
                 h,
             );
+            self.offscreen_msaa_color = mc;
+            self.offscreen_msaa_color_view = mcv;
             self.offscreen_color = c;
             self.offscreen_color_view = cv;
             self.offscreen_depth = d;
@@ -1192,8 +1307,8 @@ impl SeismicRenderer {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("seismic_3d_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.offscreen_color_view,
-                resolve_target: None,
+                view: &self.offscreen_msaa_color_view,
+                resolve_target: Some(&self.offscreen_color_view),
                 depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1202,7 +1317,7 @@ impl SeismicRenderer {
                         b: params.background[2],
                         a: 1.0,
                     }),
-                    store: wgpu::StoreOp::Store,
+                    store: wgpu::StoreOp::Discard,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1249,7 +1364,7 @@ impl SeismicRenderer {
             }
         }
 
-        // 2. Draw lit 3D interpretation meshes (Horizons, Fault Surfaces, Well Tubes).
+        // 2. Draw opaque lit 3D interpretation meshes (Horizons, Geobodies, Well Tubes, Markers).
         if let (Some(vb), Some(ib)) = (&self.interp_mesh_vb, &self.interp_mesh_ib)
             && self.interp_mesh_index_count > 0
         {
@@ -1260,7 +1375,7 @@ impl SeismicRenderer {
             pass.draw_indexed(0..self.interp_mesh_index_count, 0, 0..1);
         }
 
-        // 3. Draw survey bounding box, colored axes, and interpretation lines (seeds, fault sticks, markers).
+        // 3. Draw survey bounding box, colored axes, and interpretation lines (fault sticks, polygons, brackets).
         pass.set_pipeline(&self.line_pipeline);
         pass.set_bind_group(0, &self.global_bg, &[]);
         if params.show_bbox && self.bbox_vertex_count > 0 {
@@ -1272,6 +1387,18 @@ impl SeismicRenderer {
         {
             pass.set_vertex_buffer(0, lb.slice(..));
             pass.draw(0..self.interp_line_count, 0..1);
+        }
+
+        // 4. Draw translucent lit 3D interpretation meshes (Fault Surfaces, Polygons, Dimmed Layers)
+        //    with depth-read enabled and depth-write disabled so nothing behind them is occluded!
+        if let (Some(vb), Some(tib)) = (&self.interp_mesh_vb, &self.interp_mesh_translucent_ib)
+            && self.interp_mesh_translucent_index_count > 0
+        {
+            pass.set_pipeline(&self.mesh_translucent_pipeline);
+            pass.set_bind_group(0, &self.global_bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(tib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.interp_mesh_translucent_index_count, 0, 0..1);
         }
         drop(pass);
 
@@ -1669,6 +1796,7 @@ fn upload_r32(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32,
     );
 }
 
+#[allow(clippy::type_complexity)]
 fn create_offscreen_targets(
     device: &wgpu::Device,
     blit_bgl: &wgpu::BindGroupLayout,
@@ -1681,8 +1809,26 @@ fn create_offscreen_targets(
     wgpu::TextureView,
     wgpu::Texture,
     wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
     wgpu::BindGroup,
 ) {
+    let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("seismic_offscreen_msaa_color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let msaa_color_view = msaa_color.create_view(&Default::default());
+
     let color = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("seismic_offscreen_color"),
         size: wgpu::Extent3d {
@@ -1709,12 +1855,11 @@ fn create_offscreen_targets(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: MSAA_SAMPLES,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let depth_view = depth.create_view(&Default::default());
@@ -1734,7 +1879,15 @@ fn create_offscreen_targets(
         ],
     });
 
-    (color, color_view, depth, depth_view, blit_bg)
+    (
+        msaa_color,
+        msaa_color_view,
+        color,
+        color_view,
+        depth,
+        depth_view,
+        blit_bg,
+    )
 }
 
 fn create_r16_volume_texture(

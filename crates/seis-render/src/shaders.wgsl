@@ -183,7 +183,7 @@ struct VolumeUniform {
 @group(1) @binding(0) var u_vol_tex: texture_3d<f32>;
 @group(1) @binding(1) var u_vol_sampler: sampler;
 @group(1) @binding(2) var<uniform> u_vol: VolumeUniform;
-@group(1) @binding(3) var u_depth_tex: texture_depth_2d;
+@group(1) @binding(3) var u_depth_tex: texture_depth_multisampled_2d;
 
 struct VolVertIn {
     @location(0) unit_pos: vec3<f32>, // [0, 1]^3 unit cube corner
@@ -233,7 +233,11 @@ fn fs_volume(in: VolVertOut) -> @location(0) vec4<f32> {
         vec2<i32>(0, 0),
         max(vec2<i32>(u_vol.viewport_size.xy) - vec2<i32>(1, 1), vec2<i32>(0, 0)),
     );
-    let depth_z = textureLoad(u_depth_tex, px, 0);
+    let d0 = textureLoad(u_depth_tex, px, 0);
+    let d1 = textureLoad(u_depth_tex, px, 1);
+    let d2 = textureLoad(u_depth_tex, px, 2);
+    let d3 = textureLoad(u_depth_tex, px, 3);
+    let depth_z = min(min(d0, d1), min(d2, d3));
     var t_end = hit.y;
     if (depth_z < 0.99999) {
         let ndc_xy = vec2<f32>(
@@ -333,20 +337,41 @@ fn vs_mesh(in: MeshVertIn) -> MeshVertOut {
 fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
     let view_dir = normalize(u_cam.camera_eye.xyz - in.world_pos);
-    // Flip normal for back-facing surfaces so undersides of horizons catch clean specular light too.
+    // Flip normal for back-facing surfaces so undersides of horizons/faults catch clean studio light too.
     if (dot(n, view_dir) < 0.0) {
         n = -n;
     }
-    let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.35));
-    let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.60));
-    let diff_key = max(dot(n, key_dir), 0.0);
-    let diff_fill = max(dot(n, fill_dir), 0.0) * 0.35;
-    let half_vec = normalize(key_dir + view_dir);
-    let spec = pow(max(dot(n, half_vec), 0.0), 36.0) * 0.28;
-    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.14;
 
-    let base = in.color.rgb * (0.28 + 0.68 * diff_key + diff_fill);
-    let rgb = clamp(base + vec3<f32>(spec + rim), vec3<f32>(0.0), vec3<f32>(1.0));
+    // 3-Point Studio + Hemisphere Ambient shading for silky, Petrel/CAD-grade geological surfaces
+    let key_dir = normalize(vec3<f32>(0.52, 0.80, 0.30));
+    let fill_dir = normalize(vec3<f32>(-0.68, 0.32, -0.58));
+    let back_dir = normalize(vec3<f32>(-0.20, -0.65, 0.72));
+
+    // Hemisphere ambient: cool deep bounce below, warm clean sky above
+    let hemi_t = n.y * 0.5 + 0.5;
+    let ambient = mix(vec3<f32>(0.18, 0.22, 0.30), vec3<f32>(0.42, 0.44, 0.48), hemi_t);
+
+    // Soft-wrapped key diffuse eliminates harsh dark bands across curved geobodies & domes
+    let diff_key = clamp((dot(n, key_dir) + 0.28) / 1.28, 0.0, 1.0);
+    let diff_fill = max(dot(n, fill_dir), 0.0) * 0.28;
+    let diff_back = max(dot(n, back_dir), 0.0) * 0.14;
+
+    // Dual-lobe satin + crisp specular highlight
+    let half_key = normalize(key_dir + view_dir);
+    let ndh = max(dot(n, half_key), 0.0);
+    let spec_broad = pow(ndh, 18.0) * 0.12;
+    let spec_crisp = pow(ndh, 72.0) * 0.22;
+
+    // Soft color-tinted Fresnel rim for clean 3D silhouette separation on overlapping structures
+    let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
+    let fresnel = pow(1.0 - ndv, 2.8) * 0.22;
+    let rim_tint = mix(in.color.rgb, vec3<f32>(0.92, 0.96, 1.0), 0.55);
+
+    let key_tint = vec3<f32>(1.02, 0.99, 0.95);
+    let fill_tint = vec3<f32>(0.76, 0.88, 1.04);
+    let lit = in.color.rgb * (ambient + key_tint * (0.64 * diff_key) + fill_tint * (diff_fill + diff_back));
+    let spec_col = mix(in.color.rgb, vec3<f32>(1.0), 0.72) * (spec_broad + spec_crisp);
+    let rgb = clamp(lit + spec_col + rim_tint * fresnel, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(rgb, in.color.a);
 }
 

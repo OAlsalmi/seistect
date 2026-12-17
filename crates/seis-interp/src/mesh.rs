@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use glam::Vec3;
 use seis_core::{ColormapPreset, SurvInfo};
@@ -361,81 +361,47 @@ fn append_horizon_mesh(
         return;
     }
 
+    // Build a fault-tear-preserving visually smoothed Z surface (never mutates raw picks).
+    // Two gentle bilateral Gaussian passes eliminate 1-sample seismic staircase jitter while
+    // keeping fault scarps razor-sharp wherever neighbor jumps exceed `max_tear * 0.72`.
+    let smooth_z = smooth_horizon_grid_visual(&horizon.z_grid, n_il, n_xl, max_tear, 2);
+
     let (z_lo, z_hi) = horizon.z_bounds().unwrap_or((0.0, 1.0));
     let z_span = (z_hi - z_lo).max(1e-4);
 
-    // Map each picked grid cell to a vertex index.
     let mut vert_map = vec![u32::MAX; n_il * n_xl];
-    let base_v = out.mesh_vertices.len() as u32;
+    let base_v = out.mesh_vertices.len();
+    let base_i = out.mesh_indices.len();
 
     for il in 0..n_il {
         for xl in 0..n_xl {
-            let Some(z) = horizon.get(il, xl) else {
+            let idx_cell = il * n_xl + xl;
+            let raw_z = horizon.z_grid[idx_cell];
+            if !raw_z.is_finite() {
                 continue;
-            };
-            let pos = grid_to_scene(survey, il as f32, xl as f32, z, z_exag);
-
-            // Estimate smooth surface normal via finite differences where neighbors exist.
-            let p_l = if xl > 0 {
-                horizon.get(il, xl - 1).map(|zn| grid_to_scene(survey, il as f32, (xl - 1) as f32, zn, z_exag))
-            } else {
-                None
-            };
-            let p_r = if xl + 1 < n_xl {
-                horizon.get(il, xl + 1).map(|zn| grid_to_scene(survey, il as f32, (xl + 1) as f32, zn, z_exag))
-            } else {
-                None
-            };
-            let p_u = if il > 0 {
-                horizon.get(il - 1, xl).map(|zn| grid_to_scene(survey, (il - 1) as f32, xl as f32, zn, z_exag))
-            } else {
-                None
-            };
-            let p_d = if il + 1 < n_il {
-                horizon.get(il + 1, xl).map(|zn| grid_to_scene(survey, (il + 1) as f32, xl as f32, zn, z_exag))
-            } else {
-                None
-            };
-
-            let dx = match (p_l, p_r) {
-                (Some(a), Some(b)) => b - a,
-                (Some(a), None) => pos - a,
-                (None, Some(b)) => b - pos,
-                (None, None) => Vec3::X,
-            };
-            let dz = match (p_u, p_d) {
-                (Some(a), Some(b)) => b - a,
-                (Some(a), None) => pos - a,
-                (None, Some(b)) => b - pos,
-                (None, None) => Vec3::Z,
-            };
-            let mut normal = dz.cross(dx).normalize_or_zero();
-            if normal.length_squared() < 0.01 {
-                normal = Vec3::Y;
-            } else if normal.y < 0.0 {
-                normal = -normal;
             }
+            let z = smooth_z[idx_cell];
+            let pos = grid_to_scene(survey, il as f32, xl as f32, z, z_exag);
 
             let color = if horizon.color_by_depth {
                 // Shallow = warm/red-yellow, deep = cool/blue (standard seismic depth spectrum)
                 let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
                 let c = ColormapPreset::Turbo.sample_rgba(t);
-                [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.96]
+                [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
             } else {
-                horizon.color
+                [horizon.color[0], horizon.color[1], horizon.color[2], horizon.color[3].max(0.95)]
             };
 
-            let idx = (out.mesh_vertices.len() as u32) - base_v;
-            vert_map[il * n_xl + xl] = base_v + idx;
+            vert_map[idx_cell] = out.mesh_vertices.len() as u32;
             out.mesh_vertices.push(InterpMeshVertex {
                 pos: pos.to_array(),
-                normal: normal.to_array(),
+                normal: [0.0, 1.0, 0.0],
                 color,
             });
         }
     }
 
-    // Triangulate cells whose 4 corners are valid and don't jump across a fault tear.
+    // Triangulate cells whose corners are valid and don't jump across a fault tear (checked on raw Z).
     for il in 0..(n_il - 1) {
         for xl in 0..(n_xl - 1) {
             let v00 = vert_map[il * n_xl + xl];
@@ -469,21 +435,114 @@ fn append_horizon_mesh(
         }
     }
 
-    // Draw crisp 3D seed crosshairs
-    let r = 0.022;
-    let seed_col = [1.0, 1.0, 0.25, 1.0];
+    // Compute smooth area-weighted vertex normals directly from emitted triangles (oriented +Y up).
+    recompute_smooth_normals_range(
+        &mut out.mesh_vertices,
+        &out.mesh_indices[base_i..],
+        base_v,
+        true,
+    );
+
+    // Draw sleek small spherical seed pins instead of jagged crosshairs
+    let seed_col = [1.0, 0.96, 0.35, 1.0];
     for s in &horizon.seeds {
         let p = grid_to_scene(survey, s.il_idx as f32, s.xl_idx as f32, s.z_idx, z_exag);
-        for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p - axis).to_array(),
-                color: seed_col,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p + axis).to_array(),
-                color: seed_col,
-            });
+        append_smooth_sphere(p, 0.011, seed_col, out);
+    }
+}
+
+/// Fault-tear-aware 3x3 Gaussian visual smoothing on a temporary copy of a horizon `z_grid`.
+fn smooth_horizon_grid_visual(
+    raw: &[f32],
+    n_il: usize,
+    n_xl: usize,
+    max_tear: f32,
+    passes: usize,
+) -> Vec<f32> {
+    let mut cur = raw.to_vec();
+    let mut next = vec![f32::NAN; raw.len()];
+    let tear_thresh = (max_tear * 0.72).max(0.25);
+
+    for _ in 0..passes {
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let idx = il * n_xl + xl;
+                let zc = cur[idx];
+                if !zc.is_finite() {
+                    next[idx] = f32::NAN;
+                    continue;
+                }
+                let raw_c = raw[idx];
+                let mut sum = zc * 4.0;
+                let mut wsum = 4.0f32;
+                let il0 = il.saturating_sub(1);
+                let il1 = (il + 1).min(n_il - 1);
+                let xl0 = xl.saturating_sub(1);
+                let xl1 = (xl + 1).min(n_xl - 1);
+                for ni in il0..=il1 {
+                    for nx in xl0..=xl1 {
+                        if ni == il && nx == xl {
+                            continue;
+                        }
+                        let nidx = ni * n_xl + nx;
+                        let zn = cur[nidx];
+                        let raw_n = raw[nidx];
+                        if !zn.is_finite() || !raw_n.is_finite() {
+                            continue;
+                        }
+                        if (raw_n - raw_c).abs() > tear_thresh {
+                            continue;
+                        }
+                        let w = if ni == il || nx == xl { 2.0 } else { 1.0 };
+                        sum += zn * w;
+                        wsum += w;
+                    }
+                }
+                next[idx] = sum / wsum;
+            }
         }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+/// Recompute smooth area-weighted vertex normals for `mesh_vertices[base_v..]` from `indices`.
+fn recompute_smooth_normals_range(
+    verts: &mut [InterpMeshVertex],
+    indices: &[u32],
+    base_v: usize,
+    prefer_up_y: bool,
+) {
+    let count = verts.len().saturating_sub(base_v);
+    if count == 0 {
+        return;
+    }
+    let mut accum = vec![Vec3::ZERO; count];
+    for tri in indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 < base_v || i1 < base_v || i2 < base_v {
+            continue;
+        }
+        let p0 = Vec3::from_array(verts[i0].pos);
+        let p1 = Vec3::from_array(verts[i1].pos);
+        let p2 = Vec3::from_array(verts[i2].pos);
+        let mut fn_vec = (p1 - p0).cross(p2 - p0);
+        if prefer_up_y && fn_vec.y < 0.0 {
+            fn_vec = -fn_vec;
+        }
+        accum[i0 - base_v] += fn_vec;
+        accum[i1 - base_v] += fn_vec;
+        accum[i2 - base_v] += fn_vec;
+    }
+    for (k, n) in accum.into_iter().enumerate() {
+        let unit = n.normalize_or_zero();
+        verts[base_v + k].normal = if unit.length_squared() > 1e-4 {
+            unit.to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
     }
 }
 
@@ -493,95 +552,119 @@ fn append_fault_geometry(
     fault: &FaultSurface,
     out: &mut InterpSceneGeometry,
 ) {
-    let stick_col = [fault.color[0], fault.color[1], fault.color[2], 1.0];
-    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.72];
+    let stick_col = [fault.color[0], fault.color[1], fault.color[2], 0.92];
+    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.74];
 
-    // Draw stick polylines + tick marks
+    // Collect sticks with >= 2 points in scene space and orient consistently top-to-bottom.
+    const V_SEGS: usize = 24;
+    let mut resampled_sticks: Vec<Vec<Vec3>> = Vec::new();
     for stick in &fault.sticks {
-        for w in stick.points.windows(2) {
-            let a = grid_to_scene(survey, w[0][0], w[0][1], w[0][2], z_exag);
-            let b = grid_to_scene(survey, w[1][0], w[1][1], w[1][2], z_exag);
+        if stick.points.len() < 2 {
+            continue;
+        }
+        let mut pts: Vec<Vec3> = stick
+            .points
+            .iter()
+            .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
+            .collect();
+        // Ensure every stick runs shallow (+Y) to deep (-Y) so lofted sheets never twist.
+        if pts.first().unwrap().y < pts.last().unwrap().y {
+            pts.reverse();
+        }
+        let curve: Vec<Vec3> = (0..V_SEGS)
+            .map(|k| {
+                let t = k as f32 / (V_SEGS - 1) as f32;
+                sample_catmull_rom(&pts, t)
+            })
+            .collect();
+
+        // Smooth curved stick guide lines
+        for w in curve.windows(2) {
             out.line_vertices.push(InterpLineVertex {
-                pos: a.to_array(),
+                pos: w[0].to_array(),
                 color: stick_col,
             });
             out.line_vertices.push(InterpLineVertex {
-                pos: b.to_array(),
+                pos: w[1].to_array(),
                 color: stick_col,
             });
         }
-        for pt in &stick.points {
-            let p = grid_to_scene(survey, pt[0], pt[1], pt[2], z_exag);
-            let r = 0.014;
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p - Vec3::X * r).to_array(),
-                color: stick_col,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p + Vec3::X * r).to_array(),
-                color: stick_col,
-            });
+        resampled_sticks.push(curve);
+    }
+
+    if resampled_sticks.len() < 2 {
+        return;
+    }
+
+    // Loft a smooth Catmull-Rom surface grid across consecutive sticks with true smooth normals!
+    const U_SUBDIVS: usize = 8;
+    let n_sticks = resampled_sticks.len();
+    let n_cols = (n_sticks - 1) * U_SUBDIVS + 1;
+    let base_v = out.mesh_vertices.len();
+    let base_i = out.mesh_indices.len();
+
+    // Pre-build columns by evaluating Catmull-Rom along the strike direction at each depth row `r`.
+    let mut grid_pos = vec![Vec3::ZERO; n_cols * V_SEGS];
+    let mut row_ctrl = vec![Vec3::ZERO; n_sticks];
+    for r in 0..V_SEGS {
+        for (si, st) in resampled_sticks.iter().enumerate() {
+            row_ctrl[si] = st[r];
+        }
+        for c_idx in 0..n_cols {
+            let u = c_idx as f32 / (n_cols - 1) as f32;
+            grid_pos[c_idx * V_SEGS + r] = sample_catmull_rom(&row_ctrl, u);
         }
     }
 
-    // Triangulate ribbon between consecutive sticks (with >= 2 points each)
-    let valid_sticks: Vec<&Vec<[f32; 3]>> = fault
-        .sticks
-        .iter()
-        .filter(|s| s.points.len() >= 2)
-        .map(|s| &s.points)
-        .collect();
-
-    for pair in valid_sticks.windows(2) {
-        let s0 = pair[0];
-        let s1 = pair[1];
-        let segs = s0.len().max(s1.len()).max(2);
-        let base = out.mesh_vertices.len() as u32;
-
-        for k in 0..segs {
-            let t = k as f32 / (segs - 1) as f32;
-            let p0 = sample_polyline(s0, t);
-            let p1 = sample_polyline(s1, t);
-            let v0 = grid_to_scene(survey, p0[0], p0[1], p0[2], z_exag);
-            let v1 = grid_to_scene(survey, p1[0], p1[1], p1[2], z_exag);
-            let tangent_h = (v1 - v0).normalize_or_zero();
-            let normal = tangent_h.cross(Vec3::Y).normalize_or_zero();
-            let n = if normal.length_squared() < 0.01 {
-                Vec3::X
-            } else {
-                normal
-            };
-            out.mesh_vertices.push(InterpMeshVertex {
-                pos: v0.to_array(),
-                normal: n.to_array(),
-                color: surf_col,
-            });
-            out.mesh_vertices.push(InterpMeshVertex {
-                pos: v1.to_array(),
-                normal: n.to_array(),
-                color: surf_col,
-            });
-        }
-        for k in 0..(segs - 1) as u32 {
-            let a = base + k * 2;
-            let b = base + k * 2 + 1;
-            let c = base + (k + 1) * 2;
-            let d = base + (k + 1) * 2 + 1;
+    for &p in &grid_pos {
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: p.to_array(),
+            normal: [0.0, 1.0, 0.0],
+            color: surf_col,
+        });
+    }
+    for c_idx in 0..(n_cols - 1) {
+        for r in 0..(V_SEGS - 1) {
+            let a = (base_v + c_idx * V_SEGS + r) as u32;
+            let b = (base_v + (c_idx + 1) * V_SEGS + r) as u32;
+            let c = (base_v + c_idx * V_SEGS + (r + 1)) as u32;
+            let d = (base_v + (c_idx + 1) * V_SEGS + (r + 1)) as u32;
             out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
         }
     }
+
+    recompute_smooth_normals_range(
+        &mut out.mesh_vertices,
+        &out.mesh_indices[base_i..],
+        base_v,
+        false,
+    );
 }
 
-fn sample_polyline(pts: &[[f32; 3]], t: f32) -> [f32; 3] {
-    let f = t.clamp(0.0, 1.0) * (pts.len() - 1) as f32;
-    let i0 = f.floor() as usize;
-    let i1 = (i0 + 1).min(pts.len() - 1);
-    let frac = f - i0 as f32;
-    [
-        pts[i0][0] * (1.0 - frac) + pts[i1][0] * frac,
-        pts[i0][1] * (1.0 - frac) + pts[i1][1] * frac,
-        pts[i0][2] * (1.0 - frac) + pts[i1][2] * frac,
-    ]
+/// Smooth uniform Catmull-Rom spline sampler with extrapolated phantom endpoints.
+fn sample_catmull_rom(pts: &[Vec3], t: f32) -> Vec3 {
+    let n = pts.len();
+    if n == 0 {
+        return Vec3::ZERO;
+    }
+    if n == 1 {
+        return pts[0];
+    }
+    let f = t.clamp(0.0, 1.0) * (n - 1) as f32;
+    let seg = (f.floor() as usize).min(n - 2);
+    let u = f - seg as f32;
+
+    let p1 = pts[seg];
+    let p2 = pts[seg + 1];
+    let p0 = if seg > 0 { pts[seg - 1] } else { p1 + (p1 - p2) };
+    let p3 = if seg + 2 < n { pts[seg + 2] } else { p2 + (p2 - p1) };
+
+    let u2 = u * u;
+    let u3 = u2 * u;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * u
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
 }
 
 fn append_well_geometry(
@@ -594,10 +677,10 @@ fn append_well_geometry(
         return;
     }
 
-    // Build a thin 3D octagonal tube mesh around the wellbore trajectory so it's bold & crisp in 3D!
+    // Build a smooth 12-sided cylindrical tube using parallel-transport frames (zero twisting).
     let radius = 0.0085f32;
-    let sides = 6usize;
-    let stride = (well.trajectory.len() / 64).max(1);
+    let sides = 12usize;
+    let stride = (well.trajectory.len() / 80).max(1);
     let mut pts: Vec<Vec3> = well
         .trajectory
         .iter()
@@ -613,16 +696,38 @@ fn append_well_geometry(
             pts.push(last_p);
         }
     }
+    if pts.len() < 2 {
+        return;
+    }
 
+    let tube_col = [well.color[0], well.color[1], well.color[2], 1.0];
     let base = out.mesh_vertices.len() as u32;
+    let mut prev_u = Vec3::ZERO;
+
     for (i, &p) in pts.iter().enumerate() {
-        let dir = if i + 1 < pts.len() {
-            (pts[i + 1] - p).normalize_or_zero()
-        } else {
+        let dir = if i == 0 {
+            (pts[1] - p).normalize_or_zero()
+        } else if i + 1 == pts.len() {
             (p - pts[i - 1]).normalize_or_zero()
+        } else {
+            (pts[i + 1] - pts[i - 1]).normalize_or_zero()
         };
-        let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-        let u = dir.cross(ref_v).normalize_or_zero();
+        let dir = if dir.length_squared() > 1e-6 { dir } else { -Vec3::Y };
+
+        let u = if i == 0 || prev_u.length_squared() < 1e-4 {
+            let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+            dir.cross(ref_v).normalize_or_zero()
+        } else {
+            // Parallel transport previous normal onto the plane orthogonal to `dir`
+            let proj = prev_u - dir * prev_u.dot(dir);
+            if proj.length_squared() > 1e-6 {
+                proj.normalize()
+            } else {
+                let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+                dir.cross(ref_v).normalize_or_zero()
+            }
+        };
+        prev_u = u;
         let v = dir.cross(u).normalize_or_zero();
 
         for s in 0..sides {
@@ -631,7 +736,7 @@ fn append_well_geometry(
             out.mesh_vertices.push(InterpMeshVertex {
                 pos: (p + n * radius).to_array(),
                 normal: n.to_array(),
-                color: well.color,
+                color: tube_col,
             });
         }
     }
@@ -646,7 +751,7 @@ fn append_well_geometry(
         }
     }
 
-    // Draw horizontal formation marker discs/crosses along the wellbore using z_values lookup
+    // Draw sleek 3D cylindrical collar discs for formation markers along the wellbore
     for m in &well.markers {
         let z_idx = ((m.z_value - survey.z.start) / survey.z.step.max(1e-6))
             .clamp(0.0, (survey.n_z().saturating_sub(1)) as f32);
@@ -673,17 +778,128 @@ fn append_well_geometry(
             well.trajectory[idx]
         };
         let p = grid_to_scene(survey, wp[0], wp[1], z_idx, z_exag);
-        let r = 0.032;
-        for axis in [Vec3::X * r, Vec3::Z * r] {
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p - axis).to_array(),
-                color: m.color,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p + axis).to_array(),
-                color: m.color,
-            });
+        let m_col = [m.color[0], m.color[1], m.color[2], 1.0];
+        append_marker_disc(p, 0.022, 0.0045, m_col, out);
+    }
+}
+
+/// Sleek 12-sided 3D formation marker disc collar centered at `center`.
+fn append_marker_disc(
+    center: Vec3,
+    radius: f32,
+    half_h: f32,
+    color: [f32; 4],
+    out: &mut InterpSceneGeometry,
+) {
+    const SIDES: usize = 12;
+    let top_c = out.mesh_vertices.len() as u32;
+    out.mesh_vertices.push(InterpMeshVertex {
+        pos: (center + Vec3::Y * half_h).to_array(),
+        normal: [0.0, 1.0, 0.0],
+        color,
+    });
+    let bot_c = out.mesh_vertices.len() as u32;
+    out.mesh_vertices.push(InterpMeshVertex {
+        pos: (center - Vec3::Y * half_h).to_array(),
+        normal: [0.0, -1.0, 0.0],
+        color,
+    });
+    let rim_base = out.mesh_vertices.len() as u32;
+    for s in 0..SIDES {
+        let ang = (s as f32 / SIDES as f32) * std::f32::consts::TAU;
+        let radial = Vec3::new(ang.cos(), 0.0, ang.sin());
+        let top_n = (radial * 0.75 + Vec3::Y * 0.66).normalize();
+        let bot_n = (radial * 0.75 - Vec3::Y * 0.66).normalize();
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: (center + radial * radius + Vec3::Y * half_h).to_array(),
+            normal: top_n.to_array(),
+            color,
+        });
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: (center + radial * radius - Vec3::Y * half_h).to_array(),
+            normal: bot_n.to_array(),
+            color,
+        });
+    }
+    for s in 0..SIDES as u32 {
+        let sn = (s + 1) % SIDES as u32;
+        let t0 = rim_base + s * 2;
+        let b0 = t0 + 1;
+        let t1 = rim_base + sn * 2;
+        let b1 = t1 + 1;
+        out.mesh_indices
+            .extend_from_slice(&[top_c, t0, t1, bot_c, b1, b0, t0, b0, b1, t0, b1, t1]);
+    }
+}
+
+/// Smooth 1-level subdivided icosphere (42 vertices, 80 triangles, true radial normals).
+fn append_smooth_sphere(
+    center: Vec3,
+    radius: f32,
+    color: [f32; 4],
+    out: &mut InterpSceneGeometry,
+) {
+    let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
+    let mut dirs: Vec<Vec3> = vec![
+        Vec3::new(-1.0, phi, 0.0),
+        Vec3::new(1.0, phi, 0.0),
+        Vec3::new(-1.0, -phi, 0.0),
+        Vec3::new(1.0, -phi, 0.0),
+        Vec3::new(0.0, -1.0, phi),
+        Vec3::new(0.0, 1.0, phi),
+        Vec3::new(0.0, -1.0, -phi),
+        Vec3::new(0.0, 1.0, -phi),
+        Vec3::new(phi, 0.0, -1.0),
+        Vec3::new(phi, 0.0, 1.0),
+        Vec3::new(-phi, 0.0, -1.0),
+        Vec3::new(-phi, 0.0, 1.0),
+    ]
+    .into_iter()
+    .map(|v| v.normalize())
+    .collect();
+
+    let ico_tris: [[usize; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+
+    let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut get_mid = |a: usize, b: usize, dirs: &mut Vec<Vec3>| -> usize {
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&idx) = mid_cache.get(&key) {
+            return idx;
         }
+        let m = (dirs[a] + dirs[b]).normalize();
+        let idx = dirs.len();
+        dirs.push(m);
+        mid_cache.insert(key, idx);
+        idx
+    };
+
+    let mut tris = Vec::with_capacity(80);
+    for [a, b, c] in ico_tris {
+        let ab = get_mid(a, b, &mut dirs);
+        let bc = get_mid(b, c, &mut dirs);
+        let ca = get_mid(c, a, &mut dirs);
+        tris.push([a, ab, ca]);
+        tris.push([b, bc, ab]);
+        tris.push([c, ca, bc]);
+        tris.push([ab, bc, ca]);
+    }
+
+    let base = out.mesh_vertices.len() as u32;
+    for d in dirs {
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: (center + d * radius).to_array(),
+            normal: d.to_array(),
+            color,
+        });
+    }
+    for [a, b, c] in tris {
+        out.mesh_indices
+            .extend_from_slice(&[base + a as u32, base + b as u32, base + c as u32]);
     }
 }
 
@@ -693,57 +909,17 @@ fn append_pointset_geometry(
     ps: &PointSet3D,
     out: &mut InterpSceneGeometry,
 ) {
-    let r = 0.018f32;
-    let cross_r = 0.032f32;
-    // Octahedron vertex offsets & 8 triangular faces
-    let offsets = [
-        Vec3::new(r, 0.0, 0.0),
-        Vec3::new(-r, 0.0, 0.0),
-        Vec3::new(0.0, r, 0.0),
-        Vec3::new(0.0, -r, 0.0),
-        Vec3::new(0.0, 0.0, r),
-        Vec3::new(0.0, 0.0, -r),
-    ];
-    let faces: [[usize; 3]; 8] = [
-        [2, 4, 0],
-        [2, 0, 5],
-        [2, 5, 1],
-        [2, 1, 4],
-        [3, 0, 4],
-        [3, 5, 0],
-        [3, 1, 5],
-        [3, 4, 1],
-    ];
-
+    let r = 0.016f32;
+    let col = [ps.color[0], ps.color[1], ps.color[2], 1.0];
     for pt in &ps.points {
         let center = grid_to_scene(survey, pt.il_f, pt.xl_f, pt.z_f, z_exag);
-        let base = out.mesh_vertices.len() as u32;
-        for &off in &offsets {
-            out.mesh_vertices.push(InterpMeshVertex {
-                pos: (center + off).to_array(),
-                normal: off.normalize_or_zero().to_array(),
-                color: ps.color,
-            });
-        }
-        for [a, b, c] in faces {
-            out.mesh_indices
-                .extend_from_slice(&[base + a as u32, base + b as u32, base + c as u32]);
-        }
-        // Subtle glowing 3D crosshair lines so point stays readable even when intersecting slices
-        for axis in [Vec3::X * cross_r, Vec3::Y * cross_r, Vec3::Z * cross_r] {
-            out.line_vertices.push(InterpLineVertex {
-                pos: (center - axis).to_array(),
-                color: ps.color,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: (center + axis).to_array(),
-                color: ps.color,
-            });
-        }
+        append_smooth_sphere(center, r, col, out);
     }
 }
 
-/// Emit exposed exterior faces of a 3D connected-component `Geobody3D` as a lit solid 3D mesh.
+/// Extract a smooth, watertight, organic 3D surface mesh for a connected-component [`Geobody3D`]
+/// via a Gaussian-smoothed 3D density field, dual Surface Nets isosurface extraction,
+/// non-shrinking Taubin `λ / μ` mesh fairing, and smooth area-weighted vertex normals.
 fn append_geobody_geometry(
     survey: &SurvInfo,
     z_exag: f32,
@@ -753,55 +929,352 @@ fn append_geobody_geometry(
     if body.voxels.is_empty() {
         return;
     }
-    // Cap voxel shell emission gracefully for ultra-dense anomalies by keeping every voxel up to 35k
-    let stride = (body.voxels.len() / 35_000).max(1);
-    let occupied: HashSet<[u32; 3]> = body.voxels.iter().copied().collect();
 
-    let p000 = grid_to_scene(survey, 0.0, 0.0, 0.0, z_exag);
-    let p_di = grid_to_scene(survey, 1.0, 0.0, 0.0, z_exag) - p000;
-    let p_dx = grid_to_scene(survey, 0.0, 1.0, 0.0, z_exag) - p000;
-    let p_dz = grid_to_scene(survey, 0.0, 0.0, 1.0, z_exag) - p000;
-    let hi = p_di * 0.52;
-    let hx = p_dx * 0.52;
-    let hz = p_dz * 0.52;
+    let mut min_il = u32::MAX;
+    let mut max_il = 0u32;
+    let mut min_xl = u32::MAX;
+    let mut max_xl = 0u32;
+    let mut min_z = u32::MAX;
+    let mut max_z = 0u32;
+    for &[il, xl, z] in &body.voxels {
+        min_il = min_il.min(il);
+        max_il = max_il.max(il);
+        min_xl = min_xl.min(xl);
+        max_xl = max_xl.max(xl);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
 
-    let n_di = p_di.normalize_or_zero();
-    let n_dx = p_dx.normalize_or_zero();
-    let n_dz = p_dz.normalize_or_zero();
+    let span_il = (max_il - min_il) as usize + 1;
+    let span_xl = (max_xl - min_xl) as usize + 1;
+    let span_z = (max_z - min_z) as usize + 1;
 
-    // 6 face descriptors: (neighbor delta, outward normal, 4 quad corner offsets)
-    let faces: [([i32; 3], Vec3, [Vec3; 4]); 6] = [
-        ([1, 0, 0], n_di, [hi - hx - hz, hi + hx - hz, hi + hx + hz, hi - hx + hz]),
-        ([-1, 0, 0], -n_di, [-hi - hx - hz, -hi - hx + hz, -hi + hx + hz, -hi + hx - hz]),
-        ([0, 1, 0], n_dx, [-hi + hx - hz, -hi + hx + hz, hi + hx + hz, hi + hx - hz]),
-        ([0, -1, 0], -n_dx, [-hi - hx - hz, hi - hx - hz, hi - hx + hz, -hi - hx + hz]),
-        ([0, 0, 1], n_dz, [-hi - hx + hz, hi - hx + hz, hi + hx + hz, -hi + hx + hz]),
-        ([0, 0, -1], -n_dz, [-hi - hx - hz, -hi + hx - hz, hi + hx - hz, hi - hx - hz]),
+    // Choose integer grid pooling step so ultra-large bodies stay fast & smooth (never dropping random voxels!)
+    let mut step = 1usize;
+    while (span_il.div_ceil(step) + 4)
+        * (span_xl.div_ceil(step) + 4)
+        * (span_z.div_ceil(step) + 4)
+        > 180_000
+    {
+        step += 1;
+    }
+
+    let nx = span_il.div_ceil(step) + 4;
+    let ny = span_xl.div_ceil(step) + 4;
+    let nz = span_z.div_ceil(step) + 4;
+    let fidx = |x: usize, y: usize, z: usize| -> usize { (x * ny + y) * nz + z };
+
+    let mut field = vec![0.0f32; nx * ny * nz];
+    let inv_cell_vol = 1.0 / (step * step * step) as f32;
+    for &[il, xl, z] in &body.voxels {
+        let gx = (il - min_il) as usize / step + 2;
+        let gy = (xl - min_xl) as usize / step + 2;
+        let gz = (z - min_z) as usize / step + 2;
+        let i = fidx(gx, gy, gz);
+        field[i] = (field[i] + inv_cell_vol).min(1.0);
+    }
+
+    // 2 passes of separable 3D Gaussian smoothing ([0.25, 0.50, 0.25]) -> silky continuous density field
+    let mut scratch = vec![0.0f32; field.len()];
+    for _ in 0..2 {
+        // X pass
+        scratch.fill(0.0);
+        for x in 1..(nx - 1) {
+            for y in 1..(ny - 1) {
+                for z in 1..(nz - 1) {
+                    scratch[fidx(x, y, z)] = 0.25 * field[fidx(x - 1, y, z)]
+                        + 0.50 * field[fidx(x, y, z)]
+                        + 0.25 * field[fidx(x + 1, y, z)];
+                }
+            }
+        }
+        // Y pass
+        field.fill(0.0);
+        for x in 1..(nx - 1) {
+            for y in 1..(ny - 1) {
+                for z in 1..(nz - 1) {
+                    field[fidx(x, y, z)] = 0.25 * scratch[fidx(x, y - 1, z)]
+                        + 0.50 * scratch[fidx(x, y, z)]
+                        + 0.25 * scratch[fidx(x, y + 1, z)];
+                }
+            }
+        }
+        // Z pass
+        scratch.fill(0.0);
+        for x in 1..(nx - 1) {
+            for y in 1..(ny - 1) {
+                for z in 1..(nz - 1) {
+                    scratch[fidx(x, y, z)] = 0.25 * field[fidx(x, y, z - 1)]
+                        + 0.50 * field[fidx(x, y, z)]
+                        + 0.25 * field[fidx(x, y, z + 1)];
+                }
+            }
+        }
+        std::mem::swap(&mut field, &mut scratch);
+    }
+
+    let max_val = field.iter().copied().fold(0.0f32, f32::max);
+    if max_val <= 1e-5 {
+        return;
+    }
+    let iso = (0.44 * max_val).clamp(0.14, 0.45);
+
+    // Dual Surface Nets: 1 smooth sub-voxel vertex per isosurface-crossing cell
+    let cx_n = nx - 1;
+    let cy_n = ny - 1;
+    let cz_n = nz - 1;
+    let cidx = |x: usize, y: usize, z: usize| -> usize { (x * cy_n + y) * cz_n + z };
+    let mut cell_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
+    let mut positions: Vec<Vec3> = Vec::new();
+
+    const CORNERS: [[f32; 3]; 8] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
     ];
 
-    for &[il, xl, z] in body.voxels.iter().step_by(stride) {
-        let center = grid_to_scene(survey, il as f32, xl as f32, z as f32, z_exag);
-        for &(delta, normal, corners) in &faces {
-            let ni = il as i32 + delta[0];
-            let nx = xl as i32 + delta[1];
-            let nz = z as i32 + delta[2];
-            let has_neighbor = ni >= 0
-                && nx >= 0
-                && nz >= 0
-                && occupied.contains(&[ni as u32, nx as u32, nz as u32]);
-            if has_neighbor {
-                continue;
+    let step_f = step as f32;
+    let step_half = 0.5 * (step_f - 1.0);
+
+    for x in 0..cx_n {
+        for y in 0..cy_n {
+            for z in 0..cz_n {
+                let vals = [
+                    field[fidx(x, y, z)],
+                    field[fidx(x + 1, y, z)],
+                    field[fidx(x, y + 1, z)],
+                    field[fidx(x + 1, y + 1, z)],
+                    field[fidx(x, y, z + 1)],
+                    field[fidx(x + 1, y, z + 1)],
+                    field[fidx(x, y + 1, z + 1)],
+                    field[fidx(x + 1, y + 1, z + 1)],
+                ];
+                let mut mask = 0u8;
+                for (bit, &v) in vals.iter().enumerate() {
+                    if v >= iso {
+                        mask |= 1 << bit;
+                    }
+                }
+                if mask == 0 || mask == 0xff {
+                    continue;
+                }
+
+                let mut acc = Vec3::ZERO;
+                let mut crossings = 0u32;
+                for (a, b) in EDGES {
+                    let va = vals[a];
+                    let vb = vals[b];
+                    if (va >= iso) != (vb >= iso) {
+                        let denom = vb - va;
+                        let t = if denom.abs() > 1e-7 {
+                            ((iso - va) / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let pa = Vec3::from_array(CORNERS[a]);
+                        let pb = Vec3::from_array(CORNERS[b]);
+                        acc += pa.lerp(pb, t);
+                        crossings += 1;
+                    }
+                }
+                if crossings == 0 {
+                    continue;
+                }
+                let local = acc / crossings as f32;
+                let gx_f = x as f32 + local.x;
+                let gy_f = y as f32 + local.y;
+                let gz_f = z as f32 + local.z;
+                let il_f = min_il as f32 + (gx_f - 2.0) * step_f + step_half;
+                let xl_f = min_xl as f32 + (gy_f - 2.0) * step_f + step_half;
+                let z_f = min_z as f32 + (gz_f - 2.0) * step_f + step_half;
+
+                cell_vert[cidx(x, y, z)] = positions.len() as u32;
+                positions.push(grid_to_scene(survey, il_f, xl_f, z_f, z_exag));
             }
-            let base = out.mesh_vertices.len() as u32;
-            for c_off in corners {
-                out.mesh_vertices.push(InterpMeshVertex {
-                    pos: (center + c_off).to_array(),
-                    normal: normal.to_array(),
-                    color: body.color,
-                });
+        }
+    }
+
+    if positions.is_empty() {
+        return;
+    }
+
+    let mut local_indices: Vec<u32> = Vec::new();
+    let mut emit_quad = |v0: u32, v1: u32, v2: u32, v3: u32, flip: bool| {
+        if v0 == u32::MAX || v1 == u32::MAX || v2 == u32::MAX || v3 == u32::MAX {
+            return;
+        }
+        let [a, b, c, d] = if flip {
+            [v0, v3, v2, v1]
+        } else {
+            [v0, v1, v2, v3]
+        };
+        // Split along shorter diagonal for smoother, more isotropic triangulation
+        let d_ac = (positions[a as usize] - positions[c as usize]).length_squared();
+        let d_bd = (positions[b as usize] - positions[d as usize]).length_squared();
+        if d_ac <= d_bd {
+            local_indices.extend_from_slice(&[a, b, c, a, c, d]);
+        } else {
+            local_indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    };
+
+    // Emit one shared manifold quad for every interior grid edge crossing the isosurface
+    for x in 0..cx_n {
+        for y in 1..cy_n {
+            for z in 1..cz_n {
+                let a = field[fidx(x, y, z)] >= iso;
+                let b = field[fidx(x + 1, y, z)] >= iso;
+                if a != b {
+                    emit_quad(
+                        cell_vert[cidx(x, y - 1, z - 1)],
+                        cell_vert[cidx(x, y, z - 1)],
+                        cell_vert[cidx(x, y, z)],
+                        cell_vert[cidx(x, y - 1, z)],
+                        !a,
+                    );
+                }
             }
+        }
+    }
+    for x in 1..cx_n {
+        for y in 0..cy_n {
+            for z in 1..cz_n {
+                let a = field[fidx(x, y, z)] >= iso;
+                let b = field[fidx(x, y + 1, z)] >= iso;
+                if a != b {
+                    emit_quad(
+                        cell_vert[cidx(x - 1, y, z - 1)],
+                        cell_vert[cidx(x - 1, y, z)],
+                        cell_vert[cidx(x, y, z)],
+                        cell_vert[cidx(x, y, z - 1)],
+                        !a,
+                    );
+                }
+            }
+        }
+    }
+    for x in 1..cx_n {
+        for y in 1..cy_n {
+            for z in 0..cz_n {
+                let a = field[fidx(x, y, z)] >= iso;
+                let b = field[fidx(x, y, z + 1)] >= iso;
+                if a != b {
+                    emit_quad(
+                        cell_vert[cidx(x - 1, y - 1, z)],
+                        cell_vert[cidx(x, y - 1, z)],
+                        cell_vert[cidx(x, y, z)],
+                        cell_vert[cidx(x - 1, y, z)],
+                        !a,
+                    );
+                }
+            }
+        }
+    }
+
+    if local_indices.is_empty() {
+        return;
+    }
+
+    // 3 iterations of Taubin λ / μ fairing: removes all grid faceting with ZERO volume shrinkage!
+    let v_count = positions.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); v_count];
+    for tri in local_indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        for (u, v) in [(a, b), (b, c), (c, a), (b, a), (c, b), (a, c)] {
+            if !adj[u].contains(&v) {
+                adj[u].push(v);
+            }
+        }
+    }
+    let mut tmp = vec![Vec3::ZERO; v_count];
+    for _ in 0..3 {
+        // Shrink step (λ = 0.50)
+        for i in 0..v_count {
+            if adj[i].is_empty() {
+                tmp[i] = positions[i];
+            } else {
+                let mut avg = Vec3::ZERO;
+                for &nb in &adj[i] {
+                    avg += positions[nb];
+                }
+                avg /= adj[i].len() as f32;
+                tmp[i] = positions[i] + 0.50 * (avg - positions[i]);
+            }
+        }
+        // Inflate step (μ = -0.53)
+        for i in 0..v_count {
+            if adj[i].is_empty() {
+                positions[i] = tmp[i];
+            } else {
+                let mut avg = Vec3::ZERO;
+                for &nb in &adj[i] {
+                    avg += tmp[nb];
+                }
+                avg /= adj[i].len() as f32;
+                positions[i] = tmp[i] - 0.53 * (avg - tmp[i]);
+            }
+        }
+    }
+
+    // Smooth area-weighted vertex normals, guaranteed outward-pointing relative to body centroid
+    let mut normals = vec![Vec3::ZERO; v_count];
+    for tri in local_indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let fn_vec = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
+        normals[i0] += fn_vec;
+        normals[i1] += fn_vec;
+        normals[i2] += fn_vec;
+    }
+
+    let centroid = positions.iter().copied().fold(Vec3::ZERO, |a, b| a + b) / v_count as f32;
+    let mut outward_score = 0.0f32;
+    for i in 0..v_count {
+        outward_score += normals[i].dot(positions[i] - centroid);
+    }
+    let flip_normals = outward_score < 0.0;
+
+    let base_v = out.mesh_vertices.len() as u32;
+    let body_col = [
+        body.color[0],
+        body.color[1],
+        body.color[2],
+        if body.color[3] >= 0.85 {
+            body.color[3].max(0.96)
+        } else {
+            body.color[3]
+        },
+    ];
+    for i in 0..v_count {
+        let mut n = normals[i].normalize_or_zero();
+        if flip_normals {
+            n = -n;
+        }
+        if n.length_squared() < 1e-4 {
+            n = Vec3::Y;
+        }
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: positions[i].to_array(),
+            normal: n.to_array(),
+            color: body_col,
+        });
+    }
+    for tri in local_indices.chunks_exact(3) {
+        if flip_normals {
             out.mesh_indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                .extend_from_slice(&[base_v + tri[0], base_v + tri[2], base_v + tri[1]]);
+        } else {
+            out.mesh_indices
+                .extend_from_slice(&[base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
         }
     }
 }
@@ -841,19 +1314,9 @@ fn append_polygon_geometry(
         }
     }
 
-    // Small 3D crosshairs at vertices
-    let r = 0.015;
+    // Sleek small 3D spheres at polygon vertices instead of jagged crosshairs
     for &p in &pts {
-        for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p - axis).to_array(),
-                color: line_col,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: (p + axis).to_array(),
-                color: line_col,
-            });
-        }
+        append_smooth_sphere(p, 0.0085, line_col, out);
     }
 
     // Concave-safe ear-clipped translucent fill mesh when closed & filled
@@ -950,23 +1413,23 @@ mod tests {
     use seis_core::{RangeStep, VolumeBrick, ZDomain, ZRange};
 
     #[test]
-    fn geobody_mesh_emits_only_exposed_exterior_faces() {
+    fn geobody_mesh_builds_smooth_surface_nets_manifold_with_non_blocky_normals() {
         let survey = SurvInfo {
             name: "MeshTest".into(),
-            inline: RangeStep::new(1, 8, 1),
-            crossline: RangeStep::new(1, 8, 1),
-            z: ZRange::new(0.0, 4.0, 8),
+            inline: RangeStep::new(1, 12, 1),
+            crossline: RangeStep::new(1, 12, 1),
+            z: ZRange::new(0.0, 4.0, 12),
             z_domain: ZDomain::TimeMs,
             origin_xy: [0.0, 0.0],
             inline_bin_size: 25.0,
             crossline_bin_size: 25.0,
             azimuth_deg: 0.0,
         };
-        let mut brick = VolumeBrick::zeros(8, 8, 8);
-        // 2x2x2 solid cube = 8 voxels -> exactly 24 exterior faces -> 48 triangles -> 144 indices
-        for il in 2..4 {
-            for xl in 2..4 {
-                for z in 2..4 {
+        let mut brick = VolumeBrick::zeros(12, 12, 12);
+        // 3x3x3 solid body
+        for il in 4..7 {
+            for xl in 4..7 {
+                for z in 4..7 {
                     brick.set(il, xl, z, 5.0);
                 }
             }
@@ -974,7 +1437,79 @@ mod tests {
         let bodies = extract_geobodies(&brick, &survey, 3.0, true, 1, 4, "test");
         assert_eq!(bodies.len(), 1);
         let geom = build_interp_geometry_with_geobodies(&survey, 1.0, &[], 5.0, &[], &[], &[], &bodies);
-        assert_eq!(geom.mesh_indices.len(), 24 * 6);
-        assert_eq!(geom.mesh_vertices.len(), 24 * 4);
+        assert!(geom.mesh_vertices.len() >= 24, "expected smooth surface nets vertices");
+        assert!(geom.mesh_indices.len() >= 72 && geom.mesh_indices.len() % 3 == 0);
+
+        // Verify all normals are unit-length AND smooth (not strictly axis-aligned cube faces!)
+        let mut oblique_normals = 0usize;
+        for v in &geom.mesh_vertices {
+            let n = Vec3::from_array(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-2, "normal not normalized: {n:?}");
+            let max_axis = n.x.abs().max(n.y.abs()).max(n.z.abs());
+            if max_axis < 0.96 {
+                oblique_normals += 1;
+            }
+        }
+        assert!(
+            oblique_normals > geom.mesh_vertices.len() / 2,
+            "expected smooth organic vertex normals instead of axis-aligned cubes"
+        );
+    }
+
+    #[test]
+    fn fault_spline_lofting_produces_smooth_dip_accurate_mesh() {
+        let survey = SurvInfo {
+            name: "FaultTest".into(),
+            inline: RangeStep::new(1, 16, 1),
+            crossline: RangeStep::new(1, 16, 1),
+            z: ZRange::new(0.0, 4.0, 16),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut fault = FaultSurface::new("F1", [0.95, 0.3, 0.3, 1.0]);
+        fault.add_pick(3.0, 4.0, 2.0);
+        fault.add_pick(3.0, 7.0, 7.0);
+        fault.add_pick(3.0, 11.0, 13.0);
+        fault.start_new_stick();
+        fault.add_pick(11.0, 4.0, 2.0);
+        fault.add_pick(11.0, 7.5, 7.0);
+        fault.add_pick(11.0, 12.0, 13.0);
+
+        let geom = build_interp_geometry(&survey, 1.0, &[], 5.0, &[fault], &[], &[]);
+        // Lofted across 9 columns x 24 rows = 216 vertices
+        assert_eq!(geom.mesh_vertices.len(), 9 * 24);
+        // Dipping fault normals MUST have a significant non-zero Y component (not fake vertical!)
+        let avg_abs_ny: f32 = geom
+            .mesh_vertices
+            .iter()
+            .map(|v| v.normal[1].abs())
+            .sum::<f32>()
+            / geom.mesh_vertices.len() as f32;
+        assert!(avg_abs_ny > 0.2, "expected true dipping fault normals, got avg |ny|={avg_abs_ny}");
+    }
+
+    #[test]
+    fn horizon_visual_smoothing_removes_jitter_while_preserving_fault_tear() {
+        let mut raw = vec![10.0f32; 8 * 8];
+        for il in 0..8 {
+            for xl in 0..8 {
+                if xl >= 4 {
+                    raw[il * 8 + xl] = 22.0; // 12-sample fault throw > max_tear=4.0
+                } else if (il + xl) % 2 == 0 {
+                    raw[il * 8 + xl] = 10.6; // subtle +/-0.3 jitter
+                } else {
+                    raw[il * 8 + xl] = 9.4;
+                }
+            }
+        }
+        let smooth = smooth_horizon_grid_visual(&raw, 8, 8, 4.0, 2);
+        // Jitter on footwall should be substantially damped toward 10.0
+        assert!((smooth[3 * 8 + 2] - 10.0).abs() < 0.25);
+        // Fault throw across xl=3 -> xl=4 must stay sharp (not smeared across the fault!)
+        assert!(smooth[3 * 8 + 3] < 10.8);
+        assert!(smooth[3 * 8 + 4] > 21.5);
     }
 }
