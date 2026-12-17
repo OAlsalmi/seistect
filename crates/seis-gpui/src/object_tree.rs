@@ -504,6 +504,40 @@ impl SeisWorkstation {
                                         )
                                         .child(
                                             div()
+                                                .id(("tstruct-rmode", si))
+                                                .px(px(3.5))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(if st.render_mode != seis_interp::StructureRenderMode::Solid {
+                                                    c(0x1e2d44)
+                                                } else {
+                                                    c(BG_CONTROL)
+                                                })
+                                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                                .cursor_pointer()
+                                                .text_size(px(7.5))
+                                                .text_color(if st.render_mode != seis_interp::StructureRenderMode::Solid {
+                                                    c(0x7dd3fc)
+                                                } else {
+                                                    c(TEXT_MUTED)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(s) = this.structures.get_mut(si) {
+                                                            s.render_mode = s.render_mode.cycle_next();
+                                                            this.has_unsaved_changes = true;
+                                                            this.dirty_interp = true;
+                                                            this.mark_frame_dirty();
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(st.render_mode.label()),
+                                        )
+                                        .child(
+                                            div()
                                                 .id(("tstruct-ask", si))
                                                 .px(px(4.))
                                                 .py(px(0.5))

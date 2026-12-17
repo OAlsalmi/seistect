@@ -10,16 +10,18 @@ use seis_attrib::{
 };
 use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
-    EvidenceItem, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
+    EvidenceItem, FaultExtractParams, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
     GeologicalStructure, GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState,
     Horizon3D, HorizonAttrMode, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint,
-    StructureScanMode, StructureScanParams, StructureStatus, TrackEvent, TrackerConfig, WellBore,
-    canonical_kind_label, compute_isopach, compute_polygon_roi_stats, compute_well_tie_oracle,
-    default_color_for_structure_kind, evaluate_attribute_qc_stop_gate, extract_geobodies,
-    extract_horizon_attribute, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
-    generate_synthetic_pointsets, generate_synthetic_wells, run_autonomous_discovery_scan,
-    run_frequency_sweep_forward_model, seismic_structure_scan, verify_horizon_oracle,
-    verify_rgt_oracle, verify_slice_parameter_stability,
+    StructureRenderMode, StructureScanMode, StructureScanParams, StructureStatus, TrackEvent,
+    TrackerConfig, WellBore, canonical_kind_label, compute_isopach, compute_polygon_roi_stats,
+    compute_well_tie_oracle, default_color_for_structure_kind, detect_gas_dhi_anomalies,
+    detect_horizon_closures, detect_salt_diapirs, evaluate_attribute_qc_stop_gate,
+    extract_fault_surfaces, extract_geobodies, extract_horizon_attribute,
+    extract_horizon_rgb_probe, extract_stratal_rgb_probe, generate_synthetic_pointsets,
+    generate_synthetic_wells, run_autonomous_discovery_scan, run_frequency_sweep_forward_model,
+    seismic_structure_scan, verify_horizon_oracle, verify_rgt_oracle,
+    verify_slice_parameter_stability,
 };
 use seis_io::{
     InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
@@ -381,6 +383,8 @@ pub enum AgentCommand {
         color_hex: Option<String>,
         status: Option<String>,
         visible: Option<bool>,
+        opacity: Option<f32>,
+        render_mode: Option<String>,
         confidence: Option<f32>,
         summary: Option<String>,
         conclusion: Option<String>,
@@ -453,6 +457,42 @@ pub enum AgentCommand {
         action: String,
         turn_id: Option<u64>,
     },
+    /// Automatically extract editable 3D FaultSurface sticks & meshes from a coherence/discontinuity volume.
+    ExtractFaults {
+        volume_id: Option<usize>,
+        threshold: Option<f32>,
+        low_is_fault: Option<bool>,
+        sigma: Option<f32>,
+        min_voxels: Option<usize>,
+        min_z_span: Option<usize>,
+        max_faults: Option<usize>,
+    },
+    /// Detect 4-way and fault-bounded structural closures + spill points on an interpreted horizon.
+    FindClosures {
+        horizon_name: Option<String>,
+        min_relief_samples: Option<f32>,
+        min_cells: Option<usize>,
+        max_closures: Option<usize>,
+    },
+    /// Specialized multi-attribute Salt Diapir and/or Gas DHI bright-spot detector.
+    DetectSaltAndDhi {
+        mode: String,
+        sigma: Option<f32>,
+        min_voxels: Option<usize>,
+        max_bodies: Option<usize>,
+    },
+    /// Autonomous end-to-end "Interpret Full Survey" pipeline (Spectrum QC -> GST Dip/Coherence ->
+    /// Faults + Salt Diapirs + Gas DHIs + Horizon Closures -> Geological Synthesis).
+    InterpretFullSurvey {
+        max_faults: Option<usize>,
+        max_bodies: Option<usize>,
+        max_closures: Option<usize>,
+    },
+    /// Export a self-contained HTML + Markdown geological interpretation report (with viewport PNGs).
+    ExportReport {
+        output_dir: Option<String>,
+        title: Option<String>,
+    },
 }
 
 impl AgentCommand {
@@ -521,7 +561,9 @@ impl AgentCommand {
                 }
             }
 
-            Self::ExportArtifact { .. } | Self::SaveProject { .. } => SafetyTier::DestructiveOrDisk,
+            Self::ExportArtifact { .. }
+            | Self::SaveProject { .. }
+            | Self::ExportReport { .. } => SafetyTier::DestructiveOrDisk,
 
             Self::ComputeDipVolumes
             | Self::ComputeSweetnessDag
@@ -534,7 +576,11 @@ impl AgentCommand {
             | Self::AddFaultStick { .. }
             | Self::AddPointPick { .. }
             | Self::BuildHorizonRgt { .. }
-            | Self::SeismicStructureScan { .. } => SafetyTier::InterpretationEdit,
+            | Self::SeismicStructureScan { .. }
+            | Self::ExtractFaults { .. }
+            | Self::FindClosures { .. }
+            | Self::DetectSaltAndDhi { .. }
+            | Self::InterpretFullSurvey { .. } => SafetyTier::InterpretationEdit,
         }
     }
 
@@ -597,6 +643,11 @@ impl AgentCommand {
             Self::SeismicStructureScan { .. } => "seismic_structure_scan",
             Self::QuerySeismic { .. } => "query_seismic",
             Self::UndoTurn { .. } => "undo_turn",
+            Self::ExtractFaults { .. } => "extract_faults",
+            Self::FindClosures { .. } => "find_closures",
+            Self::DetectSaltAndDhi { .. } => "detect_salt_and_dhi",
+            Self::InterpretFullSurvey { .. } => "interpret_full_survey",
+            Self::ExportReport { .. } => "export_report",
         }
     }
 }
@@ -2810,6 +2861,8 @@ impl<'a> DomainViewMut<'a> {
                 color_hex,
                 status,
                 visible,
+                opacity,
+                render_mode,
                 confidence,
                 summary,
                 conclusion,
@@ -2982,6 +3035,16 @@ impl<'a> DomainViewMut<'a> {
                         }
                         if let Some(vis) = visible {
                             st.visible = vis;
+                        }
+                        if let Some(op) = opacity {
+                            st.opacity = op.clamp(0.1, 1.0);
+                        }
+                        if let Some(ref rm) = render_mode {
+                            st.render_mode = match rm.trim().to_ascii_lowercase().as_str() {
+                                "glass" | "translucent" | "transparent" => StructureRenderMode::Glass,
+                                "wire" | "wireframe" => StructureRenderMode::Wireframe,
+                                _ => StructureRenderMode::Solid,
+                            };
                         }
                         if let Some(conf) = confidence {
                             st.confidence = conf.clamp(0.0, 1.0);
@@ -3529,6 +3592,521 @@ impl<'a> DomainViewMut<'a> {
                         })
                     }
                 }
+            }
+
+            AgentCommand::ExtractFaults {
+                volume_id,
+                threshold,
+                low_is_fault,
+                sigma,
+                min_voxels,
+                min_z_span,
+                max_faults,
+            } => {
+                // Pick explicit volume_id, or StructureCoherence if available, else compute GST coherence on the fly!
+                let coh_entry = if let Some(vid) = volume_id {
+                    self.volumes.get(VolumeId(vid)).cloned()
+                } else {
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::StructureCoherence)
+                        .cloned()
+                };
+                let (brick, vol_label, default_low) = if let Some(e) = coh_entry {
+                    let s = e.store.survey().clone();
+                    let is_low = matches!(
+                        e.meta.role,
+                        VolumeRole::StructureCoherence | VolumeRole::SeismicRaw
+                    );
+                    (e.store.read_brick(TrcKeyZSampling::full(&s)), e.meta.name.clone(), is_low)
+                } else {
+                    let raw = self.volumes.primary_raw().store.clone();
+                    let s = raw.survey().clone();
+                    let rb = raw.read_brick(TrcKeyZSampling::full(&s));
+                    let dip = compute_structure_tensor_dip(&rb, &DipConfig::default());
+                    let coh_brick = dip.coherence.clone();
+                    self.volumes.upsert(
+                        "Structure Coherence (GST)",
+                        VolumeRole::StructureCoherence,
+                        "RAM GST",
+                        "Auto for Fault Extraction",
+                        Arc::new(InMemoryVolume::new(s, dip.coherence)),
+                    );
+                    flags.volumes_changed = true;
+                    (coh_brick, "Structure Coherence (GST)".to_string(), true)
+                };
+
+                let survey = self.volumes.primary_raw().store.survey().clone();
+                let before = self.snapshot();
+                let start_st_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let extracted = extract_fault_surfaces(
+                    &brick,
+                    &survey,
+                    &FaultExtractParams {
+                        threshold,
+                        low_is_fault: low_is_fault.unwrap_or(default_low),
+                        sigma: sigma.unwrap_or(1.35),
+                        min_voxels: min_voxels.unwrap_or(40),
+                        min_z_span: min_z_span.unwrap_or(5),
+                        max_faults: max_faults.unwrap_or(6),
+                        start_structure_id: start_st_id,
+                        volume_label: vol_label.clone(),
+                    },
+                );
+                let mut created = Vec::new();
+                for (fault, st) in extracted {
+                    created.push(json!({
+                        "structure_id": st.id,
+                        "name": st.name,
+                        "sticks": fault.sticks.len(),
+                        "focus_grid": st.focus_grid,
+                        "summary": st.summary,
+                    }));
+                    self.faults.push(fault);
+                    self.structures.push(st);
+                }
+                if !created.is_empty() {
+                    self.undo.push(
+                        format!("Extract {} 3D fault surfaces", created.len()),
+                        None,
+                        before,
+                    );
+                    flags.interp_changed = true;
+                    flags.structures_changed = true;
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "extract_faults",
+                    format!("Extracted {} 3D fault surfaces from '{vol_label}'", created.len()),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "volume": vol_label,
+                    "faults_extracted": created.len(),
+                    "structures": created,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::FindClosures {
+                horizon_name,
+                min_relief_samples,
+                min_cells,
+                max_closures,
+            } => {
+                let survey = self.volumes.primary_raw().store.survey().clone();
+                let targets: Vec<Horizon3D> = if let Some(ref hn) = horizon_name {
+                    self.horizons
+                        .iter()
+                        .filter(|h| h.name.eq_ignore_ascii_case(hn))
+                        .cloned()
+                        .collect()
+                } else {
+                    self.horizons
+                        .iter()
+                        .filter(|h| h.visible && h.pick_count() >= 25)
+                        .cloned()
+                        .collect()
+                };
+                if targets.is_empty() {
+                    return Err("No eligible interpreted horizon found for closure analysis".into());
+                }
+                let before = self.snapshot();
+                let mut created = Vec::new();
+                for hor in &targets {
+                    let next_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                    let found = detect_horizon_closures(
+                        hor,
+                        &survey,
+                        min_relief_samples.unwrap_or(1.2),
+                        min_cells.unwrap_or(10),
+                        max_closures.unwrap_or(4),
+                        next_id,
+                    );
+                    for (poly, st) in found {
+                        created.push(json!({
+                            "structure_id": st.id,
+                            "name": st.name,
+                            "horizon": hor.name,
+                            "focus_grid": st.focus_grid,
+                            "summary": st.summary,
+                        }));
+                        self.polygons.push(poly);
+                        self.structures.push(st);
+                    }
+                }
+                if !created.is_empty() {
+                    self.undo.push(
+                        format!("Detect {} horizon closures", created.len()),
+                        None,
+                        before,
+                    );
+                    flags.interp_changed = true;
+                    flags.structures_changed = true;
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "find_closures",
+                    format!("Detected {} structural closures across {} horizon(s)", created.len(), targets.len()),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "closures_found": created.len(),
+                    "structures": created,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::DetectSaltAndDhi {
+                mode,
+                sigma,
+                min_voxels,
+                max_bodies,
+            } => {
+                let raw_store = self.volumes.primary_raw().store.clone();
+                let survey = raw_store.survey().clone();
+                let raw_brick = raw_store.read_brick(TrcKeyZSampling::full(&survey));
+                let coh_brick = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::StructureCoherence)
+                    .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)));
+                let dip_brick = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::DipMagnitude)
+                    .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)));
+
+                let before = self.snapshot();
+                let m = mode.trim().to_ascii_lowercase();
+                let want_salt = m == "salt" || m == "both" || m == "all";
+                let want_gas = m == "gas" || m == "dhi" || m == "both" || m == "all";
+                let mut created = Vec::new();
+
+                if want_salt {
+                    let gb_start = self.geobodies.len();
+                    let st_start = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                    let salts = detect_salt_diapirs(
+                        &raw_brick,
+                        coh_brick.as_ref(),
+                        dip_brick.as_ref(),
+                        &survey,
+                        min_voxels.unwrap_or(40),
+                        max_bodies.unwrap_or(3),
+                        gb_start,
+                        st_start,
+                    );
+                    for (gb, st) in salts {
+                        created.push(json!({
+                            "structure_id": st.id,
+                            "name": st.name,
+                            "kind": st.kind,
+                            "confidence": st.confidence,
+                            "focus_grid": st.focus_grid,
+                            "summary": st.summary,
+                        }));
+                        self.geobodies.push(gb);
+                        self.structures.push(st);
+                    }
+                }
+                if want_gas {
+                    let gb_start = self.geobodies.len();
+                    let st_start = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                    let gas = detect_gas_dhi_anomalies(
+                        &raw_brick,
+                        None,
+                        None,
+                        &survey,
+                        sigma.unwrap_or(2.2),
+                        min_voxels.unwrap_or(18),
+                        max_bodies.unwrap_or(4),
+                        gb_start,
+                        st_start,
+                    );
+                    for (gb, st) in gas {
+                        created.push(json!({
+                            "structure_id": st.id,
+                            "name": st.name,
+                            "kind": st.kind,
+                            "confidence": st.confidence,
+                            "focus_grid": st.focus_grid,
+                            "summary": st.summary,
+                        }));
+                        self.geobodies.push(gb);
+                        self.structures.push(st);
+                    }
+                }
+
+                if !created.is_empty() {
+                    self.undo.push(
+                        format!("Detect {} salt/DHI structures", created.len()),
+                        None,
+                        before,
+                    );
+                    flags.geobodies_changed = true;
+                    flags.interp_changed = true;
+                    flags.structures_changed = true;
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "detect_salt_and_dhi",
+                    format!("Detected {} salt/DHI structure(s) (mode={m})", created.len()),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "mode": m,
+                    "detected_count": created.len(),
+                    "structures": created,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::InterpretFullSurvey {
+                max_faults,
+                max_bodies,
+                max_closures,
+            } => {
+                let raw_store = self.volumes.primary_raw().store.clone();
+                let survey = raw_store.survey().clone();
+                let raw_brick = raw_store.read_brick(TrcKeyZSampling::full(&survey));
+                let before = self.snapshot();
+
+                // 1. Spectrum QC
+                let spec = compute_amplitude_spectrum(&raw_brick, survey.z.step);
+
+                // 2. Ensure GST Dip & Structure Coherence
+                let (coh_brick, dip_brick) = if let (Some(ce), Some(de)) = (
+                    self.volumes.entries().iter().find(|e| e.meta.role == VolumeRole::StructureCoherence),
+                    self.volumes.entries().iter().find(|e| e.meta.role == VolumeRole::DipMagnitude),
+                ) {
+                    (
+                        ce.store.read_brick(TrcKeyZSampling::full(&survey)),
+                        de.store.read_brick(TrcKeyZSampling::full(&survey)),
+                    )
+                } else {
+                    let dip = compute_structure_tensor_dip(&raw_brick, &DipConfig::default());
+                    let c_clone = dip.coherence.clone();
+                    let d_clone = dip.dip_magnitude.clone();
+                    self.volumes.upsert(
+                        "Dip Inline (GST)",
+                        VolumeRole::DipInline,
+                        "RAM GST",
+                        "Full-Survey Auto Pipeline",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_il)),
+                    );
+                    self.volumes.upsert(
+                        "Dip Crossline (GST)",
+                        VolumeRole::DipCrossline,
+                        "RAM GST",
+                        "Full-Survey Auto Pipeline",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_xl)),
+                    );
+                    self.volumes.upsert(
+                        "Dip Magnitude (GST)",
+                        VolumeRole::DipMagnitude,
+                        "RAM GST",
+                        "Full-Survey Auto Pipeline",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip.dip_magnitude)),
+                    );
+                    self.volumes.upsert(
+                        "Structure Coherence (GST)",
+                        VolumeRole::StructureCoherence,
+                        "RAM GST",
+                        "Full-Survey Auto Pipeline",
+                        Arc::new(InMemoryVolume::new(survey.clone(), dip.coherence)),
+                    );
+                    flags.volumes_changed = true;
+                    (c_clone, d_clone)
+                };
+
+                // 3. Extract Fault Surfaces
+                let st_id0 = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let faults = extract_fault_surfaces(
+                    &coh_brick,
+                    &survey,
+                    &FaultExtractParams {
+                        max_faults: max_faults.unwrap_or(5),
+                        start_structure_id: st_id0,
+                        ..Default::default()
+                    },
+                );
+                let n_faults = faults.len();
+                for (f, st) in faults {
+                    self.faults.push(f);
+                    self.structures.push(st);
+                }
+
+                // 4. Detect Salt Diapirs
+                let gb_id0 = self.geobodies.len();
+                let st_id1 = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let salts = detect_salt_diapirs(
+                    &raw_brick,
+                    Some(&coh_brick),
+                    Some(&dip_brick),
+                    &survey,
+                    36,
+                    max_bodies.unwrap_or(3),
+                    gb_id0,
+                    st_id1,
+                );
+                let n_salts = salts.len();
+                for (gb, st) in salts {
+                    self.geobodies.push(gb);
+                    self.structures.push(st);
+                }
+
+                // 5. Detect Gas DHI Bright Spots
+                let gb_id1 = self.geobodies.len();
+                let st_id2 = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let gas = detect_gas_dhi_anomalies(
+                    &raw_brick,
+                    None,
+                    None,
+                    &survey,
+                    2.2,
+                    18,
+                    max_bodies.unwrap_or(4),
+                    gb_id1,
+                    st_id2,
+                );
+                let n_gas = gas.len();
+                for (gb, st) in gas {
+                    self.geobodies.push(gb);
+                    self.structures.push(st);
+                }
+
+                // 6. Detect Structural Closures on visible horizons
+                let vis_hors: Vec<Horizon3D> = self
+                    .horizons
+                    .iter()
+                    .filter(|h| h.visible && h.pick_count() >= 25)
+                    .cloned()
+                    .collect();
+                let mut n_closures = 0usize;
+                for hor in &vis_hors {
+                    let next_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                    let found = detect_horizon_closures(
+                        hor,
+                        &survey,
+                        1.2,
+                        10,
+                        max_closures.unwrap_or(3),
+                        next_id,
+                    );
+                    n_closures += found.len();
+                    for (poly, st) in found {
+                        self.polygons.push(poly);
+                        self.structures.push(st);
+                    }
+                }
+
+                // 7. Build Executive Geological Synthesis
+                self.synthesis.summary = format!(
+                    "Autonomous seismic-only interpretation of '{}' (dominant {:.1} Hz, usable {:.0}–{:.0} Hz) mapped {n_faults} 3D fault surface(s), {n_salts} salt diapir candidate(s), {n_gas} gas/DHI bright-spot anomaly(s), and {n_closures} structural closure(s) across {} horizon(s).",
+                    survey.name,
+                    spec.dominant_freq_hz,
+                    spec.bandwidth_low_hz,
+                    spec.bandwidth_high_hz,
+                    vis_hors.len()
+                );
+                self.synthesis.structural_style = if n_salts > 0 && n_faults > 0 {
+                    format!("Salt-influenced extensional structural style ({n_salts} diapiric core(s) + {n_faults} faulting plane(s) + {n_closures} mapped closure(s)).")
+                } else if n_faults > 0 {
+                    format!("Fault-block structural style ({n_faults} extracted fault plane(s) + {n_closures} mapped closure(s)).")
+                } else {
+                    "Layered stratigraphic / subtle gentle folding regime.".into()
+                };
+                self.synthesis.fluid_and_dhi_notes = if n_gas > 0 {
+                    format!("{n_gas} high-amplitude bright-spot / DHI anomaly(s) identified; inspect polarity reversal, low-frequency shadow, and closure conformance.")
+                } else {
+                    "No strong >2.2σ bright-spot DHI anomalies detected at global threshold.".into()
+                };
+                self.synthesis.uncertainties = vec![
+                    "Depth/velocity conversion & salt-flank velocity pull-up require well-tie or velocity model QC.".into(),
+                    "Bright spots should be validated against coal/carbonate tuning via GSD spectral decomposition.".into(),
+                ];
+                self.synthesis.recommended_next_steps = vec![
+                    "Click each proposed structure pill in the canvas bar to spotlight & confirm/archive in 3D/2D.".into(),
+                    "Switch Salt Diapir structures to Glass mode to inspect sub-salt/flanking horizons and faults.".into(),
+                    "Export the HTML/Markdown Geological Report once key structures are confirmed.".into(),
+                ];
+                self.synthesis.updated_by = actor.to_string();
+
+                self.undo
+                    .push("Interpret Full Survey (Auto Pipeline)", None, before);
+                flags.interp_changed = true;
+                flags.geobodies_changed = true;
+                flags.structures_changed = true;
+
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "interpret_full_survey",
+                    format!("Full survey interpretation: {n_faults} faults, {n_salts} salt, {n_gas} gas DHIs, {n_closures} closures ({ms:.0} ms)"),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "dominant_hz": spec.dominant_freq_hz,
+                    "usable_band_hz": [spec.bandwidth_low_hz, spec.bandwidth_high_hz],
+                    "faults_extracted": n_faults,
+                    "salt_diapirs_detected": n_salts,
+                    "gas_dhis_detected": n_gas,
+                    "closures_detected": n_closures,
+                    "total_structures": self.structures.len(),
+                    "synthesis": self.synthesis,
+                    "elapsed_ms": ms,
+                })
+            }
+
+            AgentCommand::ExportReport { output_dir, title } => {
+                let dir = output_dir
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("seistect_geological_report"));
+                let survey = self.volumes.primary_raw().store.survey().clone();
+                let vol_metas: Vec<seis_io::VolumeMeta> =
+                    self.volumes.entries().iter().map(|e| e.meta.clone()).collect();
+                let out = crate::report::generate_geological_report(
+                    &dir,
+                    &crate::report::GeologicalReportInput {
+                        title: title.unwrap_or_default(),
+                        project_name: &survey.name,
+                        survey: &survey,
+                        volumes: &vol_metas,
+                        horizons: self.horizons,
+                        faults: self.faults,
+                        geobodies: self.geobodies,
+                        polygons: self.polygons,
+                        wells: self.wells,
+                        structures: self.structures,
+                        synthesis: self.synthesis,
+                        images: Vec::new(),
+                    },
+                )?;
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "export_report",
+                    format!("Exported geological report -> {}", out.html_path.display()),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "output_dir": out.output_dir.display().to_string(),
+                    "markdown_path": out.markdown_path.display().to_string(),
+                    "html_path": out.html_path.display().to_string(),
+                    "image_count": out.image_paths.len(),
+                })
             }
         };
         Ok((val, flags))

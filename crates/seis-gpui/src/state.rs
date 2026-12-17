@@ -10,18 +10,20 @@ use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
     AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig, MojoBackend,
-    RustCpuBackend, SpectralRgbResult, compute_gsd_rgb, compute_structure_tensor_dip,
+    RustCpuBackend, SpectralRgbResult, WgpuComputeBackend, compute_gsd_rgb,
+    compute_structure_tensor_dip,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_agent::{WorkspaceSnapshot, WorkspaceUndoStack};
 use seis_interp::{
-    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GeologicalStructure,
-    GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState, Horizon3D,
-    HorizonOracleReport, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, RgtOracleReport,
-    SeedPoint, StructureStatus, TrackerConfig, WellBore, WellTieReport,
-    build_interp_geometry_highlighted, canonical_kind_label, compute_polygon_roi_stats,
-    default_color_for_structure_kind, generate_synthetic_pointsets, generate_synthetic_wells,
-    parse_las_2_0, run_autonomous_discovery_scan,
+    FaultExtractParams, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
+    GeologicalStructure, GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState,
+    Horizon3D, HorizonOracleReport, HorizonTracker, InterpGridRegion, MeshBuildOptions,
+    PointSet3D, Polygon3D, RgtOracleReport, SeedPoint, StructureStatus, TrackerConfig, WellBore,
+    WellTieReport, build_interp_geometry_studio, canonical_kind_label, compute_polygon_roi_stats,
+    default_color_for_structure_kind, detect_gas_dhi_anomalies, detect_horizon_closures,
+    detect_salt_diapirs, extract_fault_surfaces, generate_synthetic_pointsets,
+    generate_synthetic_wells, parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RandomLineSection,
@@ -245,6 +247,18 @@ impl Default for TabRenderCache {
     }
 }
 
+/// Live visual activity indicator shown on the 3D/2D canvas whenever the AI Agent is
+/// inspecting, computing, picking, or scanning a spatial ROI.
+#[derive(Debug, Clone)]
+pub struct AgentCanvasActivity {
+    pub label: String,
+    pub tool_name: String,
+    pub focus_grid: Option<[usize; 3]>,
+    pub roi: Option<([usize; 3], [usize; 3])>,
+    pub updated_at: Instant,
+    pub active: bool,
+}
+
 /// Unified state for a long-running background compute/I/O job (flattening, full-cube attributes,
 /// GSD spectral decomposition, GST dip, discovery scan, Mojo/C compile, SEG-Y export).
 pub struct ActiveBgJob {
@@ -279,6 +293,10 @@ pub struct SeisWorkstation {
     pub show_zslice: bool,
     pub show_bbox: bool,
     pub smooth_interp: bool,
+    pub show_horizon_contours: bool,
+    pub contour_opacity: f32,
+    pub show_slice_intersections: bool,
+    pub show_well_log_ribbons: bool,
     pub vol_render: VolumeRenderParams,
 
     // Attributes & colormaps
@@ -295,6 +313,9 @@ pub struct SeisWorkstation {
     pub inline_ovl: Option<Arc<SliceData>>,
     pub crossline_ovl: Option<Arc<SliceData>>,
     pub zslice_ovl: Option<Arc<SliceData>>,
+    /// Tracks which primary slice axes currently hold a fast 2x `SEISBRK2` LOD-1 preview
+    /// during interactive scrubbing so they auto-refine to full LOD-0 once motion pauses.
+    pub slice_preview_lod_axes: [bool; 3],
 
     // User-added georeferenced 3D slice objects (multi-IL / multi-XL / multi-Z / attributes / geobodies)
     pub extra_slices: Vec<SceneSliceObject>,
@@ -342,6 +363,8 @@ pub struct SeisWorkstation {
     pub undo_stack: WorkspaceUndoStack,
     /// Recent user canvas clicks / pinned spatial references auto-shared with the Agent Co-Pilot.
     pub recent_canvas_pins: Vec<String>,
+    /// Live Agent activity overlay (HUD pill + optional 3D/2D scan ROI box).
+    pub agent_activity: Option<AgentCanvasActivity>,
     pub last_horizon_oracle: Option<HorizonOracleReport>,
     pub last_well_tie_oracle: Option<WellTieReport>,
     pub last_rgt_oracle: Option<RgtOracleReport>,
@@ -861,6 +884,10 @@ impl SeisWorkstation {
             show_zslice: false,
             show_bbox: true,
             smooth_interp: true,
+            show_horizon_contours: true,
+            contour_opacity: 0.30,
+            show_slice_intersections: true,
+            show_well_log_ribbons: true,
             vol_render: VolumeRenderParams::default(),
             primary_attrib,
             overlay_attrib,
@@ -873,6 +900,7 @@ impl SeisWorkstation {
             inline_ovl: None,
             crossline_ovl: None,
             zslice_ovl: None,
+            slice_preview_lod_axes: [false; 3],
             extra_slices: Vec::new(),
             next_extra_slice_id: 1,
             dirty_extra_slices: false,
@@ -910,6 +938,7 @@ impl SeisWorkstation {
             highlight: HighlightState::default(),
             undo_stack: WorkspaceUndoStack::new(32),
             recent_canvas_pins: Vec::new(),
+            agent_activity: None,
             last_horizon_oracle: None,
             last_well_tie_oracle: None,
             last_rgt_oracle: None,
@@ -1476,8 +1505,17 @@ impl SeisWorkstation {
             delta.volume_3d = Some(brick);
             self.dirty_volume_3d = false;
         }
+        let (show_il, show_xl, show_zs) = if is_active_tab {
+            (self.show_inline, self.show_crossline, self.show_zslice)
+        } else {
+            (tab.vis.show_inline, tab.vis.show_crossline, tab.vis.show_zslice)
+        };
+        if self.dirty_geom && self.show_slice_intersections {
+            self.dirty_interp = true;
+        }
         if self.dirty_interp {
-            let geom = build_interp_geometry_highlighted(
+            let active_agent_roi = self.active_agent_scan_roi();
+            let geom = build_interp_geometry_studio(
                 self.volume.survey(),
                 self.z_exaggeration,
                 &self.horizons,
@@ -1490,6 +1528,12 @@ impl SeisWorkstation {
                 self.show_interp_grid_box.then_some(self.interp_grid),
                 &self.structures,
                 &self.highlight,
+                MeshBuildOptions {
+                    active_slices: Some(([self.il_idx, self.xl_idx, self.z_idx], [show_il, show_xl, show_zs])),
+                    show_slice_intersections: self.show_slice_intersections,
+                    show_well_log_ribbons: self.show_well_log_ribbons,
+                    agent_scan_roi: active_agent_roi,
+                },
             );
             let mesh_verts = geom
                 .mesh_vertices
@@ -1564,11 +1608,6 @@ impl SeisWorkstation {
         } else {
             tab.camera.clone().unwrap_or_else(|| self.camera.clone())
         };
-        let (show_il, show_xl, show_zs) = if is_active_tab {
-            (self.show_inline, self.show_crossline, self.show_zslice)
-        } else {
-            (tab.vis.show_inline, tab.vis.show_crossline, tab.vis.show_zslice)
-        };
 
         let params = RenderFrameParams {
             camera: tab_camera,
@@ -1583,6 +1622,8 @@ impl SeisWorkstation {
             overlay_mapper: self.overlay_mapper.clone(),
             overlay_enabled: self.overlay_enabled,
             volume: vol_params,
+            show_horizon_contours: self.show_horizon_contours,
+            contour_opacity: self.contour_opacity,
             background: [0.04, 0.05, 0.07],
         };
 
@@ -1599,14 +1640,23 @@ impl SeisWorkstation {
             },
         );
 
-        // Schedule automatic crisp 100% HiDPI refinement pass once interaction pauses!
-        if is_preview {
+        // Schedule automatic crisp 100% HiDPI + LOD-0 slice refinement pass once interaction pauses!
+        let has_preview_lod = self.slice_preview_lod_axes.iter().any(|&v| v);
+        if is_preview || has_preview_lod {
             self.refine_task = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(145))
                     .await;
                 let _ = this.update_in(cx, |this, _window, cx| {
                     if !this.is_actively_interacting() {
+                        for (i, ax) in [SliceAxis::Inline, SliceAxis::Crossline, SliceAxis::ZSlice]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if this.slice_preview_lod_axes[i] {
+                                this.refresh_slice(ax);
+                            }
+                        }
                         this.mark_frame_dirty();
                         cx.notify();
                     }
@@ -1927,56 +1977,43 @@ impl SeisWorkstation {
     }
 
     pub fn refresh_slice(&mut self, axis: SliceAxis) {
+        let s = self.volume.survey();
+        let total_voxels = s.n_il().saturating_mul(s.n_xl()).saturating_mul(s.n_z());
+        let use_lod_preview = self.is_actively_interacting()
+            && !self.overlay_enabled
+            && matches!(self.primary_attrib, AttributeKind::RawAmplitude)
+            && self.volume.lod_count() > 1
+            && total_voxels >= 8_000_000;
+        let idx = self.slice_index(axis);
+        let prim = if use_lod_preview {
+            Arc::new(self.volume.read_slice_lod(axis, idx, 1))
+        } else {
+            Arc::new(
+                self.engine
+                    .get_slice(self.volume.as_ref(), &self.primary_attrib, axis, idx),
+            )
+        };
+        let ovl = self.overlay_enabled.then(|| {
+            Arc::new(
+                self.engine
+                    .get_slice(self.volume.as_ref(), &self.overlay_attrib, axis, idx),
+            )
+        });
+        self.slice_preview_lod_axes[axis as usize] = use_lod_preview;
         match axis {
             SliceAxis::Inline => {
-                self.inline_prim = Arc::new(self.engine.get_slice(
-                    self.volume.as_ref(),
-                    &self.primary_attrib,
-                    SliceAxis::Inline,
-                    self.il_idx,
-                ));
-                self.inline_ovl = self.overlay_enabled.then(|| {
-                    Arc::new(self.engine.get_slice(
-                        self.volume.as_ref(),
-                        &self.overlay_attrib,
-                        SliceAxis::Inline,
-                        self.il_idx,
-                    ))
-                });
+                self.inline_prim = prim;
+                self.inline_ovl = ovl;
                 self.dirty_inline = true;
             }
             SliceAxis::Crossline => {
-                self.crossline_prim = Arc::new(self.engine.get_slice(
-                    self.volume.as_ref(),
-                    &self.primary_attrib,
-                    SliceAxis::Crossline,
-                    self.xl_idx,
-                ));
-                self.crossline_ovl = self.overlay_enabled.then(|| {
-                    Arc::new(self.engine.get_slice(
-                        self.volume.as_ref(),
-                        &self.overlay_attrib,
-                        SliceAxis::Crossline,
-                        self.xl_idx,
-                    ))
-                });
+                self.crossline_prim = prim;
+                self.crossline_ovl = ovl;
                 self.dirty_crossline = true;
             }
             SliceAxis::ZSlice => {
-                self.zslice_prim = Arc::new(self.engine.get_slice(
-                    self.volume.as_ref(),
-                    &self.primary_attrib,
-                    SliceAxis::ZSlice,
-                    self.z_idx,
-                ));
-                self.zslice_ovl = self.overlay_enabled.then(|| {
-                    Arc::new(self.engine.get_slice(
-                        self.volume.as_ref(),
-                        &self.overlay_attrib,
-                        SliceAxis::ZSlice,
-                        self.z_idx,
-                    ))
-                });
+                self.zslice_prim = prim;
+                self.zslice_ovl = ovl;
                 self.dirty_zslice = true;
             }
         }
@@ -2734,6 +2771,35 @@ impl SeisWorkstation {
         self.status_msg = "Switched to Rust CPU (rayon + rustfft) backend".into();
     }
 
+    /// Toggle hardware-accelerated `wgpu` WGSL Compute Shaders (Vulkan / DX12 / Metal) vs Rayon CPU
+    /// for real-time RMS Energy, Hilbert Envelope, 3D Similarity/Coherence, and GSD attributes.
+    pub fn toggle_gpu_compute_backend(&mut self) {
+        if self.engine.backend_name().starts_with("wgpu GPU Compute") {
+            self.reset_rust_backend();
+            self.push_toast(
+                ToastLevel::Info,
+                "Attribute compute backend: Rust CPU (rayon + rustfft)",
+            );
+            return;
+        }
+        match WgpuComputeBackend::try_new() {
+            Ok(gpu) => {
+                let label = gpu.name().to_string();
+                self.engine.set_backend(Box::new(gpu));
+                self.last_benchmark = None;
+                self.refresh_all_slices();
+                self.status_msg = format!("Switched compute backend -> {label}");
+                self.push_toast(ToastLevel::Success, format!("Enabled {label}"));
+            }
+            Err(e) => {
+                self.push_toast(
+                    ToastLevel::Warning,
+                    format!("wgpu GPU compute unavailable ({e}); staying on Rust CPU"),
+                );
+            }
+        }
+    }
+
     pub fn apply_quick_look(&mut self, look: usize) {
         match look {
             0 => {
@@ -3486,7 +3552,7 @@ impl SeisWorkstation {
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {
-            let geom = build_interp_geometry_highlighted(
+            let geom = build_interp_geometry_studio(
                 self.volume.survey(),
                 self.z_exaggeration,
                 &self.horizons,
@@ -3499,6 +3565,15 @@ impl SeisWorkstation {
                 self.show_interp_grid_box.then_some(self.interp_grid),
                 &self.structures,
                 &self.highlight,
+                MeshBuildOptions {
+                    active_slices: Some((
+                        [self.il_idx, self.xl_idx, self.z_idx],
+                        [self.show_inline, self.show_crossline, self.show_zslice],
+                    )),
+                    show_slice_intersections: self.show_slice_intersections,
+                    show_well_log_ribbons: self.show_well_log_ribbons,
+                    agent_scan_roi: self.active_agent_scan_roi(),
+                },
             );
             delta.interp = Some(InterpUpload {
                 mesh_verts: geom
@@ -3548,6 +3623,8 @@ impl SeisWorkstation {
             overlay_mapper: self.overlay_mapper.clone(),
             overlay_enabled: self.overlay_enabled,
             volume: vol_params,
+            show_horizon_contours: self.show_horizon_contours,
+            contour_opacity: self.contour_opacity,
             background: [0.04, 0.05, 0.07],
         };
         self.worker.render_rgba_sync(
@@ -3563,6 +3640,510 @@ impl SeisWorkstation {
             },
             Duration::from_secs(4),
         )
+    }
+
+    /// Return the live Agent scan ROI if an agent activity indicator is currently fresh (`< 3.5s`).
+    pub fn active_agent_scan_roi(&self) -> Option<([usize; 3], [usize; 3])> {
+        let act = self.agent_activity.as_ref()?;
+        if act.active || act.updated_at.elapsed().as_secs_f32() <= 3.5 {
+            act.roi
+        } else {
+            None
+        }
+    }
+
+    /// Update the live Canvas Agent Activity HUD overlay.
+    pub fn set_agent_canvas_activity(
+        &mut self,
+        tool_name: impl Into<String>,
+        label: impl Into<String>,
+        focus_grid: Option<[usize; 3]>,
+        roi: Option<([usize; 3], [usize; 3])>,
+        active: bool,
+    ) {
+        let had_roi = self.active_agent_scan_roi().is_some();
+        self.agent_activity = Some(AgentCanvasActivity {
+            label: label.into(),
+            tool_name: tool_name.into(),
+            focus_grid,
+            roi,
+            updated_at: Instant::now(),
+            active,
+        });
+        if roi.is_some() || had_roi {
+            self.dirty_interp = true;
+            self.mark_frame_dirty();
+        }
+    }
+
+    /// Capture fresh 3D overview + 2D section + per-structure spotlight 3D PNG screenshots and
+    /// export a complete Markdown + self-contained HTML Geological Interpretation Report!
+    pub fn export_geological_report_with_captures(
+        &mut self,
+        output_dir: Option<PathBuf>,
+        title: Option<String>,
+    ) -> Result<seis_agent::GeologicalReportOutput, String> {
+        use std::io::Cursor;
+        let out_dir = output_dir.unwrap_or_else(|| {
+            if !self.project.is_scratch() {
+                self.project.root().join("reports").join("geological_report")
+            } else {
+                std::env::temp_dir().join("seistect_geological_report")
+            }
+        });
+
+        let mut images: Vec<seis_agent::ReportImage> = Vec::new();
+        let encode_rgba = |rgba: RgbaImage| -> Option<Vec<u8>> {
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgba8(rgba)
+                .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+                .ok()?;
+            Some(buf)
+        };
+
+        let saved_highlight = self.highlight.clone();
+        let saved_slices = (self.il_idx, self.xl_idx, self.z_idx);
+
+        // 1. Overview 3D capture (all visible structures)
+        self.highlight.clear();
+        self.dirty_interp = true;
+        if let Some(rgba) = self.render_active_3d_rgba_sync()
+            && let Some(png_bytes) = encode_rgba(rgba)
+        {
+            images.push(seis_agent::ReportImage {
+                title: "3D Unified Canvas Overview".into(),
+                caption: format!(
+                    "All interpreted geological structures ({}) on '{}'",
+                    self.structures.len(),
+                    self.volume.survey().name
+                ),
+                filename: "01_overview_3d.png".into(),
+                png_bytes,
+            });
+        }
+
+        // 2. Current 2D Section capture (if rendered)
+        if let Some(ri) = self
+            .section_2d_images
+            .iter()
+            .flatten()
+            .next()
+            .cloned()
+            && let Some(rgba) = crate::export_hub::render_image_to_rgba(&ri)
+            && let Some(png_bytes) = encode_rgba(rgba)
+        {
+            images.push(seis_agent::ReportImage {
+                title: "2D Seismic Section".into(),
+                caption: format!("Inline {} / Crossline {} seismic view", self.il_idx, self.xl_idx),
+                filename: "02_section_2d.png".into(),
+                png_bytes,
+            });
+        }
+
+        // 3. Per-structure 3D spotlight captures (top 4 visible structures)
+        let spot_targets: Vec<(usize, String, String, [usize; 3])> = self
+            .structures
+            .iter()
+            .filter(|s| s.visible)
+            .take(4)
+            .map(|s| (s.id, s.name.clone(), s.kind.clone(), s.focus_grid))
+            .collect();
+        for (idx, (sid, sname, skind, fg)) in spot_targets.into_iter().enumerate() {
+            self.spotlight_structure(sid, false, true);
+            if let Some(rgba) = self.render_active_3d_rgba_sync()
+                && let Some(png_bytes) = encode_rgba(rgba)
+            {
+                images.push(seis_agent::ReportImage {
+                    title: format!("Spotlight: {sname} ({skind})"),
+                    caption: format!("Focused at grid IL {}, XL {}, Z {}", fg[0], fg[1], fg[2]),
+                    filename: format!("{:02}_structure_{sid}.png", idx + 3),
+                    png_bytes,
+                });
+            }
+        }
+
+        // Restore original user highlight & slices cleanly
+        self.highlight = saved_highlight;
+        self.il_idx = saved_slices.0;
+        self.xl_idx = saved_slices.1;
+        self.z_idx = saved_slices.2;
+        self.dirty_interp = true;
+        self.dirty_geom = true;
+        self.mark_frame_dirty();
+
+        let survey = self.volume.survey().clone();
+        let vol_metas: Vec<seis_io::VolumeMeta> =
+            self.volumes.entries().iter().map(|e| e.meta.clone()).collect();
+        seis_agent::generate_geological_report(
+            &out_dir,
+            &seis_agent::GeologicalReportInput {
+                title: title.unwrap_or_default(),
+                project_name: self.project.name(),
+                survey: &survey,
+                volumes: &vol_metas,
+                horizons: &self.horizons,
+                faults: &self.faults,
+                geobodies: &self.geobodies,
+                polygons: &self.polygons,
+                wells: &self.wells,
+                structures: &self.structures,
+                synthesis: &self.synthesis,
+                images,
+            },
+        )
+    }
+
+    /// Interactive folder picker + automated HTML/Markdown Geological Report export.
+    pub fn export_geological_report_dialog(&mut self) {
+        let folder = rfd::FileDialog::new()
+            .set_title("Choose Folder for Geological Interpretation Report (HTML + MD)")
+            .pick_folder();
+        let Some(dir) = folder else {
+            return;
+        };
+        match self.export_geological_report_with_captures(Some(dir), None) {
+            Ok(out) => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!(
+                        "Exported report ({} captures) -> {}",
+                        out.image_paths.len(),
+                        out.html_path.display()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, format!("Report export failed: {e}"));
+            }
+        }
+    }
+
+    /// One-click autonomous "Interpret Full Survey" background pipeline (Spectrum QC -> GST Dip &
+    /// Coherence -> 3D Faults -> Salt Diapirs -> Gas DHIs -> Horizon Closures -> Geological Synthesis).
+    pub fn run_full_survey_interpretation_async(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_store = self.volumes.primary_raw().store.clone();
+        let survey = raw_store.survey().clone();
+        let existing_coh = self
+            .volumes
+            .entries()
+            .iter()
+            .find(|e| e.meta.role == VolumeRole::StructureCoherence)
+            .map(|e| e.store.clone());
+        let existing_dip = self
+            .volumes
+            .entries()
+            .iter()
+            .find(|e| e.meta.role == VolumeRole::DipMagnitude)
+            .map(|e| e.store.clone());
+        let vis_hors: Vec<Horizon3D> = self
+            .horizons
+            .iter()
+            .filter(|h| h.visible && h.pick_count() >= 25)
+            .cloned()
+            .collect();
+        let start_st_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let start_gb_id = self.geobodies.len();
+
+        let (job_id, cancel) = self.begin_bg_job(
+            "Interpret Full Survey (Faults, Salt, Gas, Closures)",
+            window,
+            cx,
+        );
+        let progress = self.active_job_progress(job_id);
+        self.set_agent_canvas_activity(
+            "interpret_full_survey",
+            "Auto-interpreting faults, salt, gas DHIs & closures…",
+            None,
+            Some((
+                [0, 0, 0],
+                [
+                    survey.n_il().saturating_sub(1),
+                    survey.n_xl().saturating_sub(1),
+                    survey.n_z().saturating_sub(1),
+                ],
+            )),
+            true,
+        );
+
+        struct FullSurveyResult {
+            new_dip: Option<seis_attrib::DipVolumeSet>,
+            faults: Vec<(FaultSurface, GeologicalStructure)>,
+            salts: Vec<(Geobody3D, GeologicalStructure)>,
+            gas: Vec<(Geobody3D, GeologicalStructure)>,
+            closures: Vec<(Polygon3D, GeologicalStructure)>,
+            dominant_hz: f32,
+            band_hz: (f32, f32),
+            elapsed_ms: f32,
+        }
+
+        let (tx, rx) = async_channel::bounded::<FullSurveyResult>(1);
+        let s_bg = survey.clone();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let set_pct = |p: u32| {
+                if let Some(ref pr) = progress {
+                    pr.store(p, Ordering::Relaxed);
+                }
+            };
+            set_pct(8);
+            let raw_brick = raw_store.read_brick(TrcKeyZSampling::full(&s_bg));
+            let spec = seis_attrib::compute_amplitude_spectrum(&raw_brick, s_bg.z.step);
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+
+            set_pct(22);
+            let (coh_brick, dip_brick, new_dip) = if let (Some(cs), Some(ds)) = (existing_coh, existing_dip) {
+                (
+                    cs.read_brick(TrcKeyZSampling::full(&s_bg)),
+                    ds.read_brick(TrcKeyZSampling::full(&s_bg)),
+                    None,
+                )
+            } else {
+                let dip = compute_structure_tensor_dip(&raw_brick, &DipConfig::default());
+                let c = dip.coherence.clone();
+                let d = dip.dip_magnitude.clone();
+                (c, d, Some(dip))
+            };
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+
+            set_pct(48);
+            let faults = extract_fault_surfaces(
+                &coh_brick,
+                &s_bg,
+                &FaultExtractParams {
+                    max_faults: 5,
+                    start_structure_id: start_st_id,
+                    ..Default::default()
+                },
+            );
+            let mut next_st = start_st_id + faults.len();
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+
+            set_pct(66);
+            let salts = detect_salt_diapirs(
+                &raw_brick,
+                Some(&coh_brick),
+                Some(&dip_brick),
+                &s_bg,
+                36,
+                3,
+                start_gb_id,
+                next_st,
+            );
+            let next_gb = start_gb_id + salts.len();
+            next_st += salts.len();
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+
+            set_pct(82);
+            let gas = detect_gas_dhi_anomalies(
+                &raw_brick,
+                None,
+                None,
+                &s_bg,
+                2.2,
+                18,
+                4,
+                next_gb,
+                next_st,
+            );
+            next_st += gas.len();
+
+            set_pct(92);
+            let mut closures = Vec::new();
+            for hor in &vis_hors {
+                let found = detect_horizon_closures(hor, &s_bg, 1.2, 10, 3, next_st);
+                next_st += found.len();
+                closures.extend(found);
+            }
+            set_pct(100);
+            let _ = tx.send_blocking(FullSurveyResult {
+                new_dip,
+                faults,
+                salts,
+                gas,
+                closures,
+                dominant_hz: spec.dominant_freq_hz,
+                band_hz: (spec.bandwidth_low_hz, spec.bandwidth_high_hz),
+                elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            });
+        });
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        this.agent_activity = None;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                        this.push_toast(ToastLevel::Warning, "Full-survey interpretation cancelled");
+                        cx.notify();
+                        return;
+                    }
+                    this.push_undo_checkpoint("Interpret Full Survey (Auto Pipeline)", None);
+                    let survey_c = this.volume.survey().clone();
+                    if let Some(dip) = res.new_dip {
+                        this.register_or_spill_volume(
+                            "Dip Inline (GST)",
+                            VolumeRole::DipInline,
+                            "RAM GST",
+                            "Auto Pipeline",
+                            InMemoryVolume::new(survey_c.clone(), dip.dip_il),
+                        );
+                        this.register_or_spill_volume(
+                            "Dip Crossline (GST)",
+                            VolumeRole::DipCrossline,
+                            "RAM GST",
+                            "Auto Pipeline",
+                            InMemoryVolume::new(survey_c.clone(), dip.dip_xl),
+                        );
+                        this.register_or_spill_volume(
+                            "Dip Magnitude (GST)",
+                            VolumeRole::DipMagnitude,
+                            "RAM GST",
+                            "Auto Pipeline",
+                            InMemoryVolume::new(survey_c.clone(), dip.dip_magnitude),
+                        );
+                        this.register_or_spill_volume(
+                            "Structure Coherence (GST)",
+                            VolumeRole::StructureCoherence,
+                            "RAM GST",
+                            "Auto Pipeline",
+                            InMemoryVolume::new(survey_c.clone(), dip.coherence),
+                        );
+                    }
+                    let nf = res.faults.len();
+                    let ns = res.salts.len();
+                    let ng = res.gas.len();
+                    let nc = res.closures.len();
+                    for (f, st) in res.faults {
+                        this.faults.push(f);
+                        this.structures.push(st);
+                    }
+                    for (gb, st) in res.salts {
+                        this.geobodies.push(gb);
+                        this.structures.push(st);
+                    }
+                    for (gb, st) in res.gas {
+                        this.geobodies.push(gb);
+                        this.structures.push(st);
+                    }
+                    for (poly, st) in res.closures {
+                        this.polygons.push(poly);
+                        this.structures.push(st);
+                    }
+                    this.synthesis.summary = format!(
+                        "Full-survey interpretation of '{}' ({:.1} Hz dominant, {:.0}–{:.0} Hz usable) mapped {nf} fault surface(s), {ns} salt diapir(s), {ng} gas DHI(s), and {nc} horizon closure(s).",
+                        survey_c.name, res.dominant_hz, res.band_hz.0, res.band_hz.1
+                    );
+                    this.synthesis.structural_style = if ns > 0 && nf > 0 {
+                        format!("Salt-influenced faulted basin ({ns} diapiric core(s) + {nf} fault plane(s) + {nc} closure(s)).")
+                    } else if nf > 0 {
+                        format!("Fault-block regime ({nf} extracted fault plane(s) + {nc} closure(s)).")
+                    } else {
+                        "Layered / gently folded stratigraphic basin.".into()
+                    };
+                    this.synthesis.fluid_and_dhi_notes = if ng > 0 {
+                        format!("{ng} bright-spot / DHI candidate(s) mapped with polarity & frequency-shadow QC.")
+                    } else {
+                        "No strong >2.2σ bright-spot DHIs detected.".into()
+                    };
+                    this.synthesis.updated_by = "SeisTect Auto Pipeline".into();
+
+                    this.normalize_all_window_vis();
+                    if let Some(tab) = this.active_viz_window_mut() {
+                        for v in &mut tab.vis.geobodies {
+                            *v = true;
+                        }
+                        for v in &mut tab.vis.faults {
+                            *v = true;
+                        }
+                        for v in &mut tab.vis.polygons {
+                            *v = true;
+                        }
+                    }
+                    this.has_unsaved_changes = true;
+                    this.dirty_interp = true;
+                    this.dirty_section_2d = true;
+                    this.set_agent_canvas_activity(
+                        "interpret_full_survey",
+                        format!("Mapped {nf} faults · {ns} salt · {ng} gas · {nc} closures"),
+                        None,
+                        None,
+                        false,
+                    );
+                    this.mark_frame_dirty();
+                    this.push_toast(
+                        ToastLevel::Success,
+                        format!(
+                            "Full survey complete ({:.1}s): {nf} faults, {ns} salt, {ng} gas DHIs, {nc} closures",
+                            res.elapsed_ms / 1000.0
+                        ),
+                    );
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
+    /// Run structural closure & spill-point detection on all visible horizons immediately.
+    pub fn run_horizon_closures_now(&mut self) {
+        let survey = self.volume.survey().clone();
+        let targets: Vec<Horizon3D> = self
+            .horizons
+            .iter()
+            .filter(|h| h.visible && h.pick_count() >= 25)
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            self.push_toast(
+                ToastLevel::Warning,
+                "No visible interpreted horizon available for closure detection",
+            );
+            return;
+        }
+        self.push_undo_checkpoint("Detect Horizon Closures", None);
+        let mut total = 0usize;
+        for hor in &targets {
+            let next_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            let found = detect_horizon_closures(hor, &survey, 1.2, 10, 4, next_id);
+            total += found.len();
+            for (poly, st) in found {
+                self.polygons.push(poly);
+                self.structures.push(st);
+            }
+        }
+        if total > 0 {
+            self.normalize_all_window_vis();
+            if let Some(tab) = self.active_viz_window_mut() {
+                for v in &mut tab.vis.polygons {
+                    *v = true;
+                }
+            }
+            self.has_unsaved_changes = true;
+            self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.mark_frame_dirty();
+            self.push_toast(
+                ToastLevel::Success,
+                format!("Detected {total} structural closure(s) with spill contours"),
+            );
+        } else {
+            self.push_toast(ToastLevel::Info, "No closures exceeding relief threshold found");
+        }
     }
 }
 

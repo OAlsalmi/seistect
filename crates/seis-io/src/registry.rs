@@ -136,6 +136,10 @@ impl VolumeStore for SharedVolume {
         self.0.read_slice(axis, index)
     }
 
+    fn read_slice_lod(&self, axis: SliceAxis, index: usize, lod_level: usize) -> SliceData {
+        self.0.read_slice_lod(axis, index, lod_level)
+    }
+
     fn read_trace(&self, il: usize, xl: usize) -> Vec<f32> {
         self.0.read_trace(il, xl)
     }

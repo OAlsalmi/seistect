@@ -402,6 +402,135 @@ impl SeisWorkstation {
                 );
             }
 
+            let cur_mode = st.render_mode;
+            let cur_opacity = st.opacity;
+            let mut mode_row = div().flex().gap(px(4.));
+            for (mid, mlbl, rmode) in [
+                ("st-rm-solid", "Solid", seis_interp::StructureRenderMode::Solid),
+                ("st-rm-glass", "Glass", seis_interp::StructureRenderMode::Glass),
+                ("st-rm-wire", "Wireframe", seis_interp::StructureRenderMode::Wireframe),
+            ] {
+                let active = cur_mode == rmode;
+                mode_row = mode_row.child(
+                    div()
+                        .id(mid)
+                        .flex_1()
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.structures.get_mut(si) {
+                                    s.render_mode = rmode;
+                                    this.has_unsaved_changes = true;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(mlbl),
+                );
+            }
+
+            let mut swatch_row = div().flex().items_center().gap(px(5.));
+            for (ci, hex) in [
+                0xf43f5eu32,
+                0xd946ef,
+                0xfbbf24,
+                0x34d399,
+                0x38bdf8,
+                0xa78bfa,
+                0xfb923c,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active_c = col_hex == hex;
+                swatch_row = swatch_row.child(
+                    div()
+                        .id(("st-col-sw", ci))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(7.))
+                        .bg(c(hex))
+                        .border_1()
+                        .border_color(if active_c { rgb(0xffffff) } else { c(0x0b0e14) })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+                                let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+                                let b = (hex & 0xff) as f32 / 255.0;
+                                let rgba_c = [r, g, b, 0.92];
+                                if let Some(s) = this.structures.get_mut(si) {
+                                    s.color = rgba_c;
+                                    let members = s.members.clone();
+                                    for m in members {
+                                        match m {
+                                            seis_interp::GeometryRef::Geobody(ref n) => {
+                                                if let Some(gb) = this.geobodies.iter_mut().find(|g| &g.name == n) {
+                                                    gb.color = rgba_c;
+                                                }
+                                            }
+                                            seis_interp::GeometryRef::Fault(ref n) => {
+                                                if let Some(f) = this.faults.iter_mut().find(|f| &f.name == n) {
+                                                    f.color = rgba_c;
+                                                }
+                                            }
+                                            seis_interp::GeometryRef::Polygon(ref n) => {
+                                                if let Some(p) = this.polygons.iter_mut().find(|p| &p.name == n) {
+                                                    p.color = rgba_c;
+                                                }
+                                            }
+                                            seis_interp::GeometryRef::Horizon(ref n) => {
+                                                if let Some(h) = this.horizons.iter_mut().find(|h| &h.name == n) {
+                                                    h.color = rgba_c;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    this.has_unsaved_changes = true;
+                                    this.dirty_interp = true;
+                                    this.dirty_section_2d = true;
+                                    this.mark_frame_dirty();
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+
+            let opacity_slider = labeled_slider(
+                "Structure Opacity",
+                format!("{:.0}%", cur_opacity * 100.0),
+                "sl-st-opacity",
+                ((cur_opacity - 0.10) / 0.90).clamp(0.0, 1.0),
+                col_hex,
+                cx.listener(move |this, t: &f32, _, cx| {
+                    if let Some(s) = this.structures.get_mut(si) {
+                        s.opacity = (0.10 + t.clamp(0.0, 1.0) * 0.90).clamp(0.10, 1.0);
+                        this.has_unsaved_changes = true;
+                        this.dirty_interp = true;
+                        this.mark_frame_dirty();
+                    }
+                    cx.notify();
+                }),
+            );
+
             let mut st_card = card("GEOLOGICAL STRUCTURE")
                 .child(
                     div()
@@ -436,6 +565,9 @@ impl SeisWorkstation {
                         ),
                 )
                 .child(status_row)
+                .child(mode_row)
+                .child(opacity_slider)
+                .child(swatch_row)
                 .child(
                     div()
                         .flex()

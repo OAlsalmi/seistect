@@ -701,6 +701,7 @@ impl SeisWorkstation {
             .child(self.render_3d_structure_callouts(tab_id, cx))
             .child(self.render_hud_top_left(cx))
             .child(self.render_hud_top_right(cx))
+            .child(self.render_agent_activity_hud(cx))
             .child(self.render_structure_highlight_strip(cx))
             .child(self.render_hud_right_colorbar(cx))
             .child(self.render_hud_orientation_triad())
@@ -1487,6 +1488,80 @@ impl SeisWorkstation {
             .child(cam_btn("cam-xl", "XL", Box::new(|w| w.camera.view_crossline())))
             .child(cam_btn("cam-fit", "Fit", Box::new(|w| w.camera.fit_all())))
             .into_any_element()
+    }
+
+    /// Sleek floating Live Canvas Agent Activity HUD pill shown while the AI Agent or
+    /// auto-interpretation pipeline is scanning, picking, or inspecting the scene.
+    pub fn render_agent_activity_hud(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(act) = self.agent_activity.as_ref() else {
+            return div().into_any_element();
+        };
+        let elapsed = act.updated_at.elapsed().as_secs_f32();
+        if !act.active && elapsed > 3.5 {
+            return div().into_any_element();
+        }
+        let dot_col = if act.active { 0x22d3ee } else { 0x34d399 };
+        let focus_pt = act.focus_grid;
+        let mut pill = div()
+            .id("agent-live-canvas-hud")
+            .absolute()
+            .top(px(46.))
+            .right(px(62.))
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(rgba(0x0c1424e6))
+            .border_1()
+            .border_color(c(dot_col))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(dot_col)));
+        if !act.tool_name.is_empty() {
+            pill = pill.child(
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(c(0x132033))
+                    .text_size(px(8.5))
+                    .text_color(c(0x7dd3fc))
+                    .child(act.tool_name.clone()),
+            );
+        }
+        pill = pill.child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c(TEXT_PRIMARY))
+                .child(act.label.clone()),
+        );
+
+        if let Some(pt) = focus_pt {
+            pill = pill.child(
+                div()
+                    .id("agent-hud-jump")
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(c(0x162235))
+                    .hover(|s| s.bg(c(ACCENT_BLUE)))
+                    .cursor_pointer()
+                    .text_size(px(8.5))
+                    .text_color(c(0x7dd3fc))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.focus_grid_point(pt);
+                            cx.notify();
+                        }),
+                    )
+                    .child("Focus"),
+            );
+        }
+        pill.into_any_element()
     }
 
     /// Unified On-Canvas Geological Structure Spotlight Strip shared by BOTH 3D and 2D views!

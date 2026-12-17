@@ -772,6 +772,8 @@ impl McpServer {
                         .map(ToOwned::to_owned),
                     status: args.get("status").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     visible: args.get("visible").and_then(|v| v.as_bool()),
+                    opacity: args.get("opacity").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    render_mode: args.get("render_mode").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     confidence: args.get("confidence").and_then(|v| v.as_f64()).map(|v| v as f32),
                     summary: args.get("summary").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     conclusion: args
@@ -912,6 +914,51 @@ impl McpServer {
             "seistect_undo_turn" => AgentCommand::UndoTurn {
                 action: args["action"].as_str().unwrap_or("undo").to_string(),
                 turn_id: args.get("turn_id").and_then(|v| v.as_u64()),
+            },
+            "seistect_extract_faults" => AgentCommand::ExtractFaults {
+                volume_id: args.get("volume_id").and_then(|v| v.as_u64()).map(|v| v as usize),
+                threshold: args.get("threshold").and_then(|v| v.as_f64()).map(|v| v as f32),
+                low_is_fault: args.get("low_is_fault").and_then(|v| v.as_bool()),
+                sigma: args.get("sigma").and_then(|v| v.as_f64()).map(|v| v as f32),
+                min_voxels: args.get("min_voxels").and_then(|v| v.as_u64()).map(|v| v as usize),
+                min_z_span: args.get("min_z_span").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_faults: args.get("max_faults").and_then(|v| v.as_u64()).map(|v| v as usize),
+            },
+            "seistect_find_closures" => AgentCommand::FindClosures {
+                horizon_name: args
+                    .get("horizon_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                min_relief_samples: args
+                    .get("min_relief_samples")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                min_cells: args.get("min_cells").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_closures: args.get("max_closures").and_then(|v| v.as_u64()).map(|v| v as usize),
+            },
+            "seistect_detect_salt_and_dhi" => AgentCommand::DetectSaltAndDhi {
+                mode: args.get("mode").and_then(|v| v.as_str()).unwrap_or("both").to_string(),
+                sigma: args.get("sigma").and_then(|v| v.as_f64()).map(|v| v as f32),
+                min_voxels: args.get("min_voxels").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_bodies: args.get("max_bodies").and_then(|v| v.as_u64()).map(|v| v as usize),
+            },
+            "seistect_interpret_full_survey" => AgentCommand::InterpretFullSurvey {
+                max_faults: args.get("max_faults").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_bodies: args.get("max_bodies").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_closures: args.get("max_closures").and_then(|v| v.as_u64()).map(|v| v as usize),
+            },
+            "seistect_export_report" => AgentCommand::ExportReport {
+                output_dir: args
+                    .get("output_dir")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
             },
             other => return Err(format!("Unknown tool: {other}")),
         };
@@ -1623,7 +1670,9 @@ impl McpServer {
                         "structural_style": { "type": "string" },
                         "fluid_and_dhi_notes": { "type": "string" },
                         "uncertainties": { "type": "array", "items": { "type": "string" } },
-                        "recommended_next_steps": { "type": "array", "items": { "type": "string" } }
+                        "recommended_next_steps": { "type": "array", "items": { "type": "string" } },
+                        "opacity": { "type": "number", "description": "Per-structure opacity multiplier in [0.1, 1.0]" },
+                        "render_mode": { "type": "string", "enum": ["solid", "glass", "wireframe"], "description": "3D display mode ('glass' makes salt bodies semi-transparent so internal/flanking structures stay visible)" }
                     },
                     "required": ["action"]
                 }
@@ -1702,6 +1751,72 @@ impl McpServer {
                         "turn_id": { "type": "integer" }
                     },
                     "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_extract_faults",
+                "description": "Automatically extract editable 3D FaultSurface sticks & smooth fault planes from a GST Coherence or edge discontinuity cube (computes GST Coherence automatically if missing) and register each fault as a GeologicalStructure.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer" },
+                        "threshold": { "type": "number" },
+                        "low_is_fault": { "type": "boolean" },
+                        "sigma": { "type": "number" },
+                        "min_voxels": { "type": "integer" },
+                        "min_z_span": { "type": "integer" },
+                        "max_faults": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_find_closures",
+                "description": "Automatically detect 4-way and fault-bounded structural closures and exact spill-point contours on interpreted horizons, compute vertical relief, area (km^2), and trap GRV, and register each as a Closure GeologicalStructure.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string" },
+                        "min_relief_samples": { "type": "number" },
+                        "min_cells": { "type": "integer" },
+                        "max_closures": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_detect_salt_and_dhi",
+                "description": "Run specialized multi-attribute seismic-only detectors for Salt Diapirs (low coherence + transparent core + flanking dip pull-up) and/or Gas DHIs (bright spot SNR + soft-kick negative polarity + low-frequency shadow + basal flat spot).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["salt", "gas", "both"] },
+                        "sigma": { "type": "number" },
+                        "min_voxels": { "type": "integer" },
+                        "max_bodies": { "type": "integer" }
+                    },
+                    "required": ["mode"]
+                }
+            }),
+            json!({
+                "name": "seistect_interpret_full_survey",
+                "description": "Run the complete autonomous seismic-only survey interpretation pipeline: Spectrum QC -> GST Dip/Coherence -> 3D Fault Extraction -> Salt Diapir Detection -> Gas DHI Detection -> Horizon Closure Mapping -> Executive Geological Synthesis (all under one atomic Undo checkpoint).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_faults": { "type": "integer" },
+                        "max_bodies": { "type": "integer" },
+                        "max_closures": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_export_report",
+                "description": "Export a polished Markdown + self-contained HTML Geological Interpretation Report containing the GeologicalSynthesis, all interpreted structures with seismic evidence, subsurface inventory, and auto-captured 3D/2D spotlight PNG screenshots.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_dir": { "type": "string" },
+                        "title": { "type": "string" }
+                    }
                 }
             }),
         ]

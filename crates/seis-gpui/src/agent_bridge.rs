@@ -2136,6 +2136,37 @@ impl SeisWorkstation {
                 res
             }
 
+            AgentCommand::ExportReport { output_dir, title } => {
+                let dir = output_dir.map(std::path::PathBuf::from);
+                let out = self.export_geological_report_with_captures(dir, title);
+                match out {
+                    Ok(rep) => {
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.push_agent_provenance(
+                            &actor,
+                            "export_report",
+                            format!(
+                                "Exported geological report ({} captures) -> {}",
+                                rep.image_paths.len(),
+                                rep.html_path.display()
+                            ),
+                            ms,
+                        );
+                        Ok((
+                            json!({
+                                "execution_mode": "live_desktop",
+                                "output_dir": rep.output_dir.display().to_string(),
+                                "markdown_path": rep.markdown_path.display().to_string(),
+                                "html_path": rep.html_path.display().to_string(),
+                                "image_count": rep.image_paths.len(),
+                            }),
+                            MutationFlags::default(),
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
             // Delegate all core geophysical / oracle / structure / geobody / query / undo commands!
             domain_cmd => self
                 .domain_view_mut()
@@ -2146,6 +2177,44 @@ impl SeisWorkstation {
             Ok((data, flags)) => {
                 self.agent_ops_count += 1;
                 let total_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                // Update Live Canvas Agent Activity HUD so the user sees what the Agent just inspected/mapped!
+                let focus_pt = data
+                    .get("focus_grid")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() >= 3)
+                    .and_then(|a| {
+                        Some([
+                            a[0].as_u64()? as usize,
+                            a[1].as_u64()? as usize,
+                            a[2].as_u64()? as usize,
+                        ])
+                    });
+                let roi_box = data
+                    .get("roi_min")
+                    .and_then(|v| v.as_array())
+                    .zip(data.get("roi_max").and_then(|v| v.as_array()))
+                    .filter(|(lo, hi)| lo.len() >= 3 && hi.len() >= 3)
+                    .and_then(|(lo, hi)| {
+                        Some((
+                            [
+                                lo[0].as_u64()? as usize,
+                                lo[1].as_u64()? as usize,
+                                lo[2].as_u64()? as usize,
+                            ],
+                            [
+                                hi[0].as_u64()? as usize,
+                                hi[1].as_u64()? as usize,
+                                hi[2].as_u64()? as usize,
+                            ],
+                        ))
+                    });
+                self.set_agent_canvas_activity(
+                    cmd_name,
+                    format!("{actor} · {cmd_name} ({total_ms:.0} ms)"),
+                    focus_pt,
+                    roi_box,
+                    false,
+                );
                 if matches!(
                     cmd_name,
                     "compute_attribute"

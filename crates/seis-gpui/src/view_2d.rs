@@ -2343,6 +2343,7 @@ impl SeisWorkstation {
                                 .child("Undo"),
                         ),
                 )
+                .child(self.render_agent_activity_hud(cx))
                 .child(self.render_structure_highlight_strip(cx));
         }
 

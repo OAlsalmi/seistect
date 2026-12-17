@@ -1,3 +1,4 @@
+pub mod detectors;
 pub mod fault;
 pub mod geobody;
 pub mod horizon;
@@ -10,6 +11,10 @@ pub mod polygon;
 pub mod structure;
 pub mod well;
 
+pub use detectors::{
+    FaultExtractParams, detect_gas_dhi_anomalies, detect_horizon_closures, detect_salt_diapirs,
+    extract_fault_surfaces,
+};
 pub use fault::{FaultStick, FaultSurface};
 pub use geobody::{Geobody3D, extract_geobodies};
 pub use horizon::{
@@ -34,9 +39,9 @@ pub use oracles::{
     verify_rgt_oracle, verify_slice_parameter_stability,
 };
 pub use mesh::{
-    InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, build_interp_geometry,
-    build_interp_geometry_full, build_interp_geometry_highlighted,
-    build_interp_geometry_with_geobodies, grid_to_scene,
+    InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, MeshBuildOptions,
+    build_interp_geometry, build_interp_geometry_full, build_interp_geometry_highlighted,
+    build_interp_geometry_studio, build_interp_geometry_with_geobodies, grid_to_scene,
 };
 pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
 pub use polygon::{
@@ -44,9 +49,9 @@ pub use polygon::{
 };
 pub use structure::{
     GeologicalStructure, GeologicalSynthesis, GeometryRef, HighlightState, HighlightVisual,
-    StructureScanMode, StructureScanParams, StructureStatus, canonical_kind_label,
-    default_color_for_structure_kind, seismic_structure_scan, structure_kind_accent_hex,
-    summarize_structure_categories,
+    StructureRenderMode, StructureScanMode, StructureScanParams, StructureStatus,
+    canonical_kind_label, default_color_for_structure_kind, seismic_structure_scan,
+    structure_kind_accent_hex, summarize_structure_categories,
 };
 pub use well::{
     WellBore, WellLogCurve, WellMarker, generate_synthetic_well, generate_synthetic_wells,

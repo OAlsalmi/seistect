@@ -77,6 +77,8 @@ mod tests {
             overlay_mapper: seis_core::ColorMapper::default(),
             overlay_enabled: false,
             volume: vol,
+            show_horizon_contours: true,
+            contour_opacity: 0.30,
             background: [0.05, 0.06, 0.09],
         };
         let (w, h, bgra, _ms) = renderer.render_bgra(128, 128, &params);

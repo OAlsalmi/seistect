@@ -6,6 +6,7 @@ pub mod kernel;
 pub mod mcp;
 pub mod probes;
 pub mod process;
+pub mod report;
 pub mod undo;
 
 pub use datasets::{LoadedF3Dataset, try_load_f3_dataset, try_load_f3_dataset_from};
@@ -22,5 +23,8 @@ pub use mcp::{McpDispatchMode, McpServer};
 pub use probes::{
     VisualProbeMeta, render_crossplot_probe_png, render_horizon_map_probe_png,
     render_section_probe_png, render_well_composite_probe_png,
+};
+pub use report::{
+    GeologicalReportInput, GeologicalReportOutput, ReportImage, generate_geological_report,
 };
 pub use undo::{WorkspaceSnapshot, WorkspaceTransaction, WorkspaceUndoStack};

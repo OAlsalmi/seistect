@@ -2,6 +2,7 @@ pub mod backend;
 pub mod dip;
 pub mod engine;
 pub mod geometry;
+pub mod gpu_compute;
 pub mod graph;
 pub mod mojo;
 pub mod spec;
@@ -19,6 +20,7 @@ pub use geometry::{
     compute_dip_guided_variance, compute_dip_guided_variance_direct, compute_glcm_slice,
     compute_sobel_3d,
 };
+pub use gpu_compute::WgpuComputeBackend;
 pub use graph::{
     AttributeDag, DagOp, SpectralRgbResult, compute_gsd_rgb, compute_gsd_rgb_with_backend,
     compute_spectral_rgb,

@@ -33,7 +33,14 @@ enum PaletteAction {
     Toggle2Up,
     ToggleCloud,
     ToggleLabels,
+    ToggleContours,
+    ToggleSliceIntersections,
+    ToggleWellRibbons,
+    ToggleGpuCompute,
     ClearSpotlight,
+    InterpretFullSurvey,
+    FindClosures,
+    ExportReport,
     Undo,
     Redo,
     RunOracles,
@@ -52,6 +59,30 @@ enum PaletteAction {
 fn all_palette_commands() -> Vec<PaletteCommand> {
     vec![
         // 1. Agent-First Seismic Structure Interpretation
+        PaletteCommand {
+            id: "cmd-auto-full-survey",
+            category: "AI INTERPRETATION",
+            title: "Run Autonomous Full-Survey Pipeline (Faults, Salt, Gas, Closures)",
+            subtitle: "Runs Spectrum QC -> GST Dip/Coherence -> 3D Faults -> Salt -> Gas DHIs -> Closures -> Synthesis",
+            accent: 0x34d399,
+            action: PaletteAction::InterpretFullSurvey,
+        },
+        PaletteCommand {
+            id: "cmd-find-closures",
+            category: "AI INTERPRETATION",
+            title: "Find Structural Closures & Spill Points on Horizons",
+            subtitle: "Maps 4-way & fault-bounded traps, spill contours, vertical relief & trap GRV",
+            accent: 0xfb923c,
+            action: PaletteAction::FindClosures,
+        },
+        PaletteCommand {
+            id: "cmd-export-report",
+            category: "PROJECT & EXPORT",
+            title: "Export Geological Interpretation Report (HTML + Markdown + PNGs)",
+            subtitle: "Auto-captures 3D overview, 2D section & per-structure spotlights into a standalone report",
+            accent: ACCENT_HORIZON,
+            action: PaletteAction::ExportReport,
+        },
         PaletteCommand {
             id: "cmd-ai-full-struct",
             category: "AI INTERPRETATION",
@@ -273,6 +304,30 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             action: PaletteAction::ToggleLabels,
         },
         PaletteCommand {
+            id: "cmd-toggle-contours",
+            category: "CANVAS & VIEWS",
+            title: "Toggle Topographic Horizon Contours",
+            subtitle: "Anti-aliased elevation contour lines on smooth 3D horizons & domes",
+            accent: ACCENT_HORIZON,
+            action: PaletteAction::ToggleContours,
+        },
+        PaletteCommand {
+            id: "cmd-toggle-intersections",
+            category: "CANVAS & VIEWS",
+            title: "Toggle 3D Slice Intersection Curves",
+            subtitle: "Glowing curves where horizons & smooth geobodies cut active seismic slices",
+            accent: ACCENT_ZSLICE,
+            action: PaletteAction::ToggleSliceIntersections,
+        },
+        PaletteCommand {
+            id: "cmd-toggle-well-ribbons",
+            category: "CANVAS & VIEWS",
+            title: "Toggle 3D Well Log Ribbons",
+            subtitle: "Colored Gamma Ray / log ribbons projected along 3D wellbores",
+            accent: ACCENT_WELL,
+            action: PaletteAction::ToggleWellRibbons,
+        },
+        PaletteCommand {
             id: "cmd-clear-hl",
             category: "CANVAS & VIEWS",
             title: "Clear Structure Spotlight (Show All)",
@@ -304,6 +359,14 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             subtitle: "Real-time Hilbert amplitude envelope for gas/sand DHIs",
             accent: 0xfbbf24,
             action: PaletteAction::QuickLook(2),
+        },
+        PaletteCommand {
+            id: "cmd-toggle-gpu-compute",
+            category: "DISPLAY & QC",
+            title: "Toggle GPU Compute Backend (wgpu WGSL / Rust CPU)",
+            subtitle: "Hardware-accelerate RMS, Envelope, 3D Similarity & GSD attributes via wgpu compute shaders",
+            accent: 0x38bdf8,
+            action: PaletteAction::ToggleGpuCompute,
         },
         PaletteCommand {
             id: "cmd-qc-oracles",
@@ -501,8 +564,34 @@ impl SeisWorkstation {
                 self.highlight.show_labels = !self.highlight.show_labels;
                 self.mark_frame_dirty();
             }
+            PaletteAction::ToggleContours => {
+                self.show_horizon_contours = !self.show_horizon_contours;
+                self.mark_frame_dirty();
+            }
+            PaletteAction::ToggleSliceIntersections => {
+                self.show_slice_intersections = !self.show_slice_intersections;
+                self.dirty_interp = true;
+                self.mark_frame_dirty();
+            }
+            PaletteAction::ToggleWellRibbons => {
+                self.show_well_log_ribbons = !self.show_well_log_ribbons;
+                self.dirty_interp = true;
+                self.mark_frame_dirty();
+            }
+            PaletteAction::ToggleGpuCompute => {
+                self.toggle_gpu_compute_backend();
+            }
             PaletteAction::ClearSpotlight => {
                 self.spotlight_category(None);
+            }
+            PaletteAction::InterpretFullSurvey => {
+                self.run_full_survey_interpretation_async(window, cx);
+            }
+            PaletteAction::FindClosures => {
+                self.run_horizon_closures_now();
+            }
+            PaletteAction::ExportReport => {
+                self.export_geological_report_dialog();
             }
             PaletteAction::Undo => {
                 if !self.undo_workspace_action() {
@@ -974,6 +1063,14 @@ impl SeisWorkstation {
                         "",
                         Box::new(|this, _, _| this.export_modal_open = true),
                     ))
+                    .child(row(
+                        "pm-report",
+                        Icon::Bundle,
+                        0x34d399,
+                        "Export Geological Report (HTML+MD)...",
+                        "",
+                        Box::new(|this, _, _| this.export_geological_report_dialog()),
+                    ))
                     .child(div().h(px(1.)).my(px(3.)).bg(c(BORDER_SUBTLE)))
                     .child(row(
                         "pm-f3",
@@ -1147,6 +1244,38 @@ impl SeisWorkstation {
                         self.highlight.show_labels,
                         Box::new(|t| {
                             t.highlight.show_labels = !t.highlight.show_labels;
+                            t.mark_frame_dirty();
+                        }),
+                    ))
+                    .child(item(
+                        "dm-contours",
+                        ACCENT_HORIZON,
+                        "Horizon Elevation Contours",
+                        self.show_horizon_contours,
+                        Box::new(|t| {
+                            t.show_horizon_contours = !t.show_horizon_contours;
+                            t.mark_frame_dirty();
+                        }),
+                    ))
+                    .child(item(
+                        "dm-isect",
+                        0x38bdf8,
+                        "3D Slice Intersection Curves",
+                        self.show_slice_intersections,
+                        Box::new(|t| {
+                            t.show_slice_intersections = !t.show_slice_intersections;
+                            t.dirty_interp = true;
+                            t.mark_frame_dirty();
+                        }),
+                    ))
+                    .child(item(
+                        "dm-wribbons",
+                        ACCENT_WELL,
+                        "3D Well Log Ribbons",
+                        self.show_well_log_ribbons,
+                        Box::new(|t| {
+                            t.show_well_log_ribbons = !t.show_well_log_ribbons;
+                            t.dirty_interp = true;
                             t.mark_frame_dirty();
                         }),
                     ))

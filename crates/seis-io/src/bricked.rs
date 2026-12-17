@@ -1428,6 +1428,10 @@ impl VolumeStore for BrickedVolume {
         }
     }
 
+    fn read_slice_lod(&self, axis: SliceAxis, index: usize, lod_level: usize) -> SliceData {
+        BrickedVolume::read_slice_lod(self, axis, index, lod_level)
+    }
+
     fn read_trace(&self, il: usize, xl: usize) -> Vec<f32> {
         let il = self.survey.inline.clamp_index(il);
         let xl = self.survey.crossline.clamp_index(xl);
@@ -1513,6 +1517,15 @@ mod tests {
         // Verify GPU cloud LOD selection respects max_voxels budget
         let cloud_brick = mmap_vol.read_brick_for_gpu_cloud(20_000);
         assert!(cloud_brick.layout.len() <= 20_000);
+
+        // Verify polymorphic VolumeStore::read_slice_lod streams 2x downsampled slices cleanly
+        let dyn_store: &dyn VolumeStore = &mmap_vol;
+        let lod1_il = dyn_store.read_slice_lod(SliceAxis::Inline, 19, 1);
+        assert_eq!(lod1_il.width, expected_lod1.layout.n_xl);
+        assert_eq!(lod1_il.height, expected_lod1.layout.n_z);
+        let lod1_z = dyn_store.read_slice_lod(SliceAxis::ZSlice, 20, 1);
+        assert_eq!(lod1_z.width, expected_lod1.layout.n_xl);
+        assert_eq!(lod1_z.height, expected_lod1.layout.n_il);
 
         drop(mmap_vol);
         let _ = std::fs::remove_file(&tmp);

@@ -5,6 +5,7 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     camera_eye: vec4<f32>,
+    contour_params: vec4<f32>, // x = enabled (0/1), y = spacing_world_y, z = opacity, w = reserved
 };
 
 struct SliceUniform {
@@ -371,7 +372,27 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
     let fill_tint = vec3<f32>(0.76, 0.88, 1.04);
     let lit = in.color.rgb * (ambient + key_tint * (0.64 * diff_key) + fill_tint * (diff_fill + diff_back));
     let spec_col = mix(in.color.rgb, vec3<f32>(1.0), 0.72) * (spec_broad + spec_crisp);
-    let rgb = clamp(lit + spec_col + rim_tint * fresnel, vec3<f32>(0.0), vec3<f32>(1.0));
+    var rgb = clamp(lit + spec_col + rim_tint * fresnel, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Crisp screen-space-derivative topographic elevation contour lines on gently-dipping surfaces
+    // (horizons, domes, closures, salt tops) with zero aliasing and zero vertical-tube striping!
+    if (u_cam.contour_params.x > 0.5 && in.color.a >= 0.80) {
+        let horiz_w = smoothstep(0.35, 0.74, abs(n.y));
+        let spacing = max(u_cam.contour_params.y, 0.005);
+        let v_minor = in.world_pos.y / spacing;
+        let fw_minor = max(fwidth(v_minor), 1e-4);
+        let d_minor = abs(fract(v_minor - 0.5) - 0.5) / fw_minor;
+        let minor_line = (1.0 - smoothstep(0.55, 1.45, d_minor)) * 0.55;
+
+        let v_major = in.world_pos.y / (spacing * 5.0);
+        let fw_major = max(fwidth(v_major), 1e-4);
+        let d_major = abs(fract(v_major - 0.5) - 0.5) / fw_major;
+        let major_line = (1.0 - smoothstep(0.75, 1.65, d_major));
+
+        let c_alpha = clamp(max(minor_line, major_line) * horiz_w * u_cam.contour_params.z, 0.0, 0.75);
+        rgb = mix(rgb, rgb * 0.22, c_alpha);
+    }
+
     return vec4<f32>(rgb, in.color.a);
 }
 

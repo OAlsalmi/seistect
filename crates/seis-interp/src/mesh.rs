@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
-use seis_core::{ColormapPreset, SurvInfo};
+use seis_core::{ColormapPreset, SliceAxis, SurvInfo};
 
 use crate::fault::FaultSurface;
 use crate::geobody::Geobody3D;
 use crate::horizon::{Horizon3D, InterpGridRegion};
 use crate::pointset::PointSet3D;
 use crate::polygon::{Polygon3D, triangulate_polygon_3d};
-use crate::structure::{GeologicalStructure, GeometryRef, HighlightState, HighlightVisual};
+use crate::structure::{
+    GeologicalStructure, GeometryRef, HighlightState, HighlightVisual, StructureRenderMode,
+};
 use crate::well::WellBore;
 
 /// Lit 3D mesh vertex (matches `seis-render`'s `vs_mesh` layout).
@@ -136,10 +138,31 @@ pub fn build_interp_geometry_full(
     )
 }
 
-/// Build the unified 3D interpretation scene with live [`HighlightState`] spotlighting:
-/// - Spotlighted [`GeologicalStructure`] members render at full intensity with an emissive lift
-///   and crisp 3D spotlight corner brackets around their ROI.
-/// - Non-spotlighted geometries softly dim (`dim_opacity`) so the active geological story pops out.
+/// Visual quality & slice-clipping options for [`build_interp_geometry_studio`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeshBuildOptions {
+    /// Active `(il_idx, xl_idx, z_idx)` and `(show_il, show_xl, show_z)` for crisp 3D intersection curves.
+    pub active_slices: Option<([usize; 3], [bool; 3])>,
+    /// Emit glowing 3D horizon & geobody intersection contours directly on active seismic slices.
+    pub show_slice_intersections: bool,
+    /// Render 3D colored Gamma Ray / well log ribbons projected along deviated wellbores.
+    pub show_well_log_ribbons: bool,
+    /// Optional live Agent scan ROI `[min, max]` rendered as a bright cyan activity frame in 3D.
+    pub agent_scan_roi: Option<([usize; 3], [usize; 3])>,
+}
+
+impl Default for MeshBuildOptions {
+    fn default() -> Self {
+        Self {
+            active_slices: None,
+            show_slice_intersections: true,
+            show_well_log_ribbons: true,
+            agent_scan_roi: None,
+        }
+    }
+}
+
+/// Build the unified 3D interpretation scene with live [`HighlightState`] spotlighting.
 #[allow(clippy::too_many_arguments)]
 pub fn build_interp_geometry_highlighted(
     survey: &SurvInfo,
@@ -155,16 +178,58 @@ pub fn build_interp_geometry_highlighted(
     structures: &[GeologicalStructure],
     highlight: &HighlightState,
 ) -> InterpSceneGeometry {
+    build_interp_geometry_studio(
+        survey,
+        z_exaggeration,
+        horizons,
+        max_fault_tear,
+        faults,
+        wells,
+        point_sets,
+        geobodies,
+        polygons,
+        interp_grid_box,
+        structures,
+        highlight,
+        MeshBuildOptions::default(),
+    )
+}
+
+/// Studio-grade 3D interpretation mesh builder supporting:
+/// - Per-structure `opacity`, `color`, and `Solid | Glass | Wireframe` render modes,
+/// - Spotlight boosting & soft dimming across all geological structures,
+/// - Crisp 3D intersection contours where horizons & geobodies cut active seismic slices,
+/// - 3D well-log ribbons projected along deviated boreholes, and
+/// - Live Agent scan ROI overlay frame.
+#[allow(clippy::too_many_arguments)]
+pub fn build_interp_geometry_studio(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    max_fault_tear: f32,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    point_sets: &[PointSet3D],
+    geobodies: &[Geobody3D],
+    polygons: &[Polygon3D],
+    interp_grid_box: Option<InterpGridRegion>,
+    structures: &[GeologicalStructure],
+    highlight: &HighlightState,
+    opts: MeshBuildOptions,
+) -> InterpSceneGeometry {
     let mut out = InterpSceneGeometry::default();
     let spotlight = highlight.is_spotlight_active();
 
     for h in horizons {
         if h.visible {
             let m0 = out.mesh_vertices.len();
+            let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_horizon_mesh(survey, z_exaggeration, h, max_fault_tear, &mut out);
+            let gref = GeometryRef::Horizon(h.name.clone());
+            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
-                let vis = highlight.visual_for_member(&GeometryRef::Horizon(h.name.clone()), structures);
+                let vis = highlight.visual_for_member(&gref, structures);
                 apply_highlight_to_range(&mut out, m0, l0, vis);
             }
         }
@@ -172,10 +237,13 @@ pub fn build_interp_geometry_highlighted(
     for f in faults {
         if f.visible {
             let m0 = out.mesh_vertices.len();
+            let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_fault_geometry(survey, z_exaggeration, f, &mut out);
+            let gref = GeometryRef::Fault(f.name.clone());
+            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
-                let vis = highlight.visual_for_member(&GeometryRef::Fault(f.name.clone()), structures);
+                let vis = highlight.visual_for_member(&gref, structures);
                 apply_highlight_to_range(&mut out, m0, l0, vis);
             }
         }
@@ -183,15 +251,21 @@ pub fn build_interp_geometry_highlighted(
     for w in wells {
         if w.visible {
             append_well_geometry(survey, z_exaggeration, w, &mut out);
+            if opts.show_well_log_ribbons {
+                append_well_log_ribbon(survey, z_exaggeration, w, &mut out);
+            }
         }
     }
     for ps in point_sets {
         if ps.visible {
             let m0 = out.mesh_vertices.len();
+            let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
+            let gref = GeometryRef::PointSet(ps.name.clone());
+            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
-                let vis = highlight.visual_for_member(&GeometryRef::PointSet(ps.name.clone()), structures);
+                let vis = highlight.visual_for_member(&gref, structures);
                 apply_highlight_to_range(&mut out, m0, l0, vis);
             }
         }
@@ -199,10 +273,13 @@ pub fn build_interp_geometry_highlighted(
     for gb in geobodies {
         if gb.visible {
             let m0 = out.mesh_vertices.len();
+            let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_geobody_geometry(survey, z_exaggeration, gb, &mut out);
+            let gref = GeometryRef::Geobody(gb.name.clone());
+            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
-                let vis = highlight.visual_for_member(&GeometryRef::Geobody(gb.name.clone()), structures);
+                let vis = highlight.visual_for_member(&gref, structures);
                 apply_highlight_to_range(&mut out, m0, l0, vis);
             }
         }
@@ -210,14 +287,34 @@ pub fn build_interp_geometry_highlighted(
     for poly in polygons {
         if poly.visible {
             let m0 = out.mesh_vertices.len();
+            let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
+            let gref = GeometryRef::Polygon(poly.name.clone());
+            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
-                let vis = highlight.visual_for_member(&GeometryRef::Polygon(poly.name.clone()), structures);
+                let vis = highlight.visual_for_member(&gref, structures);
                 apply_highlight_to_range(&mut out, m0, l0, vis);
             }
         }
     }
+
+    // Crisp 3D intersection contours where horizons & smooth geobodies cut active seismic slices
+    if opts.show_slice_intersections
+        && let Some((slice_idx, slice_vis)) = opts.active_slices
+    {
+        append_slice_intersection_curves(
+            survey,
+            z_exaggeration,
+            horizons,
+            geobodies,
+            max_fault_tear,
+            slice_idx,
+            slice_vis,
+            &mut out,
+        );
+    }
+
     // Render crisp 3D spotlight corner brackets & ROI frames for visible highlighted structures
     // (or standalone ROI-only structures that don't yet have a full 3D mesh).
     for st in structures {
@@ -256,10 +353,318 @@ pub fn build_interp_geometry_highlighted(
             append_structure_roi_brackets(survey, z_exaggeration, st.roi_min, st.roi_max, col, is_hl, &mut out);
         }
     }
+
+    if let Some((scan_min, scan_max)) = opts.agent_scan_roi {
+        append_structure_roi_brackets(
+            survey,
+            z_exaggeration,
+            scan_min,
+            scan_max,
+            [0.22, 0.92, 1.0, 0.98],
+            true,
+            &mut out,
+        );
+    }
     if let Some(grid_box) = interp_grid_box {
         append_interp_grid_box_geometry(survey, z_exaggeration, grid_box, &mut out);
     }
     out
+}
+
+/// Apply owning [`GeologicalStructure`]'s custom opacity & `Solid | Glass | Wireframe` style.
+fn apply_structure_style_to_range(
+    out: &mut InterpSceneGeometry,
+    mesh_v0: usize,
+    mesh_i0: usize,
+    line_v0: usize,
+    member: &GeometryRef,
+    structures: &[GeologicalStructure],
+) {
+    let Some(st) = structures
+        .iter()
+        .find(|s| s.visible && s.members.contains(member))
+    else {
+        return;
+    };
+
+    let op = st.opacity.clamp(0.10, 1.0);
+    if op < 0.995 {
+        for v in &mut out.mesh_vertices[mesh_v0..] {
+            v.color[3] = (v.color[3] * op).clamp(0.08, 1.0);
+        }
+        for v in &mut out.line_vertices[line_v0..] {
+            v.color[3] = (v.color[3] * op).clamp(0.12, 1.0);
+        }
+    }
+
+    match st.render_mode {
+        StructureRenderMode::Solid => {}
+        StructureRenderMode::Glass => {
+            // Semi-transparent glass shell so internal/flanking horizons & faults stay visible!
+            for v in &mut out.mesh_vertices[mesh_v0..] {
+                v.color[3] = (v.color[3] * 0.36).clamp(0.14, 0.42);
+            }
+        }
+        StructureRenderMode::Wireframe => {
+            // Emit clean wireframe edges from emitted triangles + whisper-faint ghost fill
+            let wire_col = [
+                (st.color[0] * 0.8 + 0.2).min(1.0),
+                (st.color[1] * 0.8 + 0.2).min(1.0),
+                (st.color[2] * 0.8 + 0.2).min(1.0),
+                (0.88 * op).clamp(0.25, 0.95),
+            ];
+            let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
+            let tri_count = (out.mesh_indices.len().saturating_sub(mesh_i0)) / 3;
+            let stride = (tri_count / 3_500).max(1);
+            for (ti, tri) in out.mesh_indices[mesh_i0..].chunks_exact(3).enumerate() {
+                if ti % stride != 0 {
+                    continue;
+                }
+                for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    if seen_edges.insert(key) {
+                        let pa = out.mesh_vertices[a as usize].pos;
+                        let pb = out.mesh_vertices[b as usize].pos;
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: pa,
+                            color: wire_col,
+                        });
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: pb,
+                            color: wire_col,
+                        });
+                    }
+                }
+            }
+            for v in &mut out.mesh_vertices[mesh_v0..] {
+                v.color[3] = (v.color[3] * 0.12).clamp(0.05, 0.16);
+            }
+        }
+    }
+}
+
+/// Emit crisp glowing 3D intersection curves where horizons and smooth geobodies cut active seismic slices.
+#[allow(clippy::too_many_arguments)]
+fn append_slice_intersection_curves(
+    survey: &SurvInfo,
+    z_exag: f32,
+    horizons: &[Horizon3D],
+    geobodies: &[Geobody3D],
+    max_tear: f32,
+    slice_idx: [usize; 3],
+    slice_vis: [bool; 3],
+    out: &mut InterpSceneGeometry,
+) {
+    let [il_idx, xl_idx, z_idx] = slice_idx;
+    let [show_il, show_xl, show_z] = slice_vis;
+    let eps = 0.0028f32;
+
+    // 1. Horizon intersections with active Inline & Crossline slices
+    for h in horizons {
+        if !h.visible || h.n_il < 2 || h.n_xl < 2 {
+            continue;
+        }
+        let col = [
+            (h.color[0] * 0.72 + 0.28).min(1.0),
+            (h.color[1] * 0.72 + 0.28).min(1.0),
+            (h.color[2] * 0.72 + 0.28).min(1.0),
+            0.98,
+        ];
+        if show_il && il_idx < h.n_il {
+            for sign in [-1.0f32, 1.0f32] {
+                let off = Vec3::Z * (eps * sign);
+                for xl in 0..(h.n_xl - 1) {
+                    if let (Some(z0), Some(z1)) = (h.get(il_idx, xl), h.get(il_idx, xl + 1))
+                        && (z1 - z0).abs() <= max_tear
+                    {
+                        let a = grid_to_scene(survey, il_idx as f32, xl as f32, z0, z_exag) + off;
+                        let b = grid_to_scene(survey, il_idx as f32, (xl + 1) as f32, z1, z_exag) + off;
+                        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: col });
+                        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: col });
+                    }
+                }
+            }
+        }
+        if show_xl && xl_idx < h.n_xl {
+            for sign in [-1.0f32, 1.0f32] {
+                let off = Vec3::X * (eps * sign);
+                for il in 0..(h.n_il - 1) {
+                    if let (Some(z0), Some(z1)) = (h.get(il, xl_idx), h.get(il + 1, xl_idx))
+                        && (z1 - z0).abs() <= max_tear
+                    {
+                        let a = grid_to_scene(survey, il as f32, xl_idx as f32, z0, z_exag) + off;
+                        let b = grid_to_scene(survey, (il + 1) as f32, xl_idx as f32, z1, z_exag) + off;
+                        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: col });
+                        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: col });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Geobody perimeter contours on active visible Inline, Crossline, and Z slices
+    for gb in geobodies {
+        if !gb.visible || gb.voxels.is_empty() {
+            continue;
+        }
+        let col = [
+            (gb.color[0] * 0.65 + 0.35).min(1.0),
+            (gb.color[1] * 0.65 + 0.35).min(1.0),
+            (gb.color[2] * 0.65 + 0.35).min(1.0),
+            0.96,
+        ];
+        for (ax, idx, vis, normal_v) in [
+            (SliceAxis::Inline, il_idx, show_il, Vec3::Z),
+            (SliceAxis::Crossline, xl_idx, show_xl, Vec3::X),
+            (SliceAxis::ZSlice, z_idx, show_z, Vec3::Y),
+        ] {
+            if !vis {
+                continue;
+            }
+            let cells = gb.slice_footprint_cells(ax, idx, 0);
+            if cells.is_empty() {
+                continue;
+            }
+            let set: HashSet<[usize; 2]> = cells.iter().copied().collect();
+            for &[u, v] in &cells {
+                // Emit exposed perimeter edges of the 2D slice footprint
+                let edges: [((isize, isize), (f32, f32), (f32, f32)); 4] = [
+                    ((-1, 0), (u as f32 - 0.5, v as f32 - 0.5), (u as f32 - 0.5, v as f32 + 0.5)),
+                    ((1, 0), (u as f32 + 0.5, v as f32 - 0.5), (u as f32 + 0.5, v as f32 + 0.5)),
+                    ((0, -1), (u as f32 - 0.5, v as f32 - 0.5), (u as f32 + 0.5, v as f32 - 0.5)),
+                    ((0, 1), (u as f32 - 0.5, v as f32 + 0.5), (u as f32 + 0.5, v as f32 + 0.5)),
+                ];
+                for ((du, dv), (ua, va), (ub, vb)) in edges {
+                    let nu = u as isize + du;
+                    let nv = v as isize + dv;
+                    let has_nb = nu >= 0 && nv >= 0 && set.contains(&[nu as usize, nv as usize]);
+                    if has_nb {
+                        continue;
+                    }
+                    let (pa, pb) = match ax {
+                        SliceAxis::Inline => (
+                            grid_to_scene(survey, idx as f32, ua, va, z_exag),
+                            grid_to_scene(survey, idx as f32, ub, vb, z_exag),
+                        ),
+                        SliceAxis::Crossline => (
+                            grid_to_scene(survey, ua, idx as f32, va, z_exag),
+                            grid_to_scene(survey, ub, idx as f32, vb, z_exag),
+                        ),
+                        SliceAxis::ZSlice => (
+                            grid_to_scene(survey, ua, va, idx as f32, z_exag),
+                            grid_to_scene(survey, ub, vb, idx as f32, z_exag),
+                        ),
+                    };
+                    for sign in [-1.0f32, 1.0f32] {
+                        let off = normal_v * (eps * sign);
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: (pa + off).to_array(),
+                            color: col,
+                        });
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: (pb + off).to_array(),
+                            color: col,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render a smooth colored 3D log curve ribbon (Gamma Ray / AI / DT / primary log) along a wellbore.
+fn append_well_log_ribbon(
+    survey: &SurvInfo,
+    z_exag: f32,
+    well: &WellBore,
+    out: &mut InterpSceneGeometry,
+) {
+    if well.trajectory.len() < 4 || well.logs.is_empty() {
+        return;
+    }
+    // Prefer Gamma Ray -> Acoustic Impedance -> Sonic -> first populated curve
+    let curve = well
+        .logs
+        .iter()
+        .find(|l| {
+            let n = l.name.to_ascii_uppercase();
+            n == "GR" || n.contains("GAMMA")
+        })
+        .or_else(|| {
+            well.logs.iter().find(|l| {
+                let n = l.name.to_ascii_uppercase();
+                n == "AI" || n == "DT" || n == "RHOB" || n == "VP"
+            })
+        })
+        .or_else(|| well.logs.first());
+    let Some(curve) = curve else {
+        return;
+    };
+
+    let n = well.trajectory.len().min(curve.values.len());
+    if n < 4 {
+        return;
+    }
+
+    // Robust p05..p95 normalization
+    let mut finite: Vec<f32> = curve.values[..n]
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if finite.len() < 4 {
+        return;
+    }
+    finite.sort_by(|a, b| a.total_cmp(b));
+    let v_lo = finite[(finite.len() as f32 * 0.05) as usize];
+    let v_hi = finite[((finite.len() as f32 * 0.95) as usize).min(finite.len() - 1)];
+    let span = (v_hi - v_lo).max(1e-5);
+
+    let stride = (n / 120).max(1);
+    let inner_r = 0.011f32;
+    let max_w = 0.052f32;
+    let ribbon_dir = Vec3::new(0.76, 0.0, 0.65).normalize();
+    let ribbon_norm = Vec3::new(-0.65, 0.0, 0.76).normalize();
+
+    let mut prev_pair: Option<(u32, u32)> = None;
+    for i in (0..n).step_by(stride) {
+        let val = curve.values[i];
+        if !val.is_finite() {
+            prev_pair = None;
+            continue;
+        }
+        let t = ((val - v_lo) / span).clamp(0.0, 1.0);
+        let p = well.trajectory[i];
+        let base_pos = grid_to_scene(survey, p[0], p[1], p[2], z_exag);
+        let p_in = base_pos + ribbon_dir * inner_r;
+        let p_out = base_pos + ribbon_dir * (inner_r + max_w * (0.14 + 0.86 * t));
+
+        let rgb = ColormapPreset::Turbo.sample_rgba(t);
+        let col = [
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+            0.94,
+        ];
+        let idx_in = out.mesh_vertices.len() as u32;
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: p_in.to_array(),
+            normal: ribbon_norm.to_array(),
+            color: col,
+        });
+        let idx_out = out.mesh_vertices.len() as u32;
+        out.mesh_vertices.push(InterpMeshVertex {
+            pos: p_out.to_array(),
+            normal: ribbon_norm.to_array(),
+            color: col,
+        });
+
+        if let Some((pi, po)) = prev_pair {
+            out.mesh_indices
+                .extend_from_slice(&[pi, po, idx_out, pi, idx_out, idx_in]);
+        }
+        prev_pair = Some((idx_in, idx_out));
+    }
 }
 
 fn apply_highlight_to_range(

@@ -1910,27 +1910,76 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
-                            .id("copilot-refresh-synth")
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(c(0x2d234a))
-                            .hover(|s| s.bg(c(ACCENT_BLUE)))
-                            .cursor_pointer()
-                            .text_size(px(9.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(0xe9d5ff))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.submit_agent_chat_prompt(
-                                        "Review all interpreted geological structures from seismic, update the workspace GeologicalSynthesis (summary, structural style, fluid/DHI notes, uncertainties, next steps) via manage_structures, and summarize key conclusions.".to_string(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("copilot-auto-full")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(c(0x14332a))
+                                    .hover(|s| s.bg(c(0x16a34a)))
+                                    .border_1()
+                                    .border_color(c(0x22c55e))
+                                    .cursor_pointer()
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0x86efac))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.run_full_survey_interpretation_async(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("▶ Full Survey"),
                             )
-                            .child("✦ Synthesize"),
+                            .child(
+                                div()
+                                    .id("copilot-export-rep")
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(8.5))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.export_geological_report_dialog();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Report"),
+                            )
+                            .child(
+                                div()
+                                    .id("copilot-refresh-synth")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(c(0x2d234a))
+                                    .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                    .cursor_pointer()
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0xe9d5ff))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_agent_chat_prompt(
+                                                "Review all interpreted geological structures from seismic, update the workspace GeologicalSynthesis (summary, structural style, fluid/DHI notes, uncertainties, next steps) via manage_structures, and summarize key conclusions.".to_string(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("✦ Synth"),
+                            ),
                     ),
             )
             .child(
@@ -2235,6 +2284,39 @@ impl SeisWorkstation {
                                     }),
                                 )
                                 .child(if is_confirmed { "Archive" } else { "Confirm ✓" }),
+                        )
+                        .child(
+                            div()
+                                .id(("cp-st-rmode", si))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(if st.render_mode != seis_interp::StructureRenderMode::Solid {
+                                    c(0x162a42)
+                                } else {
+                                    c(BG_CONTROL)
+                                })
+                                .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                .cursor_pointer()
+                                .text_size(px(9.))
+                                .text_color(if st.render_mode != seis_interp::StructureRenderMode::Solid {
+                                    c(0x7dd3fc)
+                                } else {
+                                    c(TEXT_SECONDARY)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this.structures.get_mut(si) {
+                                            s.render_mode = s.render_mode.cycle_next();
+                                            this.has_unsaved_changes = true;
+                                            this.dirty_interp = true;
+                                            this.mark_frame_dirty();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(st.render_mode.label()),
                         )
                         .child(
                             div()

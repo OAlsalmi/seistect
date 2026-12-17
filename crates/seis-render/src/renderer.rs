@@ -16,6 +16,7 @@ const MSAA_SAMPLES: u32 = 4;
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     camera_eye: [f32; 4],
+    contour_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -130,6 +131,8 @@ pub struct RenderFrameParams {
     pub overlay_mapper: ColorMapper,
     pub overlay_enabled: bool,
     pub volume: VolumeRenderParams,
+    pub show_horizon_contours: bool,
+    pub contour_opacity: f32,
     pub background: [f64; 3],
 }
 
@@ -1248,6 +1251,12 @@ impl SeismicRenderer {
         let cam_u = CameraUniform {
             view_proj: vp.to_cols_array_2d(),
             camera_eye: [eye.x, eye.y, eye.z, 1.0],
+            contour_params: [
+                if params.show_horizon_contours { 1.0 } else { 0.0 },
+                0.055,
+                params.contour_opacity.clamp(0.0, 0.85),
+                0.0,
+            ],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
 

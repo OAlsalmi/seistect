@@ -132,6 +132,40 @@ pub fn canonical_kind_label(kind: &str) -> String {
         .join(" ")
 }
 
+/// 3D surface display style for a [`GeologicalStructure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StructureRenderMode {
+    /// Full smooth shaded opaque surface.
+    #[default]
+    Solid,
+    /// Semi-transparent glass mode so horizons/faults inside or behind a body stay clearly visible.
+    Glass,
+    /// Clean wireframe mesh edges for structural skeletal comparison.
+    Wireframe,
+}
+
+impl StructureRenderMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Glass => "Glass",
+            Self::Wireframe => "Wire",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Solid => Self::Glass,
+            Self::Glass => Self::Wireframe,
+            Self::Wireframe => Self::Solid,
+        }
+    }
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
 /// First-class Geological Structure unifying surfaces, faults, 3D bodies, polygons,
 /// point picks, seismic-only quantitative evidence, and geological conclusions on one canvas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +178,12 @@ pub struct GeologicalStructure {
     pub color: [f32; 4],
     pub status: StructureStatus,
     pub visible: bool,
+    /// Per-structure opacity multiplier `[0.1, 1.0]` applied to linked geometries.
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    /// Per-structure 3D surface style (`Solid`, `Glass`, `Wireframe`).
+    #[serde(default)]
+    pub render_mode: StructureRenderMode,
     /// Calibrated confidence score in `[0.0, 1.0]`.
     pub confidence: f32,
     /// Concise seismic observation (e.g. `"Low-coherence chaotic core with flanking dip pull-up"`).
@@ -181,6 +221,8 @@ impl GeologicalStructure {
             color,
             status: StructureStatus::Confirmed,
             visible: true,
+            opacity: 1.0,
+            render_mode: StructureRenderMode::Solid,
             confidence: 0.75,
             summary: String::new(),
             conclusion: String::new(),
@@ -214,6 +256,8 @@ impl GeologicalStructure {
             color: default_color_for_structure_kind(&kind),
             status: StructureStatus::from_finding(h.status),
             visible: h.status != FindingStatus::Rejected,
+            opacity: 1.0,
+            render_mode: StructureRenderMode::Solid,
             confidence: h.confidence,
             summary: h.claim.clone(),
             conclusion: String::new(),
@@ -764,6 +808,8 @@ pub fn seismic_structure_scan(
             color: base_color,
             status: StructureStatus::Proposed,
             visible: true,
+            opacity: 1.0,
+            render_mode: StructureRenderMode::Solid,
             confidence: conf,
             summary: format!(
                 "{kind_label} detected on '{}' ({mode_desc}) across Z [{z0_phys:.0}–{z1_phys:.0} {unit}], {} voxels (GRV {:.2}M m³).",

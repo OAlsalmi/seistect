@@ -34,6 +34,13 @@ pub trait VolumeStore: Send + Sync {
         1
     }
 
+    /// Read a 2D slice at precomputed LOD level `lod_level` (`0` = full-res, `1` = 2x, `2` = 4x)
+    /// when backed by a `SEISBRK2` bricked store; falls back to full-res `read_slice`.
+    fn read_slice_lod(&self, axis: SliceAxis, index: usize, lod_level: usize) -> SliceData {
+        let _ = lod_level;
+        self.read_slice(axis, index)
+    }
+
     /// Read a whole-survey brick bounded to at most `max_voxels` for GPU 3D volume raymarching,
     /// using precomputed `SEISBRK2` 2x/4x LOD mipmaps when available.
     fn read_brick_for_gpu_cloud(&self, max_voxels: usize) -> VolumeBrick {

@@ -120,11 +120,17 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
 
         "seistect_extract_geobodies"
         | "seistect_seismic_structure_scan"
+        | "seistect_extract_faults"
+        | "seistect_find_closures"
+        | "seistect_detect_salt_and_dhi"
+        | "seistect_interpret_full_survey"
         | "seistect_run_discovery_scan"
         | "seistect_review_hypothesis"
         | "seistect_provenance_log" => ToolCategory::Discovery,
 
-        "seistect_export_artifact" | "seistect_save_project" => ToolCategory::Export,
+        "seistect_export_artifact"
+        | "seistect_save_project"
+        | "seistect_export_report" => ToolCategory::Export,
 
         _ => ToolCategory::Discovery,
     }
