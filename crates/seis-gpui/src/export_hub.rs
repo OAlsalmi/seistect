@@ -398,6 +398,7 @@ impl SeisWorkstation {
 
     /// Export the 2D Random Line traverse as a PNG image.
     pub fn export_random_line_png_dialog(&mut self) {
+        self.ensure_random_section();
         let Some(img) = slice_to_rgba_image(&self.random_section.slice, &self.primary_mapper)
         else {
             self.status_msg = "Random line image unavailable".into();
@@ -549,6 +550,7 @@ impl SeisWorkstation {
         else {
             return;
         };
+        self.ensure_random_section();
         match self.write_deliverable_bundle(&dir) {
             Ok(count) => {
                 self.status_msg = format!(

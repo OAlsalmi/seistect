@@ -1,0 +1,16 @@
+[package]
+name = "seis-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel = "2.5"
+seis-attrib.workspace = true
+seis-core.workspace = true
+seis-interp.workspace = true
+seis-io.workspace = true
+seis-ops.workspace = true
+serde.workspace = true
+serde_json = "1.0"
+thiserror.workspace = true

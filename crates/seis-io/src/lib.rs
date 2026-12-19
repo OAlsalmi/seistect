@@ -19,8 +19,9 @@ pub use registry::{
     SharedVolume, VolumeBacking, VolumeEntry, VolumeId, VolumeMeta, VolumeRegistry, VolumeRole,
 };
 pub use segy::{
-    SegyBinaryHeader, SegyError, SegyHeaderMapping, SegyImportResult, ibm_to_ieee_f32,
-    load_segy_file, load_segy_reader, write_segy_file,
+    SegyBinaryHeader, SegyBrickedImportResult, SegyError, SegyHeaderMapping, SegyImportResult,
+    ibm_to_ieee_f32, import_segy_to_bricked, import_segy_to_bricked_with_progress, load_segy_file,
+    load_segy_reader, write_segy_file,
 };
 pub use synthetic::{SyntheticConfig, generate_synthetic_volume};
 pub use volume::{InMemoryVolume, VolumeStats, VolumeStore};

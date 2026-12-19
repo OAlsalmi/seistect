@@ -17,7 +17,8 @@ pub use ipc::{
 };
 pub use kernel::{
     AgentCommand, DomainViewMut, MutationFlags, ProvenanceEntry, RoiStats, SafetyTier,
-    WorkspaceKernel,
+    WorkspaceKernel, build_operator_request_from_json, catalog_entry_to_json, parse_backend_kind,
+    parse_backend_policy, parse_op_category,
 };
 pub use mcp::{McpDispatchMode, McpServer};
 pub use probes::{

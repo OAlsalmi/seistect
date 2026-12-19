@@ -240,6 +240,33 @@ pub fn build_interp_geometry_studio(
             let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_fault_geometry(survey, z_exaggeration, f, &mut out);
+            // Emit crisp 3D fault-horizon cutoff traces where this fault cuts visible horizons
+            let cutoff_col = [
+                (f.color[0] * 0.55 + 0.45).min(1.0),
+                (f.color[1] * 0.55 + 0.45).min(1.0),
+                (f.color[2] * 0.55 + 0.45).min(1.0),
+                1.0,
+            ];
+            for h in horizons {
+                if !h.visible {
+                    continue;
+                }
+                if let Some(cutoff) = crate::fault::intersect_fault_with_horizon(f, h, survey) {
+                    let lift = Vec3::Y * 0.0025;
+                    for w in cutoff.trace_points.windows(2) {
+                        let a = grid_to_scene(survey, w[0][0], w[0][1], w[0][2], z_exag_val(z_exaggeration)) + lift;
+                        let b = grid_to_scene(survey, w[1][0], w[1][1], w[1][2], z_exag_val(z_exaggeration)) + lift;
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: a.to_array(),
+                            color: cutoff_col,
+                        });
+                        out.line_vertices.push(InterpLineVertex {
+                            pos: b.to_array(),
+                            color: cutoff_col,
+                        });
+                    }
+                }
+            }
             let gref = GeometryRef::Fault(f.name.clone());
             apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
             if spotlight {
@@ -1106,31 +1133,20 @@ fn append_fault_geometry(
     let stick_col = [fault.color[0], fault.color[1], fault.color[2], 0.92];
     let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.74];
 
-    // Collect sticks with >= 2 points in scene space and orient consistently top-to-bottom.
+    // Build strike-ordered, twist-free Catmull-Rom lofted fault grid shared with structural math
+    const U_SUBDIVS: usize = 8;
     const V_SEGS: usize = 24;
-    let mut resampled_sticks: Vec<Vec<Vec3>> = Vec::new();
-    for stick in &fault.sticks {
-        if stick.points.len() < 2 {
-            continue;
-        }
-        let mut pts: Vec<Vec3> = stick
-            .points
+    let Some(mesh) = fault.build_grid_mesh(U_SUBDIVS, V_SEGS) else {
+        return;
+    };
+
+    // Smooth curved stick guide lines
+    for stick_pts in &mesh.ordered_sticks {
+        let scene_pts: Vec<Vec3> = stick_pts
             .iter()
             .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
             .collect();
-        // Ensure every stick runs shallow (+Y) to deep (-Y) so lofted sheets never twist.
-        if pts.first().unwrap().y < pts.last().unwrap().y {
-            pts.reverse();
-        }
-        let curve: Vec<Vec3> = (0..V_SEGS)
-            .map(|k| {
-                let t = k as f32 / (V_SEGS - 1) as f32;
-                sample_catmull_rom(&pts, t)
-            })
-            .collect();
-
-        // Smooth curved stick guide lines
-        for w in curve.windows(2) {
+        for w in scene_pts.windows(2) {
             out.line_vertices.push(InterpLineVertex {
                 pos: w[0].to_array(),
                 color: stick_col,
@@ -1140,46 +1156,30 @@ fn append_fault_geometry(
                 color: stick_col,
             });
         }
-        resampled_sticks.push(curve);
     }
 
-    if resampled_sticks.len() < 2 {
+    if mesh.cols < 2 || mesh.rows < 2 {
         return;
     }
 
-    // Loft a smooth Catmull-Rom surface grid across consecutive sticks with true smooth normals!
-    const U_SUBDIVS: usize = 8;
-    let n_sticks = resampled_sticks.len();
-    let n_cols = (n_sticks - 1) * U_SUBDIVS + 1;
     let base_v = out.mesh_vertices.len();
     let base_i = out.mesh_indices.len();
+    let rows = mesh.rows;
 
-    // Pre-build columns by evaluating Catmull-Rom along the strike direction at each depth row `r`.
-    let mut grid_pos = vec![Vec3::ZERO; n_cols * V_SEGS];
-    let mut row_ctrl = vec![Vec3::ZERO; n_sticks];
-    for r in 0..V_SEGS {
-        for (si, st) in resampled_sticks.iter().enumerate() {
-            row_ctrl[si] = st[r];
-        }
-        for c_idx in 0..n_cols {
-            let u = c_idx as f32 / (n_cols - 1) as f32;
-            grid_pos[c_idx * V_SEGS + r] = sample_catmull_rom(&row_ctrl, u);
-        }
-    }
-
-    for &p in &grid_pos {
+    for p in &mesh.points {
+        let sp = grid_to_scene(survey, p[0], p[1], p[2], z_exag);
         out.mesh_vertices.push(InterpMeshVertex {
-            pos: p.to_array(),
+            pos: sp.to_array(),
             normal: [0.0, 1.0, 0.0],
             color: surf_col,
         });
     }
-    for c_idx in 0..(n_cols - 1) {
-        for r in 0..(V_SEGS - 1) {
-            let a = (base_v + c_idx * V_SEGS + r) as u32;
-            let b = (base_v + (c_idx + 1) * V_SEGS + r) as u32;
-            let c = (base_v + c_idx * V_SEGS + (r + 1)) as u32;
-            let d = (base_v + (c_idx + 1) * V_SEGS + (r + 1)) as u32;
+    for c_idx in 0..(mesh.cols - 1) {
+        for r in 0..(rows - 1) {
+            let a = (base_v + c_idx * rows + r) as u32;
+            let b = (base_v + (c_idx + 1) * rows + r) as u32;
+            let c = (base_v + c_idx * rows + (r + 1)) as u32;
+            let d = (base_v + (c_idx + 1) * rows + (r + 1)) as u32;
             out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
         }
     }
@@ -1192,30 +1192,9 @@ fn append_fault_geometry(
     );
 }
 
-/// Smooth uniform Catmull-Rom spline sampler with extrapolated phantom endpoints.
-fn sample_catmull_rom(pts: &[Vec3], t: f32) -> Vec3 {
-    let n = pts.len();
-    if n == 0 {
-        return Vec3::ZERO;
-    }
-    if n == 1 {
-        return pts[0];
-    }
-    let f = t.clamp(0.0, 1.0) * (n - 1) as f32;
-    let seg = (f.floor() as usize).min(n - 2);
-    let u = f - seg as f32;
-
-    let p1 = pts[seg];
-    let p2 = pts[seg + 1];
-    let p0 = if seg > 0 { pts[seg - 1] } else { p1 + (p1 - p2) };
-    let p3 = if seg + 2 < n { pts[seg + 2] } else { p2 + (p2 - p1) };
-
-    let u2 = u * u;
-    let u3 = u2 * u;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * u
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+#[inline]
+fn z_exag_val(z: f32) -> f32 {
+    z
 }
 
 fn append_well_geometry(

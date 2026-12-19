@@ -32,8 +32,9 @@ A high-performance, clean-room **Rust + `wgpu` + Zed GPUI** 3D seismic interpret
 - **Live Agent ↔ GPUI Co-Presence (`seistect-mcp`)**
   - Standalone JSON-RPC 2.0 MCP server exposing **21 geoscientific tools** (inspection, attribute DAGs, MPE tracking, horizon ops, oracles, geobodies, deterministic PNG visual probes, hypothesis proposals, and Mojo kernel verification).
   - **AutoLive IPC** over a per-user Unix domain socket: when `seistect-gpui` is running, MCP tool calls execute directly against the live workstation state with real-time UI updates, provenance logging, and a **Read-Only Lock** toggle for human review — falling back cleanly to headless mode when the GUI is closed.
-- **Mojo Custom Kernels & Live Hot-Reload (Plugin ABI v1 & v2)**
-  - Compile, hot-reload, verify (`verify_kernel_safety` NaN/Inf/bounds harness), benchmark, and bake custom SIMD kernels written in **Mojo** (or ABI-identical native C) into 3D volumes, including **ABI v2 multi-volume** inputs.
+- **Unified Operator Primitives & Mojo Plugin ABI v3 (`seis-ops` + `seis-runtime`)**
+  - Standard extension traits for both **Rust** (`BrickKernel`, `GridKernel2D`, `Operator`) and **Mojo / C Plugin ABI v3** (`mojo/seistect_sdk.mojo` + static JSON manifest + zero-parse `CParamValue` + lock-free cancellation & live progress callbacks) with automatic ABI v1/v2 backwards compatibility.
+  - Multi-lane panic-safe **`JobManager`** (`ComputeHeavy`, `InteractiveFast`, `IoStreaming`) with live footer progress bars (`MVox/s`), expandable **Jobs Popover**, RAII `.sbrk` cleanup on cancel, atomic `WorkspaceDelta` Undo commits, tile-fused `OperatorDag`, data-driven Operator Catalog UI, and universal MCP tools (`seistect_list_operators`, `seistect_run_operator`). See **[docs/operator_architecture.md](docs/operator_architecture.md)**.
 
 ---
 
@@ -73,14 +74,16 @@ flowchart TB
 
 | Crate / Dir | Responsibility |
 | :--- | :--- |
-| [`crates/seis-core`](crates/seis-core) | Survey affine coordinate math (`SurvInfo`, `TrcKeyZSampling`), C-ABI contiguous `VolumeBrick` layout (`[il][xl][z]`), 2D `SliceData` + histograms, seismic colormaps & transfer functions. |
-| [`crates/seis-io`](crates/seis-io) | Pure-Rust SEG-Y Rev 0/1 reader & writer (IBM/IEEE float32, Int32/Int16, EBCDIC/ASCII headers), out-of-core memory-mapped **$64^3$ `BrickedVolume` (`.sbrk`)**, multi-volume `VolumeRegistry`, 2D Random Line & Well-Composite extractors, and Synthetic Basin 3D generator. |
-| [`crates/seis-attrib`](crates/seis-attrib) | Demand-driven `AttributeEngine` with LRU slice cache, `RustCpuBackend` (`rayon` + `rustfft`), 3D GST Dip/Azimuth/Coherence & Dip-Steered Median, composable `AttributeDag` + Spectral RGB, and dynamic C-ABI `MojoBackend` (ABI v1 + v2 + safety verifier). |
-| [`crates/seis-interp`](crates/seis-interp) | 3D Horizons with Dip-Guided best-first **MPE Auto-Tracker**, Horizon Ops (attribute extraction, isopach, RGT/stratal/Wheeler flattening), Fault Sticks & ribbons, 3D Point Sets, LAS 2.0 well parser, Geoscientific Oracles, 3D Geobodies + exposed-face meshes, and Hypothesis Staging. |
-| [`crates/seis-render`](crates/seis-render) | Pure `wgpu` 3D engine: Pass 1 depth-tested slices (`R32Float` manual bilinear WGSL + live GPU LUT & dual-attribute blending) + lit 3D horizon/fault/well/point/geobody meshes; Pass 2 depth-composited 3D `R16Float` volume raymarching; headless `Bgra8Unorm` rendering; analytic ray-slice picking. |
-| [`crates/seis-agent`](crates/seis-agent) | `WorkspaceKernel`, `AgentCommand` + provenance audit log, deterministic PNG visual probes, per-user Unix-socket NDJSON IPC bridge, and standalone **`seistect-mcp`** JSON-RPC 2.0 server (21 tools). |
-| [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Top Module Ribbon, Pure Input Tree with Window↔Object compatibility, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), Contextual Process Panel, Flattener bridge, Export Center, and live IPC Agent Bridge. |
-| [`mojo/`](mojo) | Mojo Kernel Studio & Plugin ABI v1/v2 (`seis_kernels_abi.h`, `seis_kernels.mojo`, `custom_kernel_template.mojo`, `reference_c_kernels.c`, `build.sh`). |
+| [`crates/seis-core`](crates/seis-core) | Survey affine coordinate math (`SurvInfo`, `TrcKeyZSampling`), C-ABI contiguous `VolumeBrick` (`[il][xl][z]`) & 2D `Grid2D` layouts, `SliceData` + histograms, seismic colormaps & transfer functions. |
+| [`crates/seis-io`](crates/seis-io) | Out-of-core 2-pass `mmap` streaming SEG-Y reader/writer (auto legacy header detection, IBM/IEEE float32, Int32/Int16), sharded LRU memory-mapped **$64^3$ `BrickedVolume` (`.sbrk`)**, multi-volume `VolumeRegistry`, 2D Random Line & Well-Composite extractors, and Synthetic Basin 3D generator. |
+| [`crates/seis-ops`](crates/seis-ops) | Unified algorithm primitives (`BrickKernel`, `GridKernel2D`, `CancelToken`, hierarchical `ProgressReporter`, `SbrkOutputGuard`, `TiledBrickExecutor`, tile-fused `OperatorDag`), multi-backend `OperatorRegistry`, and **Native Plugin ABI v3** (+ automatic ABI v1/v2 shim). |
+| [`crates/seis-attrib`](crates/seis-attrib) | Demand-driven `AttributeEngine` with LRU slice cache, 19+ built-in 3D `BrickKernel`s (including 5-cube GST Dip, Dip-Steered Median, `wgpu` GPU Compute shaders), Spectral RGB, and Mojo plugin host. |
+| [`crates/seis-interp`](crates/seis-interp) | 3D Horizons with fault-constrained **MPE Auto-Tracker**, OpendTect/Petrel-grade **Fault-Aware Horizon Gridding** (Tensioned Minimum Curvature, Delaunay TIN, Fault IDW), 3D **Fault–Horizon Cutoffs & Heave Polygons**, 2D surface `GridKernel2D` ops, out-of-core Horizon RGT/Wheeler, wells/LAS, Oracles, 3D Geobodies, and Hypothesis Staging. |
+| [`crates/seis-runtime`](crates/seis-runtime) | `WorkspaceReadView`, atomic `WorkspaceDelta`, Tier-2 `Operator`, `RuntimeCatalog`, and multi-lane panic-safe `JobManager` unifying UI & agent execution. |
+| [`crates/seis-render`](crates/seis-render) | Pure `wgpu` 3D engine: depth-tested slices (`R32Float` bilinear WGSL + live GPU LUT), virtual 3D brick pool raymarching, lit 3D horizon/fault/cutoff/well/geobody meshes, headless `Bgra8Unorm` rendering, and analytic ray-slice picking. |
+| [`crates/seis-agent`](crates/seis-agent) | `WorkspaceKernel`, `AgentCommand` + provenance audit log, deterministic PNG visual probes, Unix-socket & loopback HTTP IPC, and standalone **`seistect-mcp`** JSON-RPC 2.0 server (including universal `seistect_list_operators` and `seistect_run_operator`). |
+| [`crates/seis-gpui`](crates/seis-gpui) | Flagship native GPU-accelerated Zed-GPUI desktop workstation (`seistect-gpui`): Top Module Ribbon, Pure Input Tree, multi-tab viewports (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`, `Wheeler`, `Crossplot`), multi-job Footer & Jobs Popover, data-driven Operator Catalog UI, Flattener bridge, Export Center, and live IPC Agent Bridge. |
+| [`mojo/`](mojo) | Mojo Kernel Studio & **Plugin ABI v3** SDK (`seistect_sdk.mojo`, `seis_kernels_v3.mojo`, `reference_c_v3_plugin.c`) plus legacy ABI v1/v2 templates (`seis_kernels.mojo`, `custom_kernel_template.mojo`). |
 
 ---
 
@@ -122,15 +125,18 @@ You can also switch to the procedural **Synthetic Basin 3D** dataset or import y
 
 ---
 
-## Mojo Custom Kernels (ABI v1 & v2)
+## Mojo Custom Kernels & Operator Extensions (Plugin ABI v3)
 
-Open the **Mojo & Kernels** ribbon module to compile, verify, hot-reload, benchmark, and bake custom SIMD seismic kernels live:
+Open the **Mojo & Kernels** ribbon module to compile, verify, hot-reload, benchmark, and run custom 3D, 2D surface, or global solver plugins — see **[docs/operator_architecture.md](docs/operator_architecture.md)** for the full Rust & Mojo authoring guide:
 
 ```bash
-# With Modular Mojo installed:
-./mojo/build.sh mojo/seis_kernels.mojo libseis_mojo.so
+# Build the ABI v3 Mojo kernel suite (3D attributes + 2D fault-aware surface smooth):
+mojo build --emit shared-lib -I mojo mojo/seis_kernels_v3.mojo -o libseis_mojo_v3.so
 
-# Or build the ABI-identical native C reference plugin immediately using clang/gcc:
+# Or build the ABI v3 native C reference demo (3D + 2D + Global 3D Flattener):
+clang -O3 -march=native -fPIC -shared mojo/reference_c_v3_plugin.c -lm -o libseis_v3_demo.so
+
+# Legacy ABI v1 builds continue to work automatically via the built-in ABI v1/v2 shim:
 ./mojo/build.sh --native-c libseis_mojo.so
 ```
 

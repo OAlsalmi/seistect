@@ -14,7 +14,7 @@ use crate::theme::{
 };
 
 #[derive(Clone)]
-struct PaletteCommand {
+struct StaticPaletteCommand {
     id: &'static str,
     category: &'static str,
     title: &'static str,
@@ -24,9 +24,34 @@ struct PaletteCommand {
 }
 
 #[derive(Clone)]
+struct PaletteCommand {
+    #[allow(dead_code)]
+    id: String,
+    category: String,
+    title: String,
+    subtitle: String,
+    accent: u32,
+    action: PaletteAction,
+}
+
+impl From<StaticPaletteCommand> for PaletteCommand {
+    fn from(s: StaticPaletteCommand) -> Self {
+        Self {
+            id: s.id.to_string(),
+            category: s.category.to_string(),
+            title: s.title.to_string(),
+            subtitle: s.subtitle.to_string(),
+            accent: s.accent,
+            action: s.action,
+        }
+    }
+}
+
+#[derive(Clone)]
 enum PaletteAction {
     AgentPrompt(&'static str),
     StreamAttribute(&'static str),
+    RunCatalogOperator(String),
     SpectralRgbAuto,
     QuickLook(usize),
     AddSlice(SliceAxis),
@@ -64,9 +89,9 @@ enum PaletteAction {
 }
 
 fn all_palette_commands() -> Vec<PaletteCommand> {
-    vec![
+    let statics: Vec<StaticPaletteCommand> = vec![
         // 1. Agent-First Seismic Structure Interpretation
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-auto-full-survey",
             category: "AI INTERPRETATION",
             title: "Run Autonomous Full-Survey Pipeline (Faults, Salt, Gas, Closures)",
@@ -74,7 +99,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0x34d399,
             action: PaletteAction::InterpretFullSurvey,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-make-surface",
             category: "SURFACE & HORIZONS",
             title: "Make Surface (Petrel Biharmonic Hole-Free Gridding)",
@@ -82,7 +107,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0x34d399,
             action: PaletteAction::MakeHorizonSurface,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-dip-surface",
             category: "SURFACE & HORIZONS",
             title: "Solve Global Dip-Guided Surface (100% Hole-Free)",
@@ -90,7 +115,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0x38bdf8,
             action: PaletteAction::DipHorizonSurface,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-horizon-color-mode",
             category: "SURFACE & HORIZONS",
             title: "Cycle Horizon Surface Color Mode (Depth / Amplitude / Dip / Azimuth)",
@@ -98,7 +123,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::CycleHorizonColorMode,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-find-closures",
             category: "AI INTERPRETATION",
             title: "Find Structural Closures & Spill Points on Horizons",
@@ -106,7 +131,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0xfb923c,
             action: PaletteAction::FindClosures,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-export-report",
             category: "PROJECT & EXPORT",
             title: "Export Geological Interpretation Report (HTML + Markdown + PNGs)",
@@ -114,7 +139,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::ExportReport,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-ai-full-struct",
             category: "AI INTERPRETATION",
             title: "Interpret All Structures on Canvas (Faults, Salt, Gas, Horizons)",
@@ -124,7 +149,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
                 "Interpret the key geological structures purely from this seismic volume (horizons, faults, salt diapirs/canopies, gas shows/bright spots, channels, or closures). Compute needed structural & fluid attributes (e.g. gst_dip_set and sweetness), extract 3D bodies with seistect_seismic_structure_scan, register & link every finding with seistect_manage_structures (including seismic evidence & workspace synthesis), and call seistect_highlight_structures so I can inspect them on one canvas.",
             ),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-ai-salt",
             category: "AI INTERPRETATION",
             title: "Scan & Highlight Salt Diapirs / Chaotic Bodies",
@@ -134,7 +159,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
                 "Identify and delineate any salt diapirs, salt flanks, or chaotic low-coherence bodies in this seismic cube. Compute gst_dip_set if Coherence/Chaos is missing, run seistect_seismic_structure_scan with structure_kind='Salt Diapir' and mode='low_value' on Coherence, verify visually, register via seistect_manage_structures, and highlight them with seistect_highlight_structures.",
             ),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-ai-gas",
             category: "AI INTERPRETATION",
             title: "Scan & Highlight Gas Shows / Bright Spots / Chimneys",
@@ -144,7 +169,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
                 "Identify and evaluate potential gas shows, bright spots, flat spots, or gas chimneys purely from seismic. Compute Sweetness if needed, run seistect_seismic_structure_scan with structure_kind='Gas Show', inspect trace amplitudes/polarity with seistect_query_seismic, register findings via seistect_manage_structures, and spotlight them on the live canvas.",
             ),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-ai-faults",
             category: "AI INTERPRETATION",
             title: "Interpret & Highlight Fault Network",
@@ -154,7 +179,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
                 "Analyze the fault network in this survey using Coherence / Dip-Guided Variance, pick key fault sticks via seistect_add_fault_stick, link them as Fault structures via seistect_manage_structures, and highlight all Fault structures on the live canvas.",
             ),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-ai-synthesis",
             category: "AI INTERPRETATION",
             title: "Reach Geological Conclusion & Update Synthesis",
@@ -165,7 +190,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             ),
         },
         // 2. Streaming 3D Attributes (.sbrk off-thread)
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-gst",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute GST Dip, Coherence & Chaos (5 cubes)",
@@ -173,7 +198,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::StreamAttribute("gst_dip_set"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-sweet",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Sweetness (Gas & Sand Channels)",
@@ -181,7 +206,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0xfbbf24,
             action: PaletteAction::StreamAttribute("sweetness"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-env",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Envelope (Hilbert Energy)",
@@ -189,7 +214,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::StreamAttribute("envelope"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-dipvar",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Dip-Guided Variance (Faults & Edges)",
@@ -197,7 +222,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_FAULT,
             action: PaletteAction::StreamAttribute("dip_guided_variance"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-chaos",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Chaos (Salt Diapirs & Gas Chimneys)",
@@ -205,7 +230,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0xd946ef,
             action: PaletteAction::StreamAttribute("chaos"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-sim",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Similarity / Coherence",
@@ -213,7 +238,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::StreamAttribute("similarity"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-sobel",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Sobel 3D Edge",
@@ -221,7 +246,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_FAULT,
             action: PaletteAction::StreamAttribute("sobel"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-curvpos",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Most-Positive Curvature (Anticlines / Domes)",
@@ -229,7 +254,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::StreamAttribute("curv_pos"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-dsm",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Compute Dip-Steered Median Filter (Denoise)",
@@ -237,7 +262,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_WELL,
             action: PaletteAction::StreamAttribute("dip_steered_median"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-attr-rgb",
             category: "3D ATTRIBUTES (.sbrk)",
             title: "Auto-Spectrum GSD Spectral RGB Blend (2D Map)",
@@ -246,7 +271,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             action: PaletteAction::SpectralRgbAuto,
         },
         // 3. Canvas, Slices & Views
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-slice-il",
             category: "CANVAS & VIEWS",
             title: "Add Georeferenced Inline Slice",
@@ -254,7 +279,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::AddSlice(SliceAxis::Inline),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-slice-xl",
             category: "CANVAS & VIEWS",
             title: "Add Georeferenced Crossline Slice",
@@ -262,7 +287,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::AddSlice(SliceAxis::Crossline),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-slice-z",
             category: "CANVAS & VIEWS",
             title: "Add Georeferenced Z-Slice",
@@ -270,7 +295,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::AddSlice(SliceAxis::ZSlice),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-2up",
             category: "CANVAS & VIEWS",
             title: "Toggle 2-Up Split View (Ctrl+\\)",
@@ -278,7 +303,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::Toggle2Up,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-3d",
             category: "CANVAS & VIEWS",
             title: "Open New 3D Scene Tab",
@@ -286,7 +311,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::OpenTab("3d"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-2d",
             category: "CANVAS & VIEWS",
             title: "Open 2D Inline Section Tab",
@@ -294,7 +319,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::OpenTab("2d"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-map",
             category: "CANVAS & VIEWS",
             title: "Open 2D Horizon / Attribute Map Tab",
@@ -302,7 +327,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::OpenTab("map"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-wheeler",
             category: "CANVAS & VIEWS",
             title: "Open Wheeler / Chronostratigraphic View",
@@ -310,7 +335,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_WELL,
             action: PaletteAction::OpenTab("wheeler"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-view-logs",
             category: "CANVAS & VIEWS",
             title: "Open Well Logs / Crossplot Tab",
@@ -318,7 +343,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_WELL,
             action: PaletteAction::OpenTab("logs"),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-cloud",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Volume Cloud Raymarcher (Key 4)",
@@ -326,7 +351,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::ToggleCloud,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-cycle-vol-opacity",
             category: "CANVAS & VIEWS",
             title: "Cycle 3D Volume Opacity Mode (V-Curve / Peaks / Troughs / Sculpt / Solid)",
@@ -334,7 +359,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::CycleVolumeOpacityMode,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-vol-solid",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Volume Solid Chair-Cut Subvolume",
@@ -342,7 +367,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::ToggleVolumeSolidMode,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-vol-tricubic",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Volume 8-Fetch Tricubic B-Spline Filtering",
@@ -350,7 +375,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::ToggleVolumeTricubic,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-labels",
             category: "CANVAS & VIEWS",
             title: "Toggle On-Canvas Structure Labels",
@@ -358,7 +383,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::ToggleLabels,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-contours",
             category: "CANVAS & VIEWS",
             title: "Toggle Topographic Horizon Contours",
@@ -366,7 +391,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::ToggleContours,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-intersections",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Slice Intersection Curves",
@@ -374,7 +399,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::ToggleSliceIntersections,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-well-ribbons",
             category: "CANVAS & VIEWS",
             title: "Toggle 3D Well Log Ribbons",
@@ -382,7 +407,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_WELL,
             action: PaletteAction::ToggleWellRibbons,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-clear-hl",
             category: "CANVAS & VIEWS",
             title: "Clear Structure Spotlight (Show All)",
@@ -391,7 +416,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             action: PaletteAction::ClearSpotlight,
         },
         // 4. Quick Looks & QC
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-look-raw",
             category: "DISPLAY & QC",
             title: "Quick Look: Raw Seismic (RWB)",
@@ -399,7 +424,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::QuickLook(0),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-look-coh",
             category: "DISPLAY & QC",
             title: "Quick Look: Faults & Channels (Gray + Coherence Overlay)",
@@ -407,7 +432,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_FAULT,
             action: PaletteAction::QuickLook(1),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-look-env",
             category: "DISPLAY & QC",
             title: "Quick Look: Bright Spots (Envelope)",
@@ -415,7 +440,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0xfbbf24,
             action: PaletteAction::QuickLook(2),
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-gpu-compute",
             category: "DISPLAY & QC",
             title: "Toggle GPU Compute Backend (wgpu WGSL / Rust CPU)",
@@ -423,7 +448,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: 0x38bdf8,
             action: PaletteAction::ToggleGpuCompute,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-qc-oracles",
             category: "DISPLAY & QC",
             title: "Run Geoscientific Verification Oracles",
@@ -431,7 +456,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::RunOracles,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-undo",
             category: "DISPLAY & QC",
             title: "Undo Last Manual or Agent Edit (Ctrl+Z)",
@@ -439,7 +464,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::Undo,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-redo",
             category: "DISPLAY & QC",
             title: "Redo Undone Edit (Ctrl+Shift+Z)",
@@ -448,7 +473,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             action: PaletteAction::Redo,
         },
         // 5. Project & Data
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-proj-save",
             category: "PROJECT & DATA",
             title: "Save Project (Ctrl+S)",
@@ -456,7 +481,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::SaveProject,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-proj-open",
             category: "PROJECT & DATA",
             title: "Open .seistect Project (Ctrl+O)",
@@ -464,7 +489,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::OpenProject,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-proj-new",
             category: "PROJECT & DATA",
             title: "New Project Folder (Ctrl+N)",
@@ -472,7 +497,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::NewProject,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-imp-segy",
             category: "PROJECT & DATA",
             title: "Import 3D SEG-Y Volume (Auto .sbrk)",
@@ -480,7 +505,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::ImportSegy,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-imp-las",
             category: "PROJECT & DATA",
             title: "Import Well LAS 2.0",
@@ -488,7 +513,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_WELL,
             action: PaletteAction::ImportLas,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-export",
             category: "PROJECT & DATA",
             title: "Open Export Center",
@@ -496,7 +521,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_HORIZON,
             action: PaletteAction::ExportCenter,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-load-f3",
             category: "PROJECT & DATA",
             title: "Load Real Netherlands F3 3D Dataset",
@@ -504,7 +529,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_ZSLICE,
             action: PaletteAction::LoadF3,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-load-synth",
             category: "PROJECT & DATA",
             title: "Load Synthetic Basin 3D Dataset",
@@ -512,7 +537,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_INLINE,
             action: PaletteAction::LoadSynthetic,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-props",
             category: "PROJECT & DATA",
             title: "Toggle Object Properties Inspector (Ctrl+I)",
@@ -520,7 +545,7 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::ToggleInspector,
         },
-        PaletteCommand {
+        StaticPaletteCommand {
             id: "cmd-toggle-drawer",
             category: "PROJECT & DATA",
             title: "Toggle Bottom Trace & FFT Drawer (Ctrl+J)",
@@ -528,12 +553,54 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             accent: ACCENT_BLUE,
             action: PaletteAction::ToggleDrawer,
         },
-    ]
+    ];
+    statics.into_iter().map(PaletteCommand::from).collect()
 }
 
-fn filtered_palette_commands(query: &str) -> Vec<PaletteCommand> {
+fn filtered_palette_commands(
+    query: &str,
+    catalog: &seis_runtime::RuntimeCatalog,
+) -> Vec<PaletteCommand> {
     let q = query.trim().to_ascii_lowercase();
-    let all = all_palette_commands();
+    let mut all = all_palette_commands();
+
+    // Dynamically project hot-loaded Mojo ABI v3/v1 plugins & surface/flattener operators
+    // directly from `RuntimeCatalog` — zero manual UI registration needed for new algorithms!
+    for entry in catalog.catalog(None, None) {
+        let is_dynamic = entry.is_plugin
+            || matches!(
+                entry.descriptor.category,
+                seis_ops::OperatorCategory::Surface | seis_ops::OperatorCategory::Custom
+            );
+        if !is_dynamic {
+            continue;
+        }
+        let op_id = entry.descriptor.id.0.clone();
+        let backends = entry
+            .available_backends
+            .iter()
+            .map(|b| b.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cat = if entry.is_plugin {
+            "PLUGINS & MOJO ABI v3".to_string()
+        } else {
+            format!("OPERATORS · {}", entry.descriptor.category.label().to_uppercase())
+        };
+        all.push(PaletteCommand {
+            id: format!("cmd-op-{op_id}"),
+            category: cat,
+            title: format!("Run {} ({op_id})", entry.descriptor.name),
+            subtitle: if entry.descriptor.description.is_empty() {
+                format!("Backends: {backends}")
+            } else {
+                format!("{} [{backends}]", entry.descriptor.description)
+            },
+            accent: entry.descriptor.display.accent_hex.unwrap_or(0xf59e0b),
+            action: PaletteAction::RunCatalogOperator(op_id),
+        });
+    }
+
     if q.is_empty() {
         return all;
     }
@@ -581,6 +648,23 @@ impl SeisWorkstation {
             }
             PaletteAction::StreamAttribute(op_key) => {
                 self.run_streaming_attribute_op(op_key, true, window, cx);
+            }
+            PaletteAction::RunCatalogOperator(op_id) => {
+                let req = seis_runtime::OperatorRequest::new(op_id)
+                    .activate(true)
+                    .with_backend_policy(self.op_backend_policy);
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    seis_runtime::JobOrigin::UserUi,
+                    None,
+                    None,
+                    cx,
+                ) {
+                    self.push_toast(
+                        crate::state::ToastLevel::Error,
+                        format!("Operator failed: {err}"),
+                    );
+                }
             }
             PaletteAction::SpectralRgbAuto => {
                 self.open_rgb_blend_dialog_async(None, window, cx);
@@ -689,13 +773,13 @@ impl SeisWorkstation {
                 self.new_project_dialog();
             }
             PaletteAction::OpenProject => {
-                self.request_confirm_or_run(PendingConfirm::OpenProject);
+                self.request_confirm_or_run(PendingConfirm::OpenProject, window, cx);
             }
             PaletteAction::SaveProject => {
                 self.save_project_dialog();
             }
             PaletteAction::ImportSegy => {
-                self.request_confirm_or_run(PendingConfirm::OpenSegy);
+                self.request_confirm_or_run(PendingConfirm::OpenSegy, window, cx);
             }
             PaletteAction::ImportLas => {
                 self.import_las_well_dialog();
@@ -704,10 +788,10 @@ impl SeisWorkstation {
                 self.export_modal_open = true;
             }
             PaletteAction::LoadF3 => {
-                self.request_confirm_or_run(PendingConfirm::LoadF3);
+                self.request_confirm_or_run(PendingConfirm::LoadF3, window, cx);
             }
             PaletteAction::LoadSynthetic => {
-                self.request_confirm_or_run(PendingConfirm::LoadSynthetic);
+                self.request_confirm_or_run(PendingConfirm::LoadSynthetic, window, cx);
             }
             PaletteAction::ToggleInspector => {
                 self.inspector_open = !self.inspector_open;
@@ -731,7 +815,7 @@ impl SeisWorkstation {
         }
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
-        let matches = filtered_palette_commands(&self.cmd_palette_query);
+        let matches = filtered_palette_commands(&self.cmd_palette_query, &self.op_catalog);
         match key {
             "escape" => {
                 self.cmd_palette_open = false;
@@ -789,7 +873,7 @@ impl SeisWorkstation {
     }
 
     pub fn render_command_palette(&self, cx: &mut Context<Self>) -> AnyElement {
-        let items = filtered_palette_commands(&self.cmd_palette_query);
+        let items = filtered_palette_commands(&self.cmd_palette_query, &self.op_catalog);
         let sel = self
             .cmd_palette_selected
             .min(items.len().saturating_sub(1));
@@ -845,10 +929,10 @@ impl SeisWorkstation {
                     ),
             );
         } else {
-            let mut last_cat = "";
+            let mut last_cat = String::new();
             for (idx, item) in items.into_iter().enumerate() {
                 if item.category != last_cat {
-                    last_cat = item.category;
+                    last_cat = item.category.clone();
                     list = list.child(
                         div()
                             .px(px(8.))
@@ -864,7 +948,7 @@ impl SeisWorkstation {
                 let action = item.action.clone();
                 list = list.child(
                     div()
-                        .id(item.id)
+                        .id(("cmd-palette-item", idx))
                         .px(px(10.))
                         .py(px(7.))
                         .rounded(px(6.))
@@ -1097,7 +1181,9 @@ impl SeisWorkstation {
                         ACCENT_BLUE,
                         "Open .seistect Project...",
                         "Ctrl+O",
-                        Box::new(|this, _, _| this.request_confirm_or_run(PendingConfirm::OpenProject)),
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::OpenProject, window, cx)
+                        }),
                     ))
                     .child(row(
                         "pm-save",
@@ -1122,8 +1208,8 @@ impl SeisWorkstation {
                         ACCENT_ZSLICE,
                         "Import 3D SEG-Y (Auto .sbrk)",
                         "",
-                        Box::new(|this, _, _| {
-                            this.request_confirm_or_run(PendingConfirm::OpenSegy)
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::OpenSegy, window, cx)
                         }),
                     ))
                     .child(row(
@@ -1157,7 +1243,9 @@ impl SeisWorkstation {
                         ACCENT_ZSLICE,
                         "Load Real F3 Netherlands 3D",
                         "",
-                        Box::new(|this, _, _| this.request_confirm_or_run(PendingConfirm::LoadF3)),
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::LoadF3, window, cx)
+                        }),
                     ))
                     .child(row(
                         "pm-synth",
@@ -1165,8 +1253,8 @@ impl SeisWorkstation {
                         ACCENT_INLINE,
                         "Load Synthetic Basin 3D",
                         "",
-                        Box::new(|this, _, _| {
-                            this.request_confirm_or_run(PendingConfirm::LoadSynthetic)
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::LoadSynthetic, window, cx)
                         }),
                     ))
                     .child(div().h(px(1.)).my(px(3.)).bg(c(BORDER_SUBTLE)))

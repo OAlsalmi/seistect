@@ -388,7 +388,18 @@ impl HorizonTracker {
         horizon: &mut Horizon3D,
         cfg: &TrackerConfig,
     ) -> usize {
-        Self::track_multipass_internal(brick, None, horizon, cfg, None, None)
+        Self::track_multipass_internal(brick, None, horizon, &[], cfg, None, None)
+    }
+
+    /// Fault-constrained 3D horizon auto-tracking: stops cleanly against continuous 3D fault
+    /// planes so the wavefront never jumps cycles across interpreted faults.
+    pub fn track_from_seeds_with_faults(
+        brick: &VolumeBrick,
+        horizon: &mut Horizon3D,
+        faults: &[crate::fault::FaultSurface],
+        cfg: &TrackerConfig,
+    ) -> usize {
+        Self::track_multipass_internal(brick, None, horizon, faults, cfg, None, None)
     }
 
     /// Dip-Guided 3D Horizon Auto-Tracking (Dip-Steered Multi-Pass MPE):
@@ -402,7 +413,27 @@ impl HorizonTracker {
         horizon: &mut Horizon3D,
         cfg: &TrackerConfig,
     ) -> usize {
-        Self::track_multipass_internal(brick, Some((dip_il, dip_xl)), horizon, cfg, None, None)
+        Self::track_multipass_internal(brick, Some((dip_il, dip_xl)), horizon, &[], cfg, None, None)
+    }
+
+    /// Fault-constrained Dip-Guided 3D Horizon Auto-Tracking.
+    pub fn track_from_seeds_dip_guided_with_faults(
+        brick: &VolumeBrick,
+        dip_il: &VolumeBrick,
+        dip_xl: &VolumeBrick,
+        horizon: &mut Horizon3D,
+        faults: &[crate::fault::FaultSurface],
+        cfg: &TrackerConfig,
+    ) -> usize {
+        Self::track_multipass_internal(
+            brick,
+            Some((dip_il, dip_xl)),
+            horizon,
+            faults,
+            cfg,
+            None,
+            None,
+        )
     }
 
     /// Core 8-connected multi-pass correlation-first wavefront tracker shared by global & grid tracking.
@@ -410,6 +441,7 @@ impl HorizonTracker {
         brick: &VolumeBrick,
         dip_volumes: Option<(&VolumeBrick, &VolumeBrick)>,
         horizon: &mut Horizon3D,
+        faults: &[crate::fault::FaultSurface],
         cfg: &TrackerConfig,
         region: Option<InterpGridRegion>,
         polygon_mask: Option<&Polygon3D>,
@@ -483,6 +515,21 @@ impl HorizonTracker {
                 });
             }
         }
+
+        // Build continuous 3D fault-plane stop walls around the horizon's seed elevation so the
+        // wavefront halts cleanly at interpreted faults instead of jumping cycles across them.
+        let fault_barriers = if !faults.is_empty() {
+            Some(crate::fault::build_continuous_fault_barriers(
+                n_il,
+                n_xl,
+                &horizon.z_grid,
+                faults,
+                cfg.max_fault_tear_samples,
+                false,
+            ))
+        } else {
+            None
+        };
 
         // 8-connected propagation (orthogonal + diagonal) prevents diagonal sawtooth dropouts.
         const DIRS8: [(isize, isize, f32); 8] = [
@@ -581,6 +628,15 @@ impl HorizonTracker {
                     }
                     let nflat = ni * n_xl + nx;
                     if finalized[nflat] {
+                        continue;
+                    }
+                    if let Some(ref fb) = fault_barriers
+                        && (fb.is_wall(ni, nx)
+                            || fb.segment_crosses_fault(
+                                [node.il as f32, node.xl as f32],
+                                [ni as f32, nx as f32],
+                            ))
+                    {
                         continue;
                     }
 
@@ -690,7 +746,7 @@ impl HorizonTracker {
         // (preserves real fault gaps & survey edges, eliminates Swiss-cheese tracking pinholes!).
         make_surface_biharmonic(
             horizon,
-            &[],
+            faults,
             Some(reg),
             polygon_mask,
             cfg.max_fault_tear_samples,
@@ -1095,6 +1151,7 @@ impl HorizonTracker {
                     brick,
                     dip_volumes,
                     horizon,
+                    &[],
                     cfg,
                     Some(reg),
                     polygon_mask,
@@ -1769,8 +1826,9 @@ pub fn despike_horizon_grid(
     fixed_cnt
 }
 
-/// Rasterize explicit `FaultSurface` sticks and existing sharp horizon tear cliffs (`> max_tear`)
-/// into a per-cell discontinuity barrier mask so biharmonic gridding never bridges real faults.
+/// Rasterize continuous 3D triangulated `FaultSurface` meshes and existing sharp horizon tear
+/// cliffs (`> max_tear`) into a per-cell discontinuity barrier mask so biharmonic gridding never
+/// bridges real faults (even between widely spaced fault sticks).
 fn build_fault_barrier_mask(
     n_il: usize,
     n_xl: usize,
@@ -1778,76 +1836,7 @@ fn build_fault_barrier_mask(
     faults: &[crate::fault::FaultSurface],
     max_tear: f32,
 ) -> Vec<bool> {
-    let mut wall = vec![false; n_il * n_xl];
-    if n_il == 0 || n_xl == 0 {
-        return wall;
-    }
-
-    // 1. Explicit FaultSurface sticks near horizon Z
-    let mut z_lo = f32::INFINITY;
-    let mut z_hi = f32::NEG_INFINITY;
-    for &v in z_grid {
-        if v.is_finite() {
-            z_lo = z_lo.min(v);
-            z_hi = z_hi.max(v);
-        }
-    }
-    let has_z = z_lo <= z_hi;
-
-    for f in faults {
-        for stick in &f.sticks {
-            for seg in stick.points.windows(2) {
-                let a = seg[0];
-                let b = seg[1];
-                let seg_lo = a[2].min(b[2]);
-                let seg_hi = a[2].max(b[2]);
-                if has_z && (seg_hi < z_lo - 10.0 || seg_lo > z_hi + 10.0) {
-                    continue;
-                }
-                let steps = ((a[0] - b[0]).abs().max((a[1] - b[1]).abs()).ceil() as usize).max(1);
-                for s in 0..=steps {
-                    let t = s as f32 / steps as f32;
-                    let il = (a[0] + (b[0] - a[0]) * t).round().clamp(0.0, (n_il - 1) as f32) as usize;
-                    let xl = (a[1] + (b[1] - a[1]) * t).round().clamp(0.0, (n_xl - 1) as f32) as usize;
-                    wall[il * n_xl + xl] = true;
-                }
-            }
-        }
-    }
-
-    // 2. Existing sharp tear discontinuities in z_grid (2-cell jump > max_tear marks unpicked gap as fault zone)
-    let tear_lim = max_tear.max(1.5);
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            let idx = il * n_xl + xl;
-            if z_grid[idx].is_finite() {
-                continue;
-            }
-            let mut min_nb = f32::INFINITY;
-            let mut max_nb = f32::NEG_INFINITY;
-            for di in -2isize..=2 {
-                let ni = il as isize + di;
-                if ni < 0 || ni >= n_il as isize {
-                    continue;
-                }
-                for dx in -2isize..=2 {
-                    let nx = xl as isize + dx;
-                    if nx < 0 || nx >= n_xl as isize {
-                        continue;
-                    }
-                    let v = z_grid[ni as usize * n_xl + nx as usize];
-                    if v.is_finite() {
-                        min_nb = min_nb.min(v);
-                        max_nb = max_nb.max(v);
-                    }
-                }
-            }
-            if max_nb - min_nb > tear_lim {
-                wall[idx] = true;
-            }
-        }
-    }
-    wall
+    crate::fault::build_continuous_fault_barriers(n_il, n_xl, z_grid, faults, max_tear, true).wall
 }
 
 /// Petrel-style Fault-Aware **Convergent Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`)**:

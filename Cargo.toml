@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "crates/seis-core",
     "crates/seis-io",
+    "crates/seis-ops",
     "crates/seis-attrib",
     "crates/seis-interp",
+    "crates/seis-runtime",
     "crates/seis-render",
     "crates/seis-agent",
     "crates/seis-gpui",
@@ -33,8 +35,10 @@ wgpu = "30.0"
 
 seis-core = { path = "crates/seis-core" }
 seis-io = { path = "crates/seis-io" }
+seis-ops = { path = "crates/seis-ops" }
 seis-attrib = { path = "crates/seis-attrib" }
 seis-interp = { path = "crates/seis-interp" }
+seis-runtime = { path = "crates/seis-runtime" }
 seis-render = { path = "crates/seis-render" }
 seis-agent = { path = "crates/seis-agent" }
 

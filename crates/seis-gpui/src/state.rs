@@ -33,9 +33,8 @@ use seis_io::{
 };
 use serde::{Deserialize, Serialize};
 use seis_render::{
-    BrickPoolBatch, DEFAULT_POOL_SLOT_GRID, ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera,
-    PaddedBrickUpload, RenderFrameParams, SlicePickHit, SliceRef, VolumeOpacityMode,
-    VolumeRenderParams, pack_padded_brick_from_roi, padded_brick_sampling,
+    DEFAULT_POOL_SLOT_GRID, ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera,
+    RenderFrameParams, SlicePickHit, SliceRef, VolumeOpacityMode, VolumeRenderParams,
     select_visible_bricks_by_priority,
 };
 use smallvec::SmallVec;
@@ -48,8 +47,8 @@ use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
 };
 use crate::render_worker::{
-    ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload, RenderJob, RenderWorker,
-    Volume3dUpload,
+    BrickPoolStreamRequest, ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload,
+    RenderJob, RenderWorker, Volume3dRequest,
 };
 use crate::slice_dialog::SceneSliceObject;
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
@@ -359,6 +358,11 @@ pub struct SeisWorkstation {
     pub interp_grid_use_polygon_mask: bool,
     pub interp_grid_snap_after_interp: bool,
     pub interp_grid_smooth_passes: usize,
+    pub grid_algo: seis_interp::GridAlgorithm,
+    pub grid_scope: seis_interp::GridScope,
+    pub grid_max_hole_size: usize,
+    pub grid_search_radius: f32,
+    pub grid_respect_faults: bool,
     pub grid_drag_start: Option<(SliceAxis, f32, f32, f32)>,
     pub wells: Vec<WellBore>,
     pub active_well: usize,
@@ -444,9 +448,10 @@ pub struct SeisWorkstation {
     pub expanded_wells: Vec<bool>,
     pub selected_node: TreeSelection,
 
-    // 2D Random line
+    // 2D Random line (lazily extracted on demand when Random Line view or export is opened)
     pub random_waypoints: Vec<[f32; 2]>,
     pub random_section: RandomLineSection,
+    pub dirty_random_section: bool,
     pub random_image: Option<Arc<RenderImage>>,
     pub dirty_random_img: bool,
 
@@ -537,6 +542,18 @@ pub struct SeisWorkstation {
     pub active_job: Option<ActiveBgJob>,
     pub next_job_id: u64,
     pub job_ticker_task: Option<Task<()>>,
+    /// Unified operator catalog & multi-lane background job scheduler (`seis-ops` + `seis-runtime`).
+    pub op_catalog: Arc<seis_runtime::RuntimeCatalog>,
+    pub job_manager: seis_runtime::JobManager,
+    pub pending_agent_replies: std::collections::HashMap<
+        seis_runtime::JobId,
+        (u64, std::sync::mpsc::SyncSender<seis_agent::LiveBridgeResponse>),
+    >,
+    pub jobs_popover_open: bool,
+    pub op_backend_policy: seis_ops::BackendPolicy,
+    pub mojo_plugin_id: Option<seis_ops::PluginId>,
+    pub active_op_inspector_id: Option<seis_ops::OperatorId>,
+    pub active_op_params: seis_ops::ParamMap,
     pub trace_fft_cache: Option<((usize, usize, usize), Vec<f32>, Vec<f32>)>,
     pub retrack_debounce_task: Option<Task<()>>,
 
@@ -602,6 +619,21 @@ impl SeisWorkstation {
             while wake_rx.recv().await.is_ok() {
                 let updated = this.update_in(cx, |this, window, cx| {
                     this.consume_completed_frame(window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Spawn the unified multi-lane JobManager + default Operator Catalog (19 attributes + 2D surface + Tier-2 ops)
+        let op_catalog = seis_runtime::build_default_catalog(None);
+        let (job_manager, job_rx) = seis_runtime::JobManager::new();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(ev) = job_rx.recv().await {
+                let updated = this.update_in(cx, |this, window, cx| {
+                    this.handle_job_event(ev, window, cx);
                 });
                 if updated.is_err() {
                     break;
@@ -826,7 +858,7 @@ impl SeisWorkstation {
 
         let expanded_wells = vec![true; wells.len()];
         let random_waypoints = default_random_waypoints(&survey);
-        let random_section = extract_random_line(volume.as_ref(), &random_waypoints);
+        let random_section = RandomLineSection::empty();
 
         // Open cleanly with live seismic slices + primary horizon visible immediately (never a blank black box!).
         let mut horizons = horizons;
@@ -944,6 +976,11 @@ impl SeisWorkstation {
             interp_grid_use_polygon_mask: false,
             interp_grid_snap_after_interp: true,
             interp_grid_smooth_passes: 1,
+            grid_algo: seis_interp::GridAlgorithm::MinimumCurvature,
+            grid_scope: seis_interp::GridScope::OnlyHoles,
+            grid_max_hole_size: 2500,
+            grid_search_radius: 48.0,
+            grid_respect_faults: true,
             grid_drag_start: None,
             wells,
             active_well: 0,
@@ -1019,6 +1056,7 @@ impl SeisWorkstation {
             selected_node: TreeSelection::Survey,
             random_waypoints,
             random_section,
+            dirty_random_section: true,
             random_image: None,
             dirty_random_img: true,
             ribbon_tab: RibbonTab::Home,
@@ -1100,6 +1138,14 @@ impl SeisWorkstation {
             active_job: None,
             next_job_id: 1,
             job_ticker_task: None,
+            op_catalog,
+            job_manager,
+            pending_agent_replies: std::collections::HashMap::new(),
+            jobs_popover_open: false,
+            op_backend_policy: seis_ops::BackendPolicy::AutoFastest,
+            mojo_plugin_id: None,
+            active_op_inspector_id: None,
+            active_op_params: seis_ops::ParamMap::new(),
             trace_fft_cache: None,
             retrack_debounce_task: None,
             flattener_env: detect_flattener_python(),
@@ -1159,7 +1205,12 @@ impl SeisWorkstation {
         });
     }
 
-    pub fn request_confirm_or_run(&mut self, action: PendingConfirm) {
+    pub fn request_confirm_or_run(
+        &mut self,
+        action: PendingConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let needs_confirm = match action {
             PendingConfirm::ClearHorizon(hi) => {
                 self.horizons.get(hi).is_some_and(|h| h.pick_count() > 0 || !h.seeds.is_empty())
@@ -1179,16 +1230,21 @@ impl SeisWorkstation {
         if needs_confirm {
             self.pending_confirm = Some(action);
         } else {
-            self.execute_confirmed_action(action);
+            self.execute_confirmed_action(action, window, cx);
         }
     }
 
-    pub fn execute_confirmed_action(&mut self, action: PendingConfirm) {
+    pub fn execute_confirmed_action(
+        &mut self,
+        action: PendingConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_confirm = None;
         match action {
             PendingConfirm::LoadF3 => self.load_f3_real_dataset(),
             PendingConfirm::LoadSynthetic => self.reset_synthetic(),
-            PendingConfirm::OpenSegy => self.open_segy_dialog(),
+            PendingConfirm::OpenSegy => self.open_segy_dialog(window, cx),
             PendingConfirm::OpenProject => self.open_project_dialog(),
             PendingConfirm::ClearHorizon(hi) => {
                 if let Some(h) = self.horizons.get_mut(hi) {
@@ -1241,6 +1297,13 @@ impl SeisWorkstation {
         self.is_shutting_down = true;
 
         // 1. Cancel any running background compute/flattener job & drop UI async tasks.
+        self.job_manager.cancel_all();
+        for (_, (req_id, reply_tx)) in self.pending_agent_replies.drain() {
+            let _ = reply_tx.send(seis_agent::LiveBridgeResponse::err(
+                req_id,
+                "SeisTect desktop window is shutting down",
+            ));
+        }
         if let Some(job) = self.active_job.take() {
             job.cancel.store(true, Ordering::SeqCst);
         }
@@ -1529,7 +1592,7 @@ impl SeisWorkstation {
                 || (prev.2[1] - cur_crop.2[1]).abs() > 0.008
         });
         if tab_show_cloud && (self.dirty_volume_3d || (!is_preview && crop_changed)) {
-            delta.volume_3d = Some(self.build_volume_3d_upload());
+            delta.volume_3d = Some(self.build_volume_3d_request());
             self.vol_uploaded_crop = Some(cur_crop);
             self.vol_pool_resident.clear();
             self.vol_pool_needs_reset = true;
@@ -1642,9 +1705,10 @@ impl SeisWorkstation {
         let mut vol_pool_has_more = false;
         if tab_show_cloud && !is_preview {
             if self.needs_virtual_brick_pool() {
-                if let Some((batch, has_more)) = self.build_virtual_brick_pool_batch(&tab_camera, 6)
+                if let Some((req, has_more)) =
+                    self.build_virtual_brick_pool_request(&tab_camera, 6)
                 {
-                    delta.brick_pool = Some(batch);
+                    delta.brick_pool = Some(req);
                     vol_pool_has_more = has_more;
                 }
             } else if self.vol_pool_needs_reset || !self.vol_pool_resident.is_empty() {
@@ -1778,26 +1842,38 @@ impl SeisWorkstation {
         let o_lut = self.overlay_mapper.build_lut_256();
         let o_op = self.overlay_mapper.opacity;
 
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for (idx, &v) in prim_vals.iter().enumerate() {
-            let t = self.primary_mapper.normalize_value(v);
-            let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mapper = &self.primary_mapper;
+        let ovl_enabled = self.overlay_enabled;
+        let o_mapper = &self.overlay_mapper;
+        rayon::prelude::ParallelIterator::for_each(
+            rayon::prelude::IndexedParallelIterator::enumerate(
+                rayon::prelude::ParallelSliceMut::par_chunks_exact_mut(bgra.as_mut_slice(), 4),
+            ),
+            |(idx, px)| {
+                let v = prim_vals[idx];
+                let t = mapper.normalize_value(v);
+                let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
 
-            if self.overlay_enabled
-                && let Some(ref ov) = ovl_vals
-                && let Some(&ov_val) = ov.get(idx)
-            {
-                let ot = self.overlay_mapper.normalize_value(ov_val);
-                let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
-                let a = (ocol[3] as f32 / 255.0) * o_op;
-                for ch in 0..3 {
-                    rgb[ch] = ((rgb[ch] as f32) * (1.0 - a) + (ocol[ch] as f32) * a)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+                if ovl_enabled
+                    && let Some(ref ov) = ovl_vals
+                    && let Some(&ov_val) = ov.get(idx)
+                {
+                    let ot = o_mapper.normalize_value(ov_val);
+                    let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
+                    let a = (ocol[3] as f32 / 255.0) * o_op;
+                    for ch in 0..3 {
+                        rgb[ch] = ((rgb[ch] as f32) * (1.0 - a) + (ocol[ch] as f32) * a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
                 }
-            }
-            bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-        }
+                px[0] = rgb[2];
+                px[1] = rgb[1];
+                px[2] = rgb[0];
+                px[3] = 255;
+            },
+        );
 
         if let Some(buf) = RgbaImage::from_raw(w, h, bgra) {
             let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
@@ -1974,7 +2050,16 @@ impl SeisWorkstation {
         out
     }
 
+    pub fn ensure_random_section(&mut self) {
+        if self.dirty_random_section || self.random_section.trace_coords.is_empty() {
+            self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+            self.dirty_random_section = false;
+            self.dirty_random_img = true;
+        }
+    }
+
     pub fn ensure_random_line_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_random_section();
         if !self.dirty_random_img && self.random_image.is_some() {
             return;
         }
@@ -1996,14 +2081,22 @@ impl SeisWorkstation {
         let h = dh as u32;
         let lut = self.primary_mapper.build_lut_256();
 
-        // Build BGRA bytes directly for GPUI RenderImage
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for &v in &vals {
-            let t = self.primary_mapper.normalize_value(v);
-            let idx = (t * 255.0).round() as usize;
-            let c = lut[idx.min(255)];
-            bgra.extend_from_slice(&[c[2], c[1], c[0], 255]);
-        }
+        // Build BGRA bytes in parallel directly for GPUI RenderImage
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mapper = &self.primary_mapper;
+        rayon::prelude::ParallelIterator::for_each(
+            rayon::prelude::IndexedParallelIterator::enumerate(
+                rayon::prelude::ParallelSliceMut::par_chunks_exact_mut(bgra.as_mut_slice(), 4),
+            ),
+            |(idx, px)| {
+                let t = mapper.normalize_value(vals[idx]);
+                let c = lut[((t * 255.0).round() as usize).min(255)];
+                px[0] = c[2];
+                px[1] = c[1];
+                px[2] = c[0];
+                px[3] = 255;
+            },
+        );
         if let Some(buf) = RgbaImage::from_raw(w, h, bgra) {
             let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
             if let Some(old) = self.random_image.replace(new_img) {
@@ -2064,9 +2157,13 @@ impl SeisWorkstation {
     }
 
     pub fn refresh_slice(&mut self, axis: SliceAxis) {
+        self.refresh_slice_inner(axis, false);
+    }
+
+    fn refresh_slice_inner(&mut self, axis: SliceAxis, force_lod_preview: bool) {
         let s = self.volume.survey();
         let total_voxels = s.n_il().saturating_mul(s.n_xl()).saturating_mul(s.n_z());
-        let use_lod_preview = self.is_actively_interacting()
+        let use_lod_preview = (force_lod_preview || self.is_actively_interacting())
             && !self.overlay_enabled
             && matches!(self.primary_attrib, AttributeKind::RawAmplitude)
             && self.volume.lod_count() > 1
@@ -2112,6 +2209,20 @@ impl SeisWorkstation {
         self.refresh_slice(SliceAxis::Inline);
         self.refresh_slice(SliceAxis::Crossline);
         self.refresh_slice(SliceAxis::ZSlice);
+        if !self.extra_slices.is_empty() {
+            self.refresh_all_extra_slices();
+        }
+    }
+
+    /// Instant LOD-1 initial slice load for large multi-GB bricked cubes (auto-refined to native
+    /// LOD-0 on the next `refine_task` tick so the UI renders immediately without hitching).
+    pub fn refresh_all_slices_fast(&mut self) {
+        let s = self.volume.survey();
+        let total_voxels = s.n_il().saturating_mul(s.n_xl()).saturating_mul(s.n_z());
+        let fast_lod = self.volume.lod_count() > 1 && total_voxels >= 32_000_000;
+        self.refresh_slice_inner(SliceAxis::Inline, fast_lod);
+        self.refresh_slice_inner(SliceAxis::Crossline, fast_lod);
+        self.refresh_slice_inner(SliceAxis::ZSlice, fast_lod);
         if !self.extra_slices.is_empty() {
             self.refresh_all_extra_slices();
         }
@@ -2243,10 +2354,10 @@ impl SeisWorkstation {
         self.tab_caches.clear();
         self.normalize_all_window_vis();
         self.random_waypoints = default_random_waypoints(&survey);
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_section = true;
         self.dirty_random_img = true;
         self.dirty_section_2d = true;
-        self.refresh_all_slices();
+        self.refresh_all_slices_fast();
         self.auto_clip_primary();
         self.dirty_luts = true;
         self.dirty_geom = true;
@@ -2258,83 +2369,14 @@ impl SeisWorkstation {
         self.dirty_frame = true;
     }
 
-    /// Build a GPU 3D volume upload with automatic native LOD-0 crop streaming.
-    ///
-    /// - When the user crops / chair-cuts into a subvolume whose native voxel count fits inside
-    ///   the `64M`-voxel (`~400^3`, `~128 MiB R16Float`) budget, streams the exact **100% native
-    ///   LOD-0** ROI brick with a 2-voxel tricubic apron and exact sub-texel UVW bounds.
-    /// - Otherwise uploads the highest-resolution anti-aliased whole-survey representation up to
-    ///   `64M` voxels (`512^3` max per axis in `SeismicRenderer`).
-    pub fn build_volume_3d_upload(&self) -> Volume3dUpload {
-        const MAX_CLOUD_VOXELS: usize = 67_108_864; // ~406^3 (~128 MiB R16Float)
-        let s = self.volume.survey();
-        let n_il = s.n_il().max(1);
-        let n_xl = s.n_xl().max(1);
-        let n_z = s.n_z().max(1);
-        let full_voxels = n_il.saturating_mul(n_xl).saturating_mul(n_z);
-
-        let cil = [
-            self.vol_render.crop_il[0].clamp(0.0, 0.98),
-            self.vol_render.crop_il[1].clamp(0.02, 1.0),
-        ];
-        let cxl = [
-            self.vol_render.crop_xl[0].clamp(0.0, 0.98),
-            self.vol_render.crop_xl[1].clamp(0.02, 1.0),
-        ];
-        let cz = [
-            self.vol_render.crop_z[0].clamp(0.0, 0.98),
-            self.vol_render.crop_z[1].clamp(0.02, 1.0),
-        ];
-        let is_cropped = cil[0] > 0.004
-            || cil[1] < 0.996
-            || cxl[0] > 0.004
-            || cxl[1] < 0.996
-            || cz[0] > 0.004
-            || cz[1] < 0.996;
-
-        // If full survey exceeds GPU cloud budget and user cropped into a smaller ROI, stream native LOD-0!
-        if is_cropped && full_voxels > MAX_CLOUD_VOXELS {
-            let pad = 2usize;
-            let i0 = ((cil[0] * n_il as f32).floor() as usize).saturating_sub(pad);
-            let i1 = (((cil[1] * n_il as f32).ceil() as usize) + pad).clamp(i0 + 1, n_il);
-            let x0 = ((cxl[0] * n_xl as f32).floor() as usize).saturating_sub(pad);
-            let x1 = (((cxl[1] * n_xl as f32).ceil() as usize) + pad).clamp(x0 + 1, n_xl);
-            let z0 = ((cz[0] * n_z as f32).floor() as usize).saturating_sub(pad);
-            let z1 = (((cz[1] * n_z as f32).ceil() as usize) + pad).clamp(z0 + 1, n_z);
-            let roi_voxels = (i1 - i0)
-                .saturating_mul(x1 - x0)
-                .saturating_mul(z1 - z0);
-            if roi_voxels <= MAX_CLOUD_VOXELS {
-                let sampling = TrcKeyZSampling {
-                    il_start: i0,
-                    il_end: i1,
-                    xl_start: x0,
-                    xl_end: x1,
-                    z_start: z0,
-                    z_end: z1,
-                };
-                let brick = Arc::new(self.volume.read_brick(sampling));
-                return Volume3dUpload {
-                    brick,
-                    tex_min: [
-                        x0 as f32 / n_xl as f32,
-                        z0 as f32 / n_z as f32,
-                        i0 as f32 / n_il as f32,
-                    ],
-                    tex_max: [
-                        x1 as f32 / n_xl as f32,
-                        z1 as f32 / n_z as f32,
-                        i1 as f32 / n_il as f32,
-                    ],
-                };
-            }
-        }
-
-        let brick = Arc::new(self.volume.read_brick_for_gpu_cloud(MAX_CLOUD_VOXELS));
-        Volume3dUpload {
-            brick,
-            tex_min: [0.0, 0.0, 0.0],
-            tex_max: [1.0, 1.0, 1.0],
+    /// Build a zero-I/O request for the GPU worker thread to load and upload the 3D volume cloud
+    /// (LOD-2 whole survey or native LOD-0 ROI crop) completely off the UI thread.
+    pub fn build_volume_3d_request(&self) -> Volume3dRequest {
+        Volume3dRequest {
+            store: self.volumes.active().store.clone(),
+            crop_il: self.vol_render.crop_il,
+            crop_xl: self.vol_render.crop_xl,
+            crop_z: self.vol_render.crop_z,
         }
     }
 
@@ -2362,13 +2404,13 @@ impl SeisWorkstation {
             || roi_z > MAX_SINGLE_AXIS
     }
 
-    /// Stream up to `max_bricks` closest-to-camera native LOD-0 `68³` padded bricks from
-    /// `self.volume` (`InMemoryVolume` or out-of-core `SEISBRK2`) into the GPU `VirtualBrickPool`.
-    pub fn build_virtual_brick_pool_batch(
+    /// Select up to `max_bricks` closest-to-camera native LOD-0 `68³` brick coordinates on the UI
+    /// thread (pure math, zero disk I/O) and dispatch the actual brick reads to `RenderWorker`.
+    pub fn build_virtual_brick_pool_request(
         &mut self,
         camera: &OrbitCamera,
         max_bricks: usize,
-    ) -> Option<(BrickPoolBatch, bool)> {
+    ) -> Option<(BrickPoolStreamRequest, bool)> {
         let s = self.volume.survey();
         let dims = [s.n_xl().max(1), s.n_z().max(1), s.n_il().max(1)];
         let pool_cap = (DEFAULT_POOL_SLOT_GRID[0] as usize)
@@ -2410,28 +2452,18 @@ impl SeisWorkstation {
             return None;
         }
         let has_more = candidates.len() > want && remaining_cap > want;
-        let to_upload = &candidates[..candidates.len().min(want)];
-
-        let mut bricks = Vec::with_capacity(to_upload.len());
-        for &coord in to_upload {
-            let sampling = padded_brick_sampling(dims, coord);
-            let roi = self.volume.read_brick(sampling);
-            let padded_f32 = pack_padded_brick_from_roi(&roi, sampling, coord);
+        let coords: Vec<[u32; 3]> = candidates[..candidates.len().min(want)].to_vec();
+        for &coord in &coords {
             self.vol_pool_resident.insert(coord);
-            bricks.push(PaddedBrickUpload {
-                brick_coord: coord,
-                padded_f32,
-            });
         }
 
         let reset = std::mem::take(&mut self.vol_pool_needs_reset);
         Some((
-            BrickPoolBatch {
+            BrickPoolStreamRequest {
+                store: self.volumes.active().store.clone(),
                 survey_dims: dims,
-                value_scale: 0.0, // inherit exact `vol_value_scale` from `SeismicRenderer`
                 reset,
-                slot_grid: None,
-                bricks,
+                coords,
             },
             has_more,
         ))
@@ -2514,9 +2546,21 @@ impl SeisWorkstation {
         let t0 = Instant::now();
         let hor = &mut self.horizons[self.active_horizon];
         let count = if let Some((dil, dxl)) = &dip_pair {
-            HorizonTracker::track_from_seeds_dip_guided(&brick, dil, dxl, hor, &self.tracker_cfg)
+            HorizonTracker::track_from_seeds_dip_guided_with_faults(
+                &brick,
+                dil,
+                dxl,
+                hor,
+                &self.faults,
+                &self.tracker_cfg,
+            )
         } else {
-            HorizonTracker::track_from_seeds(&brick, hor, &self.tracker_cfg)
+            HorizonTracker::track_from_seeds_with_faults(
+                &brick,
+                hor,
+                &self.faults,
+                &self.tracker_cfg,
+            )
         };
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mode_lbl = if dip_pair.is_some() {
@@ -2573,6 +2617,166 @@ impl SeisWorkstation {
             ToastLevel::Success,
             format!("Make Surface '{hname}': sealed {filled} holes -> {after} traces in {ms:.0} ms"),
         );
+    }
+
+    /// Run OpendTect/Petrel-grade fault-aware horizon gridding asynchronously on a background
+    /// worker with live `0–100%` footer progress bar and cooperative Cancel support.
+    pub fn run_grid_horizon_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_horizon >= self.horizons.len() {
+            self.push_toast(ToastLevel::Warning, "No active horizon to grid");
+            return;
+        }
+        let hi = self.active_horizon;
+        let mut hor = self.horizons[hi].clone();
+        if hor.pick_count() == 0 {
+            self.push_toast(ToastLevel::Warning, "Active horizon has no picks to grid");
+            return;
+        }
+        let cfg = seis_interp::HorizonGridConfig {
+            algorithm: self.grid_algo,
+            scope: self.grid_scope,
+            max_hole_size: Some(self.grid_max_hole_size),
+            max_search_radius: self.grid_search_radius,
+            tension: 0.25,
+            idw_power: 2.0,
+            respect_faults: self.grid_respect_faults,
+            max_fault_tear: self.tracker_cfg.max_fault_tear_samples,
+            despike_before: true,
+            smooth_passes: 0,
+            snap_to_seismic: false,
+            snap_event: self.tracker_cfg.event,
+        };
+        let survey = self.volume.survey().clone();
+        let faults = self.faults.clone();
+        let poly_mask = if self.interp_grid_use_polygon_mask {
+            self.polygons.get(self.active_polygon).cloned()
+        } else {
+            None
+        };
+        let label = format!("Gridding '{}' ({})", hor.name, cfg.algorithm.label());
+        let (job_id, cancel) = self.begin_bg_job(label, window, cx);
+        let progress = self.active_job_progress(job_id);
+        let (tx, rx) = async_channel::bounded::<
+            Result<(Horizon3D, seis_interp::HorizonGridReport), String>,
+        >(1);
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            let res = seis_interp::grid_horizon(
+                &mut hor,
+                &survey,
+                &faults,
+                poly_mask.as_ref(),
+                None,
+                &cfg,
+                Some(cancel_bg.as_ref()),
+                progress.as_deref(),
+            )
+            .map(|rep| (hor, rep));
+            let _ = tx.send_blocking(res);
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok((new_h, rep)) => {
+                            this.push_undo_checkpoint(
+                                format!("Grid '{}' ({})", rep.horizon_name, rep.algorithm),
+                                None,
+                            );
+                            if hi < this.horizons.len() {
+                                this.horizons[hi] = new_h;
+                            }
+                            this.has_unsaved_changes = true;
+                            this.record_compute_duration("Grid Horizon", rep.elapsed_ms);
+                            this.map_attr_cache_key = None;
+                            this.dirty_interp = true;
+                            this.dirty_section_2d = true;
+                            this.section_2d_dirty_axes = [true, true, true];
+                            this.invalidate_all_tab_2d_caches();
+                            this.mark_frame_dirty();
+                            this.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Gridded '{}' ({}): +{} cells -> {:.1}% cov ({} fault barriers, {:.0} ms)",
+                                    rep.horizon_name,
+                                    rep.algorithm,
+                                    rep.cells_filled,
+                                    rep.coverage_after_pct,
+                                    rep.active_fault_barriers,
+                                    rep.elapsed_ms
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            this.push_toast(ToastLevel::Error, format!("Horizon gridding failed: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
+    /// Compute 3D fault-horizon cutoffs across all visible faults for the active horizon and
+    /// materialize closed Fault Heave Polygons into `self.polygons`.
+    pub fn compute_fault_cutoffs_for_active_horizon(&mut self) {
+        let Some(hor) = self.horizons.get(self.active_horizon).cloned() else {
+            self.push_toast(ToastLevel::Warning, "No active horizon selected");
+            return;
+        };
+        let survey = self.volume.survey().clone();
+        let mut added = 0usize;
+        let mut summary_parts = Vec::new();
+        for flt in &self.faults {
+            if !flt.visible {
+                continue;
+            }
+            if let Some(c) = seis_interp::intersect_fault_with_horizon(flt, &hor, &survey) {
+                summary_parts.push(format!(
+                    "{} ({}, throw {:.0} {})",
+                    c.fault_name,
+                    c.fault_style,
+                    c.mean_throw_z,
+                    survey.z_domain.unit_label()
+                ));
+                if let Some(poly) = c.to_polygon_3d(flt.color) {
+                    let pname = poly.name.clone();
+                    if let Some(slot) = self
+                        .polygons
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(&pname))
+                    {
+                        *slot = poly;
+                    } else {
+                        self.polygons.push(poly);
+                    }
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.has_unsaved_changes = true;
+            self.normalize_all_window_vis();
+            self.dirty_interp = true;
+            self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
+            self.mark_frame_dirty();
+            self.push_toast(
+                ToastLevel::Success,
+                format!("Extracted {added} fault cutoff(s): {}", summary_parts.join(" · ")),
+            );
+        } else {
+            self.push_toast(
+                ToastLevel::Info,
+                format!("No visible 3D fault planes intersect '{}'", hor.name),
+            );
+        }
     }
 
     /// Global **Dip-Guided Surface Solver** on the active horizon: auto-computes GST dip cubes if needed
@@ -2996,15 +3200,12 @@ impl SeisWorkstation {
         self.volume.read_trace(il, xl).get(z).copied().unwrap_or(0.0)
     }
 
-    pub fn open_segy_dialog(&mut self) {
+    pub fn open_segy_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("SEG-Y Seismic", &["sgy", "segy", "SGY", "SEGY"])
             .pick_file()
         {
-            match self.import_segy_auto_bricked(&path) {
-                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
-                Err(e) => self.push_toast(ToastLevel::Error, format!("SEG-Y load failed: {e}")),
-            }
+            self.import_segy_auto_bricked_async(path, window, cx);
         }
     }
 
@@ -3331,10 +3532,10 @@ impl SeisWorkstation {
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
         self.overlay_enabled = false;
         self.random_waypoints = default_random_waypoints(&survey);
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_section = true;
         self.dirty_random_img = true;
         self.dirty_section_2d = true;
-        self.refresh_all_slices();
+        self.refresh_all_slices_fast();
         self.auto_clip_primary();
         self.dirty_luts = true;
         self.dirty_geom = true;
@@ -3401,7 +3602,7 @@ impl SeisWorkstation {
         self.primary_mapper.symmetric = entry.meta.role.is_symmetric();
         self.engine.invalidate();
         self.trace_fft_cache = None;
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_section = true;
         self.dirty_random_img = true;
         self.dirty_volume_3d = true;
         self.vol_uploaded_crop = None;
@@ -3411,7 +3612,7 @@ impl SeisWorkstation {
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
         self.dirty_luts = true;
-        self.refresh_all_slices();
+        self.refresh_all_slices_fast();
         if entry.meta.role == VolumeRole::RelativeGeologicTime {
             let s = self.volume.survey();
             self.primary_mapper.clip_min = s.z.start;
@@ -3451,11 +3652,11 @@ impl SeisWorkstation {
             progress_pct,
             task: None,
         });
-        // Lightweight 250 ms ticker to update the elapsed counter while the job runs.
+        // Lightweight 120 ms ticker to keep the footer progress bar and elapsed counter smooth.
         self.job_ticker_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let keep = this.update_in(cx, |this, _, cx| {
                     let active = this.active_job.as_ref().is_some_and(|j| j.id == id);
@@ -3500,6 +3701,11 @@ impl SeisWorkstation {
             job.cancel.store(true, Ordering::Relaxed);
             self.job_ticker_task = None;
             self.flattener_running = false;
+            if self.agent_activity.as_ref().is_some_and(|a| a.active) {
+                self.agent_activity = None;
+                self.dirty_interp = true;
+                self.mark_frame_dirty();
+            }
             let msg = format!("Cancelled job: {}", job.label);
             self.push_toast(ToastLevel::Warning, msg);
         }
@@ -3985,7 +4191,7 @@ impl SeisWorkstation {
         );
         let crop_changed = self.vol_uploaded_crop != Some(cur_crop);
         if self.vol_render.enabled && (self.dirty_volume_3d || crop_changed) {
-            delta.volume_3d = Some(self.build_volume_3d_upload());
+            delta.volume_3d = Some(self.build_volume_3d_request());
             self.vol_uploaded_crop = Some(cur_crop);
             self.dirty_volume_3d = false;
         }
@@ -4628,7 +4834,7 @@ fn catmull_rom_w(t: f32) -> [f32; 4] {
     ]
 }
 
-/// Fast 2-pass separable Bicubic Catmull-Rom 2D slice upsampler for razor-sharp 2D seismic sections.
+/// Fast parallel 2-pass separable Bicubic Catmull-Rom 2D slice upsampler for razor-sharp 2D seismic sections.
 pub fn resample_slice_bicubic(
     src: &[f32],
     sw: usize,
@@ -4636,6 +4842,8 @@ pub fn resample_slice_bicubic(
     dw: usize,
     dh: usize,
 ) -> Vec<f32> {
+    use rayon::prelude::*;
+
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh {
         return vec![0.0; dw * dh];
     }
@@ -4643,32 +4851,43 @@ pub fn resample_slice_bicubic(
         return src[..sw * sh].to_vec();
     }
 
-    // Pass 1: Horizontal Catmull-Rom (sw x sh -> dw x sh)
-    let mut horiz = vec![0.0f32; dw * sh];
+    // Pass 1: Horizontal Catmull-Rom (sw x sh -> dw x sh), row-major & parallel across rows
     let sx_scale = if dw > 1 && sw > 1 {
         (sw - 1) as f32 / (dw - 1) as f32
     } else {
         0.0
     };
     let max_x = (sw - 1) as isize;
-    for dx in 0..dw {
-        let fx = dx as f32 * sx_scale;
-        let bx = fx.floor() as isize;
-        let w = catmull_rom_w(fx - bx as f32);
-        let x0 = (bx - 1).clamp(0, max_x) as usize;
-        let x1 = bx.clamp(0, max_x) as usize;
-        let x2 = (bx + 1).clamp(0, max_x) as usize;
-        let x3 = (bx + 2).clamp(0, max_x) as usize;
-        for y in 0..sh {
-            let row = y * sw;
-            horiz[y * dw + dx] = src[row + x0] * w[0]
-                + src[row + x1] * w[1]
-                + src[row + x2] * w[2]
-                + src[row + x3] * w[3];
-        }
-    }
+    let x_taps: Vec<(usize, usize, usize, usize, [f32; 4])> = (0..dw)
+        .map(|dx| {
+            let fx = dx as f32 * sx_scale;
+            let bx = fx.floor() as isize;
+            let w = catmull_rom_w(fx - bx as f32);
+            (
+                (bx - 1).clamp(0, max_x) as usize,
+                bx.clamp(0, max_x) as usize,
+                (bx + 1).clamp(0, max_x) as usize,
+                (bx + 2).clamp(0, max_x) as usize,
+                w,
+            )
+        })
+        .collect();
 
-    // Pass 2: Vertical Catmull-Rom (dw x sh -> dw x dh)
+    let mut horiz = vec![0.0f32; dw * sh];
+    horiz
+        .par_chunks_exact_mut(dw)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src[y * sw..(y + 1) * sw];
+            for (dx, &(x0, x1, x2, x3, w)) in x_taps.iter().enumerate() {
+                dst_row[dx] = src_row[x0] * w[0]
+                    + src_row[x1] * w[1]
+                    + src_row[x2] * w[2]
+                    + src_row[x3] * w[3];
+            }
+        });
+
+    // Pass 2: Vertical Catmull-Rom (dw x sh -> dw x dh), parallel across output rows
     let mut out = vec![0.0f32; dw * dh];
     let sy_scale = if dh > 1 && sh > 1 {
         (sh - 1) as f32 / (dh - 1) as f32
@@ -4676,21 +4895,19 @@ pub fn resample_slice_bicubic(
         0.0
     };
     let max_y = (sh - 1) as isize;
-    for dy in 0..dh {
-        let fy = dy as f32 * sy_scale;
-        let by = fy.floor() as isize;
-        let w = catmull_rom_w(fy - by as f32);
-        let r0 = (by - 1).clamp(0, max_y) as usize * dw;
-        let r1 = by.clamp(0, max_y) as usize * dw;
-        let r2 = (by + 1).clamp(0, max_y) as usize * dw;
-        let r3 = (by + 2).clamp(0, max_y) as usize * dw;
-        let dst_row = dy * dw;
-        for dx in 0..dw {
-            out[dst_row + dx] = horiz[r0 + dx] * w[0]
-                + horiz[r1 + dx] * w[1]
-                + horiz[r2 + dx] * w[2]
-                + horiz[r3 + dx] * w[3];
-        }
-    }
+    out.par_chunks_exact_mut(dw)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let fy = dy as f32 * sy_scale;
+            let by = fy.floor() as isize;
+            let w = catmull_rom_w(fy - by as f32);
+            let r0 = &horiz[(by - 1).clamp(0, max_y) as usize * dw..][..dw];
+            let r1 = &horiz[by.clamp(0, max_y) as usize * dw..][..dw];
+            let r2 = &horiz[(by + 1).clamp(0, max_y) as usize * dw..][..dw];
+            let r3 = &horiz[(by + 2).clamp(0, max_y) as usize * dw..][..dw];
+            for dx in 0..dw {
+                dst_row[dx] = r0[dx] * w[0] + r1[dx] * w[1] + r2[dx] * w[2] + r3[dx] * w[3];
+            }
+        });
     out
 }

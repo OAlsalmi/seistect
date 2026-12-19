@@ -5892,6 +5892,8 @@ dependencies = [
  "seis-core",
  "seis-interp",
  "seis-io",
+ "seis-ops",
+ "seis-runtime",
  "serde",
  "serde_json",
  "tokio",
@@ -5910,6 +5912,7 @@ dependencies = [
  "rustfft",
  "seis-core",
  "seis-io",
+ "seis-ops",
  "serde",
  "thiserror 2.0.21",
  "wgpu",
@@ -5938,6 +5941,7 @@ dependencies = [
  "gpui-component-assets",
  "image",
  "log",
+ "rayon",
  "rfd",
  "rustfft",
  "seis-agent",
@@ -5945,7 +5949,9 @@ dependencies = [
  "seis-core",
  "seis-interp",
  "seis-io",
+ "seis-ops",
  "seis-render",
+ "seis-runtime",
  "serde",
  "serde_json",
  "smallvec",
@@ -5958,6 +5964,7 @@ dependencies = [
  "glam",
  "seis-core",
  "seis-io",
+ "seis-ops",
  "serde",
  "serde_json",
 ]
@@ -5978,6 +5985,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "seis-ops"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "rayon",
+ "seis-core",
+ "seis-io",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "seis-render"
 version = "0.1.0"
 dependencies = [
@@ -5990,6 +6010,21 @@ dependencies = [
  "seis-core",
  "serde",
  "wgpu",
+]
+
+[[package]]
+name = "seis-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-channel 2.5.0",
+ "seis-attrib",
+ "seis-core",
+ "seis-interp",
+ "seis-io",
+ "seis-ops",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

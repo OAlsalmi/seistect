@@ -11,17 +11,18 @@ use seis_attrib::{
 use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
     EvidenceItem, FaultExtractParams, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
-    GeologicalStructure, GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState,
-    Horizon3D, HorizonAttrMode, HorizonTracker, InterpGridRegion, PointSet3D, Polygon3D, SeedPoint,
-    StructureRenderMode, StructureScanMode, StructureScanParams, StructureStatus, TrackEvent,
-    TrackerConfig, WellBore, canonical_kind_label, compute_isopach, compute_polygon_roi_stats,
-    compute_well_tie_oracle, default_color_for_structure_kind, detect_gas_dhi_anomalies,
-    detect_horizon_closures, detect_salt_diapirs, evaluate_attribute_qc_stop_gate,
-    extract_fault_surfaces, extract_geobodies, extract_horizon_attribute,
-    extract_horizon_rgb_probe, extract_stratal_rgb_probe, generate_synthetic_pointsets,
-    generate_synthetic_wells, run_autonomous_discovery_scan, run_frequency_sweep_forward_model,
-    seismic_structure_scan, verify_horizon_oracle, verify_rgt_oracle,
-    verify_slice_parameter_stability,
+    GeologicalStructure, GeologicalSynthesis, GeometryRef, GridAlgorithm, GridInterpMode,
+    GridScope, HighlightState, Horizon3D, HorizonAttrMode, HorizonGridConfig, HorizonTracker,
+    InterpGridRegion, PointSet3D, Polygon3D, SeedPoint, StructureRenderMode, StructureScanMode,
+    StructureScanParams, StructureStatus, TrackEvent, TrackerConfig, WellBore,
+    canonical_kind_label, compute_isopach, compute_polygon_roi_stats, compute_well_tie_oracle,
+    default_color_for_structure_kind, detect_gas_dhi_anomalies, detect_horizon_closures,
+    detect_salt_diapirs, evaluate_attribute_qc_stop_gate, extract_fault_surfaces,
+    extract_geobodies, extract_horizon_attribute, extract_horizon_rgb_probe,
+    extract_stratal_rgb_probe, generate_synthetic_pointsets, generate_synthetic_wells,
+    grid_horizon, intersect_fault_with_horizon, run_autonomous_discovery_scan,
+    run_frequency_sweep_forward_model, seismic_structure_scan, verify_horizon_oracle,
+    verify_rgt_oracle, verify_slice_parameter_stability,
 };
 use seis_io::{
     InMemoryVolume, SyntheticConfig, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
@@ -37,20 +38,7 @@ use crate::probes::{
 };
 use crate::undo::{WorkspaceSnapshot, WorkspaceUndoStack};
 
-/// 4-tier safety classification so Read-Only (`Ask`) mode allows harmless UI navigation &
-/// visual spotlighting while protecting interpretation data and disk/shell actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SafetyTier {
-    /// Pure read / stats / query / oracle verification.
-    ReadOnly,
-    /// Visual navigation, camera, slice focus, spotlighting, display toggles (safe in Ask/RO mode).
-    UiNavigation,
-    /// Reversible interpretation or derived-attribute mutation (checkpointed in Undo stack).
-    InterpretationEdit,
-    /// Object deletion, disk export/save, or external side effects.
-    DestructiveOrDisk,
-}
+pub use seis_ops::SafetyTier;
 
 /// Replayable provenance entry recording every human or autonomous-agent action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,10 +490,51 @@ pub enum AgentCommand {
         max_bodies: Option<usize>,
         max_closures: Option<usize>,
     },
+    /// OpendTect/Petrel-grade fault-aware horizon gridding & interpolation (Minimum Curvature,
+    /// Delaunay TIN, or Fault-Aware IDW) with scope/hole-size/fault-barrier controls.
+    GridHorizon {
+        horizon_name: String,
+        algorithm: Option<String>,
+        scope: Option<String>,
+        max_hole_size: Option<usize>,
+        max_search_radius: Option<f32>,
+        tension: Option<f32>,
+        idw_power: Option<f32>,
+        respect_faults: Option<bool>,
+        max_fault_tear: Option<f32>,
+        polygon_name: Option<String>,
+        despike_before: Option<bool>,
+        smooth_passes: Option<usize>,
+        snap_to_seismic: Option<bool>,
+        event: Option<String>,
+        create_copy: Option<bool>,
+    },
+    /// Compute exact 3D Fault-Plane × Horizon cutoffs, footwall/hanging-wall traces, throw, heave,
+    /// dip/strike kinematics, and optionally materialize closed Fault Heave Polygons.
+    ComputeFaultHorizonCutoffs {
+        horizon_name: String,
+        fault_name: Option<String>,
+        save_heave_polygons: Option<bool>,
+    },
     /// Export a self-contained HTML + Markdown geological interpretation report (with viewport PNGs).
     ExportReport {
         output_dir: Option<String>,
         title: Option<String>,
+    },
+    /// Discover all registered Rust, wgpu, and hot-loaded Mojo ABI v3/v1 operators + JSON schemas.
+    ListOperators {
+        category: Option<String>,
+        backend: Option<String>,
+    },
+    /// Execute ANY registered operator (Rust CPU, wgpu GPU, or hot-loaded Mojo ABI v3/v1)
+    /// through the unified `RuntimeCatalog` + `JobManager` pipeline with cancel & progress bar.
+    RunOperator {
+        operator_id: String,
+        inputs: Option<serde_json::Value>,
+        params: Option<serde_json::Value>,
+        output_name: Option<String>,
+        activate: bool,
+        backend_policy: Option<String>,
     },
 }
 
@@ -531,7 +560,8 @@ impl AgentCommand {
             | Self::GetProvenanceLog
             | Self::CaptureLiveViewport { .. }
             | Self::GetLiveUiState
-            | Self::QuerySeismic { .. } => SafetyTier::ReadOnly,
+            | Self::QuerySeismic { .. }
+            | Self::ListOperators { .. } => SafetyTier::ReadOnly,
 
             Self::FocusGrid { .. }
             | Self::SetCamera { .. }
@@ -575,6 +605,17 @@ impl AgentCommand {
                 }
             }
 
+            Self::ComputeFaultHorizonCutoffs {
+                save_heave_polygons,
+                ..
+            } => {
+                if *save_heave_polygons == Some(true) {
+                    SafetyTier::InterpretationEdit
+                } else {
+                    SafetyTier::ReadOnly
+                }
+            }
+
             Self::ExportArtifact { .. }
             | Self::SaveProject { .. }
             | Self::ExportReport { .. } => SafetyTier::DestructiveOrDisk,
@@ -584,6 +625,7 @@ impl AgentCommand {
             | Self::ComputeAttributeVolume { .. }
             | Self::SeedAndTrackHorizon { .. }
             | Self::InterpretGrid { .. }
+            | Self::GridHorizon { .. }
             | Self::ExtractGeobodies { .. }
             | Self::RunDiscoveryScan
             | Self::ReviewHypothesis { .. }
@@ -594,7 +636,8 @@ impl AgentCommand {
             | Self::ExtractFaults { .. }
             | Self::FindClosures { .. }
             | Self::DetectSaltAndDhi { .. }
-            | Self::InterpretFullSurvey { .. } => SafetyTier::InterpretationEdit,
+            | Self::InterpretFullSurvey { .. }
+            | Self::RunOperator { .. } => SafetyTier::InterpretationEdit,
         }
     }
 
@@ -661,7 +704,11 @@ impl AgentCommand {
             Self::FindClosures { .. } => "find_closures",
             Self::DetectSaltAndDhi { .. } => "detect_salt_and_dhi",
             Self::InterpretFullSurvey { .. } => "interpret_full_survey",
+            Self::GridHorizon { .. } => "grid_horizon",
+            Self::ComputeFaultHorizonCutoffs { .. } => "fault_horizon_cutoffs",
             Self::ExportReport { .. } => "export_report",
+            Self::ListOperators { .. } => "list_operators",
+            Self::RunOperator { .. } => "run_operator",
         }
     }
 }
@@ -1215,7 +1262,12 @@ impl<'a> DomainViewMut<'a> {
                     xl_idx: sx,
                     z_idx: snapped,
                 });
-                let picks = HorizonTracker::track_from_seeds(&brick, &mut h, &cfg);
+                let picks = HorizonTracker::track_from_seeds_with_faults(
+                    &brick,
+                    &mut h,
+                    self.faults,
+                    &cfg,
+                );
                 let oracle = verify_horizon_oracle(&h, &brick, &s, self.wells, self.horizons);
                 if let Some(slot) = self
                     .horizons
@@ -4082,6 +4134,201 @@ impl<'a> DomainViewMut<'a> {
                 })
             }
 
+            AgentCommand::GridHorizon {
+                horizon_name,
+                algorithm,
+                scope,
+                max_hole_size,
+                max_search_radius,
+                tension,
+                idw_power,
+                respect_faults,
+                max_fault_tear,
+                polygon_name,
+                despike_before,
+                smooth_passes,
+                snap_to_seismic,
+                event,
+                create_copy,
+            } => {
+                let idx = self
+                    .horizons
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(&horizon_name))
+                    .ok_or_else(|| format!("Horizon '{horizon_name}' not found"))?;
+                let poly_mask = if let Some(ref pn) = polygon_name {
+                    Some(
+                        self.polygons
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(pn))
+                            .ok_or_else(|| format!("Polygon '{pn}' not found"))?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let parsed_scope = match scope.as_deref() {
+                    Some(s) => GridScope::parse(s),
+                    None if poly_mask.is_some() => GridScope::InsidePolygon,
+                    None => GridScope::OnlyHoles,
+                };
+                let snap_event = match event.as_deref().unwrap_or("peak").to_ascii_lowercase().as_str() {
+                    "trough" => TrackEvent::Trough,
+                    "zero_pos" | "zero_crossing_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+                    "zero_neg" | "zero_crossing_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+                    _ => TrackEvent::Peak,
+                };
+                let cfg = HorizonGridConfig {
+                    algorithm: algorithm
+                        .as_deref()
+                        .map(GridAlgorithm::parse)
+                        .unwrap_or(GridAlgorithm::MinimumCurvature),
+                    scope: parsed_scope,
+                    max_hole_size: max_hole_size.or(Some(2500)),
+                    max_search_radius: max_search_radius.unwrap_or(48.0),
+                    tension: tension.unwrap_or(0.25),
+                    idw_power: idw_power.unwrap_or(2.0),
+                    respect_faults: respect_faults.unwrap_or(true),
+                    max_fault_tear: max_fault_tear.unwrap_or(5.5),
+                    despike_before: despike_before.unwrap_or(true),
+                    smooth_passes: smooth_passes.unwrap_or(0),
+                    snap_to_seismic: snap_to_seismic.unwrap_or(false),
+                    snap_event,
+                };
+                let raw = self.volumes.primary_raw().clone();
+                let survey = raw.store.survey().clone();
+                let need_brick = cfg.snap_to_seismic
+                    || (survey.n_il() * survey.n_xl() * survey.n_z() <= 16_000_000);
+                let brick_opt = need_brick.then(|| raw.store.read_brick(TrcKeyZSampling::full(&survey)));
+                let before = self.snapshot();
+                let mut target_h = self.horizons[idx].clone();
+                let copy = create_copy.unwrap_or(false);
+                if copy {
+                    target_h.name = format!("{} (Gridded)", target_h.name);
+                }
+                let report = grid_horizon(
+                    &mut target_h,
+                    &survey,
+                    self.faults,
+                    poly_mask.as_ref(),
+                    brick_opt.as_ref(),
+                    &cfg,
+                    None,
+                    None,
+                )?;
+                let oracle = brick_opt
+                    .as_ref()
+                    .map(|b| verify_horizon_oracle(&target_h, b, &survey, self.wells, self.horizons));
+                if copy {
+                    self.horizons.push(target_h);
+                } else {
+                    self.horizons[idx] = target_h;
+                }
+                self.undo.push(
+                    format!("Grid horizon '{}' ({})", report.horizon_name, report.algorithm),
+                    None,
+                    before,
+                );
+                flags.interp_changed = true;
+                self.record_provenance(
+                    actor,
+                    "grid_horizon",
+                    format!(
+                        "Gridded '{}' ({}, {}, +{} cells -> {:.1}% cov, {} fault barriers)",
+                        report.horizon_name,
+                        report.algorithm,
+                        report.scope,
+                        report.cells_filled,
+                        report.coverage_after_pct,
+                        report.active_fault_barriers
+                    ),
+                    report.elapsed_ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "created_copy": copy,
+                    "report": report,
+                    "oracle": oracle,
+                })
+            }
+
+            AgentCommand::ComputeFaultHorizonCutoffs {
+                horizon_name,
+                fault_name,
+                save_heave_polygons,
+            } => {
+                let h = self
+                    .horizons
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(&horizon_name))
+                    .ok_or_else(|| format!("Horizon '{horizon_name}' not found"))?
+                    .clone();
+                let survey = self.volumes.primary_raw().store.survey().clone();
+                let target_faults: Vec<FaultSurface> = if let Some(ref fname) = fault_name {
+                    let f = self
+                        .faults
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(fname))
+                        .ok_or_else(|| format!("Fault '{fname}' not found"))?
+                        .clone();
+                    vec![f]
+                } else {
+                    self.faults.iter().filter(|f| f.visible).cloned().collect()
+                };
+                let mut cutoffs = Vec::new();
+                let mut saved_polygons = Vec::new();
+                let save_polys = save_heave_polygons.unwrap_or(false);
+                let before = save_polys.then(|| self.snapshot());
+
+                for flt in &target_faults {
+                    if let Some(c) = intersect_fault_with_horizon(flt, &h, &survey) {
+                        if save_polys && let Some(poly) = c.to_polygon_3d(flt.color) {
+                            let pname = poly.name.clone();
+                            if let Some(slot) = self
+                                .polygons
+                                .iter_mut()
+                                .find(|p| p.name.eq_ignore_ascii_case(&pname))
+                            {
+                                *slot = poly;
+                            } else {
+                                self.polygons.push(poly);
+                            }
+                            saved_polygons.push(pname);
+                        }
+                        cutoffs.push(c);
+                    }
+                }
+                if !saved_polygons.is_empty() {
+                    if let Some(snap) = before {
+                        self.undo.push(
+                            format!("Save {} fault heave polygon(s) on '{}'", saved_polygons.len(), h.name),
+                            None,
+                            snap,
+                        );
+                    }
+                    flags.interp_changed = true;
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "fault_horizon_cutoffs",
+                    format!(
+                        "Computed {} fault-horizon cutoff(s) on '{}'",
+                        cutoffs.len(),
+                        h.name
+                    ),
+                    ms,
+                );
+                json!({
+                    "execution_mode": execution_mode,
+                    "horizon_name": h.name,
+                    "cutoff_count": cutoffs.len(),
+                    "saved_polygons": saved_polygons,
+                    "cutoffs": cutoffs,
+                    "elapsed_ms": ms,
+                })
+            }
+
             AgentCommand::ExportReport { output_dir, title } => {
                 let dir = output_dir
                     .filter(|s| !s.trim().is_empty())
@@ -4122,6 +4369,141 @@ impl<'a> DomainViewMut<'a> {
                     "image_count": out.image_paths.len(),
                 })
             }
+
+            AgentCommand::ListOperators { category, backend } => {
+                let catalog = seis_runtime::build_default_catalog(None);
+                let cat_f = category.as_deref().and_then(parse_op_category);
+                let bk_f = backend.as_deref().and_then(parse_backend_kind);
+                let items: Vec<serde_json::Value> = catalog
+                    .catalog(cat_f, bk_f)
+                    .into_iter()
+                    .map(catalog_entry_to_json)
+                    .collect();
+                json!({
+                    "execution_mode": execution_mode,
+                    "count": items.len(),
+                    "operators": items,
+                })
+            }
+
+            AgentCommand::RunOperator {
+                operator_id,
+                inputs,
+                params,
+                output_name,
+                activate,
+                backend_policy,
+            } => {
+                let catalog = seis_runtime::build_default_catalog(None);
+                let req = build_operator_request_from_json(
+                    &catalog,
+                    &operator_id,
+                    inputs.as_ref(),
+                    params.as_ref(),
+                    output_name,
+                    activate,
+                    backend_policy.as_deref(),
+                )?;
+                let op = catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                );
+                op.validate(&req, &ws).map_err(|e| e.to_string())?;
+                let ctx = seis_ops::ExecContext::default();
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+
+                if delta.needs_undo_snapshot() {
+                    let snap = self.snapshot();
+                    self.undo.push(&delta.operator_label, None, snap);
+                }
+
+                let mut vol_ids = Vec::new();
+                for out in delta.upsert_volumes.drain(..) {
+                    let id = self.volumes.upsert(
+                        out.name,
+                        out.role,
+                        out.storage_label,
+                        out.provenance,
+                        out.store,
+                    );
+                    vol_ids.push(id.0);
+                    flags.volumes_changed = true;
+                }
+                if activate && let Some(&first_id) = vol_ids.first() {
+                    self.volumes.set_active(VolumeId(first_id));
+                }
+                for hor in delta.upsert_horizons.drain(..) {
+                    if let Some(slot) = self
+                        .horizons
+                        .iter_mut()
+                        .find(|h| h.name.eq_ignore_ascii_case(&hor.name))
+                    {
+                        *slot = hor;
+                    } else {
+                        self.horizons.push(hor);
+                    }
+                    flags.interp_changed = true;
+                }
+                for flt in delta.upsert_faults.drain(..) {
+                    if let Some(slot) = self
+                        .faults
+                        .iter_mut()
+                        .find(|f| f.name.eq_ignore_ascii_case(&flt.name))
+                    {
+                        *slot = flt;
+                    } else {
+                        self.faults.push(flt);
+                    }
+                    flags.interp_changed = true;
+                }
+                for poly in delta.upsert_polygons.drain(..) {
+                    if let Some(slot) = self
+                        .polygons
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(&poly.name))
+                    {
+                        *slot = poly;
+                    } else {
+                        self.polygons.push(poly);
+                    }
+                    flags.interp_changed = true;
+                }
+                if let Some(bodies) = delta.replace_geobodies.take() {
+                    *self.geobodies = bodies;
+                    flags.geobodies_changed = true;
+                }
+                for gb in delta.upsert_geobodies.drain(..) {
+                    self.geobodies.push(gb);
+                    flags.geobodies_changed = true;
+                }
+                if let Some(hyps) = delta.replace_hypotheses.take() {
+                    *self.hypotheses = hyps;
+                    flags.hypotheses_changed = true;
+                }
+
+                self.record_provenance(
+                    actor,
+                    "run_operator",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                    if !vol_ids.is_empty() {
+                        obj.insert("volume_ids".into(), json!(vol_ids));
+                    }
+                }
+                delta.report_json
+            }
         };
         Ok((val, flags))
     }
@@ -4148,4 +4530,125 @@ fn parse_hex_rgba(raw: &str) -> Option<[f32; 4]> {
     } else {
         None
     }
+}
+
+pub fn parse_op_category(s: &str) -> Option<seis_ops::OperatorCategory> {
+    use seis_ops::OperatorCategory;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "amplitude" | "amplitude_energy" => Some(OperatorCategory::AmplitudeEnergy),
+        "frequency" | "frequency_waveform" => Some(OperatorCategory::FrequencyWaveform),
+        "geometry" | "geometry_continuity" => Some(OperatorCategory::GeometryContinuity),
+        "structural" | "faults" => Some(OperatorCategory::Structural),
+        "surface" | "horizon" | "horizons" => Some(OperatorCategory::Surface),
+        "flattening" | "rgt" => Some(OperatorCategory::Flattening),
+        "detection" | "geobodies" => Some(OperatorCategory::Detection),
+        "well" | "wells" | "well_logs" => Some(OperatorCategory::WellLogs),
+        "qc" | "quality_control" => Some(OperatorCategory::QualityControl),
+        "io" => Some(OperatorCategory::Io),
+        "custom" | "mojo" | "plugin" => Some(OperatorCategory::Custom),
+        _ => None,
+    }
+}
+
+pub fn parse_backend_kind(s: &str) -> Option<seis_ops::BackendKind> {
+    use seis_ops::BackendKind;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rust_cpu" | "cpu" => Some(BackendKind::RustCpu),
+        "wgpu" | "wgpu_compute" | "gpu" => Some(BackendKind::WgpuCompute),
+        "mojo" | "mojo_cpu" => Some(BackendKind::MojoCpu),
+        "mojo_gpu" => Some(BackendKind::MojoGpu),
+        "subprocess" => Some(BackendKind::Subprocess),
+        _ => None,
+    }
+}
+
+pub fn parse_backend_policy(s: Option<&str>) -> seis_ops::BackendPolicy {
+    use seis_ops::{BackendKind, BackendPolicy};
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("prefer_mojo") => BackendPolicy::PreferMojo,
+        Some("prefer_gpu") => BackendPolicy::PreferGpu,
+        Some("rust_cpu") => BackendPolicy::Force(BackendKind::RustCpu),
+        Some("mojo_cpu") => BackendPolicy::Force(BackendKind::MojoCpu),
+        Some("mojo_gpu") => BackendPolicy::Force(BackendKind::MojoGpu),
+        Some("wgpu_compute") => BackendPolicy::Force(BackendKind::WgpuCompute),
+        _ => BackendPolicy::AutoFastest,
+    }
+}
+
+pub fn catalog_entry_to_json(entry: seis_ops::CatalogEntry) -> serde_json::Value {
+    let params_schema = entry.descriptor.params_json_schema();
+    json!({
+        "id": entry.descriptor.id.as_str(),
+        "name": entry.descriptor.name,
+        "category": entry.descriptor.category.label(),
+        "description": entry.descriptor.description,
+        "execution": entry.descriptor.execution,
+        "inputs": entry.descriptor.inputs,
+        "outputs": entry.descriptor.outputs,
+        "params_schema": params_schema,
+        "aliases": entry.descriptor.aliases,
+        "available_backends": entry.available_backends,
+        "backend_labels": entry.backend_labels,
+        "is_plugin": entry.is_plugin,
+    })
+}
+
+pub fn build_operator_request_from_json(
+    catalog: &seis_runtime::RuntimeCatalog,
+    operator_id: &str,
+    inputs_json: Option<&serde_json::Value>,
+    params_json: Option<&serde_json::Value>,
+    output_name: Option<String>,
+    activate: bool,
+    backend_policy: Option<&str>,
+) -> Result<seis_runtime::OperatorRequest, String> {
+    let policy = parse_backend_policy(backend_policy);
+    let op = catalog
+        .resolve_operator(operator_id, policy)
+        .map_err(|e| e.to_string())?;
+    let desc = op.descriptor();
+    let params = match params_json {
+        Some(v) => seis_ops::ParamMap::from_json_validated(v, &desc.params)
+            .map_err(|e| e.to_string())?,
+        None => seis_ops::ParamMap::defaults_for(&desc.params),
+    };
+    let mut req = seis_runtime::OperatorRequest::new(desc.id.clone())
+        .with_params(params)
+        .activate(activate)
+        .with_backend_policy(policy);
+    if let Some(name) = output_name {
+        req = req.with_output_name(name);
+    }
+    if let Some(obj) = inputs_json.and_then(|v| v.as_object()) {
+        for (port_key, val) in obj {
+            let port_kind = desc
+                .inputs
+                .iter()
+                .find(|p| p.key == *port_key)
+                .map(|p| p.kind);
+            let binding = if let Some(id) = val.as_u64() {
+                seis_runtime::InputBinding::Volume { id: id as usize }
+            } else if let Some(s) = val.as_str() {
+                match port_kind {
+                    Some(seis_ops::PortKind::Horizon | seis_ops::PortKind::Grid2D) => {
+                        seis_runtime::InputBinding::Horizon { name: s.to_string() }
+                    }
+                    Some(seis_ops::PortKind::FaultSet) => {
+                        seis_runtime::InputBinding::Fault { name: s.to_string() }
+                    }
+                    Some(seis_ops::PortKind::Polygon) => {
+                        seis_runtime::InputBinding::Polygon { name: s.to_string() }
+                    }
+                    Some(seis_ops::PortKind::Well) => {
+                        seis_runtime::InputBinding::Well { name: s.to_string() }
+                    }
+                    _ => seis_runtime::InputBinding::VolumeName { name: s.to_string() },
+                }
+            } else {
+                continue;
+            };
+            req = req.with_input(port_key.clone(), binding);
+        }
+    }
+    Ok(req)
 }

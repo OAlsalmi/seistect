@@ -38,14 +38,21 @@ fn trim_sub_brick(
     out
 }
 
-fn set_progress(progress_pct: Option<&AtomicU32>, done: usize, total: usize) {
+fn set_progress_range(
+    progress_pct: Option<&AtomicU32>,
+    done: usize,
+    total: usize,
+    pct_start: u32,
+    pct_end: u32,
+) {
     if let Some(p) = progress_pct {
+        let span = pct_end.saturating_sub(pct_start);
         let pct = if total == 0 {
-            100
+            pct_end
         } else {
-            ((done.saturating_mul(100)) / total).min(100) as u32
+            pct_start + ((done.saturating_mul(span as usize)) / total).min(span as usize) as u32
         };
-        p.store(pct, Ordering::Relaxed);
+        p.store(pct.min(100), Ordering::Relaxed);
     }
 }
 
@@ -73,7 +80,7 @@ pub fn compute_attribute_to_sbrk(
     let (il_pad, xl_pad, z_pad) = kind.stepout();
     let full_z = kind.needs_full_z();
     let mut done_bricks = 0usize;
-    set_progress(progress_pct, 0, total_bricks);
+    set_progress_range(progress_pct, 0, total_bricks, 0, 85);
 
     for bi in 0..bi_n {
         for bx in 0..bx_n {
@@ -122,7 +129,7 @@ pub fn compute_attribute_to_sbrk(
                         .write_brick(bi, bx, bz, &trimmed)
                         .map_err(|e| e.to_string())?;
                     done_bricks += 1;
-                    set_progress(progress_pct, done_bricks, total_bricks);
+                    set_progress_range(progress_pct, done_bricks, total_bricks, 0, 85);
                 }
             } else {
                 for bz in 0..bz_n {
@@ -147,14 +154,16 @@ pub fn compute_attribute_to_sbrk(
                         .write_brick(bi, bx, bz, &trimmed)
                         .map_err(|e| e.to_string())?;
                     done_bricks += 1;
-                    set_progress(progress_pct, done_bricks, total_bricks);
+                    set_progress_range(progress_pct, done_bricks, total_bricks, 0, 85);
                 }
             }
         }
     }
 
-    set_progress(progress_pct, total_bricks, total_bricks);
-    writer.finish().map_err(|e| e.to_string())
+    set_progress_range(progress_pct, total_bricks, total_bricks, 0, 85);
+    writer
+        .finish_with_progress(cancel, progress_pct, 85, 100)
+        .map_err(|e| e.to_string())
 }
 
 /// Out-of-core streaming 3D Gradient Structure Tensor Dip & Coherence computation writing all 5
@@ -187,7 +196,7 @@ pub fn compute_gst_dip_set_to_sbrk(
     let pad_xy = cfg.smooth_xy * 2 + 2;
     let pad_z = cfg.smooth_z * 2 + 2;
     let mut done_bricks = 0usize;
-    set_progress(progress_pct, 0, total_bricks);
+    set_progress_range(progress_pct, 0, total_bricks, 0, 80);
 
     for bi in 0..bi_n {
         for bx in 0..bx_n {
@@ -221,18 +230,55 @@ pub fn compute_gst_dip_set_to_sbrk(
                     .map_err(|e| e.to_string())?;
 
                 done_bricks += 1;
-                set_progress(progress_pct, done_bricks, total_bricks);
+                set_progress_range(progress_pct, done_bricks, total_bricks, 0, 80);
             }
         }
     }
 
-    set_progress(progress_pct, total_bricks, total_bricks);
+    set_progress_range(progress_pct, total_bricks, total_bricks, 0, 80);
+    let dip_il = match w_il.finish_with_progress(cancel, progress_pct, 80, 84) {
+        Ok(v) => v,
+        Err(e) => {
+            w_xl.abort();
+            w_mag.abort();
+            w_coh.abort();
+            w_ch.abort();
+            return Err(e.to_string());
+        }
+    };
+    let dip_xl = match w_xl.finish_with_progress(cancel, progress_pct, 84, 88) {
+        Ok(v) => v,
+        Err(e) => {
+            w_mag.abort();
+            w_coh.abort();
+            w_ch.abort();
+            return Err(e.to_string());
+        }
+    };
+    let dip_magnitude = match w_mag.finish_with_progress(cancel, progress_pct, 88, 92) {
+        Ok(v) => v,
+        Err(e) => {
+            w_coh.abort();
+            w_ch.abort();
+            return Err(e.to_string());
+        }
+    };
+    let coherence = match w_coh.finish_with_progress(cancel, progress_pct, 92, 96) {
+        Ok(v) => v,
+        Err(e) => {
+            w_ch.abort();
+            return Err(e.to_string());
+        }
+    };
+    let chaos = w_ch
+        .finish_with_progress(cancel, progress_pct, 96, 100)
+        .map_err(|e| e.to_string())?;
     Ok(BrickedGstDipSet {
-        dip_il: w_il.finish().map_err(|e| e.to_string())?,
-        dip_xl: w_xl.finish().map_err(|e| e.to_string())?,
-        dip_magnitude: w_mag.finish().map_err(|e| e.to_string())?,
-        coherence: w_coh.finish().map_err(|e| e.to_string())?,
-        chaos: w_ch.finish().map_err(|e| e.to_string())?,
+        dip_il,
+        dip_xl,
+        dip_magnitude,
+        coherence,
+        chaos,
     })
 }
 
@@ -254,7 +300,7 @@ pub fn compute_dip_steered_median_to_sbrk(
     let pad_xy = radius_xy + dip_cfg.smooth_xy * 2 + 2;
     let pad_z = (radius_xy * 3).max(dip_cfg.smooth_z * 2 + 2);
     let mut done_bricks = 0usize;
-    set_progress(progress_pct, 0, total_bricks);
+    set_progress_range(progress_pct, 0, total_bricks, 0, 85);
 
     for bi in 0..bi_n {
         for bx in 0..bx_n {
@@ -282,13 +328,15 @@ pub fn compute_dip_steered_median_to_sbrk(
                     .write_brick(bi, bx, bz, &trimmed)
                     .map_err(|e| e.to_string())?;
                 done_bricks += 1;
-                set_progress(progress_pct, done_bricks, total_bricks);
+                set_progress_range(progress_pct, done_bricks, total_bricks, 0, 85);
             }
         }
     }
 
-    set_progress(progress_pct, total_bricks, total_bricks);
-    writer.finish().map_err(|e| e.to_string())
+    set_progress_range(progress_pct, total_bricks, total_bricks, 0, 85);
+    writer
+        .finish_with_progress(cancel, progress_pct, 85, 100)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -718,9 +718,11 @@ impl SeisWorkstation {
             }
         }
 
-        // Precompute nearby fault stick segments
+        // Precompute nearby fault stick segments (vertical sections) OR continuous 3D fault-plane
+        // intersection traces / heave cutoffs (2D Horizon Map & Z-Slice Map!)
         let mut fault_lines: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
         if show_overlays && !well_composite {
+            let active_hor = self.horizons.get(self.active_horizon);
             for (f_i, flt) in self.faults.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -730,6 +732,46 @@ impl SeisWorkstation {
                     continue;
                 }
                 let col = rgba_f32_to_hex(flt.color);
+                if is_map {
+                    let mut added_continuous = false;
+                    // On Horizon Structure / Attribute maps, draw exact 3D fault-horizon cutoffs!
+                    if map_mode != Map2DMode::ZSlice
+                        && let Some(hor) = active_hor
+                        && let Some(cutoff) =
+                            seis_interp::intersect_fault_with_horizon(flt, hor, &survey)
+                    {
+                        let trace: Vec<(f32, f32)> = cutoff
+                            .trace_points
+                            .iter()
+                            .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                            .collect();
+                        if trace.len() >= 2 {
+                            fault_lines.push((col, trace));
+                            added_continuous = true;
+                        }
+                        if cutoff.heave_polygon.len() >= 3 {
+                            let mut poly_uv: Vec<(f32, f32)> = cutoff
+                                .heave_polygon
+                                .iter()
+                                .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                                .collect();
+                            poly_uv.push(poly_uv[0]);
+                            fault_lines.push((col, poly_uv));
+                        }
+                    } else if let Some(mesh) = flt.build_grid_mesh(6, 20) {
+                        // On Z-Slice Map, slice the continuous 3D fault mesh at current Z!
+                        for (a, b) in mesh.slice_at_z(self.z_idx as f32) {
+                            fault_lines.push((
+                                col,
+                                vec![(a[1] / n_xl_m1, a[0] / n_il_m1), (b[1] / n_xl_m1, b[0] / n_il_m1)],
+                            ));
+                            added_continuous = true;
+                        }
+                    }
+                    if added_continuous {
+                        continue;
+                    }
+                }
                 for stick in &flt.sticks {
                     let mut seg = Vec::new();
                     for pt in &stick.points {

@@ -215,9 +215,52 @@ fn write_f32_slice(path: &Path, data: &[f32]) -> Result<(), String> {
 }
 
 impl SeisWorkstation {
-    /// Launch the user's Mojo-accelerated 3D Flattening & RGT solver on a background OS thread
-    /// so the 3D viewport stays 100% responsive while solving.
+    /// Launch 3D Flattening & RGT — preferring a mounted native Mojo/C Plugin ABI v3 flattener
+    /// (`mojo.rgt.native_flatten` / `seis.rgt.hale_flatten`, zero Python overhead, zero temp `.f32`
+    /// files, live cancel & progress) and falling back cleanly to the Python/Pixi bridge otherwise.
     pub fn run_3d_flattening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Native ABI v3 zero-copy plugin path (runs through multi-lane JobManager!).
+        for native_id in ["seis.rgt.hale_flatten", "mojo.rgt.native_flatten"] {
+            if self
+                .op_catalog
+                .resolve_operator(native_id, self.op_backend_policy)
+                .is_ok()
+            {
+                let mut p = seis_ops::ParamMap::new();
+                p.insert(
+                    "sigma",
+                    seis_ops::ParamValue::Float(self.flattener_params.sigma1),
+                );
+                p.insert(
+                    "use_active_horizon_barrier",
+                    seis_ops::ParamValue::Bool(self.flattener_params.use_active_horizon_barrier),
+                );
+                let req = seis_runtime::OperatorRequest::new(native_id)
+                    .with_params(p)
+                    .activate(true)
+                    .with_backend_policy(self.op_backend_policy);
+                match self.submit_operator_job(
+                    req,
+                    seis_runtime::JobOrigin::UserUi,
+                    None,
+                    Some("3D Flattening (Native ABI v3)".into()),
+                    cx,
+                ) {
+                    Ok(_) => {
+                        self.flattener_log = format!(
+                            "Dispatched native Plugin ABI v3 flattener '{native_id}' via JobManager (zero temp files)."
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        self.flattener_log = format!("Native ABI v3 flattener error: {err}");
+                        self.push_toast(crate::state::ToastLevel::Error, format!("{err}"));
+                        return;
+                    }
+                }
+            }
+        }
+
         if self.flattener_running {
             return;
         }
@@ -254,6 +297,7 @@ impl SeisWorkstation {
         let params = self.flattener_params.clone();
         let job_label = format!("3D Flattening ({})", params.backend.label());
         let (job_id, cancel) = self.begin_bg_job(job_label, window, cx);
+        let progress = self.active_job_progress(job_id);
         self.flattener_running = true;
         self.flattener_log = format!(
             "Running {} ({}) on {}×{}×{} ({:.2}M voxels)...",
@@ -271,6 +315,12 @@ impl SeisWorkstation {
         let cache_root = self.project.cache_dir();
 
         thread::spawn(move || {
+            let set_pct = |v: u32| {
+                if let Some(ref p) = progress {
+                    p.store(v.min(100), Ordering::Relaxed);
+                }
+            };
+            set_pct(4);
             let job_dir = cache_root.join(format!(
                 "flatten_{}_{}",
                 std::process::id(),
@@ -284,10 +334,12 @@ impl SeisWorkstation {
                 if cancel_bg.load(Ordering::Relaxed) {
                     return Err("Cancelled by user".into());
                 }
+                set_pct(14);
                 std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
                 let in_path = job_dir.join("input.f32");
                 let out_dir = job_dir.join("out");
                 write_f32_slice(&in_path, &input_brick.data)?;
+                set_pct(22);
 
                 let barrier_path = if let Some(grid) = barrier_grid {
                     let bp = job_dir.join("barrier.f32");
@@ -327,6 +379,9 @@ impl SeisWorkstation {
                     .spawn()
                     .map_err(|e| format!("Failed to invoke flattener python: {e}"))?;
 
+                let solve_started = std::time::Instant::now();
+                let est_secs = ((n_il * n_xl * n_z) as f32 / 1_500_000.0).clamp(2.5, 90.0);
+                set_pct(25);
                 loop {
                     if cancel_bg.load(Ordering::Relaxed) {
                         let _ = child.kill();
@@ -335,7 +390,12 @@ impl SeisWorkstation {
                     }
                     match child.try_wait() {
                         Ok(Some(_)) => break,
-                        Ok(None) => thread::sleep(Duration::from_millis(80)),
+                        Ok(None) => {
+                            let elapsed = solve_started.elapsed().as_secs_f32();
+                            let frac = 1.0 - (-elapsed / est_secs).exp();
+                            set_pct(25 + (frac * 58.0) as u32);
+                            thread::sleep(Duration::from_millis(80));
+                        }
                         Err(e) => return Err(format!("Failed waiting for flattener: {e}")),
                     }
                 }
@@ -358,7 +418,9 @@ impl SeisWorkstation {
                     ));
                 }
 
+                set_pct(86);
                 let flattened_brick = read_f32_brick(&out_dir.join("flattened.f32"), n_il, n_xl, n_z)?;
+                set_pct(92);
                 let mut rgt_brick = read_f32_brick(&out_dir.join("rgt.f32"), n_il, n_xl, n_z)?;
                 // Convert RGT sample index into physical depth/time units for readable inspection
                 let z0 = survey.z.start;
@@ -366,11 +428,13 @@ impl SeisWorkstation {
                 for v in &mut rgt_brick.data {
                     *v = z0 + (*v) * dz;
                 }
+                set_pct(96);
                 let x1_brick = read_f32_brick(&out_dir.join("x1.f32"), n_il, n_xl, n_z)?;
                 let m_txt = std::fs::read_to_string(out_dir.join("metrics.json"))
                     .map_err(|e| e.to_string())?;
                 let metrics: FlattenerMetrics =
                     serde_json::from_str(&m_txt).map_err(|e| e.to_string())?;
+                set_pct(100);
 
                 Ok(FlattenerArtifacts {
                     survey,

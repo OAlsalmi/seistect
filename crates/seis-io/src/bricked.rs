@@ -1,8 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
@@ -23,10 +24,16 @@ const BRICK_FLAG_ZERO: u32 = 0;
 const BRICK_FLAG_RAW_F32: u32 = 1;
 const BRICK_FLAG_SHUFFLED_LZ4: u32 = 2;
 
-const MAX_CACHED_BRICKS: usize = 96;
+const CACHE_SHARDS: usize = 16;
+const MIN_CACHED_BRICKS: usize = 256;
+const MAX_CACHED_BRICKS_CAP: usize = 1024;
 
 pub const DEFAULT_BRICK_DIM: usize = 64;
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LZ4_DECOMP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Error)]
 pub enum BrickedError {
@@ -34,6 +41,8 @@ pub enum BrickedError {
     Io(#[from] std::io::Error),
     #[error("Invalid .sbrk bricked volume header: {0}")]
     InvalidFormat(String),
+    #[error("Bricked volume write cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,38 +86,81 @@ impl LodLevelMeta {
     }
 }
 
-struct BrickLruCache {
-    map: HashMap<(usize, usize), Arc<Vec<f32>>>,
-    order: VecDeque<(usize, usize)>,
+struct ShardLru {
+    map: HashMap<(usize, usize), (u64, Arc<Vec<f32>>)>,
+    tick: u64,
     max_entries: usize,
 }
 
-impl BrickLruCache {
+impl ShardLru {
     fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(8);
         Self {
-            map: HashMap::with_capacity(max_entries),
-            order: VecDeque::with_capacity(max_entries),
-            max_entries: max_entries.max(8),
+            map: HashMap::with_capacity(cap),
+            tick: 0,
+            max_entries: cap,
         }
     }
 
-    fn get(&self, key: (usize, usize)) -> Option<Arc<Vec<f32>>> {
-        self.map.get(&key).cloned()
+    #[inline]
+    fn get(&mut self, key: (usize, usize)) -> Option<Arc<Vec<f32>>> {
+        if let Some(entry) = self.map.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.0 = self.tick;
+            return Some(Arc::clone(&entry.1));
+        }
+        None
     }
 
+    #[inline]
     fn insert(&mut self, key: (usize, usize), val: Arc<Vec<f32>>) {
-        if self.map.contains_key(&key) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.0 = self.tick;
+            entry.1 = val;
             return;
         }
-        while self.map.len() >= self.max_entries {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            } else {
-                break;
-            }
+        if self.map.len() >= self.max_entries
+            && let Some((&victim, _)) = self.map.iter().min_by_key(|(_, (t, _))| *t)
+        {
+            self.map.remove(&victim);
         }
-        self.order.push_back(key);
-        self.map.insert(key, val);
+        self.map.insert(key, (self.tick, val));
+    }
+}
+
+/// 16-way sharded true-LRU brick cache so Rayon worker threads decode and cache bricks
+/// in parallel with minimal mutex contention and zero slice-level cache thrashing.
+struct ShardedBrickCache {
+    shards: [Mutex<ShardLru>; CACHE_SHARDS],
+}
+
+impl ShardedBrickCache {
+    fn new(total_bricks: usize) -> Self {
+        let per_shard = total_bricks.div_ceil(CACHE_SHARDS).max(8);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(ShardLru::new(per_shard))),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(key: (usize, usize)) -> usize {
+        // Mix lod + brick index cleanly across the 16 shards.
+        ((key.1.wrapping_mul(0x9E37_79B9)) ^ (key.0.wrapping_mul(31))) & (CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(&self, key: (usize, usize)) -> Option<Arc<Vec<f32>>> {
+        let shard = &self.shards[Self::shard_idx(key)];
+        shard.lock().ok().and_then(|mut g| g.get(key))
+    }
+
+    #[inline]
+    fn insert(&self, key: (usize, usize), val: Arc<Vec<f32>>) {
+        let shard = &self.shards[Self::shard_idx(key)];
+        if let Ok(mut g) = shard.lock() {
+            g.insert(key, val);
+        }
     }
 }
 
@@ -123,7 +175,7 @@ enum BrickedFormat {
     V2Compressed {
         levels: Vec<LodLevelMeta>,
         zero_brick: Arc<Vec<f32>>,
-        cache: Mutex<BrickLruCache>,
+        cache: ShardedBrickCache,
     },
 }
 
@@ -144,7 +196,7 @@ fn shuffle_f32_to_bytes(src: &[f32], dst: &mut Vec<u8>) {
     }
 }
 
-/// Exact lossless inverse of [`shuffle_f32_to_bytes`].
+/// Exact lossless inverse of [`shuffle_f32_to_bytes`] (bounds-free slice zip for auto-vectorization).
 fn unshuffle_bytes_to_f32(src: &[u8], n: usize) -> Result<Vec<f32>, BrickedError> {
     if src.len() != n * 4 {
         return Err(BrickedError::InvalidFormat(format!(
@@ -157,9 +209,9 @@ fn unshuffle_bytes_to_f32(src: &[u8], n: usize) -> Result<Vec<f32>, BrickedError
     let p1 = &src[n..2 * n];
     let p2 = &src[2 * n..3 * n];
     let p3 = &src[3 * n..4 * n];
-    let mut out = Vec::with_capacity(n);
+    let mut out = vec![0.0f32; n];
     for i in 0..n {
-        out.push(f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]));
+        out[i] = f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
     }
     Ok(out)
 }
@@ -225,10 +277,18 @@ fn decode_brick_slice(
             Ok(out)
         }
         BRICK_FLAG_SHUFFLED_LZ4 => {
-            let decomp = lz4_flex::block::decompress(bytes, brick_elems * 4).map_err(|e| {
-                BrickedError::InvalidFormat(format!("LZ4 brick decompress failed: {e}"))
-            })?;
-            unshuffle_bytes_to_f32(&decomp, brick_elems)
+            let need_bytes = brick_elems * 4;
+            LZ4_DECOMP_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < need_bytes {
+                    scratch.resize(need_bytes, 0);
+                }
+                let n = lz4_flex::block::decompress_into(bytes, &mut scratch[..need_bytes])
+                    .map_err(|e| {
+                        BrickedError::InvalidFormat(format!("LZ4 brick decompress failed: {e}"))
+                    })?;
+                unshuffle_bytes_to_f32(&scratch[..n], brick_elems)
+            })
         }
         other => Err(BrickedError::InvalidFormat(format!(
             "unknown brick compression flags: {other}"
@@ -477,7 +537,49 @@ impl BrickedVolumeWriter {
 
     /// Generate 2x/4x 3D LOD mipmaps out-of-core, write the brick directory, patch header stats,
     /// atomically move `.sbrk` into place, and return an opened `BrickedVolume`.
-    pub fn finish(mut self) -> Result<BrickedVolume, BrickedError> {
+    pub fn finish(self) -> Result<BrickedVolume, BrickedError> {
+        self.finish_with_progress(None, None, 0, 100)
+    }
+
+    /// Same as [`finish`], with optional cooperative cancellation and progress updates mapped
+    /// linearly into `[pct_start, pct_end]` (`0..=100`).
+    pub fn finish_with_progress(
+        self,
+        cancel: Option<&AtomicBool>,
+        progress_pct: Option<&AtomicU32>,
+        pct_start: u32,
+        pct_end: u32,
+    ) -> Result<BrickedVolume, BrickedError> {
+        let pct_span = pct_end.saturating_sub(pct_start);
+        self.finish_with_callbacks(
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+            |done, total| {
+                if let Some(p) = progress_pct {
+                    let pct = if total == 0 {
+                        pct_end
+                    } else {
+                        pct_start + ((done.saturating_mul(pct_span as u64)) / total) as u32
+                    };
+                    p.store(pct.min(pct_end).min(100), Ordering::Relaxed);
+                }
+            },
+        )
+    }
+
+    /// Same as [`finish`], driven by generic cooperative cancellation and `(done, total)` progress
+    /// callbacks (used by `seis-ops` RAII `SbrkOutputGuard` and hierarchical progress scopes).
+    pub fn finish_with_callbacks<F, P>(
+        mut self,
+        is_cancelled: F,
+        on_progress: P,
+    ) -> Result<BrickedVolume, BrickedError>
+    where
+        F: Fn() -> bool,
+        P: Fn(u64, u64),
+    {
+        if is_cancelled() {
+            return Err(BrickedError::Cancelled);
+        }
         let stats = if self.valid_count == 0 {
             VolumeStats::default()
         } else {
@@ -501,6 +603,24 @@ impl BrickedVolumeWriter {
         let brick_elems = b * b * b;
         let mut levels = vec![self.lod0.clone()];
 
+        // Pre-compute total LOD bricks across levels 1..3 for smooth progress reporting.
+        let mut total_lod_bricks: usize = 0;
+        {
+            let mut pn_il = self.lod0.n_il;
+            let mut pn_xl = self.lod0.n_xl;
+            let mut pn_z = self.lod0.n_z;
+            for _ in 0..2 {
+                if pn_il <= b && pn_xl <= b && pn_z <= b {
+                    break;
+                }
+                pn_il = pn_il.div_ceil(2).max(1);
+                pn_xl = pn_xl.div_ceil(2).max(1);
+                pn_z = pn_z.div_ceil(2).max(1);
+                total_lod_bricks += pn_il.div_ceil(b) * pn_xl.div_ceil(b) * pn_z.div_ceil(b);
+            }
+        }
+        let mut done_lod_bricks: usize = 0;
+
         if let Some(mut file) = self.file.take() {
             // Out-of-core 2x and 4x LOD pyramid construction (reads at most 8 child bricks = 8 MiB at a time)
             while levels.len() < 3 {
@@ -514,6 +634,10 @@ impl BrickedVolumeWriter {
                 let mut next_lvl = LodLevelMeta::new(next_n_il, next_n_xl, next_n_z, b);
 
                 for bi in 0..next_lvl.bricks_il {
+                    if is_cancelled() {
+                        drop(file);
+                        return Err(BrickedError::Cancelled);
+                    }
                     for bx in 0..next_lvl.bricks_xl {
                         for bz in 0..next_lvl.bricks_z {
                             // Load up to 8 child bricks from `prev`
@@ -553,6 +677,7 @@ impl BrickedVolumeWriter {
                                     stored_len: 0,
                                     flags: BRICK_FLAG_ZERO,
                                 };
+                                done_lod_bricks += 1;
                                 continue;
                             }
 
@@ -615,10 +740,19 @@ impl BrickedVolumeWriter {
                             let entry =
                                 encode_brick_v2(&self.brick_buf, &mut self.shuffle_scratch, &mut file)?;
                             next_lvl.entries[dst_idx] = entry;
+                            done_lod_bricks += 1;
+                            if total_lod_bricks > 0 && done_lod_bricks.is_multiple_of(8) {
+                                on_progress(done_lod_bricks as u64, total_lod_bricks as u64);
+                            }
                         }
                     }
                 }
                 levels.push(next_lvl);
+            }
+
+            if is_cancelled() {
+                drop(file);
+                return Err(BrickedError::Cancelled);
             }
 
             // Append compact Brick Directory at end of file
@@ -666,6 +800,7 @@ impl BrickedVolumeWriter {
             }
         }
         self.finished = true;
+        on_progress(total_lod_bricks.max(1) as u64, total_lod_bricks.max(1) as u64);
         BrickedVolume::open(&self.final_path)
     }
 
@@ -911,10 +1046,21 @@ impl BrickedVolume {
                     entries,
                 });
             }
+            // Size brick cache adaptively so at least one full orthogonal slice + neighbor margin
+            // stays resident (eliminates cache thrashing during slice drags on multi-GB cubes).
+            let max_slice_bricks = levels
+                .first()
+                .map(|l| {
+                    (l.bricks_il * l.bricks_z)
+                        .max(l.bricks_xl * l.bricks_z)
+                        .max(l.bricks_il * l.bricks_xl)
+                })
+                .unwrap_or(MIN_CACHED_BRICKS);
+            let cache_cap = (max_slice_bricks + 192).clamp(MIN_CACHED_BRICKS, MAX_CACHED_BRICKS_CAP);
             BrickedFormat::V2Compressed {
                 levels,
                 zero_brick: Arc::new(vec![0.0f32; brick_dim * brick_dim * brick_dim]),
-                cache: Mutex::new(BrickLruCache::new(MAX_CACHED_BRICKS)),
+                cache: ShardedBrickCache::new(cache_cap),
             }
         } else {
             let bricks_il = survey.n_il().div_ceil(brick_dim);
@@ -1015,12 +1161,12 @@ impl BrickedVolume {
         f32::from_le_bytes(self.mmap[byte_off..byte_off + 4].try_into().unwrap())
     }
 
-    /// Fetch (from LRU cache or lock-free parallel LZ4 decode) a single decompressed `SEISBRK2` brick.
+    /// Fetch (from sharded LRU cache or parallel LZ4 decode) a single decompressed `SEISBRK2` brick.
     fn fetch_brick_v2(
         &self,
         levels: &[LodLevelMeta],
         zero_brick: &Arc<Vec<f32>>,
-        cache: &Mutex<BrickLruCache>,
+        cache: &ShardedBrickCache,
         lod: usize,
         bi: usize,
         bx: usize,
@@ -1033,9 +1179,7 @@ impl BrickedVolume {
             return Arc::clone(zero_brick);
         }
         let key = (lod, b_idx);
-        if let Ok(guard) = cache.lock()
-            && let Some(hit) = guard.get(key)
-        {
+        if let Some(hit) = cache.get(key) {
             return hit;
         }
         let off = entry.offset as usize;
@@ -1044,9 +1188,7 @@ impl BrickedVolume {
         let decoded = decode_brick_slice(&self.mmap[off..off + len], entry.flags, brick_elems)
             .unwrap_or_else(|_| vec![0.0f32; brick_elems]);
         let arc = Arc::new(decoded);
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(key, Arc::clone(&arc));
-        }
+        cache.insert(key, Arc::clone(&arc));
         arc
     }
 

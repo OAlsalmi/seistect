@@ -1184,55 +1184,74 @@ impl SeismicRenderer {
         self.vol_tex_max = tex_max;
         let inv_scale = 1.0 / scale;
 
-        // Pack into 3D texture order [IL][Z][XL] with anti-aliased area/box averaging whenever downsampling!
+        // Single-pass pack into GPU `R16Float` [IL][Z][XL] + per-cell 16^3 min/max (eliminates
+        // intermediate 98 MB `f32_vol` copy and 20^3 halo voxel re-scan).
+        const CELL: usize = 16;
+        let mx = dst_xl.div_ceil(CELL).max(1);
+        let my = dst_z.div_ceil(CELL).max(1);
+        let mz = dst_il.div_ceil(CELL).max(1);
         let needs_aa = dst_il < src_il || dst_xl < src_xl || dst_z < src_z;
-        let mut f32_vol = vec![0.0f32; dst_il * dst_z * dst_xl];
         let plane_len = dst_z * dst_xl;
-        f32_vol
-            .par_chunks_mut(plane_len)
+        let mut f16_bits = vec![0u16; dst_il * plane_len];
+        let mut raw_cells = vec![(f32::INFINITY, f32::NEG_INFINITY); mz * my * mx];
+        let cell_plane = my * mx;
+
+        f16_bits
+            .par_chunks_mut(CELL * plane_len)
+            .zip(raw_cells.par_chunks_mut(cell_plane))
             .enumerate()
-            .for_each(|(il, plane)| {
-                let il_lo = (il * src_il) / dst_il;
-                let il_hi = (((il + 1) * src_il) / dst_il).max(il_lo + 1).min(src_il);
-                for z in 0..dst_z {
-                    let z_lo = (z * src_z) / dst_z;
-                    let z_hi = (((z + 1) * src_z) / dst_z).max(z_lo + 1).min(src_z);
-                    let row_off = z * dst_xl;
-                    for xl in 0..dst_xl {
-                        let v = if !needs_aa {
-                            let raw = brick.get(il_lo, xl, z_lo);
-                            if raw.is_finite() { raw * inv_scale } else { 0.0 }
-                        } else {
-                            let xl_lo = (xl * src_xl) / dst_xl;
-                            let xl_hi = (((xl + 1) * src_xl) / dst_xl).max(xl_lo + 1).min(src_xl);
-                            let mut sum = 0.0f32;
-                            let mut cnt = 0u32;
-                            for si in il_lo..il_hi {
-                                for sx in xl_lo..xl_hi {
-                                    let trc = brick.trace(si, sx);
-                                    for &raw in &trc[z_lo..z_hi] {
-                                        if raw.is_finite() {
-                                            sum += raw;
-                                            cnt += 1;
+            .for_each(|(cz, (slab_f16, cell_slice))| {
+                let il_start = cz * CELL;
+                let il_end = (il_start + CELL).min(dst_il);
+                for il in il_start..il_end {
+                    let il_lo = (il * src_il) / dst_il;
+                    let il_hi = (((il + 1) * src_il) / dst_il).max(il_lo + 1).min(src_il);
+                    let plane = &mut slab_f16[(il - il_start) * plane_len..][..plane_len];
+                    for z in 0..dst_z {
+                        let z_lo = (z * src_z) / dst_z;
+                        let z_hi = (((z + 1) * src_z) / dst_z).max(z_lo + 1).min(src_z);
+                        let cy = z / CELL;
+                        let cell_row = cy * mx;
+                        let row_off = z * dst_xl;
+                        for xl in 0..dst_xl {
+                            let v = if !needs_aa {
+                                let raw = brick.get(il_lo, xl, z_lo);
+                                if raw.is_finite() { raw * inv_scale } else { 0.0 }
+                            } else {
+                                let xl_lo = (xl * src_xl) / dst_xl;
+                                let xl_hi =
+                                    (((xl + 1) * src_xl) / dst_xl).max(xl_lo + 1).min(src_xl);
+                                let mut sum = 0.0f32;
+                                let mut cnt = 0u32;
+                                for si in il_lo..il_hi {
+                                    for sx in xl_lo..xl_hi {
+                                        let trc = brick.trace(si, sx);
+                                        for &raw in &trc[z_lo..z_hi] {
+                                            if raw.is_finite() {
+                                                sum += raw;
+                                                cnt += 1;
+                                            }
                                         }
                                     }
                                 }
+                                if cnt > 0 {
+                                    (sum / cnt as f32) * inv_scale
+                                } else {
+                                    0.0
+                                }
+                            };
+                            plane[row_off + xl] = f16::from_f32(v).to_bits();
+                            let c_entry = &mut cell_slice[cell_row + (xl / CELL)];
+                            if v < c_entry.0 {
+                                c_entry.0 = v;
                             }
-                            if cnt > 0 {
-                                (sum / cnt as f32) * inv_scale
-                            } else {
-                                0.0
+                            if v > c_entry.1 {
+                                c_entry.1 = v;
                             }
-                        };
-                        plane[row_off + xl] = v;
+                        }
                     }
                 }
             });
-
-        let f16_bits: Vec<u16> = f32_vol
-            .par_iter()
-            .map(|&v| f16::from_f32(v).to_bits())
-            .collect();
 
         self.vol_tex = create_r16_volume_texture(device, dst_xl as u32, dst_z as u32, dst_il as u32);
         queue.write_texture(
@@ -1255,38 +1274,35 @@ impl SeismicRenderer {
             },
         );
 
-        // Build halo-dilated 16^3 Min-Max Macro-Cell 3D acceleration texture (Rg16Float) for 3D DDA empty-space skipping.
-        const CELL: usize = 16;
-        let mx = dst_xl.div_ceil(CELL).max(1);
-        let my = dst_z.div_ceil(CELL).max(1);
-        let mz = dst_il.div_ceil(CELL).max(1);
+        // Dilate the compact macro-cell grid by 3x3x3 neighbors (conservative superset of the
+        // 2-voxel tricubic B-spline halo in <0.1 ms instead of re-scanning tens of millions of voxels).
         let mut mm_bits = vec![0u16; mz * my * mx * 2];
         let mm_plane = my * mx * 2;
         mm_bits
             .par_chunks_mut(mm_plane)
             .enumerate()
             .for_each(|(cz, plane)| {
-                // 2-voxel halo ensures 8-fetch tricubic B-spline footprints never clip across cell boundaries!
-                let i0 = (cz * CELL).saturating_sub(2);
-                let i1 = ((cz + 1) * CELL + 2).min(dst_il);
+                let cz0 = cz.saturating_sub(1);
+                let cz1 = (cz + 1).min(mz - 1);
                 for cy in 0..my {
-                    let z0 = (cy * CELL).saturating_sub(2);
-                    let z1 = ((cy + 1) * CELL + 2).min(dst_z);
+                    let cy0 = cy.saturating_sub(1);
+                    let cy1 = (cy + 1).min(my - 1);
                     for cx in 0..mx {
-                        let x0 = (cx * CELL).saturating_sub(2);
-                        let x1 = ((cx + 1) * CELL + 2).min(dst_xl);
+                        let cx0 = cx.saturating_sub(1);
+                        let cx1 = (cx + 1).min(mx - 1);
                         let mut lo = f32::INFINITY;
                         let mut hi = f32::NEG_INFINITY;
-                        for ii in i0..i1 {
-                            let i_off = ii * plane_len;
-                            for zz in z0..z1 {
-                                let row = i_off + zz * dst_xl;
-                                for &v in &f32_vol[row + x0..row + x1] {
-                                    if v < lo {
-                                        lo = v;
+                        for nz in cz0..=cz1 {
+                            let z_off = nz * cell_plane;
+                            for ny in cy0..=cy1 {
+                                let y_off = z_off + ny * mx;
+                                for nx in cx0..=cx1 {
+                                    let (c_lo, c_hi) = raw_cells[y_off + nx];
+                                    if c_lo < lo {
+                                        lo = c_lo;
                                     }
-                                    if v > hi {
-                                        hi = v;
+                                    if c_hi > hi {
+                                        hi = c_hi;
                                     }
                                 }
                             }

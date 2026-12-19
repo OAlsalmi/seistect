@@ -4,6 +4,7 @@ pub mod engine;
 pub mod geometry;
 pub mod gpu_compute;
 pub mod graph;
+pub mod kernels;
 pub mod mojo;
 pub mod spec;
 pub mod spectral;
@@ -21,6 +22,10 @@ pub use geometry::{
     compute_sobel_3d,
 };
 pub use gpu_compute::WgpuComputeBackend;
+pub use kernels::{
+    BuiltinAttrKernel, DipSteeredMedianKernel, GstDipSetKernel,
+    register_builtin_attribute_kernels, register_wgpu_attribute_kernels,
+};
 pub use graph::{
     AttributeDag, DagOp, SpectralRgbResult, compute_gsd_rgb, compute_gsd_rgb_with_backend,
     compute_spectral_rgb,

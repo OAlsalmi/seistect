@@ -582,6 +582,28 @@ impl McpServer {
                 fill_gaps: args.get("fill_gaps").and_then(|v| v.as_bool()),
                 create_copy: args.get("create_copy").and_then(|v| v.as_bool()),
             },
+            "seistect_grid_horizon" => AgentCommand::GridHorizon {
+                horizon_name: args["horizon_name"].as_str().unwrap_or("").to_string(),
+                algorithm: args.get("algorithm").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                scope: args.get("scope").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                max_hole_size: args.get("max_hole_size").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_search_radius: args.get("max_search_radius").and_then(|v| v.as_f64()).map(|v| v as f32),
+                tension: args.get("tension").and_then(|v| v.as_f64()).map(|v| v as f32),
+                idw_power: args.get("idw_power").and_then(|v| v.as_f64()).map(|v| v as f32),
+                respect_faults: args.get("respect_faults").and_then(|v| v.as_bool()),
+                max_fault_tear: args.get("max_fault_tear").and_then(|v| v.as_f64()).map(|v| v as f32),
+                polygon_name: args.get("polygon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                despike_before: args.get("despike_before").and_then(|v| v.as_bool()),
+                smooth_passes: args.get("smooth_passes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                snap_to_seismic: args.get("snap_to_seismic").and_then(|v| v.as_bool()),
+                event: args.get("event").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                create_copy: args.get("create_copy").and_then(|v| v.as_bool()),
+            },
+            "seistect_fault_horizon_cutoffs" => AgentCommand::ComputeFaultHorizonCutoffs {
+                horizon_name: args["horizon_name"].as_str().unwrap_or("").to_string(),
+                fault_name: args.get("fault_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                save_heave_polygons: args.get("save_heave_polygons").and_then(|v| v.as_bool()),
+            },
             "seistect_add_fault_stick" => {
                 let pts = args
                     .get("points")
@@ -972,6 +994,41 @@ impl McpServer {
                     .map(ToOwned::to_owned),
                 title: args
                     .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
+            "seistect_list_operators" => AgentCommand::ListOperators {
+                category: args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                backend: args
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
+            "seistect_run_operator" => AgentCommand::RunOperator {
+                operator_id: args
+                    .get("operator_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                inputs: args.get("inputs").cloned(),
+                params: args.get("params").cloned(),
+                output_name: args
+                    .get("output_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                activate: args
+                    .get("activate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                backend_policy: args
+                    .get("backend_policy")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(ToOwned::to_owned),
@@ -1594,6 +1651,44 @@ impl McpServer {
                 }
             }),
             json!({
+                "name": "seistect_grid_horizon",
+                "description": "OpendTect/Petrel-grade fault-aware horizon gridding & surface interpolation. Supports Minimum Curvature (tensioned biharmonic ∇⁴z=0 preserving dome curvature), Delaunay Triangulation (TIN with max-edge cutoff and zero overshoot), and Fault-Aware Inverse Distance Weighting (line-of-sight blocked across continuous 3D fault planes). Controls gridding scope (only_holes with max_hole_size to keep salt bodies/fault heaves open, convex_hull, bounding_box, full_survey, or polygon), despikes cycle-skips before gridding, enforces continuous 3D fault-plane barriers, and returns coverage + quantitative fault-horizon cutoffs + Horizon Oracle QC.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string", "description": "Existing horizon name to grid/interpolate" },
+                        "algorithm": { "type": "string", "enum": ["minimum_curvature", "delaunay_tin", "idw"], "description": "Gridding algorithm (default: minimum_curvature)" },
+                        "scope": { "type": "string", "enum": ["only_holes", "convex_hull", "bounding_box", "full_survey", "polygon"], "description": "Spatial extent controlling where empty bins may be filled (default: only_holes)" },
+                        "max_hole_size": { "type": "integer", "description": "For scope='only_holes': keep interior holes larger than this cell count open (e.g. salt diapirs or wide fault heaves; default 2500)" },
+                        "max_search_radius": { "type": "number", "description": "Max TIN edge length / IDW search radius / biharmonic reach in trace bins (default 48)" },
+                        "tension": { "type": "number", "description": "Minimum curvature tension 0.05..0.85 (lower preserves curvature, higher approaches membrane; default 0.25)" },
+                        "idw_power": { "type": "number", "description": "Inverse distance exponent (default 2.0)" },
+                        "respect_faults": { "type": "boolean", "description": "Block interpolation across continuous 3D fault planes and sharp tear cliffs (default true)" },
+                        "max_fault_tear": { "type": "number", "description": "Vertical Z jump (samples) treated as a structural tear cliff (default 5.5)" },
+                        "polygon_name": { "type": "string", "description": "Optional closed Polygon3D name to mask gridding footprint" },
+                        "despike_before": { "type": "boolean", "description": "Run fault-safe 3x3 MAD cycle-skip despiker before gridding (default true)" },
+                        "smooth_passes": { "type": "integer", "description": "Optional fault-preserving post-smoothing passes (default 0)" },
+                        "snap_to_seismic": { "type": "boolean", "description": "Snap newly interpolated cells to nearest seismic event within ±2 samples (default false)" },
+                        "event": { "type": "string", "enum": ["peak", "trough", "zero_pos", "zero_neg"] },
+                        "create_copy": { "type": "boolean", "description": "Create '<name> (Gridded)' copy instead of modifying in place (default false)" }
+                    },
+                    "required": ["horizon_name"]
+                }
+            }),
+            json!({
+                "name": "seistect_fault_horizon_cutoffs",
+                "description": "Intersect continuous strike-ordered 3D fault planes with an interpreted horizon to extract exact 3D fault traces, footwall/hanging-wall cutoffs, closed fault heave polygons, throw, heave, dip, strike, and normal/reverse fault style. Optionally saves closed Fault Heave Polygons into the live workspace for 2D Map / 3D display and gridding masks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string", "description": "Interpreted horizon name" },
+                        "fault_name": { "type": "string", "description": "Optional single fault name (omit to analyze all visible 3D faults)" },
+                        "save_heave_polygons": { "type": "boolean", "description": "Save closed fault heave polygons into workspace Polygons for 2D/3D display & export (default false)" }
+                    },
+                    "required": ["horizon_name"]
+                }
+            }),
+            json!({
                 "name": "seistect_set_crossplot",
                 "description": "Configure petrophysical well-log crossplot X/Y curves and optional 2D highlight brush [x_min, x_max, y_min, y_max] (and optionally open the Crossplot window).",
                 "inputSchema": {
@@ -1840,6 +1935,33 @@ impl McpServer {
                         "output_dir": { "type": "string" },
                         "title": { "type": "string" }
                     }
+                }
+            }),
+            json!({
+                "name": "seistect_list_operators",
+                "description": "Discover every registered SeisTect compute operator (Rust CPU, wgpu GPU, and hot-loaded Mojo Plugin ABI v3/v1 kernels — including 3D volume attributes, 2D horizon kernels, and global solvers) along with their typed JSON parameter schemas and available backends.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string", "description": "Optional filter: amplitude_energy, frequency_waveform, geometry_continuity, structural, surface, flattening, detection, custom" },
+                        "backend": { "type": "string", "description": "Optional filter: rust_cpu, wgpu_compute, mojo_cpu, mojo_gpu" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_run_operator",
+                "description": "Execute ANY registered Rust, wgpu, or hot-loaded Mojo ABI v3/v1 operator by ID or alias with validated JSON parameters, automatic out-of-core .sbrk streaming, live desktop progress bar, cancellation, and atomic Undo-safe commit.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "operator_id": { "type": "string", "description": "Canonical operator ID or alias (e.g. 'seis.attrib.gst_dip_set', 'seis.surface.fault_smooth', 'mojo.custom.bilateral_3d', 'seis.interp.grid_horizon')" },
+                        "inputs": { "type": "object", "description": "Optional named input port bindings (e.g. {\"seismic\": 0, \"horizon\": \"TopReservoir\"})" },
+                        "params": { "type": "object", "description": "Typed parameter values matching the operator schema from seistect_list_operators" },
+                        "output_name": { "type": "string", "description": "Optional base name for derived output volume(s)" },
+                        "activate": { "type": "boolean", "description": "Switch active viewport volume to the primary output upon completion" },
+                        "backend_policy": { "type": "string", "enum": ["auto_fastest", "prefer_mojo", "prefer_gpu", "rust_cpu", "mojo_cpu", "wgpu_compute"] }
+                    },
+                    "required": ["operator_id"]
                 }
             }),
         ]
@@ -2190,5 +2312,152 @@ mod tests {
             )
             .unwrap();
         assert!(r_fb.contains("headless"));
+    }
+
+    #[test]
+    fn mcp_fault_aware_gridding_and_cutoffs_workflow() {
+        let mut mcp = McpServer::new(WorkspaceKernel::new_synthetic(
+            &seis_io::SyntheticConfig::default(),
+        ));
+        // 1. Pick 3 sticks out-of-order to test strike-ordered fault meshing via MCP
+        for (id, il) in [(1, 8.0), (2, 56.0), (3, 32.0)] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "seistect_add_fault_stick",
+                    "arguments": {
+                        "fault_name": "MCP-Fault-A",
+                        "points": [[il, 28.0, 20.0], [il, 32.0, 60.0], [il, 36.0, 100.0]]
+                    }
+                }
+            });
+            let resp = mcp.handle_line(&req.to_string()).unwrap();
+            assert!(resp.contains("\"isError\":false"), "stick {id} failed: {resp}");
+        }
+
+        // 2. Track a horizon (fault-constrained!)
+        let track_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_track_horizon",
+                "arguments": {
+                    "name": "MCP-TopSand",
+                    "seed_il": 24,
+                    "seed_xl": 16,
+                    "seed_z": 48.0,
+                    "min_correlation": 0.65
+                }
+            }
+        });
+        let r_track = mcp.handle_line(&track_req.to_string()).unwrap();
+        assert!(r_track.contains("\"isError\":false"), "track failed: {r_track}");
+
+        // 3. Grid with Minimum Curvature + Only Holes + continuous fault barriers
+        let grid_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_grid_horizon",
+                "arguments": {
+                    "horizon_name": "MCP-TopSand",
+                    "algorithm": "minimum_curvature",
+                    "scope": "only_holes",
+                    "max_hole_size": 1200,
+                    "respect_faults": true,
+                    "create_copy": true
+                }
+            }
+        });
+        let r_grid = mcp.handle_line(&grid_req.to_string()).unwrap();
+        assert!(r_grid.contains("\"isError\":false"), "grid failed: {r_grid}");
+        assert!(r_grid.contains("minimum_curvature"), "missing algorithm: {r_grid}");
+        assert!(r_grid.contains("active_fault_barriers"), "missing barrier metrics: {r_grid}");
+
+        // 4. Compute quantitative 3D Fault-Horizon Cutoffs & materialize Fault Heave Polygons
+        let cut_req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_fault_horizon_cutoffs",
+                "arguments": {
+                    "horizon_name": "MCP-TopSand (Gridded)",
+                    "save_heave_polygons": true
+                }
+            }
+        });
+        let r_cut = mcp.handle_line(&cut_req.to_string()).unwrap();
+        assert!(r_cut.contains("\"isError\":false"), "cutoffs failed: {r_cut}");
+        assert!(r_cut.contains("MCP-Fault-A"), "missing fault cutoff: {r_cut}");
+        assert!(r_cut.contains("Fault Heave:"), "missing saved heave polygon: {r_cut}");
+    }
+
+    #[test]
+    fn mcp_universal_operator_discovery_and_execution() {
+        let kernel = WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 24,
+            n_z: 48,
+            ..Default::default()
+        });
+        let mut mcp = McpServer::new(kernel);
+
+        // 1. Discover all registered operators + parameter schemas via seistect_list_operators
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_list_operators",
+                "arguments": {}
+            }
+        });
+        let r_list = mcp.handle_line(&list_req.to_string()).unwrap();
+        assert!(r_list.contains("\"isError\":false"), "list_ops failed: {r_list}");
+        assert!(r_list.contains("seis.attrib.gst_dip_set"));
+        assert!(r_list.contains("seis.surface.fault_smooth"));
+        assert!(r_list.contains("seis.interp.grid_horizon"));
+
+        // 2. Run a 3D attribute operator via universal seistect_run_operator
+        let run_rms = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_run_operator",
+                "arguments": {
+                    "operator_id": "seis.attrib.rms_energy",
+                    "params": { "half_window": 4 },
+                    "output_name": "MCP_Universal_RMS",
+                    "activate": true
+                }
+            }
+        });
+        let r_rms = mcp.handle_line(&run_rms.to_string()).unwrap();
+        assert!(r_rms.contains("\"isError\":false"), "run_operator rms failed: {r_rms}");
+        assert!(r_rms.contains("MCP_Universal_RMS"), "missing output name: {r_rms}");
+
+        // 3. Run a 2D surface kernel via universal seistect_run_operator
+        let run_smooth = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "seistect_run_operator",
+                "arguments": {
+                    "operator_id": "seis.surface.fault_smooth",
+                    "inputs": { "horizon": "Reservoir Top (MPE)" },
+                    "params": { "passes": 2, "strength": 0.5 }
+                }
+            }
+        });
+        let r_smooth = mcp.handle_line(&run_smooth.to_string()).unwrap();
+        assert!(r_smooth.contains("\"isError\":false"), "run_operator smooth failed: {r_smooth}");
+        assert!(r_smooth.contains("Reservoir Top (MPE)"), "missing horizon in report: {r_smooth}");
     }
 }

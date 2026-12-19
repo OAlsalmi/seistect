@@ -8,6 +8,7 @@ mod export_hub;
 mod f3_dataset;
 mod flattener_ui;
 mod icons;
+mod job_runtime;
 mod log_view;
 mod mojo_studio;
 mod object_tree;
@@ -464,7 +465,7 @@ impl Render for SeisWorkstation {
                         this.pending_confirm = None;
                         cx.notify();
                     } else if key == "enter" || key == "return" {
-                        this.execute_confirmed_action(action);
+                        this.execute_confirmed_action(action, window, cx);
                         cx.notify();
                     }
                     return;
@@ -480,6 +481,7 @@ impl Render for SeisWorkstation {
 
                 // 3. Popovers & context menus
                 if this.tree_context_menu.is_some()
+                    || this.jobs_popover_open
                     || this.palette_menu_open
                     || this.new_window_menu_open
                     || this.project_menu_open
@@ -488,6 +490,8 @@ impl Render for SeisWorkstation {
                     if key == "escape" {
                         if this.tree_context_menu.is_some() {
                             this.tree_context_menu = None;
+                        } else if this.jobs_popover_open {
+                            this.jobs_popover_open = false;
                         } else if this.palette_menu_open {
                             this.palette_menu_open = false;
                         } else if this.new_window_menu_open {
@@ -560,7 +564,11 @@ impl Render for SeisWorkstation {
                             return;
                         }
                         "o" => {
-                            this.request_confirm_or_run(state::PendingConfirm::OpenProject);
+                            this.request_confirm_or_run(
+                                state::PendingConfirm::OpenProject,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                             return;
                         }
@@ -758,6 +766,9 @@ impl Render for SeisWorkstation {
         }
         if self.palette_menu_open {
             root = root.child(self.render_palette_popover(cx));
+        }
+        if self.jobs_popover_open {
+            root = root.child(self.render_jobs_popover(cx));
         }
         if self.cmd_palette_open {
             root = root.child(self.render_command_palette(cx));

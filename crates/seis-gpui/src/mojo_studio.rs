@@ -91,9 +91,28 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 impl SeisWorkstation {
+    /// Mount or hot-replace a compiled ABI v3 (or legacy v1/v2 shimmed) native plugin `.so`
+    /// inside `self.op_catalog.ops` without unloading any in-flight jobs.
+    pub fn mount_plugin_into_catalog(&mut self, so_path: &Path) -> Result<(u32, usize), String> {
+        let bundle = seis_ops::LoadedPlugin::load(so_path).map_err(|e| e.to_string())?;
+        let abi = bundle.plugin.abi_version;
+        let total =
+            bundle.brick_kernels.len() + bundle.grid_kernels.len() + bundle.global_ops.len();
+        if let Some(pid) = self.mojo_plugin_id {
+            self.op_catalog.ops.replace_plugin(pid, bundle);
+        } else {
+            let pid = self.op_catalog.ops.mount_plugin(bundle);
+            self.mojo_plugin_id = Some(pid);
+        }
+        Ok((abi, total))
+    }
+
     /// Apply a freshly loaded `MojoBackend`, preserving matching custom kernel params and
     /// immediately hot-swapping any active custom kernel on screen.
     pub fn apply_loaded_mojo_backend(&mut self, backend: MojoBackend, source_label: String) {
+        if let Some(p) = backend.library_path() {
+            let _ = self.mount_plugin_into_catalog(p);
+        }
         let old_kernels = self.engine.custom_kernels().to_vec();
         let new_kernels = backend.custom_kernels().to_vec();
 
@@ -285,6 +304,8 @@ impl SeisWorkstation {
                     match result {
                         Ok(so_path) => {
                             this.mojo_last_mtime = file_mtime(&src);
+                            // Support both ABI v3 plugins (mounted into OperatorRegistry) and legacy ABI v1/v2.
+                            let v3_mount = this.mount_plugin_into_catalog(&so_path);
                             match MojoBackend::load(&so_path) {
                                 Ok(backend) => {
                                     this.mojo_build_log = format!(
@@ -301,14 +322,26 @@ impl SeisWorkstation {
                                         format!("Hot-reloaded Mojo ({fname})"),
                                     );
                                 }
-                                Err(e) => {
-                                    this.mojo_build_log =
-                                        format!("Compiled .so but load failed:\n{e}");
-                                    this.push_toast(
-                                        crate::state::ToastLevel::Error,
-                                        format!("Mojo load error: {e}"),
-                                    );
-                                }
+                                Err(e) => match v3_mount {
+                                    Ok((abi, count)) => {
+                                        this.mojo_build_log = format!(
+                                            "Compiled & mounted Plugin ABI v{abi} ({fname}) -> {}\n{count} operators registered in OperatorRegistry.",
+                                            so_path.display()
+                                        );
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Success,
+                                            format!("Hot-reloaded Mojo ABI v{abi} ({count} ops)"),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        this.mojo_build_log =
+                                            format!("Compiled .so but load failed:\n{e}");
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Error,
+                                            format!("Mojo load error: {e}"),
+                                        );
+                                    }
+                                },
                             }
                         }
                         Err(err) => {
@@ -416,6 +449,82 @@ impl SeisWorkstation {
             }
         });
         self.set_bg_job_task(job_id, task);
+    }
+
+    /// Build and mount the Plugin ABI v3 Native Reference Demo (`mojo/reference_c_v3_plugin.c`)
+    /// through the unified [`seis_runtime::JobManager`] — registering accelerated RMS, custom
+    /// 3D AGC & Bilateral kernels, 2D fault-masked Surface Smooth, AND the zero-copy Global 3D
+    /// Flattener (`mojo.rgt.native_flatten`) directly in `self.op_catalog`!
+    pub fn build_and_load_native_abi_v3_demo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cc) = self.native_cc_path.clone().or_else(detect_native_cc) else {
+            self.mojo_build_log = "No C compiler (clang/gcc) found on PATH.".into();
+            self.push_toast(crate::state::ToastLevel::Error, "No C compiler available");
+            return;
+        };
+        let src_c = resolve_mojo_asset("mojo/reference_c_v3_plugin.c");
+        if !src_c.exists() {
+            self.mojo_build_log = format!("Missing ABI v3 source: {}", src_c.display());
+            return;
+        }
+        self.mojo_build_seq = self.mojo_build_seq.wrapping_add(1);
+        let out_so = std::env::temp_dir().join(format!(
+            "seistect_abi_v3_demo_{}_{}.so",
+            std::process::id(),
+            self.mojo_build_seq
+        ));
+        let catalog_ops = self.op_catalog.ops.clone();
+        let existing_pid = self.mojo_plugin_id;
+        let cc_bg = cc.clone();
+        self.mojo_build_log = format!("Compiling Plugin ABI v3 demo with {cc}...");
+
+        self.submit_closure_job(
+            seis_ops::OperatorId::new("seis.plugin.compile_abi_v3"),
+            format!("Building Plugin ABI v3 Demo ({cc})"),
+            seis_ops::JobClass::InteractiveFast,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            move |ctx| {
+                let scope = ctx.scope(0.0, 0.7, format!("Compiling with {cc_bg}"));
+                let out = Command::new(&cc_bg)
+                    .args(["-O3", "-march=native", "-fPIC", "-shared"])
+                    .arg(&src_c)
+                    .args(["-lm", "-o"])
+                    .arg(&out_so)
+                    .output()
+                    .map_err(|e| seis_ops::OpError::Io(format!("Failed invoking {cc_bg}: {e}")))?;
+                if !out.status.success() {
+                    return Err(seis_ops::OpError::Validation(format!(
+                        "{cc_bg} failed:\n{}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                ctx.check_cancelled()?;
+                scope.finish();
+
+                let load_scope = ctx.scope(0.7, 1.0, "Mounting Plugin ABI v3");
+                let bundle = seis_ops::LoadedPlugin::load(&out_so)?;
+                let n_ops = bundle.brick_kernels.len()
+                    + bundle.grid_kernels.len()
+                    + bundle.global_ops.len();
+                if let Some(pid) = existing_pid {
+                    catalog_ops.replace_plugin(pid, bundle);
+                } else {
+                    let _ = catalog_ops.mount_plugin(bundle);
+                }
+                load_scope.finish();
+
+                let mut delta = seis_runtime::WorkspaceDelta::empty(
+                    seis_ops::OperatorId::new("seis.plugin.compile_abi_v3"),
+                    "Build Plugin ABI v3 Demo",
+                    seis_ops::SafetyTier::UiNavigation,
+                );
+                delta.provenance_summary =
+                    format!("Mounted Plugin ABI v3 Demo ({n_ops} operators: 3D, 2D & Native Flattener)");
+                delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+                Ok(delta)
+            },
+            cx,
+        );
     }
 
     /// Toggle automatic 1-second file watcher that recompiles & hot-reloads on save.
@@ -806,6 +915,17 @@ impl SeisWorkstation {
                         }),
                     )),
             )
+            .child(icon_action_button(
+                "mojo-build-v3-demo",
+                Icon::Play,
+                ACCENT_HORIZON,
+                "Build & Mount Plugin ABI v3 Demo (3D + 2D + Flattener)",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.build_and_load_native_abi_v3_demo(window, cx);
+                    cx.notify();
+                }),
+            ))
             .child(
                 div()
                     .flex()
@@ -1101,6 +1221,8 @@ impl SeisWorkstation {
             );
         }
 
-        root.child(bench_card).into_any_element()
+        root.child(self.render_operator_runner_card(cx))
+            .child(bench_card)
+            .into_any_element()
     }
 }

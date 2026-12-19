@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, VolumeBrick};
+use rayon::prelude::*;
+use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
+use seis_io::VolumeStore;
 use seis_render::{
     BrickPoolBatch, ExtraSliceUpload, HeadlessSeismicRenderer, LineVertex, MeshVertex,
-    RenderFrameParams,
+    PaddedBrickUpload, RenderFrameParams, pack_padded_brick_from_roi, padded_brick_sampling,
 };
 use smallvec::SmallVec;
 
@@ -34,11 +36,22 @@ pub struct ExtraSlicesUpload {
     pub slices: Vec<ExtraSliceUpload>,
 }
 
-/// 3D seismic volume upload payload with normalized survey UVW bounds `[xl, z, il]`.
-pub struct Volume3dUpload {
-    pub brick: Arc<VolumeBrick>,
-    pub tex_min: [f32; 3],
-    pub tex_max: [f32; 3],
+/// Off-UI-thread request to extract and upload the 3D volume cloud (LOD-2 whole survey or
+/// native LOD-0 ROI crop) directly on the GPU render worker thread.
+pub struct Volume3dRequest {
+    pub store: Arc<dyn VolumeStore>,
+    pub crop_il: [f32; 2],
+    pub crop_xl: [f32; 2],
+    pub crop_z: [f32; 2],
+}
+
+/// Off-UI-thread request to stream a batch of native LOD-0 `68³` padded bricks directly from
+/// `store` into the GPU `VirtualBrickPool` on the render worker thread.
+pub struct BrickPoolStreamRequest {
+    pub store: Arc<dyn VolumeStore>,
+    pub survey_dims: [usize; 3],
+    pub reset: bool,
+    pub coords: Vec<[u32; 3]>,
 }
 
 /// Pending GPU resource uploads. Merged across coalesced frames so no slice/LUT upload is ever lost.
@@ -49,8 +62,8 @@ pub struct GpuSyncDelta {
     pub crossline: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub zslice: Option<(Arc<SliceData>, Option<Arc<SliceData>>)>,
     pub extra_slices: Option<ExtraSlicesUpload>,
-    pub volume_3d: Option<Volume3dUpload>,
-    pub brick_pool: Option<BrickPoolBatch>,
+    pub volume_3d: Option<Volume3dRequest>,
+    pub brick_pool: Option<BrickPoolStreamRequest>,
     pub clear_brick_pool: bool,
     pub interp: Option<InterpUpload>,
     pub geometry: Option<GeometryUpload>,
@@ -85,7 +98,9 @@ impl GpuSyncDelta {
             if new_bp.reset || self.brick_pool.is_none() {
                 self.brick_pool = Some(new_bp);
             } else if let Some(ref mut cur) = self.brick_pool {
-                cur.bricks.extend(new_bp.bricks);
+                cur.store = new_bp.store;
+                cur.survey_dims = new_bp.survey_dims;
+                cur.coords.extend(new_bp.coords);
             }
         }
         if newer.interp.is_some() {
@@ -94,6 +109,90 @@ impl GpuSyncDelta {
         if newer.geometry.is_some() {
             self.geometry = newer.geometry;
         }
+    }
+}
+
+fn resolve_volume_3d_request(req: &Volume3dRequest) -> (seis_core::VolumeBrick, [f32; 3], [f32; 3]) {
+    const MAX_CLOUD_VOXELS: usize = 67_108_864; // ~406^3 (~128 MiB R16Float)
+    let s = req.store.survey();
+    let n_il = s.n_il().max(1);
+    let n_xl = s.n_xl().max(1);
+    let n_z = s.n_z().max(1);
+    let full_voxels = n_il.saturating_mul(n_xl).saturating_mul(n_z);
+
+    let cil = [req.crop_il[0].clamp(0.0, 0.98), req.crop_il[1].clamp(0.02, 1.0)];
+    let cxl = [req.crop_xl[0].clamp(0.0, 0.98), req.crop_xl[1].clamp(0.02, 1.0)];
+    let cz = [req.crop_z[0].clamp(0.0, 0.98), req.crop_z[1].clamp(0.02, 1.0)];
+    let is_cropped = cil[0] > 0.004
+        || cil[1] < 0.996
+        || cxl[0] > 0.004
+        || cxl[1] < 0.996
+        || cz[0] > 0.004
+        || cz[1] < 0.996;
+
+    if is_cropped && full_voxels > MAX_CLOUD_VOXELS {
+        let pad = 2usize;
+        let i0 = ((cil[0] * n_il as f32).floor() as usize).saturating_sub(pad);
+        let i1 = (((cil[1] * n_il as f32).ceil() as usize) + pad).clamp(i0 + 1, n_il);
+        let x0 = ((cxl[0] * n_xl as f32).floor() as usize).saturating_sub(pad);
+        let x1 = (((cxl[1] * n_xl as f32).ceil() as usize) + pad).clamp(x0 + 1, n_xl);
+        let z0 = ((cz[0] * n_z as f32).floor() as usize).saturating_sub(pad);
+        let z1 = (((cz[1] * n_z as f32).ceil() as usize) + pad).clamp(z0 + 1, n_z);
+        let roi_voxels = (i1 - i0)
+            .saturating_mul(x1 - x0)
+            .saturating_mul(z1 - z0);
+        if roi_voxels <= MAX_CLOUD_VOXELS {
+            let sampling = TrcKeyZSampling {
+                il_start: i0,
+                il_end: i1,
+                xl_start: x0,
+                xl_end: x1,
+                z_start: z0,
+                z_end: z1,
+            };
+            let brick = req.store.read_brick(sampling);
+            return (
+                brick,
+                [
+                    x0 as f32 / n_xl as f32,
+                    z0 as f32 / n_z as f32,
+                    i0 as f32 / n_il as f32,
+                ],
+                [
+                    x1 as f32 / n_xl as f32,
+                    z1 as f32 / n_z as f32,
+                    i1 as f32 / n_il as f32,
+                ],
+            );
+        }
+    }
+
+    let brick = req.store.read_brick_for_gpu_cloud(MAX_CLOUD_VOXELS);
+    (brick, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+}
+
+fn resolve_brick_pool_request(req: BrickPoolStreamRequest) -> BrickPoolBatch {
+    let dims = req.survey_dims;
+    let store = req.store;
+    let bricks: Vec<PaddedBrickUpload> = req
+        .coords
+        .into_par_iter()
+        .map(|coord| {
+            let sampling = padded_brick_sampling(dims, coord);
+            let roi = store.read_brick(sampling);
+            let padded_f32 = pack_padded_brick_from_roi(&roi, sampling, coord);
+            PaddedBrickUpload {
+                brick_coord: coord,
+                padded_f32,
+            }
+        })
+        .collect();
+    BrickPoolBatch {
+        survey_dims: dims,
+        value_scale: 0.0, // inherit exact `vol_value_scale` from `SeismicRenderer`
+        reset: req.reset,
+        slot_grid: None,
+        bricks,
     }
 }
 
@@ -210,14 +309,16 @@ impl RenderWorker {
                     if let Some(es) = sync.extra_slices {
                         renderer.sync_extra_slices(&es.survey, es.z_exaggeration, &es.slices);
                     }
-                    if let Some(vol) = sync.volume_3d {
-                        renderer.upload_volume_3d_subregion(&vol.brick, vol.tex_min, vol.tex_max);
+                    if let Some(vol_req) = sync.volume_3d {
+                        let (brick, tex_min, tex_max) = resolve_volume_3d_request(&vol_req);
+                        renderer.upload_volume_3d_subregion(&brick, tex_min, tex_max);
                     }
                     if sync.clear_brick_pool {
                         renderer.clear_brick_pool();
                     }
-                    if let Some(bp) = sync.brick_pool {
-                        renderer.upload_brick_pool_batch(&bp);
+                    if let Some(bp_req) = sync.brick_pool {
+                        let batch = resolve_brick_pool_request(bp_req);
+                        renderer.upload_brick_pool_batch(&batch);
                     }
                     if let Some(interp) = sync.interp {
                         renderer.upload_interp_geometry(

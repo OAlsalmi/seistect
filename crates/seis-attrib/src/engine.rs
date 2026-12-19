@@ -5,6 +5,9 @@ use std::time::Instant;
 
 use seis_core::{SliceAxis, SliceData, TrcKeyZSampling, VolumeBrick};
 use seis_io::VolumeStore;
+use seis_ops::{
+    BackendPolicy, CancelToken, OpError, OperatorRegistry, ParamMap, TiledBrickExecutor,
+};
 
 use crate::backend::{ComputeBackend, CustomKernelInfo, RustCpuBackend};
 use crate::spec::{AttributeKind, AttributeSpec};
@@ -29,12 +32,23 @@ pub struct BackendBenchmark {
     pub mega_voxels_per_sec: f32,
 }
 
-/// Demand-driven seismic attribute execution & caching engine
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OpSliceCacheKey {
+    volume_gen: u64,
+    registry_ver: u64,
+    op_id: String,
+    params_hash: u64,
+    axis: SliceAxis,
+    index: usize,
+}
+
 /// Demand-driven seismic attribute evaluation manager.
 pub struct AttributeEngine {
     backend: Arc<dyn ComputeBackend>,
     cache: HashMap<CacheKey, SliceData>,
     lru: VecDeque<CacheKey>,
+    op_cache: HashMap<OpSliceCacheKey, SliceData>,
+    op_lru: VecDeque<OpSliceCacheKey>,
     max_entries: usize,
     volume_gen: u64,
     last_compute_ms: f32,
@@ -52,6 +66,8 @@ impl AttributeEngine {
             backend: Arc::from(backend),
             cache: HashMap::new(),
             lru: VecDeque::new(),
+            op_cache: HashMap::new(),
+            op_lru: VecDeque::new(),
             max_entries: max_entries.max(8),
             volume_gen: 1,
             last_compute_ms: 0.0,
@@ -95,6 +111,63 @@ impl AttributeEngine {
         self.volume_gen = self.volume_gen.wrapping_add(1);
         self.cache.clear();
         self.lru.clear();
+        self.op_cache.clear();
+        self.op_lru.clear();
+    }
+
+    /// Evaluate and LRU-cache a single 2D slice for ANY registered [`seis_ops::BrickKernel`]
+    /// (Rust CPU, wgpu GPU, or hot-loaded Mojo ABI v3 plugin) using minimal halo reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_slice_for_operator(
+        &mut self,
+        registry: &OperatorRegistry,
+        op_id: &str,
+        params: &ParamMap,
+        policy: BackendPolicy,
+        inputs: &[Arc<dyn VolumeStore>],
+        axis: SliceAxis,
+        index: usize,
+    ) -> Result<SliceData, OpError> {
+        let primary = inputs
+            .first()
+            .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
+        let survey = primary.survey();
+        let clamped_idx = match axis {
+            SliceAxis::Inline => survey.inline.clamp_index(index),
+            SliceAxis::Crossline => survey.crossline.clamp_index(index),
+            SliceAxis::ZSlice => survey.z.clamp_index(index),
+        };
+        let kernel = registry.resolve_brick_kernel(op_id, policy)?;
+        let resolved = params.resolve_against(&kernel.descriptor().params)?;
+        let key = OpSliceCacheKey {
+            volume_gen: self.volume_gen,
+            registry_ver: registry.version(),
+            op_id: kernel.descriptor().id.0.clone(),
+            params_hash: resolved.canonical_hash(),
+            axis,
+            index: clamped_idx,
+        };
+        if let Some(cached) = self.op_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let t0 = Instant::now();
+        let slice = TiledBrickExecutor::eval_slice(
+            kernel.as_ref(),
+            inputs,
+            &resolved,
+            axis,
+            clamped_idx,
+            &CancelToken::new(),
+        )?;
+        self.last_compute_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if self.op_cache.len() >= self.max_entries
+            && let Some(oldest) = self.op_lru.pop_front()
+        {
+            self.op_cache.remove(&oldest);
+        }
+        self.op_lru.push_back(key.clone());
+        self.op_cache.insert(key, slice.clone());
+        Ok(slice)
     }
 
     /// Run any built-in attribute or custom Mojo kernel across an entire 3D `VolumeBrick`

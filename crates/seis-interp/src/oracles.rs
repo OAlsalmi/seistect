@@ -1,4 +1,8 @@
-use seis_core::{SurvInfo, VolumeBrick};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use seis_core::{SurvInfo, TrcKeyZSampling, VolumeBrick};
+use seis_io::{BrickedVolume, BrickedVolumeWriter, VolumeStore};
 use serde::{Deserialize, Serialize};
 
 use crate::horizon::Horizon3D;
@@ -580,60 +584,13 @@ pub fn compute_well_tie_oracle(
     }
 }
 
-/// Run the **RGT / Flattening Verification Oracle**:
-/// verifies vertical monotonicity (`dRGT/dz > 0`) and measures residual non-flatness of horizons in RGT space.
-pub fn verify_rgt_oracle(
-    rgt: &VolumeBrick,
-    horizons: &[Horizon3D],
+fn finalize_rgt_oracle_report(
+    total_steps: usize,
+    violations: usize,
+    horizon_flatness_std_z: Vec<(String, f32)>,
     survey: &SurvInfo,
 ) -> RgtOracleReport {
-    let n_il = rgt.layout.n_il;
-    let n_xl = rgt.layout.n_xl;
-    let n_z = rgt.layout.n_z;
-
-    let mut total_steps = 0usize;
-    let mut violations = 0usize;
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            let trc = rgt.trace(il, xl);
-            for z in 0..n_z.saturating_sub(1) {
-                total_steps += 1;
-                if trc[z + 1] <= trc[z] {
-                    violations += 1;
-                }
-            }
-        }
-    }
     let violation_pct = (violations as f32 / total_steps.max(1) as f32) * 100.0;
-
-    let mut horizon_flatness_std_z = Vec::new();
-    for h in horizons {
-        if h.pick_count() < 10 {
-            continue;
-        }
-        let mut rgt_vals = Vec::new();
-        for il in 0..h.n_il.min(n_il) {
-            for xl in 0..h.n_xl.min(n_xl) {
-                if let Some(zf) = h.get(il, xl) {
-                    let z0 = zf.floor().clamp(0.0, (n_z - 1) as f32) as usize;
-                    let z1 = (z0 + 1).min(n_z - 1);
-                    let f = zf - z0 as f32;
-                    let trc = rgt.trace(il, xl);
-                    rgt_vals.push(trc[z0] * (1.0 - f) + trc[z1] * f);
-                }
-            }
-        }
-        if rgt_vals.len() >= 2 {
-            let mean = rgt_vals.iter().sum::<f32>() / rgt_vals.len() as f32;
-            let var = rgt_vals
-                .iter()
-                .map(|v| (v - mean) * (v - mean))
-                .sum::<f32>()
-                / rgt_vals.len() as f32;
-            horizon_flatness_std_z.push((h.name.clone(), var.sqrt()));
-        }
-    }
-
     let z_span = (survey.z.stop() - survey.z.start).abs().max(1.0);
     let mean_flat_ratio = if horizon_flatness_std_z.is_empty() {
         0.0
@@ -665,6 +622,382 @@ pub fn verify_rgt_oracle(
         passed: violation_pct <= 5.0,
         diagnostics,
     }
+}
+
+/// Run the **RGT / Flattening Verification Oracle**:
+/// verifies vertical monotonicity (`dRGT/dz > 0`) and measures residual non-flatness of horizons in RGT space.
+pub fn verify_rgt_oracle(
+    rgt: &VolumeBrick,
+    horizons: &[Horizon3D],
+    survey: &SurvInfo,
+) -> RgtOracleReport {
+    let n_il = rgt.layout.n_il;
+    let n_xl = rgt.layout.n_xl;
+    let n_z = rgt.layout.n_z;
+
+    let mut total_steps = 0usize;
+    let mut violations = 0usize;
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let trc = rgt.trace(il, xl);
+            for z in 0..n_z.saturating_sub(1) {
+                total_steps += 1;
+                if trc[z + 1] <= trc[z] {
+                    violations += 1;
+                }
+            }
+        }
+    }
+
+    let mut horizon_flatness_std_z = Vec::new();
+    for h in horizons {
+        if h.pick_count() < 10 {
+            continue;
+        }
+        let mut rgt_vals = Vec::new();
+        for il in 0..h.n_il.min(n_il) {
+            for xl in 0..h.n_xl.min(n_xl) {
+                if let Some(zf) = h.get(il, xl) {
+                    let z0 = zf.floor().clamp(0.0, (n_z - 1) as f32) as usize;
+                    let z1 = (z0 + 1).min(n_z - 1);
+                    let f = zf - z0 as f32;
+                    let trc = rgt.trace(il, xl);
+                    rgt_vals.push(trc[z0] * (1.0 - f) + trc[z1] * f);
+                }
+            }
+        }
+        if rgt_vals.len() >= 2 {
+            let mean = rgt_vals.iter().sum::<f32>() / rgt_vals.len() as f32;
+            let var = rgt_vals
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f32>()
+                / rgt_vals.len() as f32;
+            horizon_flatness_std_z.push((h.name.clone(), var.sqrt()));
+        }
+    }
+
+    finalize_rgt_oracle_report(total_steps, violations, horizon_flatness_std_z, survey)
+}
+
+/// Out-of-core brick-column streaming RGT Verification Oracle for multi-GB volumes.
+///
+/// Reads `64×64×n_z` trace slabs instead of allocating the full RGT volume in RAM, supports
+/// cooperative cancellation, and reports `0..=100%` progress.
+pub fn verify_rgt_oracle_store(
+    rgt_store: &dyn VolumeStore,
+    horizons: &[Horizon3D],
+    cancel: Option<&AtomicBool>,
+    progress_pct: Option<&AtomicU32>,
+) -> Result<RgtOracleReport, String> {
+    let survey = rgt_store.survey().clone();
+    let n_il = survey.n_il();
+    let n_xl = survey.n_xl();
+    let n_z = survey.n_z();
+    let col_dim = 64usize;
+    let bi_n = n_il.div_ceil(col_dim).max(1);
+    let bx_n = n_xl.div_ceil(col_dim).max(1);
+    let total_cols = bi_n * bx_n;
+
+    let active_horizons: Vec<&Horizon3D> = horizons
+        .iter()
+        .filter(|h| h.pick_count() >= 10)
+        .collect();
+    let mut hor_rgt_vals: Vec<Vec<f32>> = vec![Vec::new(); active_horizons.len()];
+    let mut total_steps = 0usize;
+    let mut violations = 0usize;
+    let mut done_cols = 0usize;
+
+    if let Some(p) = progress_pct {
+        p.store(0, Ordering::Relaxed);
+    }
+
+    for bi in 0..bi_n {
+        let il_start = bi * col_dim;
+        let il_end = (il_start + col_dim).min(n_il);
+        for bx in 0..bx_n {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Cancelled".into());
+            }
+            let xl_start = bx * col_dim;
+            let xl_end = (xl_start + col_dim).min(n_xl);
+            let req = TrcKeyZSampling {
+                il_start,
+                il_end,
+                xl_start,
+                xl_end,
+                z_start: 0,
+                z_end: n_z,
+            };
+            let slab = rgt_store.read_brick(req);
+            let ni = il_end - il_start;
+            let nx = xl_end - xl_start;
+            for li in 0..ni {
+                let il = il_start + li;
+                for lx in 0..nx {
+                    let xl = xl_start + lx;
+                    let trc = slab.trace(li, lx);
+                    for z in 0..n_z.saturating_sub(1) {
+                        total_steps += 1;
+                        if trc[z + 1] <= trc[z] {
+                            violations += 1;
+                        }
+                    }
+                    for (hi, h) in active_horizons.iter().enumerate() {
+                        if il < h.n_il
+                            && xl < h.n_xl
+                            && let Some(zf) = h.get(il, xl)
+                        {
+                            let z0 = zf.floor().clamp(0.0, (n_z - 1) as f32) as usize;
+                            let z1 = (z0 + 1).min(n_z - 1);
+                            let f = zf - z0 as f32;
+                            hor_rgt_vals[hi].push(trc[z0] * (1.0 - f) + trc[z1] * f);
+                        }
+                    }
+                }
+            }
+            done_cols += 1;
+            if let Some(p) = progress_pct {
+                let pct = ((done_cols.saturating_mul(100)) / total_cols.max(1)).min(100) as u32;
+                p.store(pct, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let mut horizon_flatness_std_z = Vec::new();
+    for (h, rgt_vals) in active_horizons.iter().zip(hor_rgt_vals.into_iter()) {
+        if rgt_vals.len() >= 2 {
+            let mean = rgt_vals.iter().sum::<f32>() / rgt_vals.len() as f32;
+            let var = rgt_vals
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f32>()
+                / rgt_vals.len() as f32;
+            horizon_flatness_std_z.push((h.name.clone(), var.sqrt()));
+        }
+    }
+    if let Some(p) = progress_pct {
+        p.store(100, Ordering::Relaxed);
+    }
+
+    Ok(finalize_rgt_oracle_report(
+        total_steps,
+        violations,
+        horizon_flatness_std_z,
+        &survey,
+    ))
+}
+
+/// Output of out-of-core streaming Horizon-guided Flattening & RGT construction.
+pub struct BrickedHorizonRgtResult {
+    pub reference_horizon: String,
+    pub flattened: BrickedVolume,
+    pub rgt: BrickedVolume,
+    pub report: RgtOracleReport,
+}
+
+fn slice_col_sub_brick(col: &VolumeBrick, z_start: usize, n_z: usize) -> VolumeBrick {
+    let ni = col.layout.n_il;
+    let nx = col.layout.n_xl;
+    let mut out = VolumeBrick::zeros(ni, nx, n_z);
+    for i in 0..ni {
+        for x in 0..nx {
+            let src = col.trace(i, x);
+            out.trace_mut(i, x).copy_from_slice(&src[z_start..z_start + n_z]);
+        }
+    }
+    out
+}
+
+/// Out-of-core brick-column streaming Horizon-guided Flattening + monotonic RGT volume builder.
+///
+/// Processes one `(brick_dim × brick_dim × n_z)` slab at a time directly into two `.sbrk` files
+/// (`flattened` and `rgt`) while computing the exact [`RgtOracleReport`] inline — keeping peak
+/// memory bounded to ~3 slabs regardless of survey size, with cooperative cancellation and live
+/// `0..=100%` progress.
+#[allow(clippy::too_many_arguments)]
+pub fn build_horizon_rgt_to_sbrk(
+    store: &dyn VolumeStore,
+    reference_horizon: &Horizon3D,
+    all_horizons: &[Horizon3D],
+    flat_out_path: impl AsRef<Path>,
+    rgt_out_path: impl AsRef<Path>,
+    brick_dim: usize,
+    cancel: Option<&AtomicBool>,
+    progress_pct: Option<&AtomicU32>,
+) -> Result<BrickedHorizonRgtResult, String> {
+    let survey = store.survey().clone();
+    let n_il = survey.n_il();
+    let n_xl = survey.n_xl();
+    let n_z = survey.n_z();
+    if n_il == 0 || n_xl == 0 || n_z == 0 {
+        return Err("Survey volume has zero dimension".into());
+    }
+    if let Some(p) = progress_pct {
+        p.store(0, Ordering::Relaxed);
+    }
+
+    let ref_hor = reference_horizon.smoothed_filled(3, true);
+    let mut mean_z = 0.0f64;
+    let mut cnt = 0usize;
+    for &v in &ref_hor.z_grid {
+        if v.is_finite() {
+            mean_z += v as f64;
+            cnt += 1;
+        }
+    }
+    let ref_z0 = if cnt > 0 {
+        (mean_z / cnt as f64) as f32
+    } else {
+        (n_z / 2) as f32
+    };
+
+    let mut w_flat = BrickedVolumeWriter::create(flat_out_path, survey.clone(), brick_dim)
+        .map_err(|e| e.to_string())?;
+    let mut w_rgt = match BrickedVolumeWriter::create(rgt_out_path, survey.clone(), brick_dim) {
+        Ok(w) => w,
+        Err(e) => {
+            w_flat.abort();
+            return Err(e.to_string());
+        }
+    };
+
+    let (bi_n, bx_n, bz_n) = w_flat.brick_counts();
+    let total_bricks = w_flat.total_bricks().max(1);
+    let mut done_bricks = 0usize;
+
+    let active_horizons: Vec<&Horizon3D> = all_horizons
+        .iter()
+        .filter(|h| h.pick_count() >= 10)
+        .collect();
+    let mut hor_rgt_vals: Vec<Vec<f32>> = vec![Vec::new(); active_horizons.len()];
+    let mut total_steps = 0usize;
+    let mut violations = 0usize;
+
+    for bi in 0..bi_n {
+        for bx in 0..bx_n {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                w_flat.abort();
+                w_rgt.abort();
+                return Err("Cancelled".into());
+            }
+            let first = w_flat.brick_sampling(bi, bx, 0);
+            let col_req = TrcKeyZSampling {
+                il_start: first.il_start,
+                il_end: first.il_end,
+                xl_start: first.xl_start,
+                xl_end: first.xl_end,
+                z_start: 0,
+                z_end: n_z,
+            };
+            let in_col = store.read_brick(col_req);
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                w_flat.abort();
+                w_rgt.abort();
+                return Err("Cancelled".into());
+            }
+
+            let ni = col_req.n_il();
+            let nx = col_req.n_xl();
+            let mut flat_col = VolumeBrick::zeros(ni, nx, n_z);
+            let mut rgt_col = VolumeBrick::zeros(ni, nx, n_z);
+            let z_max_f = (n_z - 1) as f32;
+
+            for li in 0..ni {
+                let il = col_req.il_start + li;
+                for lx in 0..nx {
+                    let xl = col_req.xl_start + lx;
+                    let shift = ref_hor.get(il, xl).unwrap_or(ref_z0) - ref_z0;
+                    let src_trc = in_col.trace(li, lx);
+                    let flat_trc = flat_col.trace_mut(li, lx);
+                    let rgt_trc = rgt_col.trace_mut(li, lx);
+                    for z in 0..n_z {
+                        rgt_trc[z] = survey.z.start + (z as f32 - shift) * survey.z.step;
+                        let zf = (z as f32 + shift).clamp(0.0, z_max_f);
+                        let z0 = zf.floor() as usize;
+                        let z1 = (z0 + 1).min(n_z - 1);
+                        let f = zf - z0 as f32;
+                        flat_trc[z] = src_trc[z0] * (1.0 - f) + src_trc[z1] * f;
+                    }
+                    for z in 0..n_z.saturating_sub(1) {
+                        total_steps += 1;
+                        if rgt_trc[z + 1] <= rgt_trc[z] {
+                            violations += 1;
+                        }
+                    }
+                    for (hi, h) in active_horizons.iter().enumerate() {
+                        if il < h.n_il
+                            && xl < h.n_xl
+                            && let Some(zf) = h.get(il, xl)
+                        {
+                            let z0 = zf.floor().clamp(0.0, z_max_f) as usize;
+                            let z1 = (z0 + 1).min(n_z - 1);
+                            let f = zf - z0 as f32;
+                            hor_rgt_vals[hi].push(rgt_trc[z0] * (1.0 - f) + rgt_trc[z1] * f);
+                        }
+                    }
+                }
+            }
+
+            for bz in 0..bz_n {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    w_flat.abort();
+                    w_rgt.abort();
+                    return Err("Cancelled".into());
+                }
+                let samp = w_flat.brick_sampling(bi, bx, bz);
+                let flat_sub = slice_col_sub_brick(&flat_col, samp.z_start, samp.n_z());
+                let rgt_sub = slice_col_sub_brick(&rgt_col, samp.z_start, samp.n_z());
+                if let Err(e) = w_flat.write_brick(bi, bx, bz, &flat_sub) {
+                    w_flat.abort();
+                    w_rgt.abort();
+                    return Err(e.to_string());
+                }
+                if let Err(e) = w_rgt.write_brick(bi, bx, bz, &rgt_sub) {
+                    w_flat.abort();
+                    w_rgt.abort();
+                    return Err(e.to_string());
+                }
+                done_bricks += 1;
+                if let Some(p) = progress_pct {
+                    let pct = ((done_bricks.saturating_mul(75)) / total_bricks).min(75) as u32;
+                    p.store(pct, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let flattened = match w_flat.finish_with_progress(cancel, progress_pct, 75, 88) {
+        Ok(bv) => bv,
+        Err(e) => {
+            w_rgt.abort();
+            return Err(e.to_string());
+        }
+    };
+    let rgt = w_rgt
+        .finish_with_progress(cancel, progress_pct, 88, 100)
+        .map_err(|e| e.to_string())?;
+
+    let mut horizon_flatness_std_z = Vec::new();
+    for (h, rgt_vals) in active_horizons.iter().zip(hor_rgt_vals.into_iter()) {
+        if rgt_vals.len() >= 2 {
+            let mean = rgt_vals.iter().sum::<f32>() / rgt_vals.len() as f32;
+            let var = rgt_vals
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f32>()
+                / rgt_vals.len() as f32;
+            horizon_flatness_std_z.push((h.name.clone(), var.sqrt()));
+        }
+    }
+    let report = finalize_rgt_oracle_report(total_steps, violations, horizon_flatness_std_z, &survey);
+
+    Ok(BrickedHorizonRgtResult {
+        reference_horizon: ref_hor.name,
+        flattened,
+        rgt,
+        report,
+    })
 }
 
 /// Seismic channel/thin-bed facies classification from frequency-dependent forward modeling
@@ -1094,5 +1427,92 @@ mod tests {
         assert_eq!(gate.redundant_pairs.len(), 1);
         assert_eq!(gate.pruned_redundant_attributes, vec!["RI_dup"]);
         assert_eq!(gate.retained_attributes, vec!["RMS", "Curv"]);
+    }
+
+    #[test]
+    fn streaming_horizon_rgt_and_store_oracle_match_in_memory() {
+        let survey = SurvInfo {
+            name: "StreamRgtTest".into(),
+            inline: RangeStep::new(100, 123, 1),
+            crossline: RangeStep::new(200, 219, 1),
+            z: ZRange::new(0.0, 4.0, 48),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut seis = VolumeBrick::zeros(24, 20, 48);
+        let mut h = Horizon3D::new("TopSand", 24, 20, [1.0, 0.8, 0.2, 1.0]);
+        for il in 0..24 {
+            for xl in 0..20 {
+                let hz = 20.0 + 0.15 * il as f32 - 0.1 * xl as f32;
+                h.set(il, xl, hz);
+                for z in 0..48 {
+                    let dz = z as f32 - hz;
+                    seis.set(il, xl, z, (-0.15 * dz * dz).exp());
+                }
+            }
+        }
+        let store = seis_io::InMemoryVolume::new(survey.clone(), seis);
+        let base = std::env::temp_dir().join(format!("seistect_rgt_stream_{}", std::process::id()));
+        let flat_path = base.with_extension("flat.sbrk");
+        let rgt_path = base.with_extension("rgt.sbrk");
+        let prog = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+
+        let res = build_horizon_rgt_to_sbrk(
+            &store,
+            &h,
+            &[h.clone()],
+            &flat_path,
+            &rgt_path,
+            16,
+            Some(&cancel),
+            Some(&prog),
+        )
+        .expect("streaming build_horizon_rgt_to_sbrk");
+        assert_eq!(prog.load(Ordering::Relaxed), 100);
+        assert!(res.report.passed);
+        assert!(res.report.monotonicity_violation_pct < 0.01);
+
+        let rgt_full = res.rgt.read_brick(survey.full_sampling());
+        let in_mem_rep = verify_rgt_oracle(&rgt_full, &[h.clone()], &survey);
+        assert!(
+            (res.report.quality_score - in_mem_rep.quality_score).abs() < 1e-4,
+            "inline vs in-memory oracle mismatch"
+        );
+
+        let prog2 = AtomicU32::new(0);
+        let store_rep =
+            verify_rgt_oracle_store(&res.rgt, &[h.clone()], Some(&cancel), Some(&prog2))
+                .expect("streaming verify_rgt_oracle_store");
+        assert_eq!(prog2.load(Ordering::Relaxed), 100);
+        assert!(
+            (store_rep.quality_score - in_mem_rep.quality_score).abs() < 1e-4,
+            "store vs in-memory oracle mismatch"
+        );
+
+        // Verify cancellation aborts cleanly without leaving temp files behind
+        let cancel_now = AtomicBool::new(true);
+        let flat_cancel = base.with_extension("flat_cancel.sbrk");
+        let rgt_cancel = base.with_extension("rgt_cancel.sbrk");
+        let err = build_horizon_rgt_to_sbrk(
+            &store,
+            &h,
+            &[h.clone()],
+            &flat_cancel,
+            &rgt_cancel,
+            16,
+            Some(&cancel_now),
+            None,
+        );
+        assert!(err.is_err());
+        assert!(!flat_cancel.exists());
+        assert!(!rgt_cancel.exists());
+
+        drop(res);
+        let _ = std::fs::remove_file(&flat_path);
+        let _ = std::fs::remove_file(&rgt_path);
     }
 }

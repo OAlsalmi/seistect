@@ -3846,9 +3846,13 @@ impl SeisWorkstation {
                     "tctx-poly-clear",
                     "Clear Vertices",
                     0xfbbf24,
-                    Box::new(cx.listener(move |this, _, _, cx| {
+                    Box::new(cx.listener(move |this, _, window, cx| {
                         this.tree_context_menu = None;
-                        this.request_confirm_or_run(crate::state::PendingConfirm::ClearPolygon(pi));
+                        this.request_confirm_or_run(
+                            crate::state::PendingConfirm::ClearPolygon(pi),
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     })),
                 ));

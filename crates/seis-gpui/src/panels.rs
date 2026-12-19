@@ -1819,6 +1819,124 @@ impl SeisWorkstation {
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .pt(px(4.))
+                    .border_t_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("SURFACE GRIDDING & FAULT BARRIERS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .children(seis_interp::GridAlgorithm::ALL.into_iter().map(|algo| {
+                                let active = self.grid_algo == algo;
+                                div()
+                                    .id(("grid-algo", algo as usize))
+                                    .flex_1()
+                                    .py(px(3.5))
+                                    .rounded(px(4.))
+                                    .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(9.5))
+                                    .text_color(if active { rgb(0xffffff) } else { c(TEXT_SECONDARY) })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.grid_algo = algo;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(algo.label())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .children(seis_interp::GridScope::ALL.into_iter().map(|sc| {
+                                let active = self.grid_scope == sc;
+                                div()
+                                    .id(("grid-scope", sc as usize))
+                                    .flex_1()
+                                    .py(px(3.5))
+                                    .rounded(px(4.))
+                                    .bg(if active { c(ACCENT_HORIZON) } else { c(BG_CONTROL) })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(9.5))
+                                    .text_color(if active { c(0x0b1018) } else { c(TEXT_SECONDARY) })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.grid_scope = sc;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(sc.label())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Honor 3D Fault Planes"),
+                            )
+                            .child(toggle_switch(
+                                "sw-grid-faults",
+                                self.grid_respect_faults,
+                                ACCENT_FAULT,
+                                cx.listener(|this, _, _, cx| {
+                                    this.grid_respect_faults = !this.grid_respect_faults;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(5.))
+                            .child(icon_action_button(
+                                "btn-grid-horizon",
+                                Icon::GridBox,
+                                ACCENT_HORIZON,
+                                "Grid Horizon",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.run_grid_horizon_async(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(icon_action_button(
+                                "btn-fault-cutoffs",
+                                Icon::Fault,
+                                ACCENT_FAULT,
+                                "Fault Cutoffs",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.compute_fault_cutoffs_for_active_horizon();
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
                     .gap(px(6.))
                     .child(icon_action_button(
                         "btn-clear-hor",
@@ -1826,9 +1944,13 @@ impl SeisWorkstation {
                         TEXT_SECONDARY,
                         "Clear",
                         false,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             let hi = this.active_horizon;
-                            this.request_confirm_or_run(crate::state::PendingConfirm::ClearHorizon(hi));
+                            this.request_confirm_or_run(
+                                crate::state::PendingConfirm::ClearHorizon(hi),
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         }),
                     ))
@@ -1957,9 +2079,13 @@ impl SeisWorkstation {
                         TEXT_SECONDARY,
                         "Clear",
                         false,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             let fi = this.active_fault.min(this.faults.len().saturating_sub(1));
-                            this.request_confirm_or_run(crate::state::PendingConfirm::ClearFault(fi));
+                            this.request_confirm_or_run(
+                                crate::state::PendingConfirm::ClearFault(fi),
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         }),
                     )),
@@ -3256,8 +3382,12 @@ impl SeisWorkstation {
                         ACCENT_WELL,
                         "Open Project",
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.request_confirm_or_run(crate::state::PendingConfirm::OpenProject);
+                        cx.listener(|this, _, window, cx| {
+                            this.request_confirm_or_run(
+                                crate::state::PendingConfirm::OpenProject,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         }),
                     ))
@@ -3283,8 +3413,12 @@ impl SeisWorkstation {
                         ACCENT_ZSLICE,
                         "Open SEG-Y",
                         false,
-                        cx.listener(|this, _, _, cx| {
-                            this.request_confirm_or_run(crate::state::PendingConfirm::OpenSegy);
+                        cx.listener(|this, _, window, cx| {
+                            this.request_confirm_or_run(
+                                crate::state::PendingConfirm::OpenSegy,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         }),
                     ))
@@ -3328,8 +3462,12 @@ impl SeisWorkstation {
                 ACCENT_WELL,
                 "Load Netherlands F3 3D (Real + 4 Wells)",
                 false,
-                cx.listener(|this, _, _, cx| {
-                    this.request_confirm_or_run(crate::state::PendingConfirm::LoadF3);
+                cx.listener(|this, _, window, cx| {
+                    this.request_confirm_or_run(
+                        crate::state::PendingConfirm::LoadF3,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }),
             ))
@@ -3339,8 +3477,12 @@ impl SeisWorkstation {
                 TEXT_SECONDARY,
                 "Switch to Synthetic Basin 3D",
                 false,
-                cx.listener(|this, _, _, cx| {
-                    this.request_confirm_or_run(crate::state::PendingConfirm::LoadSynthetic);
+                cx.listener(|this, _, window, cx| {
+                    this.request_confirm_or_run(
+                        crate::state::PendingConfirm::LoadSynthetic,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }),
             ));
@@ -3912,19 +4054,181 @@ impl SeisWorkstation {
             .items_center()
             .gap(px(8.))
             .overflow_hidden();
-        if let Some(job) = &self.active_job {
+        if let Some((job, extra_pending)) = self.job_manager.footer_summary() {
+            let secs = job.elapsed_secs();
+            let jid = job.id;
+            let track_w = 112.0f32;
+            let rate_suffix = job
+                .rate_label
+                .as_deref()
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
+            let stage_display = if job.stage.is_empty() || job.stage == job.label {
+                job.label.clone()
+            } else {
+                format!("{} — {}", job.label, job.stage)
+            };
+            let (job_text, bar_fill) = if let Some(frac) = job.fraction() {
+                let pct = job.percent_u32().unwrap_or(0);
+                let fill_w = if frac <= 0.0 {
+                    0.0
+                } else {
+                    (track_w * frac).max(3.0)
+                };
+                (
+                    format!("{stage_display} · {pct}%{rate_suffix} · {secs:.1}s"),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(fill_w))
+                        .rounded(px(3.))
+                        .bg(c(0x38bdf8)),
+                )
+            } else {
+                let pill_w = 34.0f32;
+                let max_x = track_w - pill_w;
+                let phase = (secs * 0.9) % 2.0;
+                let t = if phase <= 1.0 { phase } else { 2.0 - phase };
+                (
+                    format!("{stage_display} · {secs:.1}s"),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(t * max_x))
+                        .w(px(pill_w))
+                        .rounded(px(3.))
+                        .bg(c(ACCENT_BLUE)),
+                )
+            };
+            let mut pill = div()
+                .id("status-job-pill")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(7.))
+                .py(px(1.5))
+                .rounded(px(4.))
+                .bg(rgba(0x3b82f628))
+                .border_1()
+                .border_color(c(ACCENT_BLUE))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.jobs_popover_open = !this.jobs_popover_open;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(c(ACCENT_BLUE)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(0x93c5fd))
+                        .child(job_text),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(track_w))
+                        .h(px(7.))
+                        .rounded(px(3.5))
+                        .bg(rgba(0x0f172ab8))
+                        .border_1()
+                        .border_color(rgba(0x60a5fa55))
+                        .overflow_hidden()
+                        .child(bar_fill),
+                );
+            if extra_pending > 0 {
+                pill = pill.child(
+                    div()
+                        .px(px(4.))
+                        .py(px(0.5))
+                        .rounded(px(3.))
+                        .bg(rgba(0xf59e0b38))
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(c(0xfbbf24))
+                        .child(format!("+{extra_pending}")),
+                );
+            }
+            pill = pill.child(
+                div()
+                    .id("status-cancel-jm-job-btn")
+                    .px(px(5.))
+                    .py(px(0.5))
+                    .rounded(px(3.))
+                    .bg(c(0x7f1d1d))
+                    .hover(|s| s.bg(c(0x991b1b)))
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.job_manager.cancel(jid);
+                            cx.notify();
+                        }),
+                    )
+                    .child("Cancel"),
+            );
+            left_status = left_status.child(pill);
+        } else if let Some(job) = &self.active_job {
             let secs = job.started_at.elapsed().as_secs_f32();
             let pct = job.progress_pct.load(std::sync::atomic::Ordering::Relaxed);
-            let job_text = if pct <= 100 {
-                format!("{} · {pct}% · {secs:.1}s", job.label)
+            let track_w = 112.0f32;
+            let (job_text, bar_fill) = if pct <= 100 {
+                let fill_w = if pct == 0 {
+                    0.0
+                } else {
+                    (track_w * (pct as f32 / 100.0)).max(3.0)
+                };
+                (
+                    format!("{} · {pct}% · {secs:.1}s", job.label),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(fill_w))
+                        .rounded(px(3.))
+                        .bg(c(0x38bdf8)),
+                )
             } else {
-                format!("{} · {secs:.1}s", job.label)
+                // Smooth back-and-forth indeterminate indicator when total work is unknown.
+                let pill_w = 34.0f32;
+                let max_x = track_w - pill_w;
+                let phase = (secs * 0.9) % 2.0;
+                let t = if phase <= 1.0 { phase } else { 2.0 - phase };
+                (
+                    format!("{} · {secs:.1}s", job.label),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(t * max_x))
+                        .w(px(pill_w))
+                        .rounded(px(3.))
+                        .bg(c(ACCENT_BLUE)),
+                )
             };
             left_status = left_status.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .px(px(7.))
                     .py(px(1.5))
                     .rounded(px(4.))
@@ -3944,6 +4248,18 @@ impl SeisWorkstation {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(0x93c5fd))
                             .child(job_text),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(track_w))
+                            .h(px(7.))
+                            .rounded(px(3.5))
+                            .bg(rgba(0x0f172ab8))
+                            .border_1()
+                            .border_color(rgba(0x60a5fa55))
+                            .overflow_hidden()
+                            .child(bar_fill),
                     )
                     .child(
                         div()
@@ -3967,6 +4283,31 @@ impl SeisWorkstation {
                             )
                             .child("Cancel"),
                     ),
+            );
+        } else if !self.job_manager.snapshot().is_empty() {
+            let count = self.job_manager.snapshot().len();
+            left_status = left_status.child(
+                div()
+                    .id("status-jobs-history-btn")
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .bg(c(BG_CONTROL))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.jobs_popover_open = !this.jobs_popover_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("Jobs ({count})")),
             );
         }
         if self.has_unsaved_changes {
@@ -4202,7 +4543,7 @@ impl SeisWorkstation {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.execute_confirmed_action(action);
+                        this.execute_confirmed_action(action, window, cx);
                         if is_quit {
                             window.remove_window();
                             cx.quit();

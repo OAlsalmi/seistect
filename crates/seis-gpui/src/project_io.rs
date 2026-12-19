@@ -2,8 +2,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use glam::Vec3;
+use gpui::{Context, Window};
 use seis_attrib::{AttributeKind, GsdMode};
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SurvInfo};
 use seis_interp::{
@@ -12,8 +15,9 @@ use seis_interp::{
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RecentProjectEntry,
-    SharedVolume, VolumeBacking, VolumeId, VolumeRegistry, VolumeRole, VolumeStore,
-    extract_random_line, format_bytes, load_recent_projects, load_segy_file, read_f32_vec,
+    SegyBrickedImportResult, SegyError, SharedVolume, VolumeBacking, VolumeId, VolumeRegistry,
+    VolumeRole, VolumeStore, format_bytes, import_segy_to_bricked,
+    import_segy_to_bricked_with_progress, load_recent_projects, read_f32_vec,
     record_recent_project, sanitize_slug, unix_now, write_f32_slice_atomic, write_json_atomic,
 };
 use seis_render::VolumeOpacityMode;
@@ -693,49 +697,154 @@ impl SeisWorkstation {
         ))
     }
 
-    /// Import a SEG-Y file and automatically convert it into `<project>/volumes/*.sbrk` (`BrickedVolume` mmap)
-    /// so slicing is O(1) in all 3 axes and the primary cube is immediately persisted in the project!
+    /// Import a SEG-Y file asynchronously on a background worker thread, streaming it out-of-core
+    /// into `<project>/volumes/*.sbrk` with live footer progress bar and Cancel support so the UI
+    /// stays completely responsive during multi-GB imports.
+    pub fn import_segy_auto_bricked_async(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vol_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SEG-Y Volume")
+            .to_string();
+        let rel_path = self.project.allocate_volume_rel_path(0, &vol_name);
+        let abs_path = match self.project.resolve_rel_path(&rel_path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_toast(ToastLevel::Error, format!("SEG-Y load failed: {e}"));
+                return;
+            }
+        };
+
+        let (job_id, cancel) = self.begin_bg_job(
+            format!("Importing SEG-Y {vol_name}"),
+            window,
+            cx,
+        );
+        let progress = self.active_job_progress(job_id);
+        let mapping = self.segy_mapping;
+        let cancel_bg = cancel.clone();
+        let (tx, rx) =
+            async_channel::bounded::<(Result<SegyBrickedImportResult, SegyError>, f32)>(1);
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = import_segy_to_bricked_with_progress(
+                &path,
+                &abs_path,
+                mapping,
+                DEFAULT_BRICK_DIM,
+                Some(cancel_bg.as_ref()),
+                progress.as_deref(),
+            );
+            let _ = tx.send_blocking((res, t0.elapsed().as_secs_f32()));
+        });
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok((res, elapsed_s)) = rx.recv().await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_bg_job(job_id);
+                    if cancel.load(Ordering::Relaxed) || matches!(res, Err(SegyError::Cancelled)) {
+                        this.push_toast(
+                            ToastLevel::Warning,
+                            format!("SEG-Y import cancelled: {vol_name}"),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok(res) => {
+                            let s = res.volume.survey().clone();
+                            let mapping_note = if res.effective_mapping != mapping {
+                                format!(
+                                    " [auto IL={}, XL={}]",
+                                    res.effective_mapping.inline_byte,
+                                    res.effective_mapping.crossline_byte
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let dims_msg = format!(
+                                "{} ({}×{}×{}, {} traces){mapping_note}",
+                                s.name,
+                                s.n_il(),
+                                s.n_xl(),
+                                s.n_z(),
+                                res.trace_count
+                            );
+                            let label = res.volume.storage_badge_label();
+                            let msg = format!(
+                                "Imported & bricked SEG-Y {dims_msg} ({label}) in {elapsed_s:.1}s -> {rel_path}"
+                            );
+                            this.load_volume_with_backing(
+                                Box::new(res.volume),
+                                label,
+                                VolumeBacking::ProjectBricked { rel_path },
+                                res.textual_header,
+                                msg.clone(),
+                            );
+                            this.has_unsaved_changes = true;
+                            this.push_toast(ToastLevel::Success, msg);
+                        }
+                        Err(e) => {
+                            this.push_toast(
+                                ToastLevel::Error,
+                                format!("SEG-Y load failed: {e}"),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.set_bg_job_task(job_id, task);
+    }
+
+    /// Synchronous helper retained for direct/non-UI callers.
+    #[allow(dead_code)]
     pub fn import_segy_auto_bricked(&mut self, path: &Path) -> Result<String, String> {
-        let res = load_segy_file(path, self.segy_mapping).map_err(|e| e.to_string())?;
+        let vol_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SEG-Y Volume")
+            .to_string();
+        let rel_path = self.project.allocate_volume_rel_path(0, &vol_name);
+        let abs_path = self.project.resolve_rel_path(&rel_path)?;
+
+        let res = import_segy_to_bricked(path, &abs_path, self.segy_mapping, DEFAULT_BRICK_DIM)
+            .map_err(|e| e.to_string())?;
         let s = res.volume.survey().clone();
+        let mapping_note = if res.effective_mapping != self.segy_mapping {
+            format!(
+                " [auto IL={}, XL={}]",
+                res.effective_mapping.inline_byte, res.effective_mapping.crossline_byte
+            )
+        } else {
+            String::new()
+        };
         let dims_msg = format!(
-            "{} ({}×{}×{}, {} traces)",
+            "{} ({}×{}×{}, {} traces){mapping_note}",
             s.name,
             s.n_il(),
             s.n_xl(),
             s.n_z(),
             res.trace_count
         );
-        let rel_path = self.project.allocate_volume_rel_path(0, &s.name);
-        let abs_path = self.project.resolve_rel_path(&rel_path)?;
-        match BrickedVolume::write_from_store_atomic(&abs_path, &res.volume, DEFAULT_BRICK_DIM) {
-            Ok(bricked) => {
-                let label = bricked.storage_badge_label();
-                let msg = format!("Imported & bricked SEG-Y {dims_msg} ({label}) -> {rel_path}");
-                self.load_volume_with_backing(
-                    Box::new(bricked),
-                    label,
-                    VolumeBacking::ProjectBricked { rel_path },
-                    res.textual_header,
-                    msg.clone(),
-                );
-                self.has_unsaved_changes = true;
-                Ok(msg)
-            }
-            Err(e) => {
-                // Graceful fallback to RAM if disk write fails
-                let msg = format!("Loaded SEG-Y {dims_msg} in RAM (.sbrk auto-convert failed: {e})");
-                self.load_volume_with_backing(
-                    Box::new(res.volume),
-                    "SEG-Y RAM",
-                    VolumeBacking::Memory,
-                    res.textual_header,
-                    msg.clone(),
-                );
-                self.has_unsaved_changes = true;
-                Ok(msg)
-            }
-        }
+        let label = res.volume.storage_badge_label();
+        let msg = format!("Imported & bricked SEG-Y {dims_msg} ({label}) -> {rel_path}");
+        self.load_volume_with_backing(
+            Box::new(res.volume),
+            label,
+            VolumeBacking::ProjectBricked { rel_path },
+            res.textual_header,
+            msg.clone(),
+        );
+        self.has_unsaved_changes = true;
+        Ok(msg)
     }
 
     /// Flush all RAM-backed volumes in `self.volumes` to `<project>/volumes/*.sbrk` so every volume
@@ -1252,7 +1361,7 @@ impl SeisWorkstation {
         } else {
             crate::state::default_random_waypoints(&s)
         };
-        self.random_section = extract_random_line(self.volume.as_ref(), &self.random_waypoints);
+        self.dirty_random_section = true;
         self.dirty_random_img = true;
 
         // Restore full layout, windows, tabs, cameras, split & pane sizes

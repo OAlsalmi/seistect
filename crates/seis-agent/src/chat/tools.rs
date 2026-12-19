@@ -83,7 +83,9 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_highlight_structures"
         | "seistect_query_seismic"
         | "seistect_undo_turn"
-        | "seistect_list_hypotheses" => ToolCategory::Core,
+        | "seistect_list_hypotheses"
+        | "seistect_list_operators"
+        | "seistect_run_operator" => ToolCategory::Core,
 
         "seistect_stats_roi"
         | "seistect_compute_dip_volumes"
@@ -96,6 +98,8 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
 
         "seistect_track_horizon"
         | "seistect_interpret_grid"
+        | "seistect_grid_horizon"
+        | "seistect_fault_horizon_cutoffs"
         | "seistect_extract_horizon_attribute"
         | "seistect_verify_horizon"
         | "seistect_manage_horizon"

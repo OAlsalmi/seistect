@@ -9,16 +9,22 @@ use gpui::{
 };
 use seis_agent::{
     AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
-    LiveBridgeShutdown, LoopbackHttpMcpServer, MutationFlags, ProvenanceEntry, default_socket_path,
-    render_section_probe_png, serve_connection,
+    LiveBridgeShutdown, LoopbackHttpMcpServer, MutationFlags, ProvenanceEntry,
+    build_operator_request_from_json, catalog_entry_to_json, default_socket_path,
+    parse_backend_kind, parse_op_category, render_section_probe_png, serve_connection,
 };
 use seis_attrib::{
-    AttributeDag, AttributeEngine, DipConfig, VolumeOpParams, compute_structure_tensor_dip,
-    execute_volume_op, resolve_volume_op,
+    AttributeKind, GsdMode, VolumeOpParams, compute_amplitude_spectrum, execute_volume_op,
+    resolve_volume_op, tuning_thickness_ms,
 };
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
-use seis_interp::run_autonomous_discovery_scan;
-use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, SharedVolume, VolumeBacking, VolumeId, VolumeRole};
+use seis_interp::{
+    GridAlgorithm, GridScope, Horizon3D, HorizonGridConfig, HorizonTracker, SeedPoint, TrackEvent,
+    TrackerConfig, build_horizon_rgt_to_sbrk, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
+    grid_horizon, intersect_fault_with_horizon, run_autonomous_discovery_scan,
+    verify_horizon_oracle, verify_rgt_oracle_store,
+};
+use seis_io::{DEFAULT_BRICK_DIM, SharedVolume, VolumeBacking, VolumeId, VolumeRole};
 use seis_render::VolumeOpacityMode;
 use serde_json::json;
 
@@ -55,6 +61,25 @@ pub struct LiveBridgeHandle {
     http_mcp: Option<LoopbackHttpMcpServer>,
     shutdown: Option<LiveBridgeShutdown>,
     accept_done: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+fn sanitize_sbrk_stem(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "volume".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn pid_fallback_socket_path(default_path: &Path) -> PathBuf {
@@ -321,33 +346,160 @@ impl SeisWorkstation {
             self.push_undo_checkpoint(format!("Agent turn #{tid}: {cmd_name}"), Some(tid));
         }
 
-        // Offload heavy full-cube agent compute commands off the GPUI UI thread so live
-        // co-presence never freezes the 3D viewport while the agent scans the volume.
+        // Offload heavy full-cube agent compute / flattening / QC commands off the GPUI UI thread
+        // so live co-presence never freezes the 3D viewport and the footer progress bar + canvas
+        // HUD clearly show what the MCP agent is computing.
         match &cmd {
+            AgentCommand::ListOperators { category, backend } => {
+                let cat_f = category.as_deref().and_then(parse_op_category);
+                let bk_f = backend.as_deref().and_then(parse_backend_kind);
+                let items: Vec<serde_json::Value> = self
+                    .op_catalog
+                    .catalog(cat_f, bk_f)
+                    .into_iter()
+                    .map(catalog_entry_to_json)
+                    .collect();
+                let plugins: Vec<serde_json::Value> = self
+                    .op_catalog
+                    .ops
+                    .loaded_plugins()
+                    .into_iter()
+                    .map(|(pid, lbl)| json!({ "plugin_id": pid.0, "label": lbl }))
+                    .collect();
+                let _ = call.reply_tx.send(LiveBridgeResponse::ok(
+                    req_id,
+                    json!({
+                        "execution_mode": "live_desktop",
+                        "count": items.len(),
+                        "loaded_plugins": plugins,
+                        "operators": items,
+                    }),
+                ));
+                return;
+            }
+            AgentCommand::RunOperator {
+                operator_id,
+                inputs,
+                params,
+                output_name,
+                activate,
+                backend_policy,
+            } => {
+                let req = match build_operator_request_from_json(
+                    &self.op_catalog,
+                    operator_id,
+                    inputs.as_ref(),
+                    params.as_ref(),
+                    output_name.clone(),
+                    *activate,
+                    backend_policy.as_deref(),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                        return;
+                    }
+                };
+                let label = format!("[{actor}] {}", req.operator_id.as_str());
+                let survey = self.volume.survey();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                self.set_agent_canvas_activity(
+                    "run_operator",
+                    format!("{actor} · Running {}…", req.operator_id.as_str()),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "run_operator".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(label),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("Operator rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
             AgentCommand::ComputeDipVolumes => {
-                let store = self.volumes.primary_raw().store.clone();
+                let raw_entry = self.volumes.primary_raw().clone();
+                let store = raw_entry.store.clone();
+                let in_name = raw_entry.meta.name.clone();
                 let survey = store.survey().clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let op_params = VolumeOpParams {
+                    operator: "gst_dip_set".to_string(),
+                    ..Default::default()
+                };
+                let resolved = match resolve_volume_op(&op_params, &in_name) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                        return;
+                    }
+                };
                 let (job_id, cancel) = self.begin_bg_job(
                     format!("[{actor}] Computing 3D GST Dip volumes"),
                     window,
                     cx,
                 );
-                let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "compute_dip_volumes",
+                    format!("{actor} · Computing 3D GST Dip & Coherence…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) =
+                    async_channel::bounded::<Result<seis_attrib::VolumeOpResult, String>>(1);
                 let reply_tx = call.reply_tx;
-                let s_bg = survey.clone();
+                let backend = self.engine.backend_arc();
+                let sbrk_dir = self.project.volumes_dir();
+                let cancel_bg = cancel.clone();
                 thread::spawn(move || {
-                    let t_bg = Instant::now();
-                    let brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
-                    let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
-                    let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
-                    let _ = tx.send_blocking((dip, ms));
+                    let res = execute_volume_op(
+                        store.as_ref(),
+                        &in_name,
+                        &resolved,
+                        Some(backend),
+                        Some(&sbrk_dir),
+                        DEFAULT_BRICK_DIM,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    );
+                    let _ = tx.send_blocking(res);
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     match rx.recv().await {
-                        Ok((dip, ms)) => {
+                        Ok(Ok(res)) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
                                     let _ = reply_tx.send(LiveBridgeResponse::err(
                                         req_id,
                                         "Cancelled by desktop user",
@@ -355,41 +507,44 @@ impl SeisWorkstation {
                                     cx.notify();
                                     return;
                                 }
-                                let il_id = this.register_or_spill_volume(
-                                    "Dip Inline (GST)",
-                                    VolumeRole::DipInline,
-                                    "RAM GST",
-                                    "3D Structure Tensor",
-                                    InMemoryVolume::new(survey.clone(), dip.dip_il),
-                                );
-                                let xl_id = this.register_or_spill_volume(
-                                    "Dip Crossline (GST)",
-                                    VolumeRole::DipCrossline,
-                                    "RAM GST",
-                                    "3D Structure Tensor",
-                                    InMemoryVolume::new(survey.clone(), dip.dip_xl),
-                                );
-                                let mag_id = this.register_or_spill_volume(
-                                    "Dip Magnitude (GST)",
-                                    VolumeRole::DipMagnitude,
-                                    "RAM GST",
-                                    "3D Structure Tensor",
-                                    InMemoryVolume::new(survey.clone(), dip.dip_magnitude),
-                                );
-                                let coh_id = this.register_or_spill_volume(
-                                    "Structure Coherence (GST)",
-                                    VolumeRole::StructureCoherence,
-                                    "RAM GST",
-                                    "3D Structure Tensor",
-                                    InMemoryVolume::new(survey, dip.coherence),
-                                );
+                                let mut ids = Vec::with_capacity(res.outputs.len());
+                                for out in res.outputs {
+                                    let backing = out
+                                        .sbrk_path
+                                        .as_ref()
+                                        .and_then(|p| p.file_name())
+                                        .map(|f| VolumeBacking::ProjectBricked {
+                                            rel_path: format!("volumes/{}", f.to_string_lossy()),
+                                        })
+                                        .unwrap_or(VolumeBacking::Memory);
+                                    let id = this.volumes.upsert_with_backing(
+                                        out.name,
+                                        out.role,
+                                        out.storage_label,
+                                        out.provenance,
+                                        backing,
+                                        out.store,
+                                    );
+                                    ids.push(id.0);
+                                }
+                                let ms = res.elapsed_ms;
                                 this.agent_ops_count += 1;
                                 this.record_compute_duration("GST Dip (Agent)", ms);
                                 this.push_agent_provenance(
                                     &actor,
                                     "compute_dip_volumes",
-                                    format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
+                                    format!(
+                                        "Streamed {} GST Dip/Coherence volumes in {ms:.0} ms",
+                                        ids.len()
+                                    ),
                                     ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "compute_dip_volumes",
+                                    format!("{actor} · GST Dip & Coherence ({ms:.0} ms)"),
+                                    None,
+                                    None,
+                                    false,
                                 );
                                 this.sync_after_agent_mutation(
                                     MutationFlags {
@@ -402,19 +557,33 @@ impl SeisWorkstation {
                                 let _ = reply_tx.send(LiveBridgeResponse::ok(
                                     req_id,
                                     json!({
-                                        "dip_il_id": il_id.0,
-                                        "dip_xl_id": xl_id.0,
-                                        "dip_mag_id": mag_id.0,
-                                        "coherence_id": coh_id.0,
+                                        "dip_il_id": ids.first().copied().unwrap_or(0),
+                                        "dip_xl_id": ids.get(1).copied().unwrap_or(0),
+                                        "dip_mag_id": ids.get(2).copied().unwrap_or(0),
+                                        "coherence_id": ids.get(3).copied().unwrap_or(0),
+                                        "chaos_id": ids.get(4).copied().unwrap_or(0),
                                         "elapsed_ms": ms,
                                     }),
                                 ));
                                 cx.notify();
                             });
                         }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
                         Err(_) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(
@@ -431,6 +600,14 @@ impl SeisWorkstation {
             AgentCommand::RunDiscoveryScan => {
                 let store = self.volumes.primary_raw().store.clone();
                 let survey = store.survey().clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
                 let horizons = self.horizons.clone();
                 let wells = self.wells.clone();
                 let (job_id, cancel) = self.begin_bg_job(
@@ -438,21 +615,48 @@ impl SeisWorkstation {
                     window,
                     cx,
                 );
-                let (tx, rx) = async_channel::bounded::<(seis_interp::DiscoveryScanResult, f32)>(1);
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "run_discovery_scan",
+                    format!("{actor} · Running Autonomous Discovery Scan…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(seis_interp::DiscoveryScanResult, f32), String>,
+                >(1);
                 let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
                 thread::spawn(move || {
                     let t_bg = Instant::now();
+                    if let Some(ref p) = progress {
+                        p.store(10, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    if let Some(ref p) = progress {
+                        p.store(40, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let scan = run_autonomous_discovery_scan(&brick, &survey, &horizons, &wells);
+                    if let Some(ref p) = progress {
+                        p.store(100, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
-                    let _ = tx.send_blocking((scan, ms));
+                    let _ = tx.send_blocking(Ok((scan, ms)));
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     match rx.recv().await {
-                        Ok((scan, ms)) => {
+                        Ok(Ok((scan, ms))) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
                                     let _ = reply_tx.send(LiveBridgeResponse::err(
                                         req_id,
                                         "Cancelled by desktop user",
@@ -474,6 +678,17 @@ impl SeisWorkstation {
                                     ),
                                     ms,
                                 );
+                                this.set_agent_canvas_activity(
+                                    "run_discovery_scan",
+                                    format!(
+                                        "{actor} · Discovery Scan ({} hyp · {} bodies)",
+                                        this.hypotheses.len(),
+                                        this.geobodies.len()
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
                                 this.sync_after_agent_mutation(
                                     MutationFlags {
                                         geobodies_changed: true,
@@ -494,9 +709,22 @@ impl SeisWorkstation {
                                 cx.notify();
                             });
                         }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
                         Err(_) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(
@@ -511,35 +739,71 @@ impl SeisWorkstation {
                 return;
             }
             AgentCommand::ComputeSweetnessDag => {
-                let store = self.volumes.primary_raw().store.clone();
+                let raw_entry = self.volumes.primary_raw().clone();
+                let store = raw_entry.store.clone();
+                let in_name = raw_entry.meta.name.clone();
                 let survey = store.survey().clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let op_params = VolumeOpParams {
+                    operator: "sweetness".to_string(),
+                    output_name: Some("Sweetness (DAG)".to_string()),
+                    ..Default::default()
+                };
+                let resolved = match resolve_volume_op(&op_params, &in_name) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                        return;
+                    }
+                };
                 let (job_id, cancel) = self.begin_bg_job(
                     format!("[{actor}] Computing Sweetness (DAG)"),
                     window,
                     cx,
                 );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "compute_sweetness_dag",
+                    format!("{actor} · Computing 3D Sweetness…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
                 let (tx, rx) =
-                    async_channel::bounded::<Result<(seis_core::VolumeBrick, f32), String>>(1);
+                    async_channel::bounded::<Result<seis_attrib::VolumeOpResult, String>>(1);
                 let reply_tx = call.reply_tx;
-                let s_bg = survey.clone();
+                let backend = self.engine.backend_arc();
+                let sbrk_dir = self.project.volumes_dir();
+                let cancel_bg = cancel.clone();
                 thread::spawn(move || {
-                    let t_bg = Instant::now();
-                    let brick = store.read_brick(TrcKeyZSampling::full(&s_bg));
-                    let dag = AttributeDag::preset_sweetness("raw");
-                    let mut map = std::collections::HashMap::new();
-                    map.insert("raw".to_string(), &brick);
-                    let mut engine = AttributeEngine::default();
-                    let res = dag
-                        .execute(&map, s_bg.z.step, &mut engine)
-                        .map(|out| (out, t_bg.elapsed().as_secs_f32() * 1000.0));
+                    let res = execute_volume_op(
+                        store.as_ref(),
+                        &in_name,
+                        &resolved,
+                        Some(backend),
+                        Some(&sbrk_dir),
+                        DEFAULT_BRICK_DIM,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    );
                     let _ = tx.send_blocking(res);
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     match rx.recv().await {
-                        Ok(Ok((out, ms))) => {
+                        Ok(Ok(res)) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
                                     let _ = reply_tx.send(LiveBridgeResponse::err(
                                         req_id,
                                         "Cancelled by desktop user",
@@ -547,20 +811,46 @@ impl SeisWorkstation {
                                     cx.notify();
                                     return;
                                 }
-                                let id = this.register_or_spill_volume(
-                                    "Sweetness (DAG)",
+                                let Some(out) = res.outputs.into_iter().next() else {
+                                    this.agent_activity = None;
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Sweetness computation produced no output volume",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                };
+                                let backing = out
+                                    .sbrk_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|f| VolumeBacking::ProjectBricked {
+                                        rel_path: format!("volumes/{}", f.to_string_lossy()),
+                                    })
+                                    .unwrap_or(VolumeBacking::Memory);
+                                let id = this.volumes.upsert_with_backing(
+                                    out.name,
                                     VolumeRole::Attribute,
-                                    "RAM DAG",
+                                    out.storage_label,
                                     "Envelope / sqrt(|InstFreq|)",
-                                    InMemoryVolume::new(survey, out),
+                                    backing,
+                                    out.store,
                                 );
+                                let ms = res.elapsed_ms;
                                 this.agent_ops_count += 1;
                                 this.record_compute_duration("Sweetness (Agent)", ms);
                                 this.push_agent_provenance(
                                     &actor,
                                     "compute_sweetness_dag",
-                                    format!("Computed Sweetness volume (id={}) in {ms:.1} ms", id.0),
+                                    format!("Streamed Sweetness volume (id={}) in {ms:.1} ms", id.0),
                                     ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "compute_sweetness_dag",
+                                    format!("{actor} · Sweetness ({ms:.0} ms)"),
+                                    None,
+                                    None,
+                                    false,
                                 );
                                 this.sync_after_agent_mutation(
                                     MutationFlags {
@@ -580,6 +870,9 @@ impl SeisWorkstation {
                         Ok(Err(err)) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
@@ -587,6 +880,9 @@ impl SeisWorkstation {
                         Err(_) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(
@@ -660,15 +956,28 @@ impl SeisWorkstation {
                 };
                 let activate_c = *activate;
                 let op_title = operator.clone();
+                let s_in = in_entry.store.survey();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        s_in.n_il().saturating_sub(1),
+                        s_in.n_xl().saturating_sub(1),
+                        s_in.n_z().saturating_sub(1),
+                    ],
+                );
                 let (job_id, cancel) = self.begin_bg_job(
-                    format!("[{actor}] Streaming 3D {op_title}"),
+                    format!("[{actor}] Computing 3D {op_title}"),
                     window,
                     cx,
                 );
-                let progress = self
-                    .active_job
-                    .as_ref()
-                    .map(|j| j.progress_pct.clone());
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "compute_attribute",
+                    format!("{actor} · Computing 3D {op_title}…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
                 let (tx, rx) =
                     async_channel::bounded::<Result<seis_attrib::VolumeOpResult, String>>(1);
                 let reply_tx = call.reply_tx;
@@ -697,6 +1006,9 @@ impl SeisWorkstation {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
                                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
                                     let _ = reply_tx.send(LiveBridgeResponse::err(
                                         req_id,
                                         "Cancelled by desktop user",
@@ -754,6 +1066,16 @@ impl SeisWorkstation {
                                     ),
                                     res.elapsed_ms,
                                 );
+                                this.set_agent_canvas_activity(
+                                    "compute_attribute",
+                                    format!(
+                                        "{actor} · {} ({:.0} ms)",
+                                        res.operator_label, res.elapsed_ms
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
                                 let data = if res.operator_label == "gst_dip_set" && ids.len() >= 5
                                 {
                                     json!({
@@ -799,6 +1121,9 @@ impl SeisWorkstation {
                         Ok(Err(err)) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
@@ -806,11 +1131,1377 @@ impl SeisWorkstation {
                         Err(_) => {
                             let _ = this.update_in(cx, |this, _, cx| {
                                 this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
                                 cx.notify();
                             });
                             let _ = reply_tx.send(LiveBridgeResponse::err(
                                 req_id,
                                 "Attribute background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::BuildHorizonRgt {
+                horizon_name,
+                open_wheeler,
+            } => {
+                let ref_hor = if let Some(hname) = horizon_name {
+                    match self
+                        .horizons
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(hname))
+                        .cloned()
+                    {
+                        Some(h) => h,
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Horizon '{hname}' not found"),
+                            ));
+                            return;
+                        }
+                    }
+                } else if let Some(first) = self.horizons.first().cloned() {
+                    first
+                } else {
+                    let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                        req_id,
+                        "At least 1 interpreted horizon is required to build Horizon RGT",
+                    ));
+                    return;
+                };
+                let open_wheeler_c = *open_wheeler;
+                let raw_entry = self.volumes.primary_raw().clone();
+                let store = raw_entry.store.clone();
+                let survey = store.survey().clone();
+                let all_horizons = self.horizons.clone();
+                let hor_label = ref_hor.name.clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Flattening & RGT ({hor_label})"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "build_horizon_rgt",
+                    format!("{actor} · Flattening & building RGT on '{hor_label}'…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+
+                let sbrk_dir = self.project.volumes_dir();
+                let stem = sanitize_sbrk_stem(&hor_label);
+                let flat_path = sbrk_dir.join(format!("flattened_{stem}.sbrk"));
+                let rgt_path = sbrk_dir.join(format!("rgt_{stem}.sbrk"));
+                let flat_rel = format!("volumes/flattened_{stem}.sbrk");
+                let rgt_rel = format!("volumes/rgt_{stem}.sbrk");
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(seis_interp::BrickedHorizonRgtResult, f32), String>,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let res = build_horizon_rgt_to_sbrk(
+                        store.as_ref(),
+                        &ref_hor,
+                        &all_horizons,
+                        &flat_path,
+                        &rgt_path,
+                        DEFAULT_BRICK_DIM,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    )
+                    .map(|r| (r, t_bg.elapsed().as_secs_f32() * 1000.0));
+                    let _ = tx.send_blocking(res);
+                });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((res, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let ref_name = res.reference_horizon;
+                                let flat_id = this.volumes.upsert_with_backing(
+                                    format!("Flattened ({ref_name})"),
+                                    VolumeRole::Flattened,
+                                    format!("MMAP {DEFAULT_BRICK_DIM}³ FLAT"),
+                                    format!("Horizon-flattened on {ref_name}"),
+                                    VolumeBacking::ProjectBricked { rel_path: flat_rel },
+                                    Arc::new(res.flattened),
+                                );
+                                let rgt_id = this.volumes.upsert_with_backing(
+                                    format!("RGT ({ref_name})"),
+                                    VolumeRole::RelativeGeologicTime,
+                                    format!("MMAP {DEFAULT_BRICK_DIM}³ RGT"),
+                                    format!("Horizon-guided monotonic RGT on {ref_name}"),
+                                    VolumeBacking::ProjectBricked { rel_path: rgt_rel },
+                                    Arc::new(res.rgt),
+                                );
+                                if open_wheeler_c == Some(true) {
+                                    this.add_wheeler_tab();
+                                    this.wheeler_cache_key = None;
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Horizon RGT & Flatten", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "build_horizon_rgt",
+                                    format!(
+                                        "Streamed RGT & Flattened cubes on '{ref_name}' (score={:.2})",
+                                        res.report.quality_score
+                                    ),
+                                    ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "build_horizon_rgt",
+                                    format!(
+                                        "{actor} · Flattened & RGT '{ref_name}' ({ms:.0} ms)"
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        volumes_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "build_horizon_rgt",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "reference_horizon": ref_name,
+                                        "flattened_volume_id": flat_id.0,
+                                        "rgt_volume_id": rgt_id.0,
+                                        "rgt_oracle": res.report,
+                                        "elapsed_ms": ms,
+                                    }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Horizon RGT background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::VerifyRgtOracle => {
+                let Some(rgt_entry) = self
+                    .volumes
+                    .get_by_role(VolumeRole::RelativeGeologicTime)
+                    .cloned()
+                else {
+                    let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                        req_id,
+                        "No RGT volume registered",
+                    ));
+                    return;
+                };
+                let store = rgt_entry.store.clone();
+                let survey = store.survey().clone();
+                let horizons = self.horizons.clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Verifying RGT Oracle"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "verify_rgt_oracle",
+                    format!("{actor} · Verifying RGT monotonicity & flatness…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(seis_interp::RgtOracleReport, f32), String>,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let res = verify_rgt_oracle_store(
+                        store.as_ref(),
+                        &horizons,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    )
+                    .map(|rep| (rep, t_bg.elapsed().as_secs_f32() * 1000.0));
+                    let _ = tx.send_blocking(res);
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((rep, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                this.agent_ops_count += 1;
+                                this.set_agent_canvas_activity(
+                                    "verify_rgt_oracle",
+                                    format!(
+                                        "{actor} · RGT Oracle score {:.2} ({ms:.0} ms)",
+                                        rep.quality_score
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                match serde_json::to_value(&rep) {
+                                    Ok(v) => {
+                                        let _ = reply_tx.send(LiveBridgeResponse::ok(req_id, v));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply_tx
+                                            .send(LiveBridgeResponse::err(req_id, e.to_string()));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "RGT verification worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::RunSpectrumQc => {
+                let raw = self.volumes.active().clone();
+                let store = raw.store.clone();
+                let vol_name = raw.meta.name.clone();
+                let survey = store.survey().clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Spectrum QC ({vol_name})"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "run_spectrum_qc",
+                    format!("{actor} · Running Amplitude Spectrum QC…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(seis_attrib::AmplitudeSpectrum, f32), String>,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    if let Some(ref p) = progress {
+                        p.store(15, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    if let Some(ref p) = progress {
+                        p.store(60, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let spec = compute_amplitude_spectrum(&brick, survey.z.step.max(1.0));
+                    if let Some(ref p) = progress {
+                        p.store(100, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx.send_blocking(Ok((spec, ms)));
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((spec, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Spectrum QC", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "run_spectrum_qc",
+                                    format!(
+                                        "Dom {:.1} Hz, BW {:.1}-{:.1} Hz ({:.2} oct), DC {:.1}%",
+                                        spec.dominant_freq_hz,
+                                        spec.bandwidth_low_hz,
+                                        spec.bandwidth_high_hz,
+                                        spec.octave_bandwidth,
+                                        spec.dc_ratio * 100.0
+                                    ),
+                                    ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "run_spectrum_qc",
+                                    format!(
+                                        "{actor} · Spectrum QC dom {:.1} Hz ({ms:.0} ms)",
+                                        spec.dominant_freq_hz
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "volume": vol_name,
+                                        "dominant_freq_hz": spec.dominant_freq_hz,
+                                        "bandwidth_low_hz": spec.bandwidth_low_hz,
+                                        "bandwidth_high_hz": spec.bandwidth_high_hz,
+                                        "octave_bandwidth": spec.octave_bandwidth,
+                                        "dc_ratio": spec.dc_ratio,
+                                        "dc_leakage_warning": spec.dc_ratio > 0.15,
+                                        "suggested_rgb_spread_hz": spec.suggested_rgb_spread_hz,
+                                        "elapsed_ms": ms,
+                                    }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Spectrum QC background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::RunGsdRgbProbe {
+                freq_r_hz,
+                freq_g_hz,
+                freq_b_hz,
+                cycles,
+                phase_deg,
+                correlation,
+                horizon_name,
+                base_horizon_name,
+                stratal_alpha,
+                half_window,
+            } => {
+                let top_hor = match horizon_name {
+                    Some(hname) => match self
+                        .horizons
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(hname))
+                        .cloned()
+                    {
+                        Some(h) => Some(h),
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Horizon '{hname}' not found"),
+                            ));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let base_hor = if top_hor.is_some() {
+                    match base_horizon_name {
+                        Some(bname) => match self
+                            .horizons
+                            .iter()
+                            .find(|h| h.name.eq_ignore_ascii_case(bname))
+                            .cloned()
+                        {
+                            Some(h) => Some(h),
+                            None => {
+                                let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                    req_id,
+                                    format!("Base horizon '{bname}' not found"),
+                                ));
+                                return;
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let raw = self.volumes.active().clone();
+                let store = raw.store.clone();
+                let survey = store.survey().clone();
+                let backend = self.engine.backend_arc();
+                let freqs = [*freq_r_hz, *freq_g_hz, *freq_b_hz];
+                let cycles_c = *cycles;
+                let phase_c = *phase_deg;
+                let corr_c = *correlation;
+                let stratal_alpha_c = *stratal_alpha;
+                let half_window_c = *half_window;
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!(
+                        "[{actor}] GSD RGB Probe ({:.0}/{:.0}/{:.0} Hz)",
+                        freqs[0], freqs[1], freqs[2]
+                    ),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "run_gsd_rgb_probe",
+                    format!(
+                        "{actor} · Computing GSD RGB ({:.0}/{:.0}/{:.0} Hz)…",
+                        freqs[0], freqs[1], freqs[2]
+                    ),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) =
+                    async_channel::bounded::<Result<(serde_json::Value, f32), String>>(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let set_p = |v: u32| {
+                        if let Some(ref p) = progress {
+                            p.store(v, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    };
+                    set_p(8);
+                    let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    let mode = if corr_c {
+                        GsdMode::Correlation
+                    } else {
+                        GsdMode::Convolution
+                    };
+                    let dt_ms = survey.z.step.max(1.0);
+                    let run_band = |freq_hz: f32| {
+                        backend.compute_brick(
+                            &brick,
+                            &AttributeKind::Gsd {
+                                freq_hz,
+                                cycles: cycles_c,
+                                phase_deg: phase_c,
+                                mode,
+                                max_filter_len: 0.5,
+                            },
+                            dt_ms,
+                        )
+                    };
+                    set_p(20);
+                    let low_band = run_band(freqs[0]);
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    set_p(46);
+                    let mid_band = run_band(freqs[1]);
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    set_p(72);
+                    let high_band = run_band(freqs[2]);
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    set_p(90);
+
+                    let mean_of = |vals: &[f32]| -> f32 {
+                        let mut sum = 0.0f64;
+                        let mut cnt = 0usize;
+                        for &v in vals {
+                            if v.is_finite() {
+                                sum += v as f64;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 }
+                    };
+
+                    let probe_json = if let Some(ref top) = top_hor {
+                        let probe = if let Some(ref base) = base_hor {
+                            extract_stratal_rgb_probe(
+                                &low_band,
+                                &mid_band,
+                                &high_band,
+                                top,
+                                base,
+                                stratal_alpha_c,
+                                half_window_c,
+                                freqs,
+                            )
+                        } else {
+                            extract_horizon_rgb_probe(
+                                &low_band,
+                                &mid_band,
+                                &high_band,
+                                top,
+                                half_window_c,
+                                freqs,
+                            )
+                        };
+                        json!({
+                            "label": probe.label,
+                            "is_stratal": probe.is_stratal,
+                            "valid_count": probe.valid_count,
+                            "mean_r": mean_of(&probe.r_grid),
+                            "mean_g": mean_of(&probe.g_grid),
+                            "mean_b": mean_of(&probe.b_grid),
+                        })
+                    } else {
+                        json!({
+                            "label": "Full 3D GSD RGB Volumes",
+                            "mean_r": mean_of(&low_band.data),
+                            "mean_g": mean_of(&mid_band.data),
+                            "mean_b": mean_of(&high_band.data),
+                        })
+                    };
+                    set_p(100);
+                    let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                    let payload = json!({
+                        "freqs_hz": freqs,
+                        "tuning_thickness_ms": [
+                            tuning_thickness_ms(freqs[0]),
+                            tuning_thickness_ms(freqs[1]),
+                            tuning_thickness_ms(freqs[2]),
+                        ],
+                        "cycles": cycles_c,
+                        "phase_deg": phase_c,
+                        "mode": if corr_c { "correlation" } else { "convolution" },
+                        "probe": probe_json,
+                        "elapsed_ms": ms,
+                    });
+                    let _ = tx.send_blocking(Ok((payload, ms)));
+                });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((payload, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("GSD RGB Probe", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "run_gsd_rgb_probe",
+                                    format!(
+                                        "GSD RGB {:.0}/{:.0}/{:.0} Hz ({cycles_c:.1}c, {phase_c:+.0}°)",
+                                        freqs[0], freqs[1], freqs[2]
+                                    ),
+                                    ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "run_gsd_rgb_probe",
+                                    format!(
+                                        "{actor} · GSD RGB {:.0}/{:.0}/{:.0} Hz ({ms:.0} ms)",
+                                        freqs[0], freqs[1], freqs[2]
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(req_id, payload));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "GSD RGB probe background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::GridHorizon {
+                horizon_name,
+                algorithm,
+                scope,
+                max_hole_size,
+                max_search_radius,
+                tension,
+                idw_power,
+                respect_faults,
+                max_fault_tear,
+                polygon_name,
+                despike_before,
+                smooth_passes,
+                snap_to_seismic,
+                event,
+                create_copy,
+            } => {
+                let Some(idx) = self
+                    .horizons
+                    .iter()
+                    .position(|h| h.name.eq_ignore_ascii_case(horizon_name))
+                else {
+                    let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                        req_id,
+                        format!("Horizon '{horizon_name}' not found"),
+                    ));
+                    return;
+                };
+                let poly_mask = if let Some(pn) = polygon_name {
+                    match self
+                        .polygons
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(pn))
+                        .cloned()
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Polygon '{pn}' not found"),
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let parsed_scope = match scope.as_deref() {
+                    Some(s) => GridScope::parse(s),
+                    None if poly_mask.is_some() => GridScope::InsidePolygon,
+                    None => GridScope::OnlyHoles,
+                };
+                let snap_event = match event
+                    .as_deref()
+                    .unwrap_or("peak")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "trough" => TrackEvent::Trough,
+                    "zero_pos" | "zero_crossing_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+                    "zero_neg" | "zero_crossing_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+                    _ => TrackEvent::Peak,
+                };
+                let cfg = HorizonGridConfig {
+                    algorithm: algorithm
+                        .as_deref()
+                        .map(GridAlgorithm::parse)
+                        .unwrap_or(GridAlgorithm::MinimumCurvature),
+                    scope: parsed_scope,
+                    max_hole_size: (*max_hole_size).or(Some(2500)),
+                    max_search_radius: max_search_radius.unwrap_or(48.0),
+                    tension: tension.unwrap_or(0.25),
+                    idw_power: idw_power.unwrap_or(2.0),
+                    respect_faults: respect_faults.unwrap_or(true),
+                    max_fault_tear: max_fault_tear.unwrap_or(5.5),
+                    despike_before: despike_before.unwrap_or(true),
+                    smooth_passes: smooth_passes.unwrap_or(0),
+                    snap_to_seismic: snap_to_seismic.unwrap_or(false),
+                    snap_event,
+                };
+                let copy = create_copy.unwrap_or(false);
+                let mut target_h = self.horizons[idx].clone();
+                if copy {
+                    target_h.name = format!("{} (Gridded)", target_h.name);
+                }
+                let raw = self.volumes.primary_raw().clone();
+                let store = raw.store.clone();
+                let survey = store.survey().clone();
+                let faults = self.faults.clone();
+                let wells = self.wells.clone();
+                let all_horizons = self.horizons.clone();
+                let hor_title = target_h.name.clone();
+                let algo_lbl = cfg.algorithm.label();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Gridding '{hor_title}' ({algo_lbl})"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "grid_horizon",
+                    format!("{actor} · Gridding '{hor_title}' ({algo_lbl})…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<
+                        (
+                            Horizon3D,
+                            seis_interp::HorizonGridReport,
+                            Option<seis_interp::HorizonOracleReport>,
+                        ),
+                        String,
+                    >,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let need_brick = cfg.snap_to_seismic
+                        || (survey.n_il() * survey.n_xl() * survey.n_z() <= 16_000_000);
+                    let brick_opt =
+                        need_brick.then(|| store.read_brick(TrcKeyZSampling::full(&survey)));
+                    let res = grid_horizon(
+                        &mut target_h,
+                        &survey,
+                        &faults,
+                        poly_mask.as_ref(),
+                        brick_opt.as_ref(),
+                        &cfg,
+                        Some(cancel_bg.as_ref()),
+                        progress.as_deref(),
+                    )
+                    .map(|report| {
+                        let oracle = brick_opt.as_ref().map(|b| {
+                            verify_horizon_oracle(&target_h, b, &survey, &wells, &all_horizons)
+                        });
+                        (target_h, report, oracle)
+                    });
+                    let _ = tx.send_blocking(res);
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((new_h, report, oracle))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                this.push_undo_checkpoint(
+                                    format!("Grid horizon '{}' ({})", report.horizon_name, report.algorithm),
+                                    this.agent_chat.active_turn_id,
+                                );
+                                if copy {
+                                    this.horizons.push(new_h);
+                                    this.active_horizon = this.horizons.len().saturating_sub(1);
+                                } else if idx < this.horizons.len() {
+                                    this.horizons[idx] = new_h;
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Grid Horizon", report.elapsed_ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "grid_horizon",
+                                    format!(
+                                        "Gridded '{}' ({}, {}, +{} cells -> {:.1}% cov, {} fault barriers)",
+                                        report.horizon_name,
+                                        report.algorithm,
+                                        report.scope,
+                                        report.cells_filled,
+                                        report.coverage_after_pct,
+                                        report.active_fault_barriers
+                                    ),
+                                    report.elapsed_ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "grid_horizon",
+                                    format!(
+                                        "{actor} · Gridded '{}' ({:.1}% cov, {:.0} ms)",
+                                        report.horizon_name,
+                                        report.coverage_after_pct,
+                                        report.elapsed_ms
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        interp_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "grid_horizon",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "execution_mode": "live_desktop",
+                                        "created_copy": copy,
+                                        "report": report,
+                                        "oracle": oracle,
+                                    }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Horizon gridding worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::ComputeFaultHorizonCutoffs {
+                horizon_name,
+                fault_name,
+                save_heave_polygons,
+            } => {
+                let Some(hor) = self
+                    .horizons
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(horizon_name))
+                    .cloned()
+                else {
+                    let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                        req_id,
+                        format!("Horizon '{horizon_name}' not found"),
+                    ));
+                    return;
+                };
+                let target_faults = if let Some(fname) = fault_name {
+                    match self
+                        .faults
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(fname))
+                        .cloned()
+                    {
+                        Some(f) => vec![f],
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Fault '{fname}' not found"),
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    self.faults.iter().filter(|f| f.visible).cloned().collect()
+                };
+                let save_polys = save_heave_polygons.unwrap_or(false);
+                let survey = self.volumes.primary_raw().store.survey().clone();
+                let hor_label = hor.name.clone();
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Fault-Horizon Cutoffs ({hor_label})"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "fault_horizon_cutoffs",
+                    format!("{actor} · Computing fault cutoffs on '{hor_label}'…"),
+                    None,
+                    None,
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(Vec<(seis_interp::FaultHorizonCutoff, [f32; 4])>, f32), String>,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let n_f = target_faults.len().max(1);
+                    let mut out = Vec::new();
+                    for (fi, flt) in target_faults.iter().enumerate() {
+                        if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                            return;
+                        }
+                        if let Some(c) = intersect_fault_with_horizon(flt, &hor, &survey) {
+                            out.push((c, flt.color));
+                        }
+                        if let Some(ref p) = progress {
+                            p.store(
+                                (((fi + 1) * 100) / n_f).min(100) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
+                    let _ = tx.send_blocking(Ok((out, t_bg.elapsed().as_secs_f32() * 1000.0)));
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((pairs, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let mut saved_polygons = Vec::new();
+                                let mut cutoffs = Vec::with_capacity(pairs.len());
+                                for (c, col) in pairs {
+                                    if save_polys && let Some(poly) = c.to_polygon_3d(col) {
+                                        let pname = poly.name.clone();
+                                        if let Some(slot) = this
+                                            .polygons
+                                            .iter_mut()
+                                            .find(|p| p.name.eq_ignore_ascii_case(&pname))
+                                        {
+                                            *slot = poly;
+                                        } else {
+                                            this.polygons.push(poly);
+                                        }
+                                        saved_polygons.push(pname);
+                                    }
+                                    cutoffs.push(c);
+                                }
+                                this.agent_ops_count += 1;
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "fault_horizon_cutoffs",
+                                    format!(
+                                        "Computed {} fault-horizon cutoff(s) on '{hor_label}'",
+                                        cutoffs.len()
+                                    ),
+                                    ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "fault_horizon_cutoffs",
+                                    format!(
+                                        "{actor} · {} fault cutoff(s) on '{hor_label}' ({ms:.0} ms)",
+                                        cutoffs.len()
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                if !saved_polygons.is_empty() {
+                                    this.sync_after_agent_mutation(
+                                        MutationFlags {
+                                            interp_changed: true,
+                                            ..Default::default()
+                                        },
+                                        "fault_horizon_cutoffs",
+                                        true,
+                                    );
+                                }
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "execution_mode": "live_desktop",
+                                        "horizon_name": hor_label,
+                                        "cutoff_count": cutoffs.len(),
+                                        "saved_polygons": saved_polygons,
+                                        "cutoffs": cutoffs,
+                                        "elapsed_ms": ms,
+                                    }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Fault cutoff background worker terminated unexpectedly",
+                            ));
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            AgentCommand::SeedAndTrackHorizon {
+                name,
+                seed_il,
+                seed_xl,
+                seed_z,
+                min_correlation,
+            } => {
+                let hor_name = name.clone();
+                let si_in = *seed_il;
+                let sx_in = *seed_xl;
+                let sz_in = *seed_z;
+                let min_corr = min_correlation.clamp(0.3, 0.99);
+                let raw = self.volumes.primary_raw().clone();
+                let store = raw.store.clone();
+                let survey = store.survey().clone();
+                let faults = self.faults.clone();
+                let wells = self.wells.clone();
+                let existing_hors = self.horizons.clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                let (job_id, cancel) = self.begin_bg_job(
+                    format!("[{actor}] Tracking horizon '{hor_name}'"),
+                    window,
+                    cx,
+                );
+                let progress = self.active_job_progress(job_id);
+                self.set_agent_canvas_activity(
+                    "seed_and_track_horizon",
+                    format!("{actor} · Auto-tracking '{hor_name}' (fault-constrained)…"),
+                    Some([
+                        si_in.min(survey.n_il().saturating_sub(1)),
+                        sx_in.min(survey.n_xl().saturating_sub(1)),
+                        (sz_in.round().max(0.0) as usize).min(survey.n_z().saturating_sub(1)),
+                    ]),
+                    Some(full_roi),
+                    true,
+                );
+                let (tx, rx) = async_channel::bounded::<
+                    Result<(Horizon3D, f32, usize, seis_interp::HorizonOracleReport, f32), String>,
+                >(1);
+                let reply_tx = call.reply_tx;
+                let cancel_bg = cancel.clone();
+                let hname_bg = hor_name.clone();
+                thread::spawn(move || {
+                    let t_bg = Instant::now();
+                    let set_p = |v: u32| {
+                        if let Some(ref p) = progress {
+                            p.store(v, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    };
+                    set_p(12);
+                    let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    set_p(35);
+                    let cfg = TrackerConfig {
+                        min_correlation: min_corr,
+                        ..Default::default()
+                    };
+                    let si = si_in.min(survey.n_il().saturating_sub(1));
+                    let sx = sx_in.min(survey.n_xl().saturating_sub(1));
+                    let snapped = HorizonTracker::snap_seed(&brick, si, sx, sz_in, &cfg);
+                    let mut h = Horizon3D::new(
+                        hname_bg,
+                        survey.n_il(),
+                        survey.n_xl(),
+                        [0.25, 0.92, 0.65, 0.95],
+                    );
+                    h.seeds.push(SeedPoint {
+                        il_idx: si,
+                        xl_idx: sx,
+                        z_idx: snapped,
+                    });
+                    let picks =
+                        HorizonTracker::track_from_seeds_with_faults(&brick, &mut h, &faults, &cfg);
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send_blocking(Err("Cancelled by desktop user".into()));
+                        return;
+                    }
+                    set_p(85);
+                    let oracle =
+                        verify_horizon_oracle(&h, &brick, &survey, &wells, &existing_hors);
+                    set_p(100);
+                    let _ = tx.send_blocking(Ok((
+                        h,
+                        snapped,
+                        picks,
+                        oracle,
+                        t_bg.elapsed().as_secs_f32() * 1000.0,
+                    )));
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    match rx.recv().await {
+                        Ok(Ok((h, snapped, picks, oracle, ms))) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    this.agent_activity = None;
+                                    this.dirty_interp = true;
+                                    this.mark_frame_dirty();
+                                    let _ = reply_tx.send(LiveBridgeResponse::err(
+                                        req_id,
+                                        "Cancelled by desktop user",
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(slot) = this
+                                    .horizons
+                                    .iter_mut()
+                                    .find(|x| x.name.eq_ignore_ascii_case(&hor_name))
+                                {
+                                    *slot = h;
+                                } else {
+                                    this.horizons.push(h);
+                                }
+                                this.agent_ops_count += 1;
+                                this.record_compute_duration("Track Horizon", ms);
+                                this.push_agent_provenance(
+                                    &actor,
+                                    "seed_and_track_horizon",
+                                    format!(
+                                        "Tracked '{hor_name}' ({picks} picks, oracle={:.0}%)",
+                                        oracle.quality_score * 100.0
+                                    ),
+                                    ms,
+                                );
+                                this.set_agent_canvas_activity(
+                                    "seed_and_track_horizon",
+                                    format!(
+                                        "{actor} · Tracked '{hor_name}' ({picks} picks, {ms:.0} ms)"
+                                    ),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                this.sync_after_agent_mutation(
+                                    MutationFlags {
+                                        interp_changed: true,
+                                        ..Default::default()
+                                    },
+                                    "seed_and_track_horizon",
+                                    true,
+                                );
+                                let _ = reply_tx.send(LiveBridgeResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "name": hor_name,
+                                        "snapped_seed_z": snapped,
+                                        "pick_count": picks,
+                                        "oracle": oracle,
+                                        "elapsed_ms": ms,
+                                    }),
+                                ));
+                                cx.notify();
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err));
+                        }
+                        Err(_) => {
+                            let _ = this.update_in(cx, |this, _, cx| {
+                                this.finish_bg_job(job_id);
+                                this.agent_activity = None;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            });
+                            let _ = reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "Horizon tracking background worker terminated unexpectedly",
                             ));
                         }
                     }
@@ -1609,25 +3300,6 @@ impl SeisWorkstation {
                 }
             }
 
-            AgentCommand::BuildHorizonRgt {
-                horizon_name,
-                open_wheeler,
-            } => {
-                let res = self.domain_view_mut().execute(
-                    &actor,
-                    AgentCommand::BuildHorizonRgt {
-                        horizon_name,
-                        open_wheeler,
-                    },
-                    "live_desktop",
-                );
-                if res.is_ok() && open_wheeler == Some(true) {
-                    self.add_wheeler_tab();
-                    self.wheeler_cache_key = None;
-                }
-                res
-            }
-
             AgentCommand::ManageSlices {
                 action,
                 axis,
@@ -2374,7 +4046,7 @@ impl SeisWorkstation {
             self.vol_pool_resident.clear();
             self.vol_pool_needs_reset = true;
             self.dirty_luts = true;
-            self.refresh_all_slices();
+            self.refresh_all_slices_fast();
             self.dirty_section_2d = true;
             self.section_2d_dirty_axes = [true, true, true];
             self.mark_frame_dirty();
