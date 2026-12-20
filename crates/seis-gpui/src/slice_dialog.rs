@@ -123,8 +123,7 @@ impl SeisWorkstation {
                 if matches!(attribute, AttributeKind::RawAmplitude) {
                     entry.store.read_slice(axis, clamped)
                 } else {
-                    self.engine
-                        .get_slice(entry.store.as_ref(), attribute, axis, clamped)
+                    self.eval_live_attribute_slice(&entry.store, attribute, axis, clamped)
                 }
             }
             SliceSource::Geobody { geobody_idx } => {

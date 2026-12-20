@@ -7,7 +7,7 @@ use seis_core::{ColormapPreset, SliceAxis};
 use seis_render::{MultiSlicePickHit, SliceRef};
 
 use crate::icons::{Icon, icon};
-use crate::state::{DragAction, InteractionMode, SeisWorkstation, TreeSelection};
+use crate::state::{ContourLabelMode, DragAction, InteractionMode, SeisWorkstation, TreeSelection};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_CONTROL, BG_HOVER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
@@ -21,8 +21,16 @@ impl SeisWorkstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !self.project_selected {
+            return div().flex_1().h_full().bg(c(0x0a0d13)).into_any_element();
+        }
+        if !self.has_loaded_volume {
+            return self.render_blank_project_canvas(cx);
+        }
         // Sync dirty GPU buffers & render BGRA frame for this specific 3D tab if anything changed.
         self.ensure_rendered_frame_for_tab(tab_idx, window, cx);
+        // Warm cached Marching-Squares elevation contour annotations for all visible 3D grids.
+        self.ensure_visible_horizon_contours();
 
         let tab_id = self
             .viz_tabs
@@ -698,6 +706,7 @@ impl SeisWorkstation {
 
         // Floating Zed-glass HUD overlays directly on the 3D scene
         container = container
+            .child(self.render_3d_contour_annotations(tab_idx, tab_id))
             .child(self.render_3d_structure_callouts(tab_id, cx))
             .child(self.render_hud_top_left(cx))
             .child(self.render_hud_top_right(cx))
@@ -776,7 +785,9 @@ impl SeisWorkstation {
             s.z_domain.unit_label()
         );
         let hor_vis = self.horizons.iter().any(|h| h.visible);
+        let flt_vis = self.faults.iter().any(|f| f.visible);
         let well_vis = self.wells.iter().any(|w| w.visible);
+        let show_contours = self.show_horizon_contours;
 
         div()
             .absolute()
@@ -904,6 +915,65 @@ impl SeisWorkstation {
                         }),
                     )
                     .child("Horizon"),
+            )
+            .child(
+                div()
+                    .id("chip-contours")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_HORIZON, show_contours))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_HORIZON, show_contours))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if show_contours {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.show_horizon_contours = !this.show_horizon_contours;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Contours"),
+            )
+            .child(
+                div()
+                    .id("chip-flt")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_FAULT, flt_vis))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_FAULT, flt_vis))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if flt_vis {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            for f in &mut this.faults {
+                                f.visible = !flt_vis;
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.dirty_interp = true;
+                            this.dirty_section_2d = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Fault"),
             )
             .child(
                 div()
@@ -1788,6 +1858,228 @@ impl SeisWorkstation {
         }
 
         bar.into_any_element()
+    }
+
+    /// Projected 3D cartographic elevation annotations placed cleanly along each contour level
+    /// of every visible 3D horizon grid (major index contours with physical units + minor contours
+    /// wherever screen-space clearance permits; pointer-transparent so orbiting & picking stay fluid).
+    fn render_3d_contour_annotations(&self, tab_idx: usize, tab_id: u64) -> AnyElement {
+        if !self.show_horizon_contours
+            || self.contour_label_mode == ContourLabelMode::Off
+            || self.contour_opacity <= 0.02
+            || self.horizons.is_empty()
+        {
+            return div().into_any_element();
+        }
+        let b = self
+            .tab_caches
+            .get(&tab_id)
+            .map(|c| c.viewport_bounds.get())
+            .unwrap_or_else(|| self.viewport_bounds.get());
+        let vw = f32::from(b.size.width);
+        let vh = f32::from(b.size.height);
+        if vw < 120.0 || vh < 120.0 {
+            return div().into_any_element();
+        }
+
+        let tab_cam = self
+            .viz_tabs
+            .get(tab_idx)
+            .and_then(|t| t.camera.as_ref())
+            .unwrap_or(&self.camera);
+        let tab_vis = self.viz_tabs.get(tab_idx).map(|t| &t.vis);
+        let aspect = vw / vh;
+        let vp = tab_cam.view_proj(aspect);
+        let eye = tab_cam.eye();
+        let survey = self.volume.survey();
+        let spotlight = self.highlight.is_spotlight_active();
+        let major_only = self.contour_label_mode == ContourLabelMode::MajorOnly;
+
+        struct ProjectedContourLabel {
+            sx: f32,
+            sy: f32,
+            dist: f32,
+            is_major: bool,
+            level_key: i32,
+            text: String,
+            hor_col: u32,
+            opacity: f32,
+            h_idx: usize,
+        }
+
+        let mut cands: Vec<ProjectedContourLabel> = Vec::new();
+        for (h_idx, h) in self.horizons.iter().enumerate() {
+            let vis = tab_vis
+                .and_then(|v| v.horizons.get(h_idx).copied())
+                .unwrap_or(h.visible);
+            if !vis {
+                continue;
+            }
+            let Some((_, cset)) = self.horizon_contours_cache.get(&h_idx) else {
+                continue;
+            };
+            let hl_op = if spotlight {
+                let gref = seis_interp::GeometryRef::Horizon(h.name.clone());
+                match self.highlight.visual_for_member(&gref, &self.structures) {
+                    seis_interp::HighlightVisual::Dimmed(d) => d.clamp(0.22, 0.45),
+                    _ => 1.0f32,
+                }
+            } else {
+                1.0f32
+            };
+            let hor_col = (((h.color[0].clamp(0.0, 1.0) * 255.0) as u32) << 16)
+                | (((h.color[1].clamp(0.0, 1.0) * 255.0) as u32) << 8)
+                | ((h.color[2].clamp(0.0, 1.0) * 255.0) as u32);
+
+            for lb in &cset.labels {
+                if major_only && !lb.is_major {
+                    continue;
+                }
+                let world = seis_interp::grid_to_scene(
+                    survey,
+                    lb.grid_pos[0],
+                    lb.grid_pos[1],
+                    lb.grid_pos[2],
+                    self.z_exaggeration,
+                ) + glam::Vec3::Y * 0.003;
+                let clip = vp * glam::Vec4::new(world.x, world.y, world.z, 1.0);
+                if clip.w <= 0.05 {
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                if ndc.x < -0.94
+                    || ndc.x > 0.94
+                    || ndc.y < -0.88
+                    || ndc.y > 0.88
+                    || ndc.z < 0.0
+                    || ndc.z > 1.0
+                {
+                    continue;
+                }
+                let sx = (ndc.x * 0.5 + 0.5) * vw;
+                let sy = (0.5 - ndc.y * 0.5) * vh;
+                if sx < 26.0 || sx > vw - 66.0 || sy < 48.0 || sy > vh - 48.0 {
+                    continue;
+                }
+                let dist = (world - eye).length();
+                // Gentle perspective distance fade so foreground contours read crisply
+                let dist_fade = (1.15 - (dist - 1.2).max(0.0) * 0.14).clamp(0.45, 1.0);
+                let text = if lb.is_major {
+                    lb.text_with_unit.clone()
+                } else {
+                    lb.text.clone()
+                };
+                cands.push(ProjectedContourLabel {
+                    sx,
+                    sy,
+                    dist,
+                    is_major: lb.is_major,
+                    level_key: (lb.level_phys * 100.0).round() as i32,
+                    text,
+                    hor_col,
+                    opacity: (hl_op * dist_fade * (0.45 + 0.55 * self.contour_opacity)).clamp(0.22, 0.98),
+                    h_idx,
+                });
+            }
+        }
+
+        if cands.is_empty() {
+            return div().into_any_element();
+        }
+
+        // Priority order: Major index contours closest-to-camera first, then minor contours
+        cands.sort_by(|a, b| {
+            b.is_major
+                .cmp(&a.is_major)
+                .then_with(|| a.dist.total_cmp(&b.dist))
+        });
+
+        // Screen-space decluttering: guarantee one clean label per visible contour level first,
+        // then allow repeated labels along wide contours where screen space is clear!
+        let mut accepted: Vec<ProjectedContourLabel> = Vec::new();
+        let mut seen_levels: std::collections::HashSet<(usize, i32)> =
+            std::collections::HashSet::new();
+        let mut deferred: Vec<ProjectedContourLabel> = Vec::new();
+
+        let overlaps = |x: f32, y: f32, is_major: bool, placed: &[ProjectedContourLabel]| -> bool {
+            let (dx_min, dy_min) = if is_major { (46.0f32, 17.0f32) } else { (38.0f32, 14.5f32) };
+            placed.iter().any(|p| {
+                let wx = dx_min.max(if p.is_major { 46.0 } else { 38.0 });
+                let wy = dy_min.max(if p.is_major { 17.0 } else { 14.5 });
+                (p.sx - x).abs() < wx && (p.sy - y).abs() < wy
+            })
+        };
+
+        // Pass 1: First representative for every (horizon, contour level)
+        for cand in cands {
+            let key = (cand.h_idx, cand.level_key);
+            if !seen_levels.contains(&key) {
+                if !overlaps(cand.sx, cand.sy, cand.is_major, &accepted) {
+                    seen_levels.insert(key);
+                    accepted.push(cand);
+                } else {
+                    deferred.push(cand);
+                }
+            } else {
+                deferred.push(cand);
+            }
+            if accepted.len() >= 64 {
+                break;
+            }
+        }
+        // Pass 2: Fill remaining clear slots with repeated labels along long contours
+        for cand in deferred {
+            if accepted.len() >= 64 {
+                break;
+            }
+            if !overlaps(cand.sx, cand.sy, cand.is_major, &accepted) {
+                accepted.push(cand);
+            }
+        }
+
+        let mut layer = div().absolute().inset_0();
+        for lb in accepted {
+            if lb.is_major {
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(px(lb.sx))
+                        .top(px(lb.sy))
+                        .ml(px(-22.))
+                        .mt(px(-8.))
+                        .opacity(lb.opacity)
+                        .px(px(4.5))
+                        .py(px(1.))
+                        .rounded(px(3.5))
+                        .bg(rgba(0x090d14dc))
+                        .border_l_2()
+                        .border_color(rgb(lb.hor_col))
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(lb.text),
+                );
+            } else {
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(px(lb.sx))
+                        .top(px(lb.sy))
+                        .ml(px(-15.))
+                        .mt(px(-6.5))
+                        .opacity(lb.opacity * 0.88)
+                        .px(px(3.))
+                        .py(px(0.5))
+                        .rounded(px(2.5))
+                        .bg(rgba(0x090d14b2))
+                        .text_size(px(7.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(lb.text),
+                );
+            }
+        }
+        layer.into_any_element()
     }
 
     /// Projected 3D floating callout badges for every visible `GeologicalStructure`.

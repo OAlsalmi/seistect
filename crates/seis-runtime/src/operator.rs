@@ -415,32 +415,89 @@ impl Operator for RegistryGridOperator {
         )?;
         scope.finish();
 
-        horizon.z_grid = out_grid.values;
-        let pick_count = horizon.pick_count();
         let h_name = horizon.name.clone();
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let is_diagnostic_grid = desc.safety_tier == seis_ops::SafetyTier::ReadOnly;
 
         let mut delta = WorkspaceDelta::empty(desc.id.clone(), &desc.name, desc.safety_tier);
-        delta.upsert_horizons.push(horizon);
         delta.elapsed_ms = elapsed_ms;
-        delta.provenance_summary = format!(
-            "Applied {} [{}] to horizon '{h_name}' ({pick_count} picks, {elapsed_ms:.0} ms)",
-            desc.name,
-            self.kernel.backend_label()
-        );
-        delta.ui_hints = UiCommitHints {
-            select_horizon_name: Some(h_name.clone()),
-            toast_message: Some(format!("{} applied to '{h_name}' ({elapsed_ms:.0} ms)", desc.name)),
-            canvas_summary: Some(format!("{} · {h_name}", desc.name)),
-            ..Default::default()
-        };
-        delta.report_json = json!({
-            "operator_id": desc.id.as_str(),
-            "horizon": h_name,
-            "backend": self.kernel.backend_label(),
-            "pick_count": pick_count,
-            "elapsed_ms": elapsed_ms,
-        });
+        if is_diagnostic_grid {
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut sum = 0.0f64;
+            let mut sum_sq = 0.0f64;
+            let mut count = 0usize;
+            for &v in &out_grid.values {
+                if v.is_finite() {
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                    sum += v as f64;
+                    sum_sq += (v as f64) * (v as f64);
+                    count += 1;
+                }
+            }
+            let mean = if count > 0 { (sum / count as f64) as f32 } else { 0.0 };
+            let std_dev = if count > 0 {
+                ((sum_sq / count as f64) - (mean as f64) * (mean as f64))
+                    .max(0.0)
+                    .sqrt() as f32
+            } else {
+                0.0
+            };
+            if count == 0 {
+                min_v = 0.0;
+                max_v = 0.0;
+            }
+            let metric = resolved.get_str("metric", "value").to_string();
+            delta.provenance_summary = format!(
+                "{} ({metric}) on '{h_name}': {count} cells, mean={mean:.4}, std={std_dev:.4} ({elapsed_ms:.0} ms)",
+                desc.name
+            );
+            delta.ui_hints = UiCommitHints {
+                select_horizon_name: Some(h_name.clone()),
+                toast_message: Some(delta.provenance_summary.clone()),
+                canvas_summary: Some(format!("{} · {h_name}", desc.name)),
+                ..Default::default()
+            };
+            delta.report_json = json!({
+                "operator_id": desc.id.as_str(),
+                "horizon": h_name,
+                "metric": metric,
+                "backend": self.kernel.backend_label(),
+                "valid_count": count,
+                "min": min_v,
+                "max": max_v,
+                "mean": mean,
+                "std": std_dev,
+                "elapsed_ms": elapsed_ms,
+            });
+        } else {
+            horizon.z_grid = out_grid.values;
+            let pick_count = horizon.pick_count();
+            delta.upsert_horizons.push(horizon);
+            delta.provenance_summary = format!(
+                "Applied {} [{}] to horizon '{h_name}' ({pick_count} picks, {elapsed_ms:.0} ms)",
+                desc.name,
+                self.kernel.backend_label()
+            );
+            delta.ui_hints = UiCommitHints {
+                select_horizon_name: Some(h_name.clone()),
+                toast_message: Some(format!("{} applied to '{h_name}' ({elapsed_ms:.0} ms)", desc.name)),
+                canvas_summary: Some(format!("{} · {h_name}", desc.name)),
+                ..Default::default()
+            };
+            delta.report_json = json!({
+                "operator_id": desc.id.as_str(),
+                "horizon": h_name,
+                "backend": self.kernel.backend_label(),
+                "pick_count": pick_count,
+                "elapsed_ms": elapsed_ms,
+            });
+        }
         Ok(delta)
     }
 }

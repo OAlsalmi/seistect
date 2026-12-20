@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
-use seis_core::{ColormapPreset, SurvInfo, VolumeBrick};
+use seis_core::{ColormapPreset, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 use seis_io::VolumeRole;
 use seis_ops::{
     BackendKind, BrickKernel, BrickView, BrickViewMut, DisplayHints, EnumChoice, ExecutionHint,
     JobClass, KernelCtx, KernelMeta, OpError, OperatorCategory, OperatorDescriptor, OperatorId,
-    OperatorRegistry, ParamMap, ParamSpec, PortSpec, SafetyTier, TilePattern,
+    OperatorRegistry, ParamMap, ParamSpec, ParamValue, PortSpec, SafetyTier, TilePattern,
 };
 
 use crate::backend::{ComputeBackend, RustCpuBackend};
 use crate::dip::{DipConfig, compute_structure_tensor_dip, dip_steered_median_filter};
+use crate::geometry::compute_glcm_slice;
 use crate::gpu_compute::WgpuComputeBackend;
 use crate::spec::AttributeKind;
-use crate::spectral::GsdMode;
+use crate::spectral::{
+    GsdMode, IsaConfig, compute_gsd_brick, compute_isa_trace, compute_low_freq_shadow_brick,
+};
 
 type KindBuilderFn = fn(&ParamMap) -> AttributeKind;
 
@@ -153,6 +156,7 @@ impl GstDipSetKernel {
                     accent_hex: Some(0x22d3ee),
                 },
                 aliases: vec!["gst_dip_set".into(), "dip_set".into(), "gst_dip".into()],
+                doc: None,
             },
         }
     }
@@ -262,6 +266,7 @@ impl DipSteeredMedianKernel {
                     accent_hex: Some(0x60a5fa),
                 },
                 aliases: vec!["dip_steered_median".into(), "dip_filter".into()],
+                doc: None,
             },
         }
     }
@@ -351,6 +356,7 @@ fn single_desc(
             accent_hex: None,
         },
         aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+        doc: None,
     }
 }
 
@@ -741,8 +747,560 @@ fn all_single_attr_defs() -> Vec<(OperatorDescriptor, KindBuilderFn)> {
     ]
 }
 
-/// Register all 19 built-in Rust CPU seismic attribute & structural [`BrickKernel`]s
-/// into `registry`.
+/// Low-Frequency Shadow DHI ratio [`BrickKernel`] (`low_freq_gsd / (high_freq_gsd + eps)`)
+/// highlighting hydrocarbon attenuation shadows beneath gas sands.
+pub struct LowFreqShadowKernel {
+    descriptor: OperatorDescriptor,
+}
+
+impl LowFreqShadowKernel {
+    pub fn new() -> Self {
+        Self {
+            descriptor: single_desc(
+                "seis.attrib.low_freq_shadow",
+                "Low-Frequency Shadow (DHI)",
+                OperatorCategory::FrequencyWaveform,
+                "Ratio of low-frequency to high-frequency GSD energy highlighting attenuation shadows beneath gas sands.",
+                VolumeRole::Attribute,
+                ColormapPreset::Turbo,
+                false,
+                ExecutionHint::TraceColumn { il_pad: 0, xl_pad: 0 },
+                vec![
+                    ParamSpec::float("low_hz", "Low Frequency", 10.0, 2.0, 60.0).with_unit("Hz"),
+                    ParamSpec::float("high_hz", "High Frequency", 30.0, 8.0, 125.0).with_unit("Hz"),
+                    ParamSpec::float("cycles", "Wavelet Cycles", 3.0, 1.0, 12.0),
+                ],
+                &["low_freq_shadow", "lf_shadow"],
+            ),
+        }
+    }
+}
+
+impl Default for LowFreqShadowKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelMeta for LowFreqShadowKernel {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+}
+
+impl BrickKernel for LowFreqShadowKernel {
+    type Prepared = (f32, f32, f32);
+
+    fn tile_pattern(&self, _params: &ParamMap) -> TilePattern {
+        TilePattern::TraceColumn {
+            il_pad: 0,
+            xl_pad: 0,
+        }
+    }
+
+    fn prepare(&self, params: &ParamMap, _survey: &SurvInfo) -> Result<Self::Prepared, OpError> {
+        let r = params.resolve_against(&self.descriptor.params)?;
+        let low = r.get_f32("low_hz", 10.0).clamp(2.0, 60.0);
+        let high = r.get_f32("high_hz", 30.0).clamp(low + 2.0, 125.0);
+        let cycles = r.get_f32("cycles", 3.0).clamp(1.0, 12.0);
+        Ok((low, high, cycles))
+    }
+
+    fn eval_tile(
+        &self,
+        prepared: &Self::Prepared,
+        inputs: &[BrickView<'_>],
+        outputs: &mut [BrickViewMut<'_>],
+        ctx: &KernelCtx<'_>,
+    ) -> Result<(), OpError> {
+        ctx.check_cancelled()?;
+        let brick = inputs[0].to_owned_brick();
+        let out = compute_low_freq_shadow_brick(&brick, ctx.dt_ms(), prepared.0, prepared.1, prepared.2);
+        ctx.check_cancelled()?;
+        outputs[0].data.copy_from_slice(&out.data);
+        Ok(())
+    }
+}
+
+/// Multi-output 3-frequency Generalized Spectral Decomposition RGB [`BrickKernel`] streaming
+/// `Red (low Hz)`, `Green (mid Hz)`, and `Blue (high Hz)` spectral cubes in a single pass.
+pub struct GsdSpectralRgbKernel {
+    descriptor: OperatorDescriptor,
+}
+
+impl GsdSpectralRgbKernel {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.attrib.gsd_rgb_cubes"),
+                version: 1,
+                name: "Spectral Decomp RGB Cubes (3 bands)".into(),
+                category: OperatorCategory::FrequencyWaveform,
+                description: "Computes Red (low), Green (mid), and Blue (high) Generalized Spectral Decomposition 3D volumes in one pass.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic")],
+                outputs: vec![
+                    PortSpec::volume_styled("red", "GSD_Red", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                    PortSpec::volume_styled("green", "GSD_Green", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                    PortSpec::volume_styled("blue", "GSD_Blue", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                ],
+                params: vec![
+                    ParamSpec::float("freq_r_hz", "Red Freq (Low)", 10.0, 2.0, 110.0).with_unit("Hz"),
+                    ParamSpec::float("freq_g_hz", "Green Freq (Mid)", 22.0, 4.0, 120.0).with_unit("Hz"),
+                    ParamSpec::float("freq_b_hz", "Blue Freq (High)", 38.0, 6.0, 125.0).with_unit("Hz"),
+                    ParamSpec::float("cycles", "Wavelet Cycles", 3.0, 1.0, 20.0),
+                    ParamSpec::float("phase_deg", "Phase Rotation", 0.0, -180.0, 180.0).with_unit("deg"),
+                    ParamSpec::enumeration(
+                        "mode",
+                        "Mode",
+                        "convolution",
+                        vec![
+                            EnumChoice::new("convolution", "Convolution"),
+                            EnumChoice::new("correlation", "Correlation (2x Sharp)"),
+                        ],
+                    ),
+                    ParamSpec::float("max_filter_len", "Max Filter Len", 0.5, 0.0, 2.0).advanced(),
+                ],
+                execution: ExecutionHint::TraceColumn { il_pad: 0, xl_pad: 0 },
+                display: DisplayHints {
+                    colormap: ColormapPreset::Viridis,
+                    symmetric: false,
+                    role: VolumeRole::Attribute,
+                    accent_hex: Some(0x38bdf8),
+                },
+                aliases: vec!["gsd_rgb_cubes".into(), "spectral_rgb_cubes".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for GsdSpectralRgbKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelMeta for GsdSpectralRgbKernel {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+}
+
+impl BrickKernel for GsdSpectralRgbKernel {
+    type Prepared = ([f32; 3], f32, f32, GsdMode, f32);
+
+    fn tile_pattern(&self, _params: &ParamMap) -> TilePattern {
+        TilePattern::TraceColumn {
+            il_pad: 0,
+            xl_pad: 0,
+        }
+    }
+
+    fn prepare(&self, params: &ParamMap, _survey: &SurvInfo) -> Result<Self::Prepared, OpError> {
+        let r = params.resolve_against(&self.descriptor.params)?;
+        let freqs = [
+            r.get_f32("freq_r_hz", 10.0).clamp(2.0, 125.0),
+            r.get_f32("freq_g_hz", 22.0).clamp(2.0, 125.0),
+            r.get_f32("freq_b_hz", 38.0).clamp(2.0, 125.0),
+        ];
+        let cycles = r.get_f32("cycles", 3.0).clamp(1.0, 20.0);
+        let phase_deg = r.get_f32("phase_deg", 0.0).clamp(-180.0, 180.0);
+        let mode = if r.get_str("mode", "convolution").eq_ignore_ascii_case("correlation") {
+            GsdMode::Correlation
+        } else {
+            GsdMode::Convolution
+        };
+        let max_len = r.get_f32("max_filter_len", 0.5).clamp(0.0, 2.0);
+        Ok((freqs, cycles, phase_deg, mode, max_len))
+    }
+
+    fn eval_tile(
+        &self,
+        prepared: &Self::Prepared,
+        inputs: &[BrickView<'_>],
+        outputs: &mut [BrickViewMut<'_>],
+        ctx: &KernelCtx<'_>,
+    ) -> Result<(), OpError> {
+        ctx.check_cancelled()?;
+        if outputs.len() < 3 {
+            return Err(OpError::Validation(
+                "GSD RGB Cubes requires 3 output bricks".into(),
+            ));
+        }
+        let brick = inputs[0].to_owned_brick();
+        let (freqs, cycles, phase_deg, mode, max_len) = *prepared;
+        let dt = ctx.dt_ms();
+        let r_b = compute_gsd_brick(&brick, dt, freqs[0], cycles, phase_deg, mode, max_len);
+        ctx.check_cancelled()?;
+        let g_b = compute_gsd_brick(&brick, dt, freqs[1], cycles, phase_deg, mode, max_len);
+        ctx.check_cancelled()?;
+        let b_b = compute_gsd_brick(&brick, dt, freqs[2], cycles, phase_deg, mode, max_len);
+        ctx.check_cancelled()?;
+        outputs[0].data.copy_from_slice(&r_b.data);
+        outputs[1].data.copy_from_slice(&g_b.data);
+        outputs[2].data.copy_from_slice(&b_b.data);
+        Ok(())
+    }
+}
+
+/// Multi-output 3D Gray-Level Co-Occurrence Matrix (GLCM) spatial texture [`BrickKernel`]
+/// emitting `Energy`, `Homogeneity`, `Contrast`, and `Entropy` volumes on horizontal time slices.
+pub struct GlcmTexture3DKernel {
+    descriptor: OperatorDescriptor,
+}
+
+impl GlcmTexture3DKernel {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.attrib.glcm_texture"),
+                version: 1,
+                name: "GLCM Seismic Texture (4 cubes)".into(),
+                category: OperatorCategory::GeometryContinuity,
+                description: "Computes 3D Gray-Level Co-Occurrence Matrix Energy, Homogeneity, Contrast, and Entropy cubes along horizontal horizons/Z-slices for seismic facies classification.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic")],
+                outputs: vec![
+                    PortSpec::volume_styled("energy", "GLCM_Energy", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                    PortSpec::volume_styled("homogeneity", "GLCM_Homogeneity", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                    PortSpec::volume_styled("contrast", "GLCM_Contrast", VolumeRole::Attribute, ColormapPreset::Turbo, false),
+                    PortSpec::volume_styled("entropy", "GLCM_Entropy", VolumeRole::Attribute, ColormapPreset::Turbo, false),
+                ],
+                params: vec![
+                    ParamSpec::int("levels", "Quantization Levels", 16, 4, 32),
+                    ParamSpec::int("window_radius", "Window Radius", 2, 1, 6).with_unit("traces"),
+                ],
+                execution: ExecutionHint::Stencil3D {
+                    il_pad: 2,
+                    xl_pad: 2,
+                    z_pad: 0,
+                },
+                display: DisplayHints {
+                    colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                    role: VolumeRole::Attribute,
+                    accent_hex: Some(0xa78bfa),
+                },
+                aliases: vec!["glcm".into(), "glcm_texture".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for GlcmTexture3DKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelMeta for GlcmTexture3DKernel {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+}
+
+impl BrickKernel for GlcmTexture3DKernel {
+    type Prepared = (usize, usize);
+
+    fn tile_pattern(&self, params: &ParamMap) -> TilePattern {
+        let r = params.get_usize("window_radius", 2).clamp(1, 6);
+        TilePattern::Stencil3D {
+            il_pad: r,
+            xl_pad: r,
+            z_pad: 0,
+        }
+    }
+
+    fn prepare(&self, params: &ParamMap, _survey: &SurvInfo) -> Result<Self::Prepared, OpError> {
+        let r = params.resolve_against(&self.descriptor.params)?;
+        Ok((
+            r.get_usize("levels", 16).clamp(4, 32),
+            r.get_usize("window_radius", 2).clamp(1, 6),
+        ))
+    }
+
+    fn eval_tile(
+        &self,
+        prepared: &Self::Prepared,
+        inputs: &[BrickView<'_>],
+        outputs: &mut [BrickViewMut<'_>],
+        ctx: &KernelCtx<'_>,
+    ) -> Result<(), OpError> {
+        if outputs.len() < 4 {
+            return Err(OpError::Validation(
+                "GLCM Texture requires 4 output bricks".into(),
+            ));
+        }
+        let (levels, radius) = *prepared;
+        let inp = &inputs[0];
+        let (n_il, n_xl, n_z) = (inp.layout.n_il, inp.layout.n_xl, inp.layout.n_z);
+        let mut slice_vals = vec![0.0f32; n_il * n_xl];
+
+        for z in 0..n_z {
+            ctx.check_cancelled()?;
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    slice_vals[il * n_xl + xl] = inp.get(il, xl, z);
+                }
+            }
+            let slice = SliceData::new(SliceAxis::ZSlice, z, n_xl, n_il, slice_vals.clone());
+            let tex = compute_glcm_slice(&slice, levels, radius);
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let sidx = il * n_xl + xl;
+                    outputs[0].set(il, xl, z, tex.energy[sidx]);
+                    outputs[1].set(il, xl, z, tex.homogeneity[sidx]);
+                    outputs[2].set(il, xl, z, tex.contrast[sidx]);
+                    outputs[3].set(il, xl, z, tex.entropy[sidx]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Windowless Instantaneous Spectral Analysis (ISA Matching Pursuit) [`BrickKernel`] producing
+/// `Dominant Frequency (Hz)` and `Peak Spectral Amplitude` 3D cubes without window smearing.
+pub struct IsaMatchingPursuitKernel {
+    descriptor: OperatorDescriptor,
+}
+
+impl IsaMatchingPursuitKernel {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.attrib.isa_dominant_freq"),
+                version: 1,
+                name: "ISA Matching Pursuit Spectral (2 cubes)".into(),
+                category: OperatorCategory::FrequencyWaveform,
+                description: "Windowless Matching Pursuit Morlet decomposition emitting Dominant Frequency (Hz) and Peak Spectral Amplitude cubes.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic")],
+                outputs: vec![
+                    PortSpec::volume_styled("dominant_freq_hz", "ISA_DomFreq", VolumeRole::Attribute, ColormapPreset::Turbo, false),
+                    PortSpec::volume_styled("peak_spectral_amp", "ISA_PeakAmp", VolumeRole::Attribute, ColormapPreset::Viridis, false),
+                ],
+                params: vec![
+                    ParamSpec::float("min_freq_hz", "Min Freq", 6.0, 2.0, 60.0).with_unit("Hz"),
+                    ParamSpec::float("max_freq_hz", "Max Freq", 70.0, 12.0, 125.0).with_unit("Hz"),
+                    ParamSpec::float("freq_step_hz", "Freq Step", 4.0, 1.0, 15.0).with_unit("Hz"),
+                    ParamSpec::float("cycles", "Atom Cycles", 3.0, 1.5, 10.0),
+                    ParamSpec::int("max_atoms", "Max Atoms / Trace", 16, 4, 48),
+                ],
+                execution: ExecutionHint::TraceColumn { il_pad: 0, xl_pad: 0 },
+                display: DisplayHints {
+                    colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                    role: VolumeRole::Attribute,
+                    accent_hex: Some(0xf59e0b),
+                },
+                aliases: vec!["isa".into(), "isa_dominant_freq".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for IsaMatchingPursuitKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelMeta for IsaMatchingPursuitKernel {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+}
+
+impl BrickKernel for IsaMatchingPursuitKernel {
+    type Prepared = IsaConfig;
+
+    fn tile_pattern(&self, _params: &ParamMap) -> TilePattern {
+        TilePattern::TraceColumn {
+            il_pad: 0,
+            xl_pad: 0,
+        }
+    }
+
+    fn prepare(&self, params: &ParamMap, _survey: &SurvInfo) -> Result<Self::Prepared, OpError> {
+        let r = params.resolve_against(&self.descriptor.params)?;
+        let f_min = r.get_f32("min_freq_hz", 6.0).clamp(2.0, 60.0);
+        let f_max = r.get_f32("max_freq_hz", 70.0).clamp(f_min + 2.0, 125.0);
+        Ok(IsaConfig {
+            min_freq_hz: f_min,
+            max_freq_hz: f_max,
+            freq_step_hz: r.get_f32("freq_step_hz", 4.0).clamp(1.0, 15.0),
+            cycles: r.get_f32("cycles", 3.0).clamp(1.5, 10.0),
+            max_atoms: r.get_usize("max_atoms", 16).clamp(4, 48),
+            residual_energy_ratio: 0.03,
+        })
+    }
+
+    fn eval_tile(
+        &self,
+        prepared: &Self::Prepared,
+        inputs: &[BrickView<'_>],
+        outputs: &mut [BrickViewMut<'_>],
+        ctx: &KernelCtx<'_>,
+    ) -> Result<(), OpError> {
+        if outputs.len() < 2 {
+            return Err(OpError::Validation(
+                "ISA Matching Pursuit requires 2 output bricks".into(),
+            ));
+        }
+        let inp = &inputs[0];
+        let (n_il, n_xl, n_z) = (inp.layout.n_il, inp.layout.n_xl, inp.layout.n_z);
+        let dt_ms = ctx.dt_ms();
+        let (out0_slice, rest) = outputs.split_at_mut(1);
+        let out_freq = &mut out0_slice[0];
+        let out_amp = &mut rest[0];
+
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                ctx.check_cancelled()?;
+                let gather = compute_isa_trace(inp.trace(il, xl), dt_ms, prepared);
+                let n_freq = gather.freqs_hz.len();
+                let dst_f = out_freq.trace_mut(il, xl);
+                let dst_a = out_amp.trace_mut(il, xl);
+                for z in 0..n_z {
+                    let mut best_a = 0.0f32;
+                    let mut best_f = 0.0f32;
+                    let row = z * n_freq;
+                    for fi in 0..n_freq {
+                        let a = gather.amplitudes[row + fi];
+                        if a > best_a {
+                            best_a = a;
+                            best_f = gather.freqs_hz[fi];
+                        }
+                    }
+                    dst_f[z] = best_f;
+                    dst_a[z] = best_a;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Map any built-in [`AttributeKind`] (except `RawAmplitude` and legacy v1 `Custom`) into its
+/// canonical [`OperatorId`] & typed [`ParamMap`] so live 2D/3D slicing evaluates directly through
+/// [`OperatorRegistry`] (`RustCpu`, `WgpuCompute`, or hot-loaded `MojoCpu`/`MojoGpu` ABI v3!).
+pub fn attribute_kind_to_operator_call(kind: &AttributeKind) -> Option<(&'static str, ParamMap)> {
+    match kind {
+        AttributeKind::RawAmplitude | AttributeKind::Custom { .. } => None,
+        AttributeKind::Envelope => Some(("seis.attrib.envelope", ParamMap::new())),
+        AttributeKind::InstantaneousPhase => Some(("seis.attrib.inst_phase", ParamMap::new())),
+        AttributeKind::InstantaneousFrequency => Some(("seis.attrib.inst_freq", ParamMap::new())),
+        AttributeKind::RmsEnergy { half_window } => Some((
+            "seis.attrib.rms_energy",
+            ParamMap::new().with("half_window", ParamValue::Int(*half_window as i64)),
+        )),
+        AttributeKind::Sweetness => Some(("seis.attrib.sweetness", ParamMap::new())),
+        AttributeKind::RelativeAcousticImpedance { low_cut_hz } => Some((
+            "seis.attrib.rai",
+            ParamMap::new().with("low_hz", ParamValue::Float(*low_cut_hz)),
+        )),
+        AttributeKind::ApparentPolarity => {
+            Some(("seis.attrib.apparent_polarity", ParamMap::new()))
+        }
+        AttributeKind::FirstDerivative => Some(("seis.attrib.deriv1", ParamMap::new())),
+        AttributeKind::SecondDerivative => Some(("seis.attrib.deriv2", ParamMap::new())),
+        AttributeKind::Bandpass { low_hz, high_hz } => Some((
+            "seis.attrib.bandpass",
+            ParamMap::new()
+                .with("low_hz", ParamValue::Float(*low_hz))
+                .with("high_hz", ParamValue::Float(*high_hz)),
+        )),
+        AttributeKind::Gsd {
+            freq_hz,
+            cycles,
+            phase_deg,
+            mode,
+            max_filter_len,
+        } => Some((
+            "seis.attrib.gsd",
+            ParamMap::new()
+                .with("freq_hz", ParamValue::Float(*freq_hz))
+                .with("cycles", ParamValue::Float(*cycles))
+                .with("phase_deg", ParamValue::Float(*phase_deg))
+                .with(
+                    "mode",
+                    ParamValue::Enum(
+                        match mode {
+                            GsdMode::Convolution => "convolution",
+                            GsdMode::Correlation => "correlation",
+                        }
+                        .into(),
+                    ),
+                )
+                .with(
+                    "correlation",
+                    ParamValue::Bool(matches!(mode, GsdMode::Correlation)),
+                )
+                .with("max_filter_len", ParamValue::Float(*max_filter_len)),
+        )),
+        AttributeKind::Similarity {
+            il_stepout,
+            xl_stepout,
+            z_half_window,
+        } => Some((
+            "seis.attrib.similarity",
+            ParamMap::new()
+                .with("il_stepout", ParamValue::Int(*il_stepout as i64))
+                .with("xl_stepout", ParamValue::Int(*xl_stepout as i64))
+                .with("half_window", ParamValue::Int(*z_half_window as i64)),
+        )),
+        AttributeKind::DipGuidedVariance {
+            radius_xy,
+            z_half_window,
+        } => Some((
+            "seis.attrib.dip_guided_variance",
+            ParamMap::new()
+                .with("radius_xy", ParamValue::Int(*radius_xy as i64))
+                .with("half_window", ParamValue::Int(*z_half_window as i64)),
+        )),
+        AttributeKind::Sobel { z_half_window } => Some((
+            "seis.attrib.sobel",
+            ParamMap::new().with("half_window", ParamValue::Int(*z_half_window as i64)),
+        )),
+        AttributeKind::Chaos {
+            smooth_xy,
+            smooth_z,
+        } => Some((
+            "seis.attrib.chaos",
+            ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(*smooth_xy as i64))
+                .with("smooth_z", ParamValue::Int(*smooth_z as i64)),
+        )),
+        AttributeKind::CurvatureMostPos {
+            smooth_xy,
+            smooth_z,
+        } => Some((
+            "seis.attrib.curv_pos",
+            ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(*smooth_xy as i64))
+                .with("smooth_z", ParamValue::Int(*smooth_z as i64)),
+        )),
+        AttributeKind::CurvatureMostNeg {
+            smooth_xy,
+            smooth_z,
+        } => Some((
+            "seis.attrib.curv_neg",
+            ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(*smooth_xy as i64))
+                .with("smooth_z", ParamValue::Int(*smooth_z as i64)),
+        )),
+    }
+}
+
+/// Register all 37 built-in Rust CPU seismic attribute, conditioning, texture, spectral,
+/// structural & fault-likelihood [`BrickKernel`]s into `registry`.
 pub fn register_builtin_attribute_kernels(registry: &OperatorRegistry) {
     let cpu: Arc<dyn ComputeBackend> = Arc::new(RustCpuBackend);
     for (desc, builder) in all_single_attr_defs() {
@@ -755,6 +1313,12 @@ pub fn register_builtin_attribute_kernels(registry: &OperatorRegistry) {
     }
     registry.register_brick_kernel(Arc::new(GstDipSetKernel::new()));
     registry.register_brick_kernel(Arc::new(DipSteeredMedianKernel::new()));
+    registry.register_brick_kernel(Arc::new(LowFreqShadowKernel::new()));
+    registry.register_brick_kernel(Arc::new(GsdSpectralRgbKernel::new()));
+    registry.register_brick_kernel(Arc::new(GlcmTexture3DKernel::new()));
+    registry.register_brick_kernel(Arc::new(IsaMatchingPursuitKernel::new()));
+    crate::advanced_trace::register_phase1_trace_kernels(registry);
+    crate::advanced_structural::register_phase2_structural_kernels(registry);
 }
 
 /// Register hardware-accelerated `wgpu` Compute Shader backends directly under the canonical

@@ -225,6 +225,10 @@ pub struct RenderFrameParams {
     pub volume: VolumeRenderParams,
     pub show_horizon_contours: bool,
     pub contour_opacity: f32,
+    /// World-Y spacing of one minor contour interval (computed from physical survey Z interval).
+    pub contour_spacing_world_y: f32,
+    /// World-Y coordinate corresponding to physical `Z = 0` so contours snap to round elevations.
+    pub contour_origin_world_y: f32,
     pub background: [f64; 3],
 }
 
@@ -1609,9 +1613,15 @@ impl SeismicRenderer {
             camera_eye: [eye.x, eye.y, eye.z, 1.0],
             contour_params: [
                 if params.show_horizon_contours { 1.0 } else { 0.0 },
-                0.055,
-                params.contour_opacity.clamp(0.0, 0.85),
-                0.0,
+                if params.contour_spacing_world_y.is_finite()
+                    && params.contour_spacing_world_y > 1e-4
+                {
+                    params.contour_spacing_world_y.clamp(0.001, 2.0)
+                } else {
+                    0.024
+                },
+                params.contour_opacity.clamp(0.0, 1.0),
+                params.contour_origin_world_y,
             ],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));

@@ -8,7 +8,8 @@ use gpui::{
 use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::{
-    HorizonAttrMode, compute_isopach, extract_horizon_attribute, extract_horizon_rgb_probe,
+    HorizonAttrMode, chain_2d_segments, compute_isopach, extract_horizon_attribute,
+    extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
     extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
 };
 use seis_io::{VolumeRole, extract_random_line};
@@ -187,6 +188,7 @@ impl SeisWorkstation {
             left_controls = left_controls.child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON));
             for (mi, m) in [
                 Map2DMode::ZSlice,
+                Map2DMode::HorizonStructure,
                 Map2DMode::SpectralRgb,
                 Map2DMode::HorizonProbeRgb,
                 Map2DMode::HorizonRms,
@@ -490,6 +492,53 @@ impl SeisWorkstation {
                     .child("Wiggles"),
             );
         }
+        if is_map {
+            let show_c = self.show_horizon_contours;
+            right_controls = right_controls.child(
+                div()
+                    .id(("v2d-contours", tab_id))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if show_c {
+                        c(ACCENT_HORIZON)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(move |s| {
+                        if show_c {
+                            s.bg(c(ACCENT_HORIZON))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .font_weight(if show_c {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if show_c {
+                        rgb(0x0b0e14)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            this.show_horizon_contours = !this.show_horizon_contours;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Contours"),
+            );
+        }
         right_controls = right_controls
             .child(
                 div()
@@ -662,12 +711,66 @@ impl SeisWorkstation {
             ),
         };
 
-        // Precompute visible horizon polylines (vertical sections) OR Z-level intersection contours (2D Map)
+        // Precompute visible horizon polylines (vertical sections), continuous Z-level intersection
+        // curves (Z-Slice), and Marching-Squares elevation contours + labels (2D Horizon Maps!)
         let mut horizon_paths: Vec<(u32, Vec<Option<(f32, f32)>>)> = Vec::new();
-        let mut map_horizon_dots: Vec<(u32, f32, f32)> = Vec::new();
-        let show_z_horizon_dots =
+        let mut map_z_horizon_curves: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
+        let mut map_contour_polylines: Vec<(bool, Vec<(f32, f32)>)> = Vec::new();
+        let mut map_contour_labels: Vec<(f32, f32, bool, String)> = Vec::new();
+        let contour_opacity = self.contour_opacity.clamp(0.0, 1.0);
+        let show_z_horizon_curves =
             !is_map || matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb);
+        let show_map_elev_contours = is_map
+            && self.show_horizon_contours
+            && !matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb);
+        let max_tear = self.tracker_cfg.max_fault_tear_samples;
+        let contour_lbl_mode = self.contour_label_mode;
+
         if show_overlays && !well_composite {
+            if show_map_elev_contours
+                && let Some(cset) = self.ensure_active_horizon_contours()
+            {
+                for pl in &cset.polylines {
+                    let uv_pts: Vec<(f32, f32)> = pl
+                        .points
+                        .iter()
+                        .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                        .collect();
+                    if uv_pts.len() >= 2 {
+                        map_contour_polylines.push((pl.is_major, uv_pts));
+                    }
+                }
+                if contour_lbl_mode != crate::state::ContourLabelMode::Off {
+                    let major_only = contour_lbl_mode == crate::state::ContourLabelMode::MajorOnly;
+                    let mut placed_uv: Vec<(f32, f32)> = Vec::new();
+                    for lb in &cset.labels {
+                        if major_only && !lb.is_major {
+                            continue;
+                        }
+                        if placed_uv.len() >= 48 {
+                            break;
+                        }
+                        let u = lb.grid_pos[1] / n_xl_m1;
+                        let v = lb.grid_pos[0] / n_il_m1;
+                        let min_d = if lb.is_major { 0.085 } else { 0.062 };
+                        if (0.03..=0.95).contains(&u)
+                            && (0.03..=0.95).contains(&v)
+                            && placed_uv
+                                .iter()
+                                .all(|&(pu, pv)| (pu - u).hypot(pv - v) >= min_d)
+                        {
+                            placed_uv.push((u, v));
+                            let lbl = if lb.is_major {
+                                lb.text_with_unit.clone()
+                            } else {
+                                lb.text.clone()
+                            };
+                            map_contour_labels.push((u, v, lb.is_major, lbl));
+                        }
+                    }
+                }
+            }
+
             for (h_i, h) in self.horizons.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -694,22 +797,15 @@ impl SeisWorkstation {
                         }
                         horizon_paths.push((col, pts));
                     }
-                    SliceAxis::ZSlice if show_z_horizon_dots => {
-                        // Plan-view Z-level contour band where this horizon intersects the current Z-slice
-                        let z_target = self.z_idx as f32;
-                        let step_il = (h.n_il / 80).max(1);
-                        let step_xl = (h.n_xl / 80).max(1);
-                        for il in (0..h.n_il).step_by(step_il) {
-                            for xl in (0..h.n_xl).step_by(step_xl) {
-                                if let Some(hz) = h.get(il, xl)
-                                    && (hz - z_target).abs() <= 1.35
-                                {
-                                    map_horizon_dots.push((
-                                        col,
-                                        xl as f32 / n_xl_m1,
-                                        il as f32 / n_il_m1,
-                                    ));
-                                }
+                    SliceAxis::ZSlice if show_z_horizon_curves => {
+                        // Crisp Marching-Squares iso-contour where this horizon cuts the current Z-slice
+                        for chain in extract_horizon_level_contours(h, self.z_idx as f32, max_tear) {
+                            if chain.len() >= 2 {
+                                let uv: Vec<(f32, f32)> = chain
+                                    .into_iter()
+                                    .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                                    .collect();
+                                map_z_horizon_curves.push((col, uv));
                             }
                         }
                     }
@@ -718,11 +814,15 @@ impl SeisWorkstation {
             }
         }
 
-        // Precompute nearby fault stick segments (vertical sections) OR continuous 3D fault-plane
-        // intersection traces / heave cutoffs (2D Horizon Map & Z-Slice Map!)
-        let mut fault_lines: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
+        // Precompute high-visibility 2D fault intersections, picked sticks, control nodes, heave
+        // polygons, and name labels across ALL axes (Inline, Crossline, Z-Slice, and Horizon Maps)!
+        let mut fault_lines: Vec<(u32, bool, Vec<(f32, f32)>)> = Vec::new();
+        let mut fault_heave_polys: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
+        let mut fault_nodes: Vec<(u32, bool, f32, f32)> = Vec::new();
+        let mut fault_labels: Vec<(u32, bool, f32, f32, String)> = Vec::new();
         if show_overlays && !well_composite {
             let active_hor = self.horizons.get(self.active_horizon);
+            let active_fi = self.active_fault;
             for (f_i, flt) in self.faults.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -732,11 +832,12 @@ impl SeisWorkstation {
                     continue;
                 }
                 let col = rgba_f32_to_hex(flt.color);
-                if is_map {
-                    let mut added_continuous = false;
-                    // On Horizon Structure / Attribute maps, draw exact 3D fault-horizon cutoffs!
-                    if map_mode != Map2DMode::ZSlice
-                        && let Some(hor) = active_hor
+                let is_active_flt = f_i == active_fi;
+                let mut label_anchor: Option<(f32, f32)> = None;
+
+                // 1. Continuous 3D lofted fault-plane slice intersection on EVERY axis!
+                if is_map && map_mode != Map2DMode::ZSlice {
+                    if let Some(hor) = active_hor
                         && let Some(cutoff) =
                             seis_interp::intersect_fault_with_horizon(flt, hor, &survey)
                     {
@@ -746,44 +847,81 @@ impl SeisWorkstation {
                             .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
                             .collect();
                         if trace.len() >= 2 {
-                            fault_lines.push((col, trace));
-                            added_continuous = true;
+                            label_anchor = Some(trace[trace.len() / 2]);
+                            fault_lines.push((col, is_active_flt, trace));
                         }
                         if cutoff.heave_polygon.len() >= 3 {
-                            let mut poly_uv: Vec<(f32, f32)> = cutoff
+                            let poly_uv: Vec<(f32, f32)> = cutoff
                                 .heave_polygon
                                 .iter()
                                 .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
                                 .collect();
-                            poly_uv.push(poly_uv[0]);
-                            fault_lines.push((col, poly_uv));
-                        }
-                    } else if let Some(mesh) = flt.build_grid_mesh(6, 20) {
-                        // On Z-Slice Map, slice the continuous 3D fault mesh at current Z!
-                        for (a, b) in mesh.slice_at_z(self.z_idx as f32) {
-                            fault_lines.push((
-                                col,
-                                vec![(a[1] / n_xl_m1, a[0] / n_il_m1), (b[1] / n_xl_m1, b[0] / n_il_m1)],
-                            ));
-                            added_continuous = true;
+                            fault_heave_polys.push((col, poly_uv));
                         }
                     }
-                    if added_continuous {
-                        continue;
+                } else if let Some(mesh) = flt.build_grid_mesh(8, 24)
+                    && mesh.cols >= 2
+                {
+                    let segs_uv: Vec<([f32; 2], [f32; 2])> = match axis {
+                        SliceAxis::Inline => mesh
+                            .slice_at_inline(idx as f32)
+                            .into_iter()
+                            .map(|(a, b)| ([a[0] / n_xl_m1, a[1] / n_z_m1], [b[0] / n_xl_m1, b[1] / n_z_m1]))
+                            .collect(),
+                        SliceAxis::Crossline => mesh
+                            .slice_at_crossline(idx as f32)
+                            .into_iter()
+                            .map(|(a, b)| ([a[0] / n_il_m1, a[1] / n_z_m1], [b[0] / n_il_m1, b[1] / n_z_m1]))
+                            .collect(),
+                        SliceAxis::ZSlice => mesh
+                            .slice_at_z(idx as f32)
+                            .into_iter()
+                            .map(|(a, b)| ([a[1] / n_xl_m1, a[0] / n_il_m1], [b[1] / n_xl_m1, b[0] / n_il_m1]))
+                            .collect(),
+                    };
+                    for chain in chain_2d_segments(&segs_uv, 0.015) {
+                        if chain.len() >= 2 {
+                            let uv_chain: Vec<(f32, f32)> =
+                                chain.into_iter().map(|p| (p[0], p[1])).collect();
+                            if label_anchor.is_none() {
+                                label_anchor = Some(uv_chain[uv_chain.len() / 2]);
+                            }
+                            fault_lines.push((col, is_active_flt, uv_chain));
+                        }
                     }
                 }
+
+                // 2. Always render nearby picked stick polylines & control-point nodes (including 1st click!)
                 for stick in &flt.sticks {
                     let mut seg = Vec::new();
                     for pt in &stick.points {
-                        if let Some((u, v)) =
-                            project_point_to_2d(axis, idx as f32, pt[0], pt[1], pt[2], n_il_m1, n_xl_m1, n_z_m1, 3.5)
-                        {
+                        if let Some((u, v)) = project_point_to_2d(
+                            axis,
+                            idx as f32,
+                            pt[0],
+                            pt[1],
+                            pt[2],
+                            n_il_m1,
+                            n_xl_m1,
+                            n_z_m1,
+                            3.5,
+                        ) {
+                            fault_nodes.push((col, is_active_flt, u, v));
                             seg.push((u, v));
                         }
                     }
                     if seg.len() >= 2 {
-                        fault_lines.push((col, seg));
+                        if label_anchor.is_none() {
+                            label_anchor = Some(seg[0]);
+                        }
+                        fault_lines.push((col, is_active_flt, seg));
+                    } else if seg.len() == 1 && label_anchor.is_none() {
+                        label_anchor = Some(seg[0]);
                     }
+                }
+
+                if let Some((lu, lv)) = label_anchor {
+                    fault_labels.push((col, is_active_flt, lu, lv, flt.name.clone()));
                 }
             }
         }
@@ -1913,6 +2051,53 @@ impl SeisWorkstation {
                             ));
                         }
 
+                        // 2D Horizon Map Elevation Contours (minor + bold major index contours)
+                        if !map_contour_polylines.is_empty() && contour_opacity > 0.01 {
+                            let minor_a = ((contour_opacity * 0.68).clamp(0.10, 0.82) * 255.0).round() as u32;
+                            let major_a = ((contour_opacity * 0.96).clamp(0.25, 0.96) * 255.0).round() as u32;
+                            let halo_a = ((contour_opacity * 0.28).clamp(0.06, 0.36) * 255.0).round() as u32;
+                            let minor_col = rgba(0x070a1000 | minor_a);
+                            let major_col = rgba(0x05070c00 | major_a);
+                            let major_halo = rgba(0xffffff00 | halo_a);
+
+                            for (is_major, seg) in &map_contour_polylines {
+                                if *is_major {
+                                    // Subtle pale halo + crisp bold dark ink for major index contours
+                                    let mut hpb = PathBuilder::stroke(px(3.2));
+                                    let mut pb = PathBuilder::stroke(px(1.9));
+                                    for (i, &(u, v)) in seg.iter().enumerate() {
+                                        let p = point(px(ox + u * w), px(oy + v * h));
+                                        if i == 0 {
+                                            hpb.move_to(p);
+                                            pb.move_to(p);
+                                        } else {
+                                            hpb.line_to(p);
+                                            pb.line_to(p);
+                                        }
+                                    }
+                                    if let Ok(path) = hpb.build() {
+                                        window.paint_path(path, major_halo);
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, major_col);
+                                    }
+                                } else {
+                                    let mut pb = PathBuilder::stroke(px(1.05));
+                                    for (i, &(u, v)) in seg.iter().enumerate() {
+                                        let p = point(px(ox + u * w), px(oy + v * h));
+                                        if i == 0 {
+                                            pb.move_to(p);
+                                        } else {
+                                            pb.line_to(p);
+                                        }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, minor_col);
+                                    }
+                                }
+                            }
+                        }
+
                         // Projected 3D Horizons
                         for (col, pts) in &horizon_paths {
                             let mut pb = PathBuilder::stroke(px(2.2));
@@ -1941,20 +2126,90 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // Projected Fault Sticks
-                        for (col, seg) in &fault_lines {
-                            let mut pb = PathBuilder::stroke(px(2.4));
+                        // 2D Map Fault Heave Polygons (subtle translucent fill + crisp hairline border)
+                        for (col, poly) in &fault_heave_polys {
+                            if poly.len() >= 3 {
+                                let mut fpb = PathBuilder::fill();
+                                let mut hpb = PathBuilder::stroke(px(2.8));
+                                let mut spb = PathBuilder::stroke(px(1.6));
+                                for (i, &(u, v)) in poly.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        fpb.move_to(p);
+                                        hpb.move_to(p);
+                                        spb.move_to(p);
+                                    } else {
+                                        fpb.line_to(p);
+                                        hpb.line_to(p);
+                                        spb.line_to(p);
+                                    }
+                                }
+                                let p0 = point(px(ox + poly[0].0 * w), px(oy + poly[0].1 * h));
+                                fpb.close();
+                                hpb.line_to(p0);
+                                spb.line_to(p0);
+                                if let Ok(path) = fpb.build() {
+                                    window.paint_path(path, rgba(((*col) << 8) | 0x2c));
+                                }
+                                if let Ok(path) = hpb.build() {
+                                    window.paint_path(path, rgba(0x06080eb0));
+                                }
+                                if let Ok(path) = spb.build() {
+                                    window.paint_path(path, rgb(*col));
+                                }
+                            }
+                        }
+
+                        // Projected Fault Planes & Fault Sticks (sleek hairline dark casing + crisp core)
+                        for (col, is_active_flt, seg) in &fault_lines {
+                            let halo_w = if *is_active_flt { 3.8 } else { 3.3 };
+                            let core_w = if *is_active_flt { 2.4 } else { 2.0 };
+                            let mut hpb = PathBuilder::stroke(px(halo_w));
+                            let mut cpb = PathBuilder::stroke(px(core_w));
                             for (i, &(u, v)) in seg.iter().enumerate() {
                                 let p = point(px(ox + u * w), px(oy + v * h));
                                 if i == 0 {
-                                    pb.move_to(p);
+                                    hpb.move_to(p);
+                                    cpb.move_to(p);
                                 } else {
-                                    pb.line_to(p);
+                                    hpb.line_to(p);
+                                    cpb.line_to(p);
                                 }
                             }
-                            if let Ok(path) = pb.build() {
+                            if let Ok(path) = hpb.build() {
+                                window.paint_path(path, rgba(0x06080eb8));
+                            }
+                            if let Ok(path) = cpb.build() {
                                 window.paint_path(path, rgb(*col));
                             }
+                        }
+
+                        // Picked Fault Control Nodes (crisp minimal vector pins — visible from pick #1)
+                        for &(col, is_active_flt, u, v) in &fault_nodes {
+                            let px_x = ox + u * w;
+                            let px_y = oy + v * h;
+                            let outer_r = if is_active_flt { 3.3 } else { 2.8 };
+                            let inner_r = if is_active_flt { 2.1 } else { 1.8 };
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - outer_r), px(px_y - outer_r)),
+                                        gpui::size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                                    ),
+                                    rgba(0x06080ee0),
+                                )
+                                .corner_radii(px(outer_r)),
+                            );
+                            window.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(
+                                        point(px(px_x - inner_r), px(px_y - inner_r)),
+                                        gpui::size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                                    ),
+                                    rgb(col),
+                                )
+                                .corner_radii(px(inner_r)),
+                            );
                         }
 
                         // Projected Wellbore Trajectories
@@ -1973,20 +2228,26 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // 2D Map Horizon Z-Intersection Contours
-                        for &(col, u, v) in &map_horizon_dots {
-                            let px_x = ox + u * w;
-                            let px_y = oy + v * h;
-                            window.paint_quad(
-                                gpui::fill(
-                                    Bounds::new(
-                                        point(px(px_x - 2.0), px(px_y - 2.0)),
-                                        gpui::size(px(4.), px(4.)),
-                                    ),
-                                    rgb(col),
-                                )
-                                .corner_radii(px(2.)),
-                            );
+                        // 2D Z-Slice Horizon Iso-Intersection Contours (smooth Marching-Squares curves)
+                        for (col, seg) in &map_z_horizon_curves {
+                            let mut hpb = PathBuilder::stroke(px(3.2));
+                            let mut pb = PathBuilder::stroke(px(1.8));
+                            for (i, &(u, v)) in seg.iter().enumerate() {
+                                let p = point(px(ox + u * w), px(oy + v * h));
+                                if i == 0 {
+                                    hpb.move_to(p);
+                                    pb.move_to(p);
+                                } else {
+                                    hpb.line_to(p);
+                                    pb.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = hpb.build() {
+                                window.paint_path(path, rgba(0x06080eb0));
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(*col));
+                            }
                         }
 
                         // 2D Map Wellhead / Z-Pierce Symbols (ring + core dot)
@@ -2389,6 +2650,70 @@ impl SeisWorkstation {
                 .child(self.render_structure_highlight_strip(cx));
         }
 
+        // Floating cartographic contour elevation labels (major + minor) on 2D Horizon Maps
+        if show_overlays && is_map && !map_contour_labels.is_empty() {
+            for (u, v, is_major, clabel) in map_contour_labels {
+                let (lu, lv) = map_uv_to_canvas(u, v);
+                if (0.02..=0.95).contains(&lu) && (0.02..=0.95).contains(&lv) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(lu))
+                            .top(gpui::relative(lv))
+                            .ml(px(if is_major { -18. } else { -13. }))
+                            .mt(px(-7.))
+                            .px(px(if is_major { 4. } else { 3. }))
+                            .py(px(0.5))
+                            .rounded(px(3.))
+                            .bg(rgba(if is_major { 0x090d14dc } else { 0x090d14b0 }))
+                            .text_size(px(if is_major { 8.5 } else { 7.5 }))
+                            .font_weight(if is_major {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if is_major {
+                                c(TEXT_PRIMARY)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .child(clabel),
+                    );
+                }
+            }
+        }
+
+        // Floating fault name pills on 2D Sections & Maps (shown when Labels are enabled)
+        if show_overlays && !well_composite && self.highlight.show_labels && !fault_labels.is_empty() {
+            for (col, is_active_flt, u, v, flabel) in fault_labels {
+                let (lu, lv) = map_uv_to_canvas(u, v);
+                if (0.01..=0.94).contains(&lu) && (0.02..=0.95).contains(&lv) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(lu))
+                            .top(gpui::relative(lv))
+                            .ml(px(8.))
+                            .mt(px(-10.))
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(rgba(0x090d14de))
+                            .border_1()
+                            .border_color(rgb(col))
+                            .text_size(px(9.))
+                            .font_weight(if is_active_flt {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::SEMIBOLD
+                            })
+                            .text_color(rgb(col))
+                            .child(flabel),
+                    );
+                }
+            }
+        }
+
         // Floating well name labels on 2D Maps (aligned to exact letterboxed/zoomed image rect)
         if show_overlays && is_map {
             for (col, u, v, wlabel) in map_well_labels {
@@ -2566,6 +2891,7 @@ impl SeisWorkstation {
             Map2DMode::StratalRgt => 4u8,
             Map2DMode::SpectralRgb => 5u8,
             Map2DMode::HorizonProbeRgb => 6u8,
+            Map2DMode::HorizonStructure => 7u8,
         };
         let hor_rev: u64 = self
             .horizons
@@ -2577,7 +2903,10 @@ impl SeisWorkstation {
             hor_rev
         };
         let z_dep = match mode {
-            Map2DMode::HorizonRms | Map2DMode::HorizonAmplitude | Map2DMode::Isopach => 0,
+            Map2DMode::HorizonStructure
+            | Map2DMode::HorizonRms
+            | Map2DMode::HorizonAmplitude
+            | Map2DMode::Isopach => 0,
             _ => self.z_idx,
         };
         let key = (
@@ -2830,9 +3159,19 @@ impl SeisWorkstation {
             return Some(ri);
         }
         let survey = self.volume.survey().clone();
-        let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
         let mut isopach_summary: Option<String> = None;
         let map = match mode {
+            Map2DMode::HorizonStructure => {
+                let Some(h) = self.horizons.get(self.active_horizon) else {
+                    let msg = "Pick a horizon first to view Structure & Elevation Contours".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
+                    return None;
+                };
+                extract_horizon_structure_map(h, &survey)
+            }
             Map2DMode::HorizonRms => {
                 let Some(h) = self.horizons.get(self.active_horizon) else {
                     let msg = "Pick a horizon first to extract Horizon RMS".to_string();
@@ -2842,6 +3181,7 @@ impl SeisWorkstation {
                     }
                     return None;
                 };
+                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::RmsWindow { half_window: 4 })
             }
             Map2DMode::HorizonAmplitude => {
@@ -2853,6 +3193,7 @@ impl SeisWorkstation {
                     }
                     return None;
                 };
+                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
                 extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::Amplitude)
             }
             Map2DMode::Isopach => {
@@ -2872,6 +3213,7 @@ impl SeisWorkstation {
                 m
             }
             Map2DMode::StratalRgt => {
+                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
                 if let Some(rgt_e) = self.volumes.get_by_role(VolumeRole::RelativeGeologicTime) {
                     let rgt_brick = rgt_e.store.read_brick(TrcKeyZSampling::full(&survey));
                     let target_rgt = survey.z.value_at(self.z_idx);
@@ -2916,7 +3258,7 @@ impl SeisWorkstation {
                 map.max.max(map.min + 1e-5)
             },
             symmetric: map.symmetric,
-            reverse: false,
+            reverse: mode == Map2DMode::HorizonStructure,
             opacity: 1.0,
             gain_softness: if map.symmetric { 0.25 } else { 0.0 },
         };

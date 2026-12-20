@@ -102,6 +102,156 @@ impl HorizonColorMode {
     }
 }
 
+/// Geological stratigraphic role of an interpreted horizon surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceKind {
+    #[default]
+    Conformable,
+    ErosionalUnconformity,
+    OnlapBase,
+    MaximumFlooding,
+    Seafloor,
+    SaltTop,
+    Basement,
+}
+
+impl SurfaceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conformable => "Conformable",
+            Self::ErosionalUnconformity => "Erosional Unconformity",
+            Self::OnlapBase => "Onlap Base",
+            Self::MaximumFlooding => "Maximum Flooding Surface",
+            Self::Seafloor => "Seafloor",
+            Self::SaltTop => "Top Salt",
+            Self::Basement => "Basement",
+        }
+    }
+
+    pub fn is_unconformity(self) -> bool {
+        matches!(self, Self::ErosionalUnconformity | Self::OnlapBase)
+    }
+}
+
+/// Per-trace origin of a horizon pick (`z_grid[il * n_xl + xl]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickProvenance {
+    #[default]
+    Unpicked,
+    Seed,
+    Tracked,
+    HealedDropout,
+    Gridded,
+    Clipped,
+}
+
+/// Classified geological reason why a horizon stops at an unpicked boundary cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationKind {
+    #[default]
+    None,
+    FaultCutoff,
+    UnconformityTruncation,
+    OnlapDownlap,
+    StratigraphicPinchout,
+    BodyContact,
+    SurveyEdge,
+    LowSnrDropout,
+}
+
+impl TerminationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FaultCutoff => "Fault Cutoff",
+            Self::UnconformityTruncation => "Unconformity Truncation",
+            Self::OnlapDownlap => "Onlap / Downlap",
+            Self::StratigraphicPinchout => "Stratigraphic Pinchout",
+            Self::BodyContact => "Body Contact",
+            Self::SurveyEdge => "Survey Edge",
+            Self::LowSnrDropout => "Low-SNR Dropout",
+        }
+    }
+
+    /// True for genuine geological boundaries that must NEVER be blindly bridged across by gridding.
+    pub fn is_geologic(self) -> bool {
+        matches!(
+            self,
+            Self::FaultCutoff
+                | Self::UnconformityTruncation
+                | Self::OnlapDownlap
+                | Self::StratigraphicPinchout
+                | Self::BodyContact
+        )
+    }
+}
+
+/// Compact summary of all classified terminations around a horizon's boundaries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminationSummary {
+    pub fault_cutoff_cells: usize,
+    pub unconformity_truncation_cells: usize,
+    pub onlap_downlap_cells: usize,
+    pub stratigraphic_pinchout_cells: usize,
+    pub body_contact_cells: usize,
+    pub survey_edge_cells: usize,
+    pub low_snr_dropout_cells: usize,
+    pub referenced_features: Vec<String>,
+}
+
+/// Geological & attribute constraints enforced during 3D horizon tracking so surfaces stay
+/// continuous across conformable intervals and halt cleanly at faults, unconformities, pinchouts,
+/// and chaotic bodies.
+#[derive(Clone, Copy)]
+pub struct TrackingConstraints<'a> {
+    /// Optional Hale FaultLikelihood cube (`0..1`, high = fault).
+    pub fault_likelihood: Option<&'a VolumeBrick>,
+    /// Optional Coherence cube (`0..1`, low = discontinuity).
+    pub coherence: Option<&'a VolumeBrick>,
+    /// Maximum FaultLikelihood permitted on a tracked cell (default `0.45`).
+    pub max_fault_likelihood: f32,
+    /// Minimum Coherence permitted on a tracked cell (default `0.26`).
+    pub min_coherence: f32,
+    /// Younger horizons (e.g. `ErosionalUnconformity`) bounding this surface from ABOVE.
+    pub upper_bounds: &'a [&'a Horizon3D],
+    /// Older horizons (e.g. `OnlapBase`, `Basement`) bounding this surface from BELOW.
+    pub lower_bounds: &'a [&'a Horizon3D],
+    /// Minimum vertical separation in samples before stopping as truncation/onlap/pinchout (default `2.5`).
+    pub min_separation_samples: f32,
+    /// Minimum correlation against seed wavelet template to prevent multi-trace drift (default `0.45`).
+    pub min_seed_correlation: f32,
+    /// Minimum allowed amplitude ratio relative to parent trace (`cand_amp / src_amp`, default `0.20`).
+    pub min_amp_ratio: f32,
+    /// Maximum allowed amplitude ratio relative to parent trace (`cand_amp / src_amp`, default `5.0`).
+    pub max_amp_ratio: f32,
+    /// Minimum allowed amplitude ratio relative to seed amplitude (default `0.15`, catches pinchouts).
+    pub min_seed_amp_ratio: f32,
+    /// Optional 3D geobodies (salt/chaotic bodies) excluded from conformable horizon tracking.
+    pub exclude_geobodies: &'a [crate::geobody::Geobody3D],
+}
+
+impl Default for TrackingConstraints<'_> {
+    fn default() -> Self {
+        Self {
+            fault_likelihood: None,
+            coherence: None,
+            max_fault_likelihood: 0.45,
+            min_coherence: 0.26,
+            upper_bounds: &[],
+            lower_bounds: &[],
+            min_separation_samples: 2.5,
+            min_seed_correlation: 0.45,
+            min_amp_ratio: 0.20,
+            max_amp_ratio: 5.0,
+            min_seed_amp_ratio: 0.15,
+            exclude_geobodies: &[],
+        }
+    }
+}
+
 /// 3D interpreted seismic horizon grid `z_idx(il, xl)` (`NaN` indicates unpicked).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Horizon3D {
@@ -118,6 +268,27 @@ pub struct Horizon3D {
     pub n_xl: usize,
     pub z_grid: Vec<f32>,
     pub seeds: Vec<SeedPoint>,
+    /// Stratigraphic surface role (`Conformable`, `ErosionalUnconformity`, `OnlapBase`, etc.).
+    #[serde(default)]
+    pub surface_kind: SurfaceKind,
+    /// Relative stratigraphic age rank (smaller = younger / shallower; larger = older / deeper).
+    #[serde(default)]
+    pub age_rank: Option<i32>,
+    /// Per-trace tracking correlation confidence in `[-1, 1]` (`NaN` when unpicked/unscored).
+    #[serde(default)]
+    pub confidence_grid: Vec<f32>,
+    /// Per-trace pick provenance (`Seed`, `Tracked`, `HealedDropout`, `Gridded`, ...).
+    #[serde(default)]
+    pub provenance_grid: Vec<PickProvenance>,
+    /// Per-trace classified termination reason for unpicked boundary cells.
+    #[serde(default)]
+    pub termination_grid: Vec<TerminationKind>,
+    /// Lookup table of fault/unconformity/body names referenced by `termination_ref_ids` (1-based).
+    #[serde(default)]
+    pub termination_labels: Vec<String>,
+    /// Per-trace 1-based index into `termination_labels` (`0` = no named feature).
+    #[serde(default)]
+    pub termination_ref_ids: Vec<u16>,
 }
 
 impl Horizon3D {
@@ -133,7 +304,87 @@ impl Horizon3D {
             n_xl,
             z_grid: vec![f32::NAN; n_il * n_xl],
             seeds: Vec::new(),
+            surface_kind: SurfaceKind::Conformable,
+            age_rank: None,
+            confidence_grid: Vec::new(),
+            provenance_grid: Vec::new(),
+            termination_grid: Vec::new(),
+            termination_labels: Vec::new(),
+            termination_ref_ids: Vec::new(),
         }
+    }
+
+    /// Ensure per-cell metadata grids (`confidence_grid`, `provenance_grid`, `termination_grid`,
+    /// `termination_ref_ids`) are allocated and sized to `n_il * n_xl`.
+    pub fn ensure_metadata_grids(&mut self) {
+        let len = self.n_il.saturating_mul(self.n_xl);
+        if self.confidence_grid.len() != len {
+            self.confidence_grid = vec![f32::NAN; len];
+        }
+        if self.provenance_grid.len() != len {
+            self.provenance_grid = vec![PickProvenance::Unpicked; len];
+        }
+        if self.termination_grid.len() != len {
+            self.termination_grid = vec![TerminationKind::None; len];
+        }
+        if self.termination_ref_ids.len() != len {
+            self.termination_ref_ids = vec![0u16; len];
+        }
+    }
+
+    /// Register a feature name in `termination_labels` and return its 1-based reference ID.
+    pub fn register_termination_label(&mut self, label: &str) -> u16 {
+        if let Some(pos) = self.termination_labels.iter().position(|s| s == label) {
+            return (pos + 1).min(u16::MAX as usize) as u16;
+        }
+        if self.termination_labels.len() < (u16::MAX as usize - 1) {
+            self.termination_labels.push(label.to_string());
+            self.termination_labels.len() as u16
+        } else {
+            0
+        }
+    }
+
+    /// Record a classified termination at flat index `idx`.
+    pub fn set_termination(&mut self, idx: usize, kind: TerminationKind, label: Option<&str>) {
+        if idx >= self.n_il.saturating_mul(self.n_xl) {
+            return;
+        }
+        self.ensure_metadata_grids();
+        self.termination_grid[idx] = kind;
+        self.termination_ref_ids[idx] = label
+            .map(|l| self.register_termination_label(l))
+            .unwrap_or(0);
+    }
+
+    /// True if cell `(il, xl)` is marked with a real geologic termination that must not be bridged.
+    #[inline]
+    pub fn is_geologic_termination_at(&self, il: usize, xl: usize) -> bool {
+        if il >= self.n_il || xl >= self.n_xl || self.termination_grid.len() != self.n_il * self.n_xl {
+            return false;
+        }
+        self.termination_grid[il * self.n_xl + xl].is_geologic()
+    }
+
+    /// Summarize all classified boundary terminations for reports, oracles, and agent reasoning.
+    pub fn termination_summary(&self) -> TerminationSummary {
+        let mut s = TerminationSummary {
+            referenced_features: self.termination_labels.clone(),
+            ..Default::default()
+        };
+        for &k in &self.termination_grid {
+            match k {
+                TerminationKind::None => {}
+                TerminationKind::FaultCutoff => s.fault_cutoff_cells += 1,
+                TerminationKind::UnconformityTruncation => s.unconformity_truncation_cells += 1,
+                TerminationKind::OnlapDownlap => s.onlap_downlap_cells += 1,
+                TerminationKind::StratigraphicPinchout => s.stratigraphic_pinchout_cells += 1,
+                TerminationKind::BodyContact => s.body_contact_cells += 1,
+                TerminationKind::SurveyEdge => s.survey_edge_cells += 1,
+                TerminationKind::LowSnrDropout => s.low_snr_dropout_cells += 1,
+            }
+        }
+        s
     }
 
     /// Resolve effective display color mode (respects legacy `color_by_depth == false`).
@@ -306,6 +557,13 @@ impl Horizon3D {
             n_xl,
             z_grid: grid,
             seeds: self.seeds.clone(),
+            surface_kind: self.surface_kind,
+            age_rank: self.age_rank,
+            confidence_grid: self.confidence_grid.clone(),
+            provenance_grid: self.provenance_grid.clone(),
+            termination_grid: self.termination_grid.clone(),
+            termination_labels: self.termination_labels.clone(),
+            termination_ref_ids: self.termination_ref_ids.clone(),
         }
     }
 
@@ -360,6 +618,86 @@ impl Ord for HeapNode {
     }
 }
 
+/// O(1) dilated 3D voxel occupancy grid for fast geobody exclusion checks during horizon tracking
+/// and termination classification (replaces O(N_voxels) inner-loop scans on large salt diapirs).
+pub(crate) struct GeobodyOccupancyGrid<'a> {
+    n_il: usize,
+    n_xl: usize,
+    n_z: usize,
+    /// Flat `(n_il * n_xl * n_z)` array storing `0` if empty or `1 + body_idx` if occupied.
+    grid: Vec<u16>,
+    bodies: &'a [crate::geobody::Geobody3D],
+}
+
+impl<'a> GeobodyOccupancyGrid<'a> {
+    pub(crate) fn build(
+        n_il: usize,
+        n_xl: usize,
+        n_z: usize,
+        bodies: &'a [crate::geobody::Geobody3D],
+    ) -> Self {
+        let has_any = bodies.iter().any(|gb| !gb.voxels.is_empty());
+        if !has_any || n_il == 0 || n_xl == 0 || n_z == 0 {
+            return Self {
+                n_il,
+                n_xl,
+                n_z,
+                grid: Vec::new(),
+                bodies,
+            };
+        }
+        let mut grid = vec![0u16; n_il * n_xl * n_z];
+        for (bi, gb) in bodies.iter().enumerate() {
+            let tag = (bi + 1).min(u16::MAX as usize) as u16;
+            for &[vi_u, vx_u, vz_u] in &gb.voxels {
+                let vi = vi_u as usize;
+                let vx = vx_u as usize;
+                let vz = vz_u as usize;
+                if vi >= n_il || vx >= n_xl || vz >= n_z {
+                    continue;
+                }
+                let i0 = vi.saturating_sub(1);
+                let i1 = (vi + 1).min(n_il - 1);
+                let x0 = vx.saturating_sub(1);
+                let x1 = (vx + 1).min(n_xl - 1);
+                let z0 = vz.saturating_sub(2);
+                let z1 = (vz + 2).min(n_z - 1);
+                for ii in i0..=i1 {
+                    let row = ii * n_xl;
+                    for xx in x0..=x1 {
+                        let base = (row + xx) * n_z;
+                        for zz in z0..=z1 {
+                            if grid[base + zz] == 0 {
+                                grid[base + zz] = tag;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            n_il,
+            n_xl,
+            n_z,
+            grid,
+            bodies,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn body_name_at(&self, il: usize, xl: usize, z: usize) -> Option<&'a str> {
+        if self.grid.is_empty() || il >= self.n_il || xl >= self.n_xl || z >= self.n_z {
+            return None;
+        }
+        let tag = self.grid[(il * self.n_xl + xl) * self.n_z + z];
+        if tag == 0 {
+            None
+        } else {
+            self.bodies.get((tag - 1) as usize).map(|b| b.name.as_str())
+        }
+    }
+}
+
 /// Best-first priority-queue 3D horizon auto-tracker (MPE).
 pub struct HorizonTracker;
 
@@ -388,7 +726,7 @@ impl HorizonTracker {
         horizon: &mut Horizon3D,
         cfg: &TrackerConfig,
     ) -> usize {
-        Self::track_multipass_internal(brick, None, horizon, &[], cfg, None, None)
+        Self::track_multipass_internal(brick, None, horizon, &[], cfg, None, None, None)
     }
 
     /// Fault-constrained 3D horizon auto-tracking: stops cleanly against continuous 3D fault
@@ -399,7 +737,7 @@ impl HorizonTracker {
         faults: &[crate::fault::FaultSurface],
         cfg: &TrackerConfig,
     ) -> usize {
-        Self::track_multipass_internal(brick, None, horizon, faults, cfg, None, None)
+        Self::track_multipass_internal(brick, None, horizon, faults, cfg, None, None, None)
     }
 
     /// Dip-Guided 3D Horizon Auto-Tracking (Dip-Steered Multi-Pass MPE):
@@ -413,7 +751,16 @@ impl HorizonTracker {
         horizon: &mut Horizon3D,
         cfg: &TrackerConfig,
     ) -> usize {
-        Self::track_multipass_internal(brick, Some((dip_il, dip_xl)), horizon, &[], cfg, None, None)
+        Self::track_multipass_internal(
+            brick,
+            Some((dip_il, dip_xl)),
+            horizon,
+            &[],
+            cfg,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Fault-constrained Dip-Guided 3D Horizon Auto-Tracking.
@@ -433,10 +780,37 @@ impl HorizonTracker {
             cfg,
             None,
             None,
+            None,
+        )
+    }
+
+    /// Geologically constrained 3D horizon auto-tracking: enforces dynamic 3D fault-mesh crossings,
+    /// live FaultLikelihood/Coherence discontinuity stops, unconformity upper/lower stratigraphic
+    /// bounds (recording `UnconformityTruncation`, `OnlapDownlap`, `StratigraphicPinchout`,
+    /// `FaultCutoff`, `BodyContact`), seed-wavelet drift protection, and amplitude-ratio bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_geologically_constrained(
+        brick: &VolumeBrick,
+        dip_volumes: Option<(&VolumeBrick, &VolumeBrick)>,
+        horizon: &mut Horizon3D,
+        faults: &[crate::fault::FaultSurface],
+        cfg: &TrackerConfig,
+        constraints: &TrackingConstraints<'_>,
+    ) -> usize {
+        Self::track_multipass_internal(
+            brick,
+            dip_volumes,
+            horizon,
+            faults,
+            cfg,
+            None,
+            None,
+            Some(constraints),
         )
     }
 
     /// Core 8-connected multi-pass correlation-first wavefront tracker shared by global & grid tracking.
+    #[allow(clippy::too_many_arguments)]
     fn track_multipass_internal(
         brick: &VolumeBrick,
         dip_volumes: Option<(&VolumeBrick, &VolumeBrick)>,
@@ -445,6 +819,7 @@ impl HorizonTracker {
         cfg: &TrackerConfig,
         region: Option<InterpGridRegion>,
         polygon_mask: Option<&Polygon3D>,
+        constraints: Option<&TrackingConstraints<'_>>,
     ) -> usize {
         let n_il = brick.layout.n_il;
         let n_xl = brick.layout.n_xl;
@@ -456,8 +831,21 @@ impl HorizonTracker {
             horizon.n_il = n_il;
             horizon.n_xl = n_xl;
             horizon.z_grid = vec![f32::NAN; n_il * n_xl];
+            horizon.confidence_grid.clear();
+            horizon.provenance_grid.clear();
+            horizon.termination_grid.clear();
+            horizon.termination_ref_ids.clear();
+            horizon.termination_labels.clear();
         } else if region.is_none() {
             horizon.z_grid.fill(f32::NAN);
+            horizon.termination_labels.clear();
+        }
+        horizon.ensure_metadata_grids();
+        if region.is_none() {
+            horizon.confidence_grid.fill(f32::NAN);
+            horizon.provenance_grid.fill(PickProvenance::Unpicked);
+            horizon.termination_grid.fill(TerminationKind::None);
+            horizon.termination_ref_ids.fill(0);
         }
 
         let reg = region
@@ -488,7 +876,12 @@ impl HorizonTracker {
             for il in reg.il_min..=reg.il_max {
                 for xl in reg.xl_min..=reg.xl_max {
                     if in_mask(il, xl) {
-                        horizon.z_grid[il * n_xl + xl] = f32::NAN;
+                        let flat = il * n_xl + xl;
+                        horizon.z_grid[flat] = f32::NAN;
+                        horizon.confidence_grid[flat] = f32::NAN;
+                        horizon.provenance_grid[flat] = PickProvenance::Unpicked;
+                        horizon.termination_grid[flat] = TerminationKind::None;
+                        horizon.termination_ref_ids[flat] = 0;
                     }
                 }
             }
@@ -498,6 +891,7 @@ impl HorizonTracker {
         let mut best_corr = vec![-2.0f32; n_il * n_xl];
         let mut finalized = vec![false; n_il * n_xl];
         let mut heap = BinaryHeap::new();
+        let mut seed_templates: Vec<(usize, usize, f32, f32)> = Vec::new(); // (il, xl, z, amp)
 
         for seed in &horizon.seeds {
             if seed.il_idx < n_il && seed.xl_idx < n_xl && in_mask(seed.il_idx, seed.xl_idx) {
@@ -505,8 +899,12 @@ impl HorizonTracker {
                     .clamp(z_lo_f, z_hi_f);
                 let flat = seed.il_idx * n_xl + seed.xl_idx;
                 horizon.z_grid[flat] = snapped;
+                horizon.confidence_grid[flat] = 1.0;
+                horizon.provenance_grid[flat] = PickProvenance::Seed;
                 best_corr[flat] = 1.0;
                 is_seed[flat] = true;
+                let seed_amp = sample_linear(brick.trace(seed.il_idx, seed.xl_idx), snapped).abs();
+                seed_templates.push((seed.il_idx, seed.xl_idx, snapped, seed_amp));
                 heap.push(HeapNode {
                     corr: 1.0,
                     il: seed.il_idx,
@@ -515,21 +913,35 @@ impl HorizonTracker {
                 });
             }
         }
+        let seed_ref_amp = if seed_templates.is_empty() {
+            0.0
+        } else {
+            let mut amps: Vec<f32> = seed_templates.iter().map(|s| s.3).collect();
+            amps.sort_by(|a, b| a.total_cmp(b));
+            amps[amps.len() / 2]
+        };
 
-        // Build continuous 3D fault-plane stop walls around the horizon's seed elevation so the
-        // wavefront halts cleanly at interpreted faults instead of jumping cycles across them.
-        let fault_barriers = if !faults.is_empty() {
-            Some(crate::fault::build_continuous_fault_barriers(
-                n_il,
-                n_xl,
-                &horizon.z_grid,
-                faults,
-                cfg.max_fault_tear_samples,
-                false,
+        // Build dynamic 3D fault-mesh barrier so dipping fault planes block crossings at the
+        // exact live tracked Z instead of a frozen seed elevation.
+        let dyn_faults = if !faults.is_empty() {
+            Some(crate::fault::DynamicFaultBarrier3D::from_faults(
+                n_il, n_xl, faults,
             ))
         } else {
             None
         };
+
+        let min_amp_ratio = constraints.map(|c| c.min_amp_ratio).unwrap_or(0.14);
+        let max_amp_ratio = constraints.map(|c| c.max_amp_ratio).unwrap_or(7.0);
+        let min_seed_amp_ratio = constraints.map(|c| c.min_seed_amp_ratio).unwrap_or(0.10);
+        let min_seed_corr = constraints.map(|c| c.min_seed_correlation).unwrap_or(0.32);
+        let min_sep = constraints
+            .map(|c| c.min_separation_samples.max(0.75))
+            .unwrap_or(2.0);
+
+        // Build O(1) 3D exclusion occupancy grid for geobodies (salt/chaotic bodies) when supplied.
+        let exclude_bodies = constraints.map(|c| c.exclude_geobodies).unwrap_or(&[]);
+        let body_occ = GeobodyOccupancyGrid::build(n_il, n_xl, n_z, exclude_bodies);
 
         // 8-connected propagation (orthogonal + diagonal) prevents diagonal sawtooth dropouts.
         const DIRS8: [(isize, isize, f32); 8] = [
@@ -630,15 +1042,6 @@ impl HorizonTracker {
                     if finalized[nflat] {
                         continue;
                     }
-                    if let Some(ref fb) = fault_barriers
-                        && (fb.is_wall(ni, nx)
-                            || fb.segment_crosses_fault(
-                                [node.il as f32, node.xl as f32],
-                                [ni as f32, nx as f32],
-                            ))
-                    {
-                        continue;
-                    }
 
                     // Check already-picked neighbors around target (ni, nx) for multi-trace consistency!
                     let mut nb_zs = [0.0f32; 8];
@@ -683,6 +1086,58 @@ impl HorizonTracker {
                         }
                     }
 
+                    // Dynamic 3D fault-plane crossing check at predicted live Z
+                    if let Some(ref df) = dyn_faults
+                        && let Some(fi) = df.segment_crosses_fault_3d(
+                            [node.il as f32, node.xl as f32, node.z_idx],
+                            [ni as f32, nx as f32, z_pred],
+                        )
+                    {
+                        if !horizon.z_grid[nflat].is_finite() {
+                            horizon.set_termination(
+                                nflat,
+                                TerminationKind::FaultCutoff,
+                                Some(df.fault_name(fi)),
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Live discontinuity attribute gates (FaultLikelihood & Coherence)
+                    let z_pred_i = (z_pred.round() as usize).min(n_z - 1);
+                    if let Some(c) = constraints {
+                        if let Some(fl) = c.fault_likelihood {
+                            let fl_val = fl.get(ni, nx, z_pred_i);
+                            if fl_val.is_finite() && fl_val > c.max_fault_likelihood {
+                                if !horizon.z_grid[nflat].is_finite() {
+                                    horizon.set_termination(
+                                        nflat,
+                                        TerminationKind::FaultCutoff,
+                                        Some("Discontinuity"),
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(coh) = c.coherence {
+                            let coh_val = coh.get(ni, nx, z_pred_i);
+                            if coh_val.is_finite() && coh_val < c.min_coherence {
+                                continue;
+                            }
+                        }
+                        // O(1) exclusion check against interpreted 3D geobodies (salt/intrusive bodies)
+                        if let Some(bname) = body_occ.body_name_at(ni, nx, z_pred_i) {
+                            if !horizon.z_grid[nflat].is_finite() {
+                                horizon.set_termination(
+                                    nflat,
+                                    TerminationKind::BodyContact,
+                                    Some(bname),
+                                );
+                            }
+                            continue;
+                        }
+                    }
+
                     let search_win = if guided_only {
                         (cfg.max_dip_samples / 2).clamp(1, 3)
                     } else if dip_volumes.is_some() {
@@ -693,7 +1148,7 @@ impl HorizonTracker {
                     };
 
                     let dst_trc = brick.trace(ni, nx);
-                    let Some((cand_z, raw_corr)) = find_best_correlated_event(
+                    let Some((cand_z, raw_corr)) = find_best_correlated_event_bounded(
                         src_trc,
                         node.z_idx,
                         dst_trc,
@@ -701,6 +1156,8 @@ impl HorizonTracker {
                         search_win,
                         cfg.corr_half_window,
                         cfg.event,
+                        min_amp_ratio,
+                        max_amp_ratio,
                     ) else {
                         continue;
                     };
@@ -711,15 +1168,109 @@ impl HorizonTracker {
                     if (cand_z - z_pred).abs() > search_win as f32 + 0.75 {
                         continue;
                     }
-                    // Reject sharp tear jumps on diagonal steps so faults stay clean
+                    // Reject sharp tear jumps so faults stay clean
                     if (cand_z - node.z_idx).abs() > cfg.max_fault_tear_samples {
                         continue;
+                    }
+
+                    // Re-verify dynamic 3D fault crossing at final candidate Z
+                    if let Some(ref df) = dyn_faults
+                        && let Some(fi) = df.segment_crosses_fault_3d(
+                            [node.il as f32, node.xl as f32, node.z_idx],
+                            [ni as f32, nx as f32, cand_z],
+                        )
+                    {
+                        if !horizon.z_grid[nflat].is_finite() {
+                            horizon.set_termination(
+                                nflat,
+                                TerminationKind::FaultCutoff,
+                                Some(df.fault_name(fi)),
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Enforce stratigraphic upper/lower horizon bounds (erosional truncation, onlap, pinchout)
+                    if let Some(c) = constraints {
+                        let mut blocked_strat = false;
+                        for &uh in c.upper_bounds {
+                            if let Some(uz) = uh.get(ni, nx) {
+                                if cand_z <= uz + min_sep {
+                                    if !horizon.z_grid[nflat].is_finite() {
+                                        let tkind = if uh.surface_kind == SurfaceKind::ErosionalUnconformity
+                                        {
+                                            TerminationKind::UnconformityTruncation
+                                        } else {
+                                            TerminationKind::StratigraphicPinchout
+                                        };
+                                        horizon.set_termination(nflat, tkind, Some(&uh.name));
+                                    }
+                                    blocked_strat = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if blocked_strat {
+                            continue;
+                        }
+                        for &lh in c.lower_bounds {
+                            if let Some(lz) = lh.get(ni, nx) {
+                                if cand_z >= lz - min_sep {
+                                    if !horizon.z_grid[nflat].is_finite() {
+                                        let tkind = if lh.surface_kind.is_unconformity()
+                                            || lh.surface_kind == SurfaceKind::Basement
+                                        {
+                                            TerminationKind::OnlapDownlap
+                                        } else {
+                                            TerminationKind::StratigraphicPinchout
+                                        };
+                                        horizon.set_termination(nflat, tkind, Some(&lh.name));
+                                    }
+                                    blocked_strat = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if blocked_strat {
+                            continue;
+                        }
+                    }
+
+                    // Seed-wavelet amplitude & template correlation guard: prevents multi-trace drift
+                    // into dead noise, pinchouts, or fault-plane reflections.
+                    if seed_ref_amp > 1e-6 && matches!(cfg.event, TrackEvent::Peak | TrackEvent::Trough) {
+                        let cand_amp = sample_linear(dst_trc, cand_z).abs();
+                        if cand_amp < seed_ref_amp * min_seed_amp_ratio {
+                            continue;
+                        }
+                    }
+                    if !seed_templates.is_empty() && min_seed_corr > 0.0 {
+                        let mut best_seed_r = -1.0f32;
+                        for &(si, sx, sz, _) in &seed_templates {
+                            let r = local_waveform_correlation(
+                                brick.trace(si, sx),
+                                sz,
+                                dst_trc,
+                                cand_z,
+                                cfg.corr_half_window,
+                            );
+                            if r > best_seed_r {
+                                best_seed_r = r;
+                            }
+                        }
+                        if best_seed_r < min_seed_corr {
+                            continue;
+                        }
                     }
 
                     let score = raw_corr - diag_pen;
                     if raw_corr >= thresh && score > best_corr[nflat] {
                         best_corr[nflat] = score;
                         horizon.z_grid[nflat] = cand_z;
+                        horizon.confidence_grid[nflat] = raw_corr;
+                        horizon.provenance_grid[nflat] = PickProvenance::Tracked;
+                        horizon.termination_grid[nflat] = TerminationKind::None;
+                        horizon.termination_ref_ids[nflat] = 0;
                         heap.push(HeapNode {
                             corr: score,
                             il: ni,
@@ -741,16 +1292,28 @@ impl HorizonTracker {
             polygon_mask,
             cfg.max_fault_tear_samples,
         );
+        // Sync provenance for any cells cleared by despike.
+        for idx in 0..(n_il * n_xl) {
+            if !horizon.z_grid[idx].is_finite()
+                && horizon.provenance_grid[idx] == PickProvenance::Tracked
+            {
+                horizon.provenance_grid[idx] = PickProvenance::Unpicked;
+                horizon.confidence_grid[idx] = f32::NAN;
+            }
+        }
 
-        // Automatically seal tiny 1–3 trace noise pinholes via fault-aware biharmonic minimum curvature
-        // (preserves real fault gaps & survey edges, eliminates Swiss-cheese tracking pinholes!).
+        // Automatically seal tiny conformable noise pinholes via fault-aware biharmonic
+        // minimum curvature (strictly skips cells on or adjacent to geologic terminations!).
+        // In geologically constrained mode, limit automatic sealing to 1-trace pinholes so larger
+        // gaps go through `classify_horizon_terminations` + `heal_conformable_dropouts`.
+        let pinhole_r = if constraints.is_some() { 1 } else { 3 };
         make_surface_biharmonic(
             horizon,
             faults,
             Some(reg),
             polygon_mask,
             cfg.max_fault_tear_samples,
-            3,
+            pinhole_r,
             0.25,
         );
 
@@ -877,16 +1440,18 @@ impl HorizonTracker {
             return 0;
         }
 
-        // Rasterize explicit fault surfaces as soft-break discontinuity barriers
-        let fault_wall = build_fault_barrier_mask(
+        // Rasterize explicit fault surfaces as hard discontinuity barriers
+        let fault_barriers = crate::fault::build_continuous_fault_barriers(
             n_il,
             n_xl,
             &z_cur,
             faults,
             cfg.max_fault_tear_samples,
+            false,
         );
+        let dyn_faults = crate::fault::DynamicFaultBarrier3D::from_faults(n_il, n_xl, faults);
 
-        // Step 1: Dip-propagated BFS warm start from seeds so SOR converges in ~60 sweeps!
+        // Step 1: Dip-propagated BFS warm start strictly blocked by 3D fault barriers
         const DIRS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
         while let Some((il, xl)) = seed_q.pop_front() {
             let z0 = z_cur[il * n_xl + xl];
@@ -905,8 +1470,16 @@ impl HorizonTracker {
                 if z_cur[nidx].is_finite() {
                     continue;
                 }
-                z_cur[nidx] = (z0 + pil * di as f32 + pxl * dx as f32)
+                let z_next = (z0 + pil * di as f32 + pxl * dx as f32)
                     .clamp(0.0, (n_z - 1) as f32);
+                if fault_barriers.is_wall(ni, nx)
+                    || dyn_faults
+                        .segment_crosses_fault_3d([il as f32, xl as f32, z0], [ni as f32, nx as f32, z_next])
+                        .is_some()
+                {
+                    continue;
+                }
+                z_cur[nidx] = z_next;
                 seed_q.push_back((ni, nx));
             }
         }
@@ -925,6 +1498,9 @@ impl HorizonTracker {
             for il in 0..n_il {
                 for xl in 0..n_xl {
                     let idx = il * n_xl + xl;
+                    if !z_cur[idx].is_finite() {
+                        continue;
+                    }
                     let zi = (z_cur[idx].round() as usize).min(n_z - 1);
                     p_il_grid[idx] = dip_il.get(il, xl, zi).clamp(-3.5, 3.5);
                     p_xl_grid[idx] = dip_xl.get(il, xl, zi).clamp(-3.5, 3.5);
@@ -939,59 +1515,44 @@ impl HorizonTracker {
                         let mut xl = xl_start;
                         while xl < n_xl {
                             let idx = il * n_xl + xl;
-                            if !pinned[idx] {
+                            if !pinned[idx] && z_cur[idx].is_finite() {
                                 let mut num = 0.0f32;
                                 let mut den = 0.0f32;
                                 let p_i_c = p_il_grid[idx];
                                 let p_x_c = p_xl_grid[idx];
 
-                                if il > 0 {
-                                    let nidx = (il - 1) * n_xl + xl;
-                                    let w = if fault_wall[idx] || fault_wall[nidx] {
-                                        0.04
-                                    } else {
-                                        let dp = (p_il_grid[nidx] - p_i_c).abs();
-                                        1.0 / (1.0 + dp * dp)
-                                    };
-                                    let p_mid = 0.5 * (p_il_grid[nidx] + p_i_c);
-                                    num += w * (z_cur[nidx] + p_mid);
+                                let mut accum_nb = |ni: usize, nx: usize, p_nb: f32, p_c: f32, sign: f32| {
+                                    let nidx = ni * n_xl + nx;
+                                    if !z_cur[nidx].is_finite() {
+                                        return;
+                                    }
+                                    if fault_barriers.is_wall(idx / n_xl, idx % n_xl)
+                                        || fault_barriers.is_wall(ni, nx)
+                                        || fault_barriers.segment_blocked(
+                                            [il as f32, xl as f32],
+                                            [ni as f32, nx as f32],
+                                        )
+                                    {
+                                        return;
+                                    }
+                                    let dp = (p_nb - p_c).abs();
+                                    let w = 1.0 / (1.0 + dp * dp);
+                                    let p_mid = 0.5 * (p_nb + p_c);
+                                    num += w * (z_cur[nidx] + sign * p_mid);
                                     den += w;
+                                };
+
+                                if il > 0 {
+                                    accum_nb(il - 1, xl, p_il_grid[(il - 1) * n_xl + xl], p_i_c, 1.0);
                                 }
                                 if il + 1 < n_il {
-                                    let nidx = (il + 1) * n_xl + xl;
-                                    let w = if fault_wall[idx] || fault_wall[nidx] {
-                                        0.04
-                                    } else {
-                                        let dp = (p_il_grid[nidx] - p_i_c).abs();
-                                        1.0 / (1.0 + dp * dp)
-                                    };
-                                    let p_mid = 0.5 * (p_il_grid[nidx] + p_i_c);
-                                    num += w * (z_cur[nidx] - p_mid);
-                                    den += w;
+                                    accum_nb(il + 1, xl, p_il_grid[(il + 1) * n_xl + xl], p_i_c, -1.0);
                                 }
                                 if xl > 0 {
-                                    let nidx = il * n_xl + (xl - 1);
-                                    let w = if fault_wall[idx] || fault_wall[nidx] {
-                                        0.04
-                                    } else {
-                                        let dp = (p_xl_grid[nidx] - p_x_c).abs();
-                                        1.0 / (1.0 + dp * dp)
-                                    };
-                                    let p_mid = 0.5 * (p_xl_grid[nidx] + p_x_c);
-                                    num += w * (z_cur[nidx] + p_mid);
-                                    den += w;
+                                    accum_nb(il, xl - 1, p_xl_grid[il * n_xl + (xl - 1)], p_x_c, 1.0);
                                 }
                                 if xl + 1 < n_xl {
-                                    let nidx = il * n_xl + (xl + 1);
-                                    let w = if fault_wall[idx] || fault_wall[nidx] {
-                                        0.04
-                                    } else {
-                                        let dp = (p_xl_grid[nidx] - p_x_c).abs();
-                                        1.0 / (1.0 + dp * dp)
-                                    };
-                                    let p_mid = 0.5 * (p_xl_grid[nidx] + p_x_c);
-                                    num += w * (z_cur[nidx] - p_mid);
-                                    den += w;
+                                    accum_nb(il, xl + 1, p_xl_grid[il * n_xl + (xl + 1)], p_x_c, -1.0);
                                 }
 
                                 if den > 1e-6 {
@@ -1017,7 +1578,7 @@ impl HorizonTracker {
             for il in 0..n_il {
                 for xl in 0..n_xl {
                     let idx = il * n_xl + xl;
-                    if !pinned[idx] {
+                    if !pinned[idx] && z_cur[idx].is_finite() {
                         let z_est = z_cur[idx];
                         if let Some(snapped) =
                             find_event_near(brick.trace(il, xl), z_est, 2, cfg.event)
@@ -1047,6 +1608,34 @@ impl HorizonTracker {
     pub fn interpret_grid(
         brick: &VolumeBrick,
         horizon: &mut Horizon3D,
+        region: InterpGridRegion,
+        mode: GridInterpMode,
+        cfg: &TrackerConfig,
+        polygon_mask: Option<&Polygon3D>,
+        dip_volumes: Option<(&VolumeBrick, &VolumeBrick)>,
+        snap_after_interpolate: bool,
+        smooth_passes: usize,
+    ) -> GridInterpReport {
+        Self::interpret_grid_with_faults(
+            brick,
+            horizon,
+            &[],
+            region,
+            mode,
+            cfg,
+            polygon_mask,
+            dip_volumes,
+            snap_after_interpolate,
+            smooth_passes,
+        )
+    }
+
+    /// Fault-aware grid-constrained surface interpretation inside `region` (and optional `polygon_mask`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn interpret_grid_with_faults(
+        brick: &VolumeBrick,
+        horizon: &mut Horizon3D,
+        faults: &[crate::fault::FaultSurface],
         region: InterpGridRegion,
         mode: GridInterpMode,
         cfg: &TrackerConfig,
@@ -1098,14 +1687,66 @@ impl HorizonTracker {
                 horizon.seeds.retain(|s| !in_mask(s.il_idx, s.xl_idx));
             }
             GridInterpMode::SnapWindow => {
-                for il in reg.il_min..=reg.il_max {
-                    for xl in reg.xl_min..=reg.xl_max {
-                        if !in_mask(il, xl) || !on_step(il, xl) {
+                // OpendTect-style continuous-reflector window picking: pick the strongest laterally
+                // correlated seed inside [z_min..=z_max] and track the continuous reflector along
+                // the seismic dip trend rather than independently snapping noisy per-trace peaks!
+                let mut best_seed: Option<(f32, usize, usize, f32)> = None;
+                let step_scan = ((reg.il_max - reg.il_min + 1).max(reg.xl_max - reg.xl_min + 1) / 16).max(1);
+                for il in (reg.il_min..=reg.il_max).step_by(step_scan) {
+                    for xl in (reg.xl_min..=reg.xl_max).step_by(step_scan) {
+                        if !in_mask(il, xl) {
                             continue;
                         }
                         let trc = brick.trace(il, xl);
-                        if let Some(z) = find_strongest_event_in_window(trc, reg.z_min, reg.z_max, cfg.event) {
-                            horizon.z_grid[il * n_xl + xl] = z;
+                        let Some(z) = find_strongest_event_in_window(trc, reg.z_min, reg.z_max, cfg.event)
+                        else {
+                            continue;
+                        };
+                        let amp = trc[(z.round() as usize).min(n_z - 1)].abs();
+                        // Score by amplitude × local neighbor waveform correlation (favors continuous reflectors!)
+                        let mut nb_corr = 0.0f32;
+                        let mut nb_c = 0.0f32;
+                        for &(di, dx) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let qi = il as isize + di;
+                            let qx = xl as isize + dx;
+                            if qi >= 0 && qx >= 0 && (qi as usize) < n_il && (qx as usize) < n_xl {
+                                let ntrc = brick.trace(qi as usize, qx as usize);
+                                let r = local_waveform_correlation(trc, z, ntrc, z, cfg.corr_half_window);
+                                nb_corr += r.max(0.0);
+                                nb_c += 1.0;
+                            }
+                        }
+                        let continuity = if nb_c > 0.0 { nb_corr / nb_c } else { 0.5 };
+                        let sc = amp * (0.25 + continuity);
+                        if best_seed.is_none_or(|(bs, _, _, _)| sc > bs) {
+                            best_seed = Some((sc, il, xl, z));
+                        }
+                    }
+                }
+                if let Some((_, si, sx, sz)) = best_seed {
+                    horizon.seeds.push(SeedPoint {
+                        il_idx: si,
+                        xl_idx: sx,
+                        z_idx: sz,
+                    });
+                    Self::track_multipass_internal(
+                        brick,
+                        dip_volumes,
+                        horizon,
+                        faults,
+                        cfg,
+                        Some(reg),
+                        polygon_mask,
+                        None,
+                    );
+                }
+                // Fill remaining coarse lattice nodes only if completely untouched and on grid step
+                if reg.il_step > 1 || reg.xl_step > 1 {
+                    for il in reg.il_min..=reg.il_max {
+                        for xl in reg.xl_min..=reg.xl_max {
+                            if in_mask(il, xl) && !on_step(il, xl) {
+                                horizon.z_grid[il * n_xl + xl] = f32::NAN;
+                            }
                         }
                     }
                 }
@@ -1151,10 +1792,11 @@ impl HorizonTracker {
                     brick,
                     dip_volumes,
                     horizon,
-                    &[],
+                    faults,
                     cfg,
                     Some(reg),
                     polygon_mask,
+                    None,
                 );
 
                 // If coarse grid spacing was requested, decimate picks inside region to the grid lattice.
@@ -1189,32 +1831,91 @@ impl HorizonTracker {
                     (reg.il_max - reg.il_min + reg.xl_max - reg.xl_min).max(32)
                 };
 
-                // Petrel-style Convergent Minimum Curvature / Tensioned Biharmonic Gridding (∇⁴z = 0)
-                make_surface_biharmonic(
+                // OpendTect-style Dip-Guided Seismic-Trend Residual Minimum Curvature when seismic/dip
+                // is available; honors fault barriers & locks onto continuous reflectors!
+                let dummy_survey = seis_core::SurvInfo {
+                    name: "GridRegion".into(),
+                    inline: seis_core::RangeStep::new(0, n_il.saturating_sub(1) as i32, 1),
+                    crossline: seis_core::RangeStep::new(0, n_xl.saturating_sub(1) as i32, 1),
+                    z: seis_core::ZRange::new(0.0, 1.0, n_z),
+                    z_domain: seis_core::ZDomain::TimeMs,
+                    origin_xy: [0.0, 0.0],
+                    inline_bin_size: 25.0,
+                    crossline_bin_size: 25.0,
+                    azimuth_deg: 0.0,
+                };
+                let region_poly = if polygon_mask.is_some() {
+                    None
+                } else if reg.il_min > 0
+                    || reg.xl_min > 0
+                    || reg.il_max + 1 < n_il
+                    || reg.xl_max + 1 < n_xl
+                {
+                    let mut rp = Polygon3D::new("GridBox", "Mask", [1.0, 1.0, 1.0, 1.0]);
+                    rp.vertices = vec![
+                        [reg.il_min as f32 - 0.5, reg.xl_min as f32 - 0.5, 0.0],
+                        [reg.il_max as f32 + 0.5, reg.xl_min as f32 - 0.5, 0.0],
+                        [reg.il_max as f32 + 0.5, reg.xl_max as f32 + 0.5, 0.0],
+                        [reg.il_min as f32 - 0.5, reg.xl_max as f32 + 0.5, 0.0],
+                    ];
+                    rp.closed = true;
+                    Some(rp)
+                } else {
+                    None
+                };
+                let grid_cfg = crate::gridding::HorizonGridConfig {
+                    algorithm: crate::gridding::GridAlgorithm::DipGuidedTrend,
+                    scope: crate::gridding::GridScope::BoundingBox,
+                    max_hole_size: None,
+                    max_search_radius: max_radius as f32,
+                    tension: 0.22,
+                    respect_faults: true,
+                    max_fault_tear: cfg.max_fault_tear_samples,
+                    despike_before: false,
+                    smooth_passes: 0,
+                    follow_seismic_trend: true,
+                    snap_to_seismic: snap_after_interpolate,
+                    snap_event: cfg.event,
+                    min_reflector_corr: (cfg.min_correlation - 0.12).clamp(0.42, 0.85),
+                    ..Default::default()
+                };
+                let trend_in = crate::gridding::SeismicTrendInputs {
+                    seismic: Some(brick),
+                    dip_il: dip_volumes.map(|(di, _)| di),
+                    dip_xl: dip_volumes.map(|(_, dx)| dx),
+                    coherence: None,
+                };
+                if crate::gridding::grid_horizon_seismic_guided(
                     horizon,
-                    &[],
-                    Some(reg),
-                    polygon_mask,
-                    cfg.max_fault_tear_samples,
-                    max_radius,
-                    0.22,
-                );
-
-                // Optional seismic event snap on newly filled interior nodes
-                if snap_after_interpolate {
-                    let z_lo_f = reg.z_min as f32;
-                    let z_hi_f = reg.z_max as f32;
-                    for il in reg.il_min..=reg.il_max {
-                        for xl in reg.xl_min..=reg.xl_max {
-                            let idx = il * n_xl + xl;
-                            if in_mask(il, xl) && !before[idx] && horizon.z_grid[idx].is_finite() {
-                                let v = horizon.z_grid[idx];
-                                let trc = brick.trace(il, xl);
-                                let snapped = find_event_near(trc, v, cfg.max_dip_samples.max(2), cfg.event)
-                                    .unwrap_or(v)
-                                    .clamp(z_lo_f, z_hi_f);
-                                horizon.z_grid[idx] = snapped;
-                            }
+                    &dummy_survey,
+                    faults,
+                    polygon_mask.or(region_poly.as_ref()),
+                    trend_in,
+                    &grid_cfg,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    make_surface_biharmonic(
+                        horizon,
+                        faults,
+                        Some(reg),
+                        polygon_mask,
+                        cfg.max_fault_tear_samples,
+                        max_radius,
+                        0.22,
+                    );
+                }
+                let _ = before;
+                // Keep picks strictly inside requested Z window
+                let z_lo_f = reg.z_min as f32;
+                let z_hi_f = reg.z_max as f32;
+                for il in reg.il_min..=reg.il_max {
+                    for xl in reg.xl_min..=reg.xl_max {
+                        let idx = il * n_xl + xl;
+                        if in_mask(il, xl) && horizon.z_grid[idx].is_finite() {
+                            horizon.z_grid[idx] = horizon.z_grid[idx].clamp(z_lo_f, z_hi_f);
                         }
                     }
                 }
@@ -1230,7 +1931,7 @@ impl HorizonTracker {
                         dil,
                         dxl,
                         horizon,
-                        &[],
+                        faults,
                         cfg,
                         snap_after_interpolate,
                     );
@@ -1238,7 +1939,7 @@ impl HorizonTracker {
                     // Graceful fallback to biharmonic MakeSurface if dip volumes are not provided
                     make_surface_biharmonic(
                         horizon,
-                        &[],
+                        faults,
                         Some(reg),
                         polygon_mask,
                         cfg.max_fault_tear_samples,
@@ -1654,6 +2355,8 @@ fn sample_linear(trc: &[f32], z: f32) -> f32 {
     trc[i0] * (1.0 - f) + trc[i1] * f
 }
 
+/// Zero-mean normalized Pearson waveform correlation across `[-half_win..=half_win]`.
+/// Rejects flat/DC-biased and dead traces (returns `0.0` when variance vanishes).
 fn local_waveform_correlation(
     trc_a: &[f32],
     za: f32,
@@ -1662,28 +2365,37 @@ fn local_waveform_correlation(
     half_win: usize,
 ) -> f32 {
     let hw = half_win as isize;
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
+    let count = (2 * hw + 1) as f64;
+    let mut sum_a = 0.0f64;
+    let mut sum_b = 0.0f64;
     for k in -hw..=hw {
-        let va = sample_linear(trc_a, za + k as f32);
-        let vb = sample_linear(trc_b, zb + k as f32);
+        sum_a += sample_linear(trc_a, za + k as f32) as f64;
+        sum_b += sample_linear(trc_b, zb + k as f32) as f64;
+    }
+    let mean_a = sum_a / count;
+    let mean_b = sum_b / count;
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for k in -hw..=hw {
+        let va = sample_linear(trc_a, za + k as f32) as f64 - mean_a;
+        let vb = sample_linear(trc_b, zb + k as f32) as f64 - mean_b;
         dot += va * vb;
         na += va * va;
         nb += vb * vb;
     }
     let denom = (na * nb).sqrt();
-    if denom < 1e-6 {
+    if denom < 1e-9 {
         0.0
     } else {
-        (dot / denom).clamp(-1.0, 1.0)
+        (dot / denom).clamp(-1.0, 1.0) as f32
     }
 }
 
-/// Cross-correlation-lag-first seismic event picker: evaluates every candidate Peak/Trough/Zero-Crossing
-/// inside `[pred_z - half_win ..= pred_z + half_win]` by normalized waveform correlation with `(src_trc, src_z)`
-/// plus a gentle distance tie-breaker so tiny noise bumps are rejected and cycle-skips are prevented.
-fn find_best_correlated_event(
+/// Cross-correlation-lag-first seismic event picker with scale-aware amplitude floor and
+/// parent-to-child amplitude ratio bounds so dimmed noise / pinchout traces are rejected.
+#[allow(clippy::too_many_arguments)]
+fn find_best_correlated_event_bounded(
     src_trc: &[f32],
     src_z: f32,
     dst_trc: &[f32],
@@ -1691,6 +2403,8 @@ fn find_best_correlated_event(
     half_win: usize,
     corr_hw: usize,
     event: TrackEvent,
+    min_amp_ratio: f32,
+    max_amp_ratio: f32,
 ) -> Option<(f32, f32)> {
     let n = dst_trc.len();
     if n < 3 {
@@ -1700,7 +2414,23 @@ fn find_best_correlated_event(
     let lo = c.saturating_sub(half_win).max(1);
     let hi = (c + half_win).min(n - 2);
     let src_amp = sample_linear(src_trc, src_z).abs();
-    let min_amp = (src_amp * 0.08).min(1e-2);
+
+    // Compute local RMS of source window so amplitude floor scales cleanly with SEG-Y units.
+    let hw = corr_hw as isize;
+    let mut sq = 0.0f64;
+    for k in -hw..=hw {
+        let v = sample_linear(src_trc, src_z + k as f32) as f64;
+        sq += v * v;
+    }
+    let src_rms = (sq / (2 * hw + 1) as f64).sqrt() as f32;
+    let min_amp = (src_amp * min_amp_ratio)
+        .max(src_rms * 0.12)
+        .max(1e-6);
+    let max_amp = if src_amp > 1e-6 {
+        src_amp * max_amp_ratio
+    } else {
+        f32::INFINITY
+    };
 
     let mut best: Option<(f32, f32, f32)> = None; // (score, cand_z, raw_corr)
     let mut consider = |cand_z: f32| {
@@ -1716,7 +2446,7 @@ fn find_best_correlated_event(
         TrackEvent::Peak => {
             for z in lo..=hi {
                 let (v0, v1, v2) = (dst_trc[z - 1], dst_trc[z], dst_trc[z + 1]);
-                if v1 >= v0 && v1 >= v2 && v1 > min_amp {
+                if v1 >= v0 && v1 >= v2 && v1 > min_amp && v1 <= max_amp {
                     consider(parabolic_peak(z, v0, v1, v2));
                 }
             }
@@ -1724,24 +2454,27 @@ fn find_best_correlated_event(
         TrackEvent::Trough => {
             for z in lo..=hi {
                 let (v0, v1, v2) = (dst_trc[z - 1], dst_trc[z], dst_trc[z + 1]);
-                if v1 <= v0 && v1 <= v2 && (-v1) > min_amp {
+                let mag = -v1;
+                if v1 <= v0 && v1 <= v2 && mag > min_amp && mag <= max_amp {
                     consider(parabolic_peak(z, -v0, -v1, -v2));
                 }
             }
         }
         TrackEvent::ZeroCrossingPosNeg => {
+            let min_slope = (src_rms * 0.10).max(1e-6);
             for z in lo..=hi {
                 let (v0, v1) = (dst_trc[z], dst_trc[z + 1]);
-                if v0 >= 0.0 && v1 < 0.0 {
+                if v0 >= 0.0 && v1 < 0.0 && (v0 - v1) >= min_slope {
                     let frac = v0 / (v0 - v1).max(1e-6);
                     consider(z as f32 + frac);
                 }
             }
         }
         TrackEvent::ZeroCrossingNegPos => {
+            let min_slope = (src_rms * 0.10).max(1e-6);
             for z in lo..=hi {
                 let (v0, v1) = (dst_trc[z], dst_trc[z + 1]);
-                if v0 <= 0.0 && v1 > 0.0 {
+                if v0 <= 0.0 && v1 > 0.0 && (v1 - v0) >= min_slope {
                     let frac = (-v0) / (v1 - v0).max(1e-6);
                     consider(z as f32 + frac);
                 }
@@ -1826,19 +2559,6 @@ pub fn despike_horizon_grid(
     fixed_cnt
 }
 
-/// Rasterize continuous 3D triangulated `FaultSurface` meshes and existing sharp horizon tear
-/// cliffs (`> max_tear`) into a per-cell discontinuity barrier mask so biharmonic gridding never
-/// bridges real faults (even between widely spaced fault sticks).
-fn build_fault_barrier_mask(
-    n_il: usize,
-    n_xl: usize,
-    z_grid: &[f32],
-    faults: &[crate::fault::FaultSurface],
-    max_tear: f32,
-) -> Vec<bool> {
-    crate::fault::build_continuous_fault_barriers(n_il, n_xl, z_grid, faults, max_tear, true).wall
-}
-
 /// Petrel-style Fault-Aware **Convergent Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`)**:
 ///
 /// Uses the Smith & Wessel (1990) 13-point tensioned biharmonic stencil with Red-Black SOR:
@@ -1886,7 +2606,8 @@ pub fn make_surface_biharmonic(
                 .is_none_or(|p| p.vertices.len() < 3 || p.contains_il_xl(il as f32, xl as f32))
     };
 
-    let fault_wall = build_fault_barrier_mask(n_il, n_xl, &horizon.z_grid, faults, max_tear);
+    let fault_barriers =
+        crate::fault::build_continuous_fault_barriers(n_il, n_xl, &horizon.z_grid, faults, max_tear, true);
 
     let mut fixed = vec![false; sub_il * sub_xl];
     let mut vals = vec![f32::NAN; sub_il * sub_xl];
@@ -1920,11 +2641,30 @@ pub fn make_surface_biharmonic(
 
     // Step 1: Bounded multi-source BFS warm start respecting fault barriers and max_hole_radius.
     // For small automatic pinhole healing (max_hole_radius <= 5), only fill interior holes
-    // surrounded on >= 2 opposite sides (never extrapolate blindly off survey borders!).
+    // surrounded on >= 2 opposite sides AND never bridge cells on/adjacent to geologic terminations!
     const DIRS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
     let max_r_u32 = max_hole_radius as u32;
     let interior_only = max_hole_radius <= 5;
     let mut active_fill = vec![false; sub_il * sub_xl];
+
+    let touches_geologic_term = |g_il: usize, g_xl: usize| -> bool {
+        if horizon.is_geologic_termination_at(g_il, g_xl) {
+            return true;
+        }
+        for &(di, dx) in &DIRS4 {
+            let qi = g_il as isize + di;
+            let qx = g_xl as isize + dx;
+            if qi >= 0
+                && qx >= 0
+                && (qi as usize) < n_il
+                && (qx as usize) < n_xl
+                && horizon.is_geologic_termination_at(qi as usize, qx as usize)
+            {
+                return true;
+            }
+        }
+        false
+    };
 
     while let Some((li, lx)) = queue.pop_front() {
         let lidx = li * sub_xl + lx;
@@ -1933,6 +2673,8 @@ pub fn make_surface_biharmonic(
             continue;
         }
         let v = vals[lidx];
+        let src_il = il0 + li;
+        let src_xl = xl0 + lx;
         for &(di, dx) in &DIRS4 {
             let ni = li as isize + di;
             let nx = lx as isize + dx;
@@ -1943,7 +2685,13 @@ pub fn make_surface_biharmonic(
             let nx = nx as usize;
             let g_il = il0 + ni;
             let g_xl = xl0 + nx;
-            if !in_mask(g_il, g_xl) || fault_wall[g_il * n_xl + g_xl] {
+            if !in_mask(g_il, g_xl)
+                || fault_barriers.is_wall(g_il, g_xl)
+                || fault_barriers.segment_blocked([src_il as f32, src_xl as f32], [g_il as f32, g_xl as f32])
+            {
+                continue;
+            }
+            if interior_only && touches_geologic_term(g_il, g_xl) {
                 continue;
             }
             let nidx = ni * sub_xl + nx;
@@ -2015,12 +2763,19 @@ pub fn make_surface_biharmonic(
                 while lx < sub_xl {
                     let lidx = li * sub_xl + lx;
                     if active_fill[lidx] {
+                        let g_il = (il0 + li) as f32;
+                        let g_xl = (xl0 + lx) as f32;
                         let mut sum = 0.0f32;
                         let mut cnt = 0.0f32;
                         for &(di, dx) in &DIRS4 {
                             let ni = li as isize + di;
                             let nx = lx as isize + dx;
                             if ni >= 0 && nx >= 0 && ni < sub_il as isize && nx < sub_xl as isize {
+                                let t_il = (il0 as isize + ni) as f32;
+                                let t_xl = (xl0 as isize + nx) as f32;
+                                if fault_barriers.segment_blocked([g_il, g_xl], [t_il, t_xl]) {
+                                    continue;
+                                }
                                 let nv = vals[ni as usize * sub_xl + nx as usize];
                                 if nv.is_finite() {
                                     sum += nv;
@@ -2041,8 +2796,14 @@ pub fn make_surface_biharmonic(
     }
 
     let max_iters = (max_hole_radius * 6).clamp(32, 180);
-    let sample_at = |vals: &[f32], li: isize, lx: isize| -> Option<f32> {
+    // Ray-blocked stencil tap so neither diagonal (±1,±1) nor distance-2 (±2,0) taps can leap over 1-cell fault walls!
+    let sample_at = |vals: &[f32], src_li: isize, src_lx: isize, li: isize, lx: isize| -> Option<f32> {
         if li < 0 || lx < 0 || li >= sub_il as isize || lx >= sub_xl as isize {
+            return None;
+        }
+        let g_src = [(il0 as isize + src_li) as f32, (xl0 as isize + src_lx) as f32];
+        let g_dst = [(il0 as isize + li) as f32, (xl0 as isize + lx) as f32];
+        if fault_barriers.segment_blocked(g_src, g_dst) {
             return None;
         }
         let v = vals[li as usize * sub_xl + lx as usize];
@@ -2062,10 +2823,10 @@ pub fn make_surface_biharmonic(
                         let old = vals[lidx];
 
                         // 4-neighbor Laplace average
-                        let n1 = sample_at(&vals, i - 1, x);
-                        let s1 = sample_at(&vals, i + 1, x);
-                        let w1 = sample_at(&vals, i, x - 1);
-                        let e1 = sample_at(&vals, i, x + 1);
+                        let n1 = sample_at(&vals, i, x, i - 1, x);
+                        let s1 = sample_at(&vals, i, x, i + 1, x);
+                        let w1 = sample_at(&vals, i, x, i, x - 1);
+                        let e1 = sample_at(&vals, i, x, i, x + 1);
                         let mut lap_sum = 0.0f32;
                         let mut lap_cnt = 0.0f32;
                         for o in [n1, s1, w1, e1].into_iter().flatten() {
@@ -2081,16 +2842,16 @@ pub fn make_surface_biharmonic(
                         // Full 13-point Briggs/Smith-Wessel biharmonic stencil when interior 5x5 neighborhood is valid
                         let target = if let (Some(vn), Some(vs), Some(vw), Some(ve)) = (n1, s1, w1, e1)
                             && let (Some(vnw), Some(vne), Some(vsw), Some(vse)) = (
-                                sample_at(&vals, i - 1, x - 1),
-                                sample_at(&vals, i - 1, x + 1),
-                                sample_at(&vals, i + 1, x - 1),
-                                sample_at(&vals, i + 1, x + 1),
+                                sample_at(&vals, i, x, i - 1, x - 1),
+                                sample_at(&vals, i, x, i - 1, x + 1),
+                                sample_at(&vals, i, x, i + 1, x - 1),
+                                sample_at(&vals, i, x, i + 1, x + 1),
                             )
                             && let (Some(vn2), Some(vs2), Some(vw2), Some(ve2)) = (
-                                sample_at(&vals, i - 2, x),
-                                sample_at(&vals, i + 2, x),
-                                sample_at(&vals, i, x - 2),
-                                sample_at(&vals, i, x + 2),
+                                sample_at(&vals, i, x, i - 2, x),
+                                sample_at(&vals, i, x, i + 2, x),
+                                sample_at(&vals, i, x, i, x - 2),
+                                sample_at(&vals, i, x, i, x + 2),
                             )
                         {
                             let z_bih = (8.0 * (vn + vs + vw + ve)
@@ -2117,7 +2878,14 @@ pub fn make_surface_biharmonic(
         }
     }
 
-    // Write newly gridded cells back into horizon.z_grid
+    // Write newly gridded cells back into horizon.z_grid (and sync provenance when allocated)
+    let has_prov = horizon.provenance_grid.len() == n_il * n_xl;
+    let has_term = horizon.termination_grid.len() == n_il * n_xl;
+    let fill_prov = if interior_only {
+        PickProvenance::HealedDropout
+    } else {
+        PickProvenance::Gridded
+    };
     let mut written = 0usize;
     for li in 0..sub_il {
         let il = il0 + li;
@@ -2125,7 +2893,14 @@ pub fn make_surface_biharmonic(
             let xl = xl0 + lx;
             let lidx = li * sub_xl + lx;
             if active_fill[lidx] && vals[lidx].is_finite() {
-                horizon.z_grid[il * n_xl + xl] = vals[lidx];
+                let gidx = il * n_xl + xl;
+                horizon.z_grid[gidx] = vals[lidx];
+                if has_prov {
+                    horizon.provenance_grid[gidx] = fill_prov;
+                }
+                if has_term && horizon.termination_grid[gidx] == TerminationKind::LowSnrDropout {
+                    horizon.termination_grid[gidx] = TerminationKind::None;
+                }
                 written += 1;
             }
         }

@@ -764,11 +764,13 @@ impl SeisWorkstation {
                         )
                     })
                     .unwrap_or_default();
-                let workspace_root = if !self.project.is_scratch() {
-                    self.project.root().to_path_buf()
+                let raw_ws = if !self.project.is_scratch() {
+                    self.project.root().join("agent_workspace")
                 } else {
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    std::env::temp_dir().join("seistect_acp_workspace")
                 };
+                let workspace_root =
+                    seis_agent::chat::acp::sanitize_acp_interpreter_workspace(&raw_ws);
                 self.agent_chat.status_line =
                     format!("Connecting {}…", cfg.acp_preset.label());
                 Some(Box::new(AcpHarnessBackend::spawn(
@@ -779,6 +781,7 @@ impl SeisWorkstation {
                         read_only: ro_flag,
                         mcp_http_url,
                         mcp_http_token,
+                        allow_host_fs_and_terminal: false,
                     },
                 )))
             }
@@ -1972,13 +1975,13 @@ impl SeisWorkstation {
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
                                             this.submit_agent_chat_prompt(
-                                                "Review all interpreted geological structures from seismic, update the workspace GeologicalSynthesis (summary, structural style, fluid/DHI notes, uncertainties, next steps) via manage_structures, and summarize key conclusions.".to_string(),
+                                                "Run `seistect_verify_framework` and render annotated visual probes (`seistect_render_visual_probe`) across key inline, crossline, and Z-slice intersections. Critique every interpreted fault (verify bedding cross-cut & throw), horizon (verify continuity & classified terminations), and anomaly (falsify weak salt/DHI claims). Archive any flawed structures, promote verified ones with grounded evidence, and refine the 5-chapter GeologicalStory via `seistect_manage_story`.".to_string(),
                                                 window,
                                                 cx,
                                             );
                                         }),
                                     )
-                                    .child("✦ Synth"),
+                                    .child("✦ Critique & Story"),
                             ),
                     ),
             )
@@ -2004,6 +2007,16 @@ impl SeisWorkstation {
                     .child(format!("Fluids / DHI: {}", self.synthesis.fluid_and_dhi_notes)),
             );
         }
+        if !self.synthesis.uncertainties.is_empty() {
+            for u in self.synthesis.uncertainties.iter().take(3) {
+                synth_card = synth_card.child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(c(0xfca5a5))
+                        .child(format!("⚠ {u}")),
+                );
+            }
+        }
         if !self.synthesis.recommended_next_steps.is_empty() {
             for step in self.synthesis.recommended_next_steps.iter().take(3) {
                 synth_card = synth_card.child(
@@ -2015,6 +2028,164 @@ impl SeisWorkstation {
             }
         }
         body = body.child(synth_card);
+
+        // 1B. Interactive Geological Story Tour (click any Story Beat to fly slices + spotlight!)
+        if let Some(story) = self.synthesis.story.clone() {
+            let oracle_badge = match (story.framework_oracle_passed, story.framework_oracle_score) {
+                (Some(true), Some(sc)) => (
+                    format!("✓ Oracle {:.0}%", sc * 100.0),
+                    0x064e3b_u32,
+                    0x6ee7b7_u32,
+                ),
+                (Some(false), Some(sc)) => (
+                    format!("⚠ Oracle {:.0}%", sc * 100.0),
+                    0x451a03_u32,
+                    0xfcd34d_u32,
+                ),
+                _ => ("Story".to_string(), 0x1e293b_u32, 0x93c5fd_u32),
+            };
+            let mut story_card = div()
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(c(BG_CARD))
+                .border_1()
+                .border_color(c(0x1e3a5f))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(c(0x7dd3fc))
+                                .child(format!(
+                                    "GEOLOGICAL STORY TOUR ({} beats)",
+                                    story.total_beats()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.5))
+                                .rounded(px(4.))
+                                .bg(c(oracle_badge.1))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(oracle_badge.2))
+                                .child(oracle_badge.0),
+                        ),
+                );
+
+            let mut beat_uid = 0usize;
+            for ch in &story.chapters {
+                let mut ch_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .pt(px(3.))
+                    .border_t_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xe2e8f0))
+                            .child(ch.heading.clone()),
+                    );
+                if !ch.narrative.trim().is_empty() {
+                    ch_box = ch_box.child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(ch.narrative.clone()),
+                    );
+                }
+                for beat in &ch.beats {
+                    let b_id = beat_uid;
+                    beat_uid += 1;
+                    let b_focus = beat.focus_grid;
+                    let b_links = beat.linked_structure_names.clone();
+                    let b_verified = beat.oracle_verified;
+                    let border_col = if b_verified { 0x10b981 } else { 0x38bdf8 };
+                    let mut beat_row = div()
+                        .id(("story-beat", b_id))
+                        .pl(px(7.))
+                        .pr(px(6.))
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .bg(c(0x0f172a))
+                        .hover(|s| s.bg(c(0x162238)))
+                        .border_l_2()
+                        .border_color(c(border_col))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_grid_point(b_focus);
+                                if let Some(first_name) = b_links.first()
+                                    && let Some(st) = this
+                                        .structures
+                                        .iter()
+                                        .find(|s| s.name.eq_ignore_ascii_case(first_name))
+                                {
+                                    let sid = st.id;
+                                    this.spotlight_structure(sid, false, false);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format!("▸ {}", beat.title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .text_color(c(if b_verified { 0x34d399 } else { 0xfbbf24 }))
+                                        .child(format!(
+                                            "{} {:.0}%",
+                                            if b_verified { "✓" } else { "○" },
+                                            beat.confidence * 100.0
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.8))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(beat.claim.clone()),
+                        );
+                    if let Some(alt) = beat.alternative_hypotheses.first() {
+                        beat_row = beat_row.child(
+                            div()
+                                .text_size(px(8.2))
+                                .text_color(c(0xfbbf24))
+                                .child(format!("Alt: {alt}")),
+                        );
+                    }
+                    ch_box = ch_box.child(beat_row);
+                }
+                story_card = story_card.child(ch_box);
+            }
+            body = body.child(story_card);
+        }
 
         // 2. Category Spotlight Filter Bar
         let cats = seis_interp::summarize_structure_categories(&self.structures);

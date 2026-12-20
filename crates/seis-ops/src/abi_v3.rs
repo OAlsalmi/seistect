@@ -1362,6 +1362,7 @@ impl LoadedPlugin {
                         accent_hex: None,
                     },
                     aliases: vec!["rms".into(), "rms_energy".into()],
+                    doc: None,
                 },
             }));
         }
@@ -1402,6 +1403,7 @@ impl LoadedPlugin {
                         accent_hex: None,
                     },
                     aliases: vec!["similarity".into(), "coherence".into()],
+                    doc: None,
                 },
             }));
         }
@@ -1487,6 +1489,7 @@ impl LoadedPlugin {
                         accent_hex: None,
                     },
                     aliases: Vec::new(),
+                    doc: None,
                 },
             }));
         }

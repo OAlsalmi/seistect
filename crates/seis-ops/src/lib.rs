@@ -1,6 +1,7 @@
 pub mod abi_v3;
 pub mod context;
 pub mod dag;
+pub mod docs;
 pub mod error;
 pub mod kernel;
 pub mod registry;
@@ -19,6 +20,7 @@ pub use context::{
     PROGRESS_MAX_BPS, PreviewEvent, ProgressReporter, ProgressScope, ProgressSink, ProgressUpdate,
 };
 pub use dag::{OperatorDag, OperatorDagNode};
+pub use docs::builtin_algorithm_doc;
 pub use error::OpError;
 pub use kernel::{
     BrickKernel, BrickView, BrickViewMut, DynBrickKernel, DynGridKernel2D, GridKernel2D,
@@ -29,7 +31,7 @@ pub use registry::{
     BackendImpl, BackendPolicy, CatalogEntry, OperatorRegistry, PluginId,
 };
 pub use schema::{
-    BackendKind, DisplayHints, EnumChoice, ExecutionHint, JobClass, OperatorCategory,
+    AlgorithmDoc, BackendKind, DisplayHints, EnumChoice, ExecutionHint, JobClass, OperatorCategory,
     OperatorDescriptor, OperatorId, ParamKind, ParamMap, ParamSpec, ParamValue, PortKind, PortSpec,
     SafetyTier,
 };
@@ -82,6 +84,7 @@ mod tests {
                     execution: ExecutionHint::Pointwise,
                     display: DisplayHints::default(),
                     aliases: vec!["gain_split".into()],
+                    doc: None,
                 },
             }
         }

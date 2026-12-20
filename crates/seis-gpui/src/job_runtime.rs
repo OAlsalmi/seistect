@@ -35,6 +35,8 @@ impl SeisWorkstation {
             self.active_horizon,
             self.active_fault,
         )
+        .with_structures(self.structures.clone())
+        .with_point_sets(self.point_sets.clone())
     }
 
     /// Submit any registered Tier-1 or Tier-2 operator through the unified multi-lane [`JobManager`].
@@ -46,18 +48,40 @@ impl SeisWorkstation {
         label_override: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<JobId, OpError> {
-        let op = self
+        let op = match self
             .op_catalog
-            .resolve_operator(req.operator_id.as_str(), req.backend_policy)?;
+            .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+        {
+            Ok(op) => op,
+            Err(err) => {
+                if let Some((req_id, reply_tx)) = reply {
+                    let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err.to_string()));
+                }
+                return Err(err);
+            }
+        };
         req.operator_id = op.descriptor().id.clone();
         let ws = self.workspace_read_view();
         let storage = OutputStorage::BrickedDir {
             dir: self.project.volumes_dir(),
             brick_dim: DEFAULT_BRICK_DIM,
         };
-        let (job_id, _cancel) =
-            self.job_manager
-                .submit_operator(op, req, ws, storage, origin, label_override)?;
+        let (job_id, _cancel) = match self.job_manager.submit_operator(
+            op,
+            req,
+            ws,
+            storage,
+            origin,
+            label_override,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some((req_id, reply_tx)) = reply {
+                    let _ = reply_tx.send(LiveBridgeResponse::err(req_id, err.to_string()));
+                }
+                return Err(err);
+            }
+        };
         if let Some(pair) = reply {
             self.pending_agent_replies.insert(job_id, pair);
         }
@@ -137,7 +161,7 @@ impl SeisWorkstation {
                         self.commit_workspace_delta(delta, origin, id);
                     }
                     Err(OpError::Cancelled) => {
-                        if matches!(origin, JobOrigin::Agent { .. }) {
+                        if matches!(origin, JobOrigin::Agent { .. }) || self.agent_activity.is_some() {
                             self.agent_activity = None;
                             self.dirty_interp = true;
                             self.mark_frame_dirty();
@@ -150,7 +174,7 @@ impl SeisWorkstation {
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        if matches!(origin, JobOrigin::Agent { .. }) {
+                        if matches!(origin, JobOrigin::Agent { .. }) || self.agent_activity.is_some() {
                             self.agent_activity = None;
                             self.dirty_interp = true;
                             self.mark_frame_dirty();
@@ -183,7 +207,14 @@ impl SeisWorkstation {
         }
 
         let mut flags = MutationFlags::default();
-        let mut inserted_vol_ids: Vec<(VolumeId, seis_io::VolumeRole)> = Vec::new();
+        let mut inserted_vols: Vec<(
+            String,
+            VolumeId,
+            seis_io::VolumeRole,
+            String,
+            seis_core::ColormapPreset,
+            bool,
+        )> = Vec::new();
 
         for out in delta.upsert_volumes.drain(..) {
             let backing = out
@@ -194,7 +225,11 @@ impl SeisWorkstation {
                     rel_path: format!("volumes/{}", f.to_string_lossy()),
                 })
                 .unwrap_or(VolumeBacking::Memory);
+            let port_key = out.port_key;
             let role = out.role;
+            let vol_name = out.name.clone();
+            let cmap = out.default_colormap;
+            let sym = out.symmetric;
             let id = self.volumes.upsert_with_backing(
                 out.name,
                 role,
@@ -203,7 +238,7 @@ impl SeisWorkstation {
                 backing,
                 out.store,
             );
-            inserted_vol_ids.push((id, role));
+            inserted_vols.push((port_key, id, role, vol_name, cmap, sym));
             flags.volumes_changed = true;
         }
 
@@ -246,34 +281,93 @@ impl SeisWorkstation {
             flags.interp_changed = true;
         }
 
+        for ps in delta.upsert_point_sets.drain(..) {
+            if let Some(pos) = self
+                .point_sets
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&ps.name))
+            {
+                self.point_sets[pos] = ps;
+            } else {
+                self.point_sets.push(ps);
+            }
+            flags.interp_changed = true;
+        }
+
         if let Some(bodies) = delta.replace_geobodies.take() {
             self.geobodies = bodies;
+            self.tree_open_geobodies = true;
             flags.geobodies_changed = true;
         }
         for gb in delta.upsert_geobodies.drain(..) {
-            self.geobodies.push(gb);
+            if let Some(pos) = self
+                .geobodies
+                .iter()
+                .position(|g| g.id == gb.id || g.name.eq_ignore_ascii_case(&gb.name))
+            {
+                self.geobodies[pos] = gb;
+            } else {
+                self.geobodies.push(gb);
+            }
+            self.tree_open_geobodies = true;
             flags.geobodies_changed = true;
         }
 
         if let Some(hyps) = delta.replace_hypotheses.take() {
             self.hypotheses = hyps;
+            self.tree_open_hypotheses = true;
             flags.hypotheses_changed = true;
         }
 
+        for st in delta.upsert_structures.drain(..) {
+            if let Some(pos) = self
+                .structures
+                .iter()
+                .position(|s| s.id == st.id || s.name.eq_ignore_ascii_case(&st.name))
+            {
+                self.structures[pos] = st;
+            } else {
+                self.structures.push(st);
+            }
+            flags.interp_changed = true;
+        }
+
+        if let Some(synth) = delta.update_synthesis.take() {
+            self.synthesis = synth;
+            flags.interp_changed = true;
+        }
+
+        if let Some(rep) = delta.horizon_oracle.take() {
+            self.last_horizon_oracle = Some(rep);
+        }
+        if let Some(rep) = delta.well_tie_oracle.take() {
+            self.last_well_tie_oracle = Some(rep);
+        }
+        if let Some(rep) = delta.rgt_oracle.take() {
+            self.last_rgt_oracle = Some(rep);
+        }
+
         // Apply UI focus / selection hints cleanly.
-        if !inserted_vol_ids.is_empty() {
+        let mut activated_vol = false;
+        if !inserted_vols.is_empty() {
             let chosen = delta
                 .ui_hints
                 .activate_volume_role
-                .and_then(|r| inserted_vol_ids.iter().find(|(_, vr)| *vr == r).map(|(id, _)| *id))
+                .and_then(|r| {
+                    inserted_vols
+                        .iter()
+                        .find(|(_, _, vr, _, _, _)| *vr == r)
+                        .map(|(_, id, _, _, _, _)| *id)
+                })
                 .or_else(|| {
                     delta
                         .ui_hints
                         .activate_volume_index
-                        .and_then(|idx| inserted_vol_ids.get(idx).map(|(id, _)| *id))
+                        .and_then(|idx| inserted_vols.get(idx).map(|(_, id, _, _, _, _)| *id))
                 });
             if let Some(pid) = chosen {
                 self.select_volume(pid);
+                activated_vol = true;
             }
         }
         if let Some(ref h_name) = delta.ui_hints.select_horizon_name
@@ -291,15 +385,56 @@ impl SeisWorkstation {
             self.z_idx = s.z.clamp_index(z);
             self.refresh_all_slices_fast();
         }
+        if delta.ui_hints.open_wheeler_tab {
+            self.add_wheeler_tab();
+            self.wheeler_cache_key = None;
+        }
 
-        // Attach newly assigned volume IDs to report_json for MCP consumers.
-        if !inserted_vol_ids.is_empty()
+        // Attach newly assigned volume IDs & backward-compatible MCP keys to report_json.
+        if !inserted_vols.is_empty()
             && let Some(obj) = delta.report_json.as_object_mut()
         {
-            let ids: Vec<usize> = inserted_vol_ids.iter().map(|(id, _)| id.0).collect();
+            let ids: Vec<usize> = inserted_vols.iter().map(|(_, id, _, _, _, _)| id.0).collect();
+            let names: Vec<String> = inserted_vols
+                .iter()
+                .map(|(_, _, _, name, _, _)| name.clone())
+                .collect();
             obj.insert("volume_ids".into(), serde_json::json!(ids));
-            if let Some((first_id, _)) = inserted_vol_ids.first() {
-                obj.entry("volume_id").or_insert_with(|| serde_json::json!(first_id.0));
+            obj.insert("names".into(), serde_json::json!(names));
+            obj.entry("activated")
+                .or_insert_with(|| serde_json::json!(activated_vol));
+            let op_short = if delta.operator_id.as_str() == "seis.attrib.gst_dip_set" {
+                "gst_dip_set"
+            } else {
+                delta.operator_id.as_str()
+            };
+            obj.entry("operator")
+                .or_insert_with(|| serde_json::json!(op_short));
+            for (port_key, id, role, _, _, _) in &inserted_vols {
+                obj.entry(format!("{port_key}_id"))
+                    .or_insert_with(|| serde_json::json!(id.0));
+                if port_key == "flattened" || *role == seis_io::VolumeRole::Flattened {
+                    obj.entry("flattened_volume_id")
+                        .or_insert_with(|| serde_json::json!(id.0));
+                }
+                if port_key == "rgt" || *role == seis_io::VolumeRole::RelativeGeologicTime {
+                    obj.entry("rgt_volume_id")
+                        .or_insert_with(|| serde_json::json!(id.0));
+                }
+            }
+            let primary = inserted_vols
+                .iter()
+                .find(|(_, _, r, _, _, _)| *r == seis_io::VolumeRole::DipMagnitude)
+                .or_else(|| inserted_vols.first());
+            if let Some((_, first_id, _, first_name, first_cmap, first_sym)) = primary {
+                obj.entry("volume_id")
+                    .or_insert_with(|| serde_json::json!(first_id.0));
+                obj.entry("name")
+                    .or_insert_with(|| serde_json::json!(first_name));
+                obj.entry("default_colormap")
+                    .or_insert_with(|| serde_json::json!(first_cmap.name()));
+                obj.entry("symmetric")
+                    .or_insert_with(|| serde_json::json!(*first_sym));
             }
         }
 
@@ -311,13 +446,28 @@ impl SeisWorkstation {
         if any_mut {
             self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
+            if delta.ui_hints.reveal_new_interp_objects
+                && let Some(tab) = self.active_viz_window_mut()
+            {
+                for v in &mut tab.vis.geobodies {
+                    *v = true;
+                }
+                for v in &mut tab.vis.faults {
+                    *v = true;
+                }
+                for v in &mut tab.vis.polygons {
+                    *v = true;
+                }
+            }
         }
         if flags.volumes_changed {
             self.refresh_all_slices_fast();
         }
         if flags.interp_changed || flags.geobodies_changed {
+            self.map_attr_cache_key = None;
             self.dirty_interp = true;
             self.dirty_section_2d = true;
+            self.section_2d_dirty_axes = [true, true, true];
             self.invalidate_all_tab_2d_caches();
         }
         if any_mut {
@@ -356,6 +506,17 @@ impl SeisWorkstation {
                 self.set_agent_canvas_activity(tool_name, hud, None, None, false);
             }
             JobOrigin::UserUi => {
+                if let Some(hud) = delta.ui_hints.canvas_summary.clone()
+                    && self.agent_activity.is_some()
+                {
+                    self.set_agent_canvas_activity(
+                        delta.operator_id.as_str(),
+                        hud,
+                        None,
+                        None,
+                        false,
+                    );
+                }
                 let msg = delta
                     .ui_hints
                     .toast_message
@@ -724,6 +885,7 @@ impl SeisWorkstation {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.op_backend_policy = pol;
+                            this.refresh_all_slices();
                             cx.notify();
                         }),
                     )
@@ -822,6 +984,50 @@ impl SeisWorkstation {
                 .active_op_params
                 .resolve_against(&desc.params)
                 .unwrap_or_else(|_| seis_ops::ParamMap::defaults_for(&desc.params));
+
+            let has_doc = desc.effective_doc().is_some();
+            let doc_op_id = desc.id.0.clone();
+            let mut op_header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .pt(px(2.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .overflow_hidden()
+                        .child(desc.name.clone()),
+                );
+            if has_doc {
+                op_header = op_header.child(
+                    div()
+                        .id("op-runner-learn-more")
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .bg(rgba(0x38bdf81c))
+                        .hover(|s| s.bg(rgba(0x38bdf838)))
+                        .border_1()
+                        .border_color(rgba(0x38bdf844))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .text_size(px(9.))
+                        .text_color(c(ACCENT_ZSLICE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.algo_doc_modal_op_id = Some(doc_op_id.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child("ⓘ Math & Ref"),
+                );
+            }
+            root = root.child(op_header);
 
             let mut param_box = div().flex().flex_col().gap(px(5.)).pt(px(2.));
             for (p_idx, p) in desc.params.iter().filter(|p| !p.advanced).enumerate() {
@@ -1007,5 +1213,343 @@ impl SeisWorkstation {
         }
 
         root.into_any_element()
+    }
+
+    /// Non-intrusive, dismissible **"Learn more · Math & References"** popover rendered only when
+    /// the user explicitly clicks an `ⓘ` button on an attribute, operator, or command palette item.
+    pub fn render_algo_doc_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ref target_q) = self.algo_doc_modal_op_id else {
+            return div().into_any_element();
+        };
+        let entries = self.op_catalog.catalog(None, None);
+        let matched = entries.into_iter().find(|e| {
+            e.descriptor.id.as_str().eq_ignore_ascii_case(target_q)
+                || e.descriptor
+                    .aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(target_q))
+        });
+
+        let (title, op_id_str, cat_label, exec_label, doc) = if let Some(entry) = matched {
+            let d = &entry.descriptor;
+            let exec_str = match d.execution {
+                seis_ops::ExecutionHint::Pointwise => "3D Pointwise",
+                seis_ops::ExecutionHint::Stencil3D { .. } => "3D Stencil (Halo Tiled)",
+                seis_ops::ExecutionHint::TraceColumn { .. } => "1D Full-Z Trace Column",
+                seis_ops::ExecutionHint::Surface2D => "2D Horizon Grid",
+                seis_ops::ExecutionHint::GlobalVolume => "3D Global Operator",
+            };
+            let alg_doc = d.effective_doc().unwrap_or_else(|| seis_ops::AlgorithmDoc {
+                overview: d.description.clone(),
+                formula: String::new(),
+                interpretation_guide: String::new(),
+                references: Vec::new(),
+            });
+            (
+                d.name.clone(),
+                d.id.0.clone(),
+                d.category.label().to_string(),
+                exec_str.to_string(),
+                alg_doc,
+            )
+        } else if let Some(alg_doc) = seis_ops::builtin_algorithm_doc(target_q) {
+            (
+                target_q.clone(),
+                target_q.clone(),
+                "Algorithm Reference".to_string(),
+                "Operator".to_string(),
+                alg_doc,
+            )
+        } else {
+            (
+                target_q.clone(),
+                target_q.clone(),
+                "Operator".to_string(),
+                "Custom".to_string(),
+                seis_ops::AlgorithmDoc {
+                    overview: "No mathematical documentation registered for this operator.".into(),
+                    ..Default::default()
+                },
+            )
+        };
+
+        let mut body = div()
+            .id("algo-doc-body-scroll")
+            .max_h(px(470.))
+            .overflow_y_scroll()
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(11.));
+
+        if !doc.overview.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("OVERVIEW"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(doc.overview.clone()),
+                    ),
+            );
+        }
+
+        if !doc.formula.is_empty() {
+            let mut math_box = div()
+                .p(px(10.))
+                .rounded(px(6.))
+                .bg(c(0x090d14))
+                .border_l_2()
+                .border_color(c(ACCENT_BLUE))
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for line in doc.formula.lines() {
+                math_box = math_box.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c(0xbae6fd))
+                        .child(line.to_string()),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("MATHEMATICAL FORMULATION"),
+                    )
+                    .child(math_box),
+            );
+        }
+
+        if !doc.interpretation_guide.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("INTERPRETATION GUIDE"),
+                    )
+                    .child(
+                        div()
+                            .p(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgba(0x34d39912))
+                            .border_1()
+                            .border_color(rgba(0x34d39933))
+                            .text_size(px(11.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(doc.interpretation_guide.clone()),
+                    ),
+            );
+        }
+
+        if !doc.references.is_empty() {
+            let mut refs_col = div().flex().flex_col().gap(px(4.));
+            for (i, r) in doc.references.iter().enumerate() {
+                refs_col = refs_col.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("[{}] {}", i + 1, r)),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("LITERATURE REFERENCES"),
+                    )
+                    .child(refs_col),
+            );
+        }
+
+        let select_id = seis_ops::OperatorId::new(op_id_str.clone());
+        div()
+            .id("algo-doc-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x05080da8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.algo_doc_modal_op_id = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("algo-doc-card")
+                    .w(px(560.))
+                    .max_w(px(620.))
+                    .rounded(px(10.))
+                    .bg(c(BG_CARD))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .bg(c(BG_CONTROL))
+                            .border_b_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgba(0x38bdf822))
+                                                    .text_size(px(9.))
+                                                    .text_color(c(ACCENT_ZSLICE))
+                                                    .child(cat_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgba(0x94a3b822))
+                                                    .text_size(px(9.))
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .child(exec_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(c(TEXT_MUTED))
+                                                    .child(op_id_str),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("algo-doc-close-x")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.algo_doc_modal_op_id = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .bg(c(BG_CONTROL))
+                            .border_t_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("Press Esc or click outside to close"),
+                            )
+                            .child(
+                                div()
+                                    .id("algo-doc-select-op")
+                                    .px(px(9.))
+                                    .py(px(3.5))
+                                    .rounded(px(5.))
+                                    .bg(c(ACCENT_BLUE))
+                                    .hover(|s| s.bg(c(0x3b82f6)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(e) = this
+                                                .op_catalog
+                                                .catalog(None, None)
+                                                .into_iter()
+                                                .find(|x| x.descriptor.id == select_id)
+                                            {
+                                                this.active_op_inspector_id = Some(select_id.clone());
+                                                this.active_op_params =
+                                                    seis_ops::ParamMap::defaults_for(
+                                                        &e.descriptor.params,
+                                                    );
+                                            }
+                                            this.algo_doc_modal_op_id = None;
+                                            this.cmd_palette_open = false;
+                                            this.ribbon_tab = crate::state::RibbonTab::Attributes;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Configure in Catalog →"),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }

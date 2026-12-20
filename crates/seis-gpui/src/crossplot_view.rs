@@ -6,9 +6,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Styled, canvas, div, point, px, rgb, rgba,
 };
 use seis_core::TrcKeyZSampling;
-use seis_interp::{
-    compute_well_tie_oracle, extract_geobodies, verify_horizon_oracle, verify_rgt_oracle,
-};
+use seis_interp::extract_geobodies;
 use seis_io::VolumeRole;
 
 use crate::icons::{Icon, icon};
@@ -712,47 +710,96 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    /// Execute Horizon, Well-Tie, and RGT Geoscientific Oracles on the live workspace.
-    pub fn run_all_geoscientific_oracles(&mut self) {
-        let survey = self.volume.survey().clone();
-        let raw_entry = self.volumes.primary_raw().clone();
-        let raw_brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-
+    /// Execute Horizon, Well-Tie, and RGT Geoscientific Oracles asynchronously via the unified
+    /// [`seis_runtime::JobManager`] (`seis.qc.verify_horizon`, `seis.qc.verify_well_tie`,
+    /// `seis.qc.verify_rgt`) on the `InteractiveFast` lane.
+    pub fn run_all_geoscientific_oracles(&mut self, cx: &mut Context<Self>) {
+        let mut launched = 0usize;
         if let Some(h) = self.horizons.get(self.active_horizon) {
-            let rep = verify_horizon_oracle(h, &raw_brick, &survey, &self.wells, &self.horizons);
-            self.last_horizon_oracle = Some(rep);
+            let hname = h.name.clone();
+            let req = seis_runtime::OperatorRequest::new("seis.qc.verify_horizon")
+                .with_params(
+                    seis_ops::ParamMap::new()
+                        .with("horizon_name", seis_ops::ParamValue::String(hname.clone())),
+                )
+                .with_backend_policy(self.op_backend_policy);
+            if self
+                .submit_operator_job(
+                    req,
+                    seis_runtime::JobOrigin::UserUi,
+                    None,
+                    Some(format!("Horizon Oracle QC ({hname})")),
+                    cx,
+                )
+                .is_ok()
+            {
+                launched += 1;
+            }
         }
         if let Some(w) = self.wells.get(self.active_well) {
-            let tie = compute_well_tie_oracle(w, &raw_brick, &survey, self.log_wavelet_hz);
-            self.last_well_tie_oracle = Some(tie);
+            let wname = w.name.clone();
+            let req = seis_runtime::OperatorRequest::new("seis.qc.verify_well_tie")
+                .with_params(
+                    seis_ops::ParamMap::new()
+                        .with("well_name", seis_ops::ParamValue::String(wname.clone()))
+                        .with(
+                            "wavelet_hz",
+                            seis_ops::ParamValue::Float(self.log_wavelet_hz),
+                        ),
+                )
+                .with_backend_policy(self.op_backend_policy);
+            if self
+                .submit_operator_job(
+                    req,
+                    seis_runtime::JobOrigin::UserUi,
+                    None,
+                    Some(format!("Well-Tie Oracle QC ({wname})")),
+                    cx,
+                )
+                .is_ok()
+            {
+                launched += 1;
+            }
         }
-        if let Some(rgt_e) = self.volumes.get_by_role(VolumeRole::RelativeGeologicTime) {
-            let rgt_brick = rgt_e.store.read_brick(TrcKeyZSampling::full(&survey));
-            self.last_rgt_oracle = Some(verify_rgt_oracle(&rgt_brick, &self.horizons, &survey));
+        if self
+            .volumes
+            .get_by_role(VolumeRole::RelativeGeologicTime)
+            .is_some()
+        {
+            let req = seis_runtime::OperatorRequest::new("seis.qc.verify_rgt")
+                .with_backend_policy(self.op_backend_policy);
+            if self
+                .submit_operator_job(
+                    req,
+                    seis_runtime::JobOrigin::UserUi,
+                    None,
+                    Some("RGT Oracle QC".into()),
+                    cx,
+                )
+                .is_ok()
+            {
+                launched += 1;
+            }
         }
-
-        let h_str = self
-            .last_horizon_oracle
-            .as_ref()
-            .map(|r| format!("Hor {:.0}%", r.quality_score * 100.0))
-            .unwrap_or_default();
-        let w_str = self
-            .last_well_tie_oracle
-            .as_ref()
-            .map(|r| format!("Tie |r|={:.2}", r.best_corr))
-            .unwrap_or_default();
-        self.status_msg = format!("Oracles QC complete · {h_str} · {w_str}");
+        if launched == 0 {
+            self.push_toast(
+                crate::state::ToastLevel::Info,
+                "No active horizon, well, or RGT volume available for Oracle QC",
+            );
+        } else {
+            self.status_msg = format!("Running {launched} Geoscientific Oracle QC job(s)...");
+        }
     }
 
-    /// Extract ranked 3D amplitude/attribute bright-spot geobodies asynchronously off the UI thread.
+    /// Extract ranked 3D amplitude/attribute bright-spot geobodies asynchronously via
+    /// `seis.detect.extract_geobodies` on the unified [`seis_runtime::JobManager`].
     pub fn extract_bright_spot_geobodies_async(
         &mut self,
-        window: &mut gpui::Window,
+        _window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         let entry = self.volumes.active().clone();
-        let store = entry.store.clone();
-        let survey = store.survey().clone();
+        let vol_id = entry.meta.id.0;
         let stats = entry.meta.stats;
         let use_abs = entry.meta.role.is_symmetric();
         let vol_name = entry.meta.name.clone();
@@ -761,55 +808,28 @@ impl SeisWorkstation {
         } else {
             stats.min + (stats.max - stats.min) * 0.72
         };
-        let (job_id, cancel) =
-            self.begin_bg_job(format!("Extracting 3D geobodies from {vol_name}"), window, cx);
-        let (tx, rx) = async_channel::bounded::<Vec<seis_interp::Geobody3D>>(1);
-        let cancel_bg = cancel.clone();
-        let vol_name_bg = vol_name.clone();
-        std::thread::spawn(move || {
-            let brick = store.read_brick(TrcKeyZSampling::full(&survey));
-            if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            let bodies = extract_geobodies(
-                &brick,
-                &survey,
-                thr,
-                use_abs,
-                20,
-                8,
-                format!("{vol_name_bg} threshold={thr:.2}"),
+        let params = seis_ops::ParamMap::new()
+            .with("threshold", seis_ops::ParamValue::Float(thr))
+            .with("use_abs", seis_ops::ParamValue::Bool(use_abs))
+            .with("min_voxels", seis_ops::ParamValue::Int(20))
+            .with("max_bodies", seis_ops::ParamValue::Int(8))
+            .with("replace_existing", seis_ops::ParamValue::Bool(true));
+        let req = seis_runtime::OperatorRequest::new("seis.detect.extract_geobodies")
+            .with_input("seismic", seis_runtime::InputBinding::Volume { id: vol_id })
+            .with_params(params)
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(format!("Extracting 3D geobodies from {vol_name}")),
+            cx,
+        ) {
+            self.push_toast(
+                crate::state::ToastLevel::Error,
+                format!("Geobody extraction failed: {err}"),
             );
-            let _ = tx.send_blocking(bodies);
-        });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(bodies) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.finish_bg_job(job_id);
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        cx.notify();
-                        return;
-                    }
-                    let n = bodies.len();
-                    let top_grv = bodies
-                        .first()
-                        .map(|b| b.gross_rock_volume_m3 / 1e6)
-                        .unwrap_or(0.0);
-                    this.geobodies = bodies;
-                    this.has_unsaved_changes = true;
-                    this.normalize_all_window_vis();
-                    this.dirty_interp = true;
-                    this.dirty_frame = true;
-                    this.tree_open_geobodies = true;
-                    this.push_toast(
-                        crate::state::ToastLevel::Success,
-                        format!("Extracted {n} 3D geobodies (largest {top_grv:.2}M m³) from {vol_name}"),
-                    );
-                    cx.notify();
-                });
-            }
-        });
-        self.set_bg_job_task(job_id, task);
+        }
     }
 
     /// Extract ranked 3D amplitude/attribute bright-spot geobodies from the active volume.

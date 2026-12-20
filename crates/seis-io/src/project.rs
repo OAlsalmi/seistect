@@ -69,6 +69,28 @@ pub struct ProjectWorkspace {
 }
 
 impl ProjectWorkspace {
+    /// Create an unassigned in-memory workspace placeholder without touching the filesystem.
+    ///
+    /// Used on initial application launch so SeisTect opens onto a clean blank canvas without
+    /// creating any temporary/scratch folders on disk until the user explicitly opens or creates
+    /// a real `.seistect` project.
+    pub fn unassigned() -> Self {
+        Self {
+            root: PathBuf::new(),
+            name: "No Project".to_string(),
+            is_scratch: true,
+            auto_spill_volume_bytes: DEFAULT_AUTO_SPILL_VOLUME_BYTES,
+            auto_spill_total_ram_bytes: DEFAULT_AUTO_SPILL_TOTAL_RAM_BYTES,
+            pending_gc: Vec::new(),
+            owns_lock: false,
+        }
+    }
+
+    /// Returns `true` if no project directory has been selected or created yet.
+    pub fn is_unassigned(&self) -> bool {
+        self.root.as_os_str().is_empty()
+    }
+
     /// Create a temporary scratch project working directory under the OS cache directory so
     /// out-of-core `.sbrk` computation works immediately even before the user names a project.
     pub fn create_scratch(name: impl Into<String>) -> io::Result<Self> {
@@ -181,7 +203,7 @@ impl ProjectWorkspace {
         ] {
             fs::create_dir_all(dest_root.join(sub))?;
         }
-        if canonical_or_raw(&self.root) != canonical_or_raw(&dest_root) {
+        if !self.is_unassigned() && canonical_or_raw(&self.root) != canonical_or_raw(&dest_root) {
             for sub in ["volumes", "interp", "agent", "exports"] {
                 let src = self.root.join(sub);
                 let dst = dest_root.join(sub);
@@ -203,13 +225,22 @@ impl ProjectWorkspace {
         self.is_scratch = false;
         self.ensure_dirs()?;
         self.write_lock();
-        if was_scratch && canonical_or_raw(&old_root) != canonical_or_raw(&self.root) {
+        if was_scratch
+            && !old_root.as_os_str().is_empty()
+            && canonical_or_raw(&old_root) != canonical_or_raw(&self.root)
+        {
             let _ = fs::remove_dir_all(&old_root);
         }
         Ok(())
     }
 
     pub fn ensure_dirs(&self) -> io::Result<()> {
+        if self.is_unassigned() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No project workspace selected",
+            ));
+        }
         for dir in [
             self.root.clone(),
             self.state_dir(),
@@ -339,6 +370,9 @@ impl ProjectWorkspace {
 
     /// Resolve a portable forward-slash relative path safely inside this project root.
     pub fn resolve_rel_path(&self, rel: &str) -> Result<PathBuf, String> {
+        if self.is_unassigned() {
+            return Err("No project directory selected".to_string());
+        }
         let rel_path = Path::new(rel);
         if rel_path.is_absolute() {
             return Err(format!("Expected relative project path, got '{rel}'"));
@@ -427,6 +461,9 @@ impl ProjectWorkspace {
 
     /// Compute disk usage across all project subdirectories.
     pub fn storage_summary(&self) -> ProjectStorageStats {
+        if self.is_unassigned() {
+            return ProjectStorageStats::default();
+        }
         let (vol_cnt, volumes_bytes) = dir_usage(&self.volumes_dir());
         let (_, interp_bytes) = dir_usage(&self.interp_dir());
         let (_, agent_bytes) = dir_usage(&self.agent_dir());
@@ -485,7 +522,7 @@ impl Drop for ProjectWorkspace {
     fn drop(&mut self) {
         self.remove_lock();
         self.sweep_gc();
-        if self.is_scratch {
+        if self.is_scratch && !self.root.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -797,5 +834,18 @@ mod tests {
         assert!(root.is_dir());
         drop(ws);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn unassigned_workspace_creates_nothing_on_disk() {
+        let ws = ProjectWorkspace::unassigned();
+        assert!(ws.is_unassigned());
+        assert!(ws.is_scratch());
+        assert_eq!(ws.name(), "No Project");
+        assert!(ws.root().as_os_str().is_empty());
+        assert!(ws.ensure_dirs().is_err());
+        assert!(ws.resolve_rel_path("volumes/test.sbrk").is_err());
+        assert_eq!(ws.storage_summary().total_bytes, 0);
+        drop(ws);
     }
 }

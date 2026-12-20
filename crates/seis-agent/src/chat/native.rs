@@ -25,7 +25,7 @@ use crate::chat::{
 use crate::kernel::SafetyTier;
 use crate::mcp::McpServer;
 
-const MAX_TOOL_ROUNDS: usize = 16;
+const MAX_TOOL_ROUNDS: usize = 28;
 
 const SEISTECT_SYSTEM_PROMPT: &str = SEISTECT_GEOSCIENCE_PLAYBOOK;
 
@@ -521,7 +521,7 @@ async fn run_native_worker(
                             match cmd.safety_tier() {
                                 SafetyTier::ReadOnly | SafetyTier::UiNavigation => false,
                                 SafetyTier::InterpretationEdit => !session_auto_approve,
-                                SafetyTier::DestructiveOrDisk => !session_auto_approve,
+                                SafetyTier::DestructiveOrDisk => true,
                             }
                         } else {
                             false

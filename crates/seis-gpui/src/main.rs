@@ -13,6 +13,7 @@ mod log_view;
 mod mojo_studio;
 mod object_tree;
 mod panels;
+mod project_gate;
 mod project_io;
 mod render_worker;
 mod rgb_blend_dialog;
@@ -39,18 +40,23 @@ use theme::{ACCENT_BLUE, BG_APP, TEXT_PRIMARY, c};
 impl Render for SeisWorkstation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep OS window title synchronized with active project name & unsaved indicator.
-        let desired_title = format!(
-            "SeisTect — {}{}",
-            self.project.name(),
-            if self.has_unsaved_changes { " *" } else { "" }
-        );
+        let desired_title = if !self.project_selected {
+            "SeisTect — Select a Project".to_string()
+        } else {
+            format!(
+                "SeisTect — {}{}",
+                self.project.name(),
+                if self.has_unsaved_changes { " *" } else { "" }
+            )
+        };
         if self.last_window_title != desired_title {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
         }
 
         // Lightweight debounced 60 s metadata/layout autosave for saved projects when dirty.
-        if self.has_unsaved_changes
+        if self.project_selected
+            && self.has_unsaved_changes
             && !self.project.is_scratch()
             && self
                 .last_autosave_at
@@ -438,6 +444,28 @@ impl Render for SeisWorkstation {
                 let key = ev.keystroke.key.as_str();
                 let mods = &ev.keystroke.modifiers;
                 let cmd = mods.control || mods.platform;
+
+                // While no project is selected, block all workstation shortcuts except Open/New/Quit.
+                if !this.project_selected {
+                    if cmd && !mods.alt {
+                        match key.to_ascii_lowercase().as_str() {
+                            "q" => {
+                                this.request_quit_app(window, cx);
+                            }
+                            "n" => {
+                                this.create_blank_project_dialog();
+                                cx.notify();
+                            }
+                            "o" => {
+                                this.open_project_dialog();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+
                 if cmd && key.eq_ignore_ascii_case("l") {
                     this.toggle_agent_chat(window, cx);
                     return;
@@ -466,6 +494,15 @@ impl Render for SeisWorkstation {
                         cx.notify();
                     } else if key == "enter" || key == "return" {
                         this.execute_confirmed_action(action, window, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // 1b. Non-intrusive Algorithm Math & Reference popover ("Learn more")
+                if this.algo_doc_modal_op_id.is_some() {
+                    if key == "escape" {
+                        this.algo_doc_modal_op_id = None;
                         cx.notify();
                     }
                     return;
@@ -559,7 +596,11 @@ impl Render for SeisWorkstation {
                             return;
                         }
                         "n" => {
-                            this.new_project_dialog();
+                            this.request_confirm_or_run(
+                                state::PendingConfirm::NewProject,
+                                window,
+                                cx,
+                            );
                             cx.notify();
                             return;
                         }
@@ -746,100 +787,107 @@ impl Render for SeisWorkstation {
             .child(body)
             .child(self.render_status_bar(cx));
 
-        if self.export_modal_open {
-            root = root.child(self.render_export_modal(cx));
-        }
-        if self.guide_modal_open {
-            root = root.child(self.render_guide_modal(cx));
-        }
-        if self.agent_modal_open {
-            root = root.child(self.render_agent_modal(cx));
-        }
-        if self.project_menu_open {
-            root = root.child(self.render_project_menu_popover(cx));
-        }
-        if self.display_menu_open {
-            root = root.child(self.render_display_menu_popover(cx));
-        }
-        if self.new_window_menu_open {
-            root = root.child(self.render_new_window_popover(cx));
-        }
-        if self.palette_menu_open {
-            root = root.child(self.render_palette_popover(cx));
-        }
-        if self.jobs_popover_open {
-            root = root.child(self.render_jobs_popover(cx));
-        }
-        if self.cmd_palette_open {
-            root = root.child(self.render_command_palette(cx));
-        }
-        if self.tree_context_menu.is_some() {
-            root = root.child(self.render_tree_context_menu(window, cx));
-        }
-        if self.pending_autosave_recovery {
-            root = root.child(
-                div()
-                    .id("autosave-recovery-banner")
-                    .absolute()
-                    .top(px(44.))
-                    .right(px(14.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme::c(0x1f1910))
-                    .border_1()
-                    .border_color(theme::c(0xf59e0b))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::c(0xfde68a))
-                            .child("Crash-recovery autosave found for this project."),
-                    )
-                    .child(
-                        div()
-                            .id("autosave-restore-btn")
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(4.))
-                            .bg(theme::c(0xf59e0b))
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(gpui::rgb(0x0b0e14))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.restore_autosave_snapshot();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Restore"),
-                    )
-                    .child(
-                        div()
-                            .id("autosave-discard-btn")
-                            .px(px(7.))
-                            .py(px(3.))
-                            .rounded(px(4.))
-                            .bg(theme::c(theme::BG_CONTROL))
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(theme::c(theme::TEXT_SECONDARY))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.discard_autosave_snapshot();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Discard"),
-                    ),
-            );
+        if !self.project_selected {
+            root = root.child(self.render_project_gate_overlay(cx));
+        } else {
+            if self.export_modal_open {
+                root = root.child(self.render_export_modal(cx));
+            }
+            if self.guide_modal_open {
+                root = root.child(self.render_guide_modal(cx));
+            }
+            if self.agent_modal_open {
+                root = root.child(self.render_agent_modal(cx));
+            }
+            if self.project_menu_open {
+                root = root.child(self.render_project_menu_popover(cx));
+            }
+            if self.display_menu_open {
+                root = root.child(self.render_display_menu_popover(cx));
+            }
+            if self.new_window_menu_open {
+                root = root.child(self.render_new_window_popover(cx));
+            }
+            if self.palette_menu_open {
+                root = root.child(self.render_palette_popover(cx));
+            }
+            if self.jobs_popover_open {
+                root = root.child(self.render_jobs_popover(cx));
+            }
+            if self.cmd_palette_open {
+                root = root.child(self.render_command_palette(cx));
+            }
+            if self.tree_context_menu.is_some() {
+                root = root.child(self.render_tree_context_menu(window, cx));
+            }
+            if self.algo_doc_modal_op_id.is_some() {
+                root = root.child(self.render_algo_doc_modal(cx));
+            }
+            if self.pending_autosave_recovery {
+                root = root.child(
+                    div()
+                        .id("autosave-recovery-banner")
+                        .absolute()
+                        .top(px(44.))
+                        .right(px(14.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme::c(0x1f1910))
+                        .border_1()
+                        .border_color(theme::c(0xf59e0b))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::c(0xfde68a))
+                                .child("Crash-recovery autosave found for this project."),
+                        )
+                        .child(
+                            div()
+                                .id("autosave-restore-btn")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .bg(theme::c(0xf59e0b))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(gpui::rgb(0x0b0e14))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.restore_autosave_snapshot();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Restore"),
+                        )
+                        .child(
+                            div()
+                                .id("autosave-discard-btn")
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .bg(theme::c(theme::BG_CONTROL))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme::c(theme::TEXT_SECONDARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.discard_autosave_snapshot();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Discard"),
+                        ),
+                );
+            }
         }
         if let Some(toast_el) = self.render_toast_overlay(cx) {
             root = root.child(toast_el);

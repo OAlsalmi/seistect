@@ -84,7 +84,9 @@ mod tests {
             overlay_enabled: false,
             volume: vol,
             show_horizon_contours: true,
-            contour_opacity: 0.30,
+            contour_opacity: 0.78,
+            contour_spacing_world_y: 0.025,
+            contour_origin_world_y: 0.35,
             background: [0.05, 0.06, 0.09],
         };
         let (w, h, bgra, _ms) = renderer.render_bgra(128, 128, &params);
@@ -145,6 +147,8 @@ mod tests {
                 volume: vol,
                 show_horizon_contours: false,
                 contour_opacity: 0.0,
+                contour_spacing_world_y: 0.025,
+                contour_origin_world_y: 0.35,
                 background: [0.04, 0.05, 0.08],
             };
             let (w, h, bgra, _ms) = renderer.render_bgra(128, 128, &params);
@@ -229,6 +233,8 @@ mod tests {
             volume: vol,
             show_horizon_contours: false,
             contour_opacity: 0.0,
+            contour_spacing_world_y: 0.025,
+            contour_origin_world_y: 0.35,
             background: [0.04, 0.05, 0.08],
         };
         let (w, h, bgra, _ms) = renderer.render_bgra(128, 128, &params);
@@ -236,6 +242,64 @@ mod tests {
         assert!(
             bgra.chunks_exact(4).any(|px| px[0] > 70 || px[1] > 70 || px[2] > 70),
             "expected visible virtual brick pool tricubic rendering across multi-brick seam"
+        );
+    }
+
+    #[test]
+    fn headless_3d_horizon_contours_visibly_modulate_sloped_surface() {
+        let Ok(mut renderer) = crate::HeadlessSeismicRenderer::new() else {
+            return;
+        };
+        // Sloped horizon quad spanning Y in [-0.20, +0.20] with horizon tag alpha = 0.98
+        let n = [0.0, 0.94, 0.34];
+        let col = [0.85, 0.78, 0.25, 0.98];
+        let verts = [
+            crate::MeshVertex { pos: [-0.45, -0.20, -0.45], normal: n, color: col },
+            crate::MeshVertex { pos: [ 0.45, -0.20, -0.45], normal: n, color: col },
+            crate::MeshVertex { pos: [ 0.45,  0.20,  0.45], normal: n, color: col },
+            crate::MeshVertex { pos: [-0.45,  0.20,  0.45], normal: n, color: col },
+        ];
+        renderer.upload_interp_geometry(&verts, &[0, 1, 2, 0, 2, 3], &[]);
+
+        let mut cam = crate::OrbitCamera::default();
+        cam.view_top_down();
+        cam.distance = 1.6;
+
+        let make_params = |show_contours: bool| crate::RenderFrameParams {
+            camera: cam.clone(),
+            show_inline: false,
+            show_crossline: false,
+            show_zslice: false,
+            show_bbox: false,
+            smooth_interp: true,
+            highlighted_slice: None,
+            highlighted_extra_slice: None,
+            primary_mapper: seis_core::ColorMapper::default(),
+            overlay_mapper: seis_core::ColorMapper::default(),
+            overlay_enabled: false,
+            volume: crate::VolumeRenderParams::default(),
+            show_horizon_contours: show_contours,
+            contour_opacity: 0.80,
+            contour_spacing_world_y: 0.04,
+            contour_origin_world_y: 0.35,
+            background: [0.04, 0.05, 0.08],
+        };
+
+        let (_, _, off_bgra, _) = renderer.render_bgra(160, 160, &make_params(false));
+        let (_, _, on_bgra, _) = renderer.render_bgra(160, 160, &make_params(true));
+
+        let mut strong_diff_px = 0usize;
+        for (a, b) in off_bgra.chunks_exact(4).zip(on_bgra.chunks_exact(4)) {
+            let d = (a[0] as i32 - b[0] as i32).abs()
+                + (a[1] as i32 - b[1] as i32).abs()
+                + (a[2] as i32 - b[2] as i32).abs();
+            if d >= 45 {
+                strong_diff_px += 1;
+            }
+        }
+        assert!(
+            strong_diff_px >= 80,
+            "expected crisp visible 3D contour lines across sloped horizon, got only {strong_diff_px} modulated pixels"
         );
     }
 }

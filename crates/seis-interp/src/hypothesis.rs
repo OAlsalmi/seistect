@@ -32,13 +32,57 @@ impl FindingStatus {
     }
 }
 
-/// Quantitative or visual evidence item linked to a `GeologicalHypothesis`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Quantitative, oracle, or visual evidence item linked to a structure, story beat, or hypothesis.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EvidenceItem {
     pub kind: String,
     pub summary: String,
     pub metric_value: Option<f32>,
     pub artifact_path: Option<String>,
+    /// Explicit oracle pass/fail status when produced by a physical verification check.
+    #[serde(default)]
+    pub passed: Option<bool>,
+    /// Optional provenance log sequence ID (`ProvenanceEntry.seq`) tracing the command that produced this evidence.
+    #[serde(default)]
+    pub provenance_seq: Option<u64>,
+    /// Origin tag: `"oracle"`, `"visual_probe"`, `"detector"`, `"agent"`, or `"manual"`.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl EvidenceItem {
+    pub fn oracle(
+        kind: impl Into<String>,
+        summary: impl Into<String>,
+        metric_value: Option<f32>,
+        passed: bool,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            summary: summary.into(),
+            metric_value,
+            artifact_path: None,
+            passed: Some(passed),
+            provenance_seq: None,
+            source: "oracle".into(),
+        }
+    }
+
+    pub fn detector(
+        kind: impl Into<String>,
+        summary: impl Into<String>,
+        metric_value: Option<f32>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            summary: summary.into(),
+            metric_value,
+            artifact_path: None,
+            passed: None,
+            provenance_seq: None,
+            source: "detector".into(),
+        }
+    }
 }
 
 /// First-class Scientific Hypothesis / Finding stored in the SeisTect Object Tree
@@ -129,18 +173,17 @@ pub fn run_autonomous_discovery_scan(
         let z_max_phys = survey.z.value_at(gb.bbox_max[2]);
         let unit = survey.z_domain.unit_label();
 
-        let mut evidence = vec![EvidenceItem {
-            kind: "Geobody".into(),
-            summary: format!(
+        let mut evidence = vec![EvidenceItem::detector(
+            "Geobody",
+            format!(
                 "{} voxels · GRV {:.2}M m³ · SNR {:.2}x · Peak {:.2}",
                 gb.voxel_count(),
                 gb.gross_rock_volume_m3 / 1e6,
                 gb.snr,
                 gb.peak_value
             ),
-            metric_value: Some(gb.snr),
-            artifact_path: None,
-        }];
+            Some(gb.snr),
+        )];
         let mut linked = vec![gb.name.clone()];
         let mut conf = (0.45 + (gb.snr - 2.0).clamp(0.0, 3.0) * 0.12).clamp(0.35, 0.92);
 
@@ -179,16 +222,15 @@ pub fn run_autonomous_discovery_scan(
                     if is_clean_sand {
                         conf = (conf + 0.08).min(0.96);
                     }
-                    evidence.push(EvidenceItem {
-                        kind: "WellLog".into(),
-                        summary: format!(
+                    evidence.push(EvidenceItem::detector(
+                        "WellLog",
+                        format!(
                             "Nearest well '{}' GR={mean_gr:.1} API across Z=[{z_min_phys:.0}..{z_max_phys:.0} {unit}] ({})",
                             nearest_well.name,
                             if is_clean_sand { "clean sand signature" } else { "shaly/mixed lithology" }
                         ),
-                        metric_value: Some(mean_gr),
-                        artifact_path: None,
-                    });
+                        Some(mean_gr),
+                    ));
                     linked.push(nearest_well.name.clone());
                 }
             }
@@ -238,31 +280,31 @@ pub fn run_autonomous_discovery_scan(
         } else {
             format!("Horizon QC Alert: {}", h.name)
         };
-        let mut ev = vec![EvidenceItem {
-            kind: "Oracle".into(),
-            summary: format!(
+        let mut ev = vec![EvidenceItem::oracle(
+            "Oracle",
+            format!(
                 "Quality {:.0}% · Corr {:.2} · Coverage {:.1}% · p95 |dz|={:.1} samp",
                 rep.quality_score * 100.0,
                 rep.mean_neighbor_corr,
                 rep.coverage_pct,
                 rep.p95_step_dz_samples
             ),
-            metric_value: Some(rep.quality_score),
-            artifact_path: None,
-        }];
+            Some(rep.quality_score),
+            rep.passed,
+        )];
         if let Some(m) = rep.well_misties.first() {
-            ev.push(EvidenceItem {
-                kind: "WellMistie".into(),
-                summary: format!(
+            ev.push(EvidenceItem::oracle(
+                "WellMistie",
+                format!(
                     "{} '{}' mistie {:+.1} {}",
                     m.well_name,
                     m.marker_name,
                     m.mistie_z,
                     survey.z_domain.unit_label()
                 ),
-                metric_value: Some(m.mistie_z),
-                artifact_path: None,
-            });
+                Some(m.mistie_z),
+                m.mistie_z.abs() <= survey.z.step * 4.0,
+            ));
         }
         hypotheses.push(GeologicalHypothesis {
             id: next_id,
@@ -308,18 +350,18 @@ pub fn run_autonomous_discovery_scan(
                 ],
                 focus_grid: [ci, cx, cz],
                 linked_objects: vec![w.name.clone()],
-                evidence: vec![EvidenceItem {
-                    kind: "WellTieOracle".into(),
-                    summary: format!(
+                evidence: vec![EvidenceItem::oracle(
+                    "WellTieOracle",
+                    format!(
                         "28Hz Ricker |r|={:.2} (zero-lag {:.2}) · opt lag {:+} samp · polarity={}",
                         tie.best_corr,
                         tie.zero_lag_corr,
                         tie.best_lag_samples,
                         if tie.polarity_reversed { "REV" } else { "NORM" }
                     ),
-                    metric_value: Some(tie.best_corr),
-                    artifact_path: None,
-                }],
+                    Some(tie.best_corr),
+                    tie.passed,
+                )],
                 provenance: "Autonomous Discovery Scan -> compute_well_tie_oracle".into(),
             });
         }

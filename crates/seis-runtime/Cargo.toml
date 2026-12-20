@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 async-channel = "2.5"
+rayon.workspace = true
+rustfft.workspace = true
 seis-attrib.workspace = true
 seis-core.workspace = true
 seis-interp.workspace = true

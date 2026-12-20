@@ -194,18 +194,24 @@ impl SeisWorkstation {
         }
     }
 
-    /// Create a user-editable custom Mojo kernel from `mojo/custom_kernel_template.mojo`.
+    /// Create a user-editable custom Mojo ABI v3 kernel from `mojo/seis_kernels_v3.mojo`
+    /// (falling back to `mojo/custom_kernel_template.mojo`).
     pub fn create_custom_mojo_template(&mut self) {
-        let tpl = resolve_mojo_asset("mojo/custom_kernel_template.mojo");
+        let v3_tpl = resolve_mojo_asset("mojo/seis_kernels_v3.mojo");
+        let tpl = if v3_tpl.exists() {
+            v3_tpl
+        } else {
+            resolve_mojo_asset("mojo/custom_kernel_template.mojo")
+        };
         let dst = tpl
             .parent()
             .unwrap_or_else(|| Path::new("mojo"))
-            .join("my_custom_kernel.mojo");
+            .join("my_custom_kernel_v3.mojo");
         if !dst.exists() {
             match std::fs::copy(&tpl, &dst) {
                 Ok(_) => {
                     self.mojo_build_log = format!(
-                        "Created custom Mojo template:\n{}\nEdit `_run_my_kernel` and click Compile & Hot-Reload!",
+                        "Created custom Mojo ABI v3 plugin:\n{}\nEdit and click Compile & Hot-Reload!",
                         dst.display()
                     );
                 }
@@ -216,7 +222,7 @@ impl SeisWorkstation {
             }
         } else {
             self.mojo_build_log = format!(
-                "Selected existing custom Mojo file:\n{}\nEdit and click Compile & Hot-Reload!",
+                "Selected existing custom Mojo ABI v3 file:\n{}\nEdit and click Compile & Hot-Reload!",
                 dst.display()
             );
         }
@@ -258,7 +264,7 @@ impl SeisWorkstation {
         let fname = src
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("seis_kernels.mojo")
+            .unwrap_or("seis_kernels_v3.mojo")
             .to_string();
         let (job_id, cancel) = self.begin_bg_job(format!("Compiling {fname}"), window, cx);
         self.mojo_build_log = format!("Compiling {fname} -> {}...", out_so.display());
@@ -266,12 +272,13 @@ impl SeisWorkstation {
         let src_bg = src.clone();
         let out_bg = out_so.clone();
         std::thread::spawn(move || {
-            let res = match Command::new(&mojo_bin)
-                .args(["build", "--emit", "shared-lib"])
-                .arg(&src_bg)
-                .arg("-o")
-                .arg(&out_bg)
-                .output()
+            let mut cmd = Command::new(&mojo_bin);
+            cmd.args(["build", "--emit", "shared-lib"]);
+            if let Some(inc_dir) = src_bg.parent().filter(|p| !p.as_os_str().is_empty()) {
+                cmd.arg("-I").arg(inc_dir);
+            }
+            cmd.arg(&src_bg).arg("-o").arg(&out_bg);
+            let res = match cmd.output()
             {
                 Ok(out) if out.status.success() => Ok(out_bg),
                 Ok(out) => {
@@ -304,44 +311,66 @@ impl SeisWorkstation {
                     match result {
                         Ok(so_path) => {
                             this.mojo_last_mtime = file_mtime(&src);
-                            // Support both ABI v3 plugins (mounted into OperatorRegistry) and legacy ABI v1/v2.
+                            // Prefer native Plugin ABI v3 (mounted directly into OperatorRegistry),
+                            // while preserving transparent support for legacy ABI v1/v2 libraries.
                             let v3_mount = this.mount_plugin_into_catalog(&so_path);
-                            match MojoBackend::load(&so_path) {
-                                Ok(backend) => {
-                                    this.mojo_build_log = format!(
-                                        "Compiled & loaded {fname} -> {}\nAll {} custom kernels ready.",
-                                        so_path.display(),
-                                        backend.custom_kernels().len()
-                                    );
-                                    this.apply_loaded_mojo_backend(
-                                        backend,
-                                        format!("Mojo ({fname})"),
-                                    );
-                                    this.push_toast(
-                                        crate::state::ToastLevel::Success,
-                                        format!("Hot-reloaded Mojo ({fname})"),
-                                    );
-                                }
-                                Err(e) => match v3_mount {
-                                    Ok((abi, count)) => {
+                            if let Ok((abi, count)) = &v3_mount
+                                && *abi >= seis_ops::SEIS_PLUGIN_ABI_V3
+                            {
+                                this.op_backend_policy = seis_ops::BackendPolicy::PreferMojo;
+                                this.refresh_all_slices();
+                                this.mojo_build_log = format!(
+                                    "Compiled & mounted Plugin ABI v{abi} ({fname}) -> {}\n{count} operators registered in OperatorRegistry.",
+                                    so_path.display()
+                                );
+                                this.status_msg = format!(
+                                    "Hot-reloaded Mojo ABI v{abi} ({fname} · {count} ops)"
+                                );
+                                this.push_toast(
+                                    crate::state::ToastLevel::Success,
+                                    format!("Hot-reloaded Mojo ABI v{abi} ({count} ops)"),
+                                );
+                            } else {
+                                match MojoBackend::load(&so_path) {
+                                    Ok(backend) => {
                                         this.mojo_build_log = format!(
-                                            "Compiled & mounted Plugin ABI v{abi} ({fname}) -> {}\n{count} operators registered in OperatorRegistry.",
-                                            so_path.display()
+                                            "Compiled & loaded {fname} -> {}\nAll {} custom kernels ready.",
+                                            so_path.display(),
+                                            backend.custom_kernels().len()
+                                        );
+                                        this.apply_loaded_mojo_backend(
+                                            backend,
+                                            format!("Mojo ({fname})"),
                                         );
                                         this.push_toast(
                                             crate::state::ToastLevel::Success,
-                                            format!("Hot-reloaded Mojo ABI v{abi} ({count} ops)"),
+                                            format!("Hot-reloaded Mojo ({fname})"),
                                         );
                                     }
-                                    Err(_) => {
-                                        this.mojo_build_log =
-                                            format!("Compiled .so but load failed:\n{e}");
-                                        this.push_toast(
-                                            crate::state::ToastLevel::Error,
-                                            format!("Mojo load error: {e}"),
-                                        );
-                                    }
-                                },
+                                    Err(e) => match v3_mount {
+                                        Ok((abi, count)) => {
+                                            this.op_backend_policy =
+                                                seis_ops::BackendPolicy::PreferMojo;
+                                            this.refresh_all_slices();
+                                            this.mojo_build_log = format!(
+                                                "Compiled & mounted Plugin ABI v{abi} ({fname}) -> {}\n{count} operators registered in OperatorRegistry.",
+                                                so_path.display()
+                                            );
+                                            this.push_toast(
+                                                crate::state::ToastLevel::Success,
+                                                format!("Hot-reloaded Mojo ABI v{abi} ({count} ops)"),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            this.mojo_build_log =
+                                                format!("Compiled .so but load failed:\n{e}");
+                                            this.push_toast(
+                                                crate::state::ToastLevel::Error,
+                                                format!("Mojo load error: {e}"),
+                                            );
+                                        }
+                                    },
+                                }
                             }
                         }
                         Err(err) => {
@@ -760,16 +789,22 @@ impl SeisWorkstation {
     pub fn render_tab_mojo(&self, cx: &mut Context<Self>) -> AnyElement {
         let (has_rms, has_sim) = self.engine.backend_accel_flags();
         let kernels = self.engine.custom_kernels().to_vec();
+        let plugin_ops_count = self
+            .op_catalog
+            .catalog(None, None)
+            .iter()
+            .filter(|e| e.is_plugin)
+            .count();
         let mojo_installed = self.mojo_cli_path.is_some();
         let src_name = self
             .mojo_source_path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("seis_kernels.mojo")
+            .unwrap_or("seis_kernels_v3.mojo")
             .to_string();
 
         // 1. Runtime & Toolchain Card
-        let status_dot = if !kernels.is_empty() || has_rms || has_sim {
+        let status_dot = if plugin_ops_count > 0 || !kernels.is_empty() || has_rms || has_sim {
             ACCENT_WELL
         } else if mojo_installed {
             ACCENT_ZSLICE
@@ -777,7 +812,7 @@ impl SeisWorkstation {
             ACCENT_HORIZON
         };
 
-        let mut runtime_card = card("MOJO KERNEL ENGINE (ABI v1)")
+        let mut runtime_card = card("MOJO KERNEL ENGINE (PLUGIN ABI v3)")
             .child(
                 div()
                     .flex()
@@ -789,7 +824,14 @@ impl SeisWorkstation {
                             .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(c(TEXT_PRIMARY))
-                            .child(self.engine.backend_name().to_string()),
+                            .child(if plugin_ops_count > 0 {
+                                format!(
+                                    "{} · ABI v3 ({plugin_ops_count} ops)",
+                                    self.engine.backend_name()
+                                )
+                            } else {
+                                self.engine.backend_name().to_string()
+                            }),
                     ),
             )
             .child(
@@ -797,12 +839,13 @@ impl SeisWorkstation {
                     .text_size(px(10.5))
                     .text_color(c(TEXT_MUTED))
                     .child(format!(
-                        "SDK: {}  ·  Accel: RMS={} Sim={}",
+                        "SDK: {}  ·  Policy: {:?}  ·  Legacy Accel: RMS={} Sim={}",
                         if mojo_installed {
                             "mojo CLI ready"
                         } else {
                             "mojo CLI not installed"
                         },
+                        self.op_backend_policy,
                         if has_rms { "ON" } else { "Rust" },
                         if has_sim { "ON" } else { "Rust" }
                     )),
@@ -862,13 +905,26 @@ impl SeisWorkstation {
                     )),
             );
 
+        runtime_card = runtime_card.child(icon_action_button(
+            "mojo-build-v3-demo",
+            Icon::Bolt,
+            ACCENT_HORIZON,
+            "Build & Mount Plugin ABI v3 Demo (3D + 2D + Flattener)",
+            plugin_ops_count == 0,
+            cx.listener(|this, _, window, cx| {
+                this.op_backend_policy = seis_ops::BackendPolicy::PreferMojo;
+                this.build_and_load_native_abi_v3_demo(window, cx);
+                cx.notify();
+            }),
+        ));
+
         if !mojo_installed {
             runtime_card = runtime_card.child(icon_action_button(
                 "mojo-native-demo",
-                Icon::Bolt,
-                ACCENT_HORIZON,
-                "Build & Load ABI v1 Demo (.so)",
-                kernels.is_empty(),
+                Icon::Play,
+                TEXT_SECONDARY,
+                "Build Legacy ABI v1 Demo (.so)",
+                false,
                 cx.listener(|this, _, window, cx| {
                     this.build_and_load_native_abi_demo(window, cx);
                     cx.notify();
@@ -896,7 +952,7 @@ impl SeisWorkstation {
                         "mojo-new-tpl",
                         Icon::Plus,
                         ACCENT_WELL,
-                        "New .mojo",
+                        "New v3 .mojo",
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.create_custom_mojo_template();
@@ -915,17 +971,6 @@ impl SeisWorkstation {
                         }),
                     )),
             )
-            .child(icon_action_button(
-                "mojo-build-v3-demo",
-                Icon::Play,
-                ACCENT_HORIZON,
-                "Build & Mount Plugin ABI v3 Demo (3D + 2D + Flattener)",
-                false,
-                cx.listener(|this, _, window, cx| {
-                    this.build_and_load_native_abi_v3_demo(window, cx);
-                    cx.notify();
-                }),
-            ))
             .child(
                 div()
                     .flex()

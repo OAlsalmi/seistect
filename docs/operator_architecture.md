@@ -14,12 +14,12 @@ flowchart TD
     IO["seis-io (VolumeStore, BrickedVolume, BrickedVolumeWriter, VolumeRegistry)"]
     OPS["seis-ops (BrickKernel, GridKernel2D, CancelToken, ProgressReporter, OperatorDag, ABI v3, OperatorRegistry)"]
 
-    ATTRIB["seis-attrib (19 Built-in 3D BrickKernels, wgpu Compute, AttributeEngine)"]
-    INTERP["seis-interp (2D GridKernel2Ds, Gridding, Fault Barriers/Cutoffs, Tracking, RGT, Oracles)"]
+    ATTRIB["seis-attrib (37 Built-in 3D BrickKernels, wgpu Compute, AttributeEngine)"]
+    INTERP["seis-interp (3 2D GridKernel2Ds, Gridding, Fault Barriers/Cutoffs, Tracking, RGT, Oracles)"]
 
-    RUNTIME["seis-runtime (WorkspaceReadView, WorkspaceDelta, Operator, RuntimeCatalog, Multi-Lane JobManager)"]
-    AGENT["seis-agent (WorkspaceKernel, seistect_list_operators, seistect_run_operator, MCP)"]
-    GPUI["seis-gpui (commit_workspace_delta, Footer/Jobs Popover, Operator Catalog UI, LiveBridge)"]
+    RUNTIME["seis-runtime (28 Tier-2 Operators, WorkspaceReadView, WorkspaceDelta, RuntimeCatalog, JobManager)"]
+    AGENT["seis-agent (WorkspaceKernel, Annotated Visual Probes, Evidence Gate, GeologicalStory, MCP Prompts)"]
+    GPUI["seis-gpui (commit_workspace_delta, Footer/Jobs Popover, Operator Catalog UI, Interactive Story Tour, LiveBridge)"]
     MOJO["Native Plugins (.so/.dylib/.dll — Mojo CPU/GPU or C/C++ via ABI v3 or v1/v2 Shim)"]
 
     CORE --> IO
@@ -43,7 +43,7 @@ Once an algorithm is registered in `OperatorRegistry` / `RuntimeCatalog` (from R
 - **Hierarchical staged progress** (`ProgressReporter` / `ProgressScope`, 30 Hz throttled UI updates, throughput `MVox/s`, footer progress bar, and expandable Jobs Popover)
 - **Multi-lane scheduling & panic isolation** (`JobManager`: `ComputeHeavy` serialized FIFO, `InteractiveFast` 3-way concurrent, `IoStreaming` serialized, `catch_unwind` isolation)
 - **Atomic UI commits** (`commit_workspace_delta`: automatic Undo snapshot, upserts, derived `dirty_*` render flags, provenance log, toast, and MCP reply)
-- **Zero-boilerplate discovery**: auto-generated parameter widgets in the **Operator Catalog** panel, dynamic `Ctrl+K` Command Palette entries, tile-fused `OperatorDag` composability, and MCP `seistect_list_operators` / `seistect_run_operator`.
+- **Zero-boilerplate discovery**: auto-generated parameter widgets in the **Operator Catalog** panel (accessible from both the **Attributes** and **Mojo Studio** tabs), dynamic `Ctrl+K` Command Palette entries, non-intrusive **`ⓘ Math & Ref`** formulation/citation popovers (`AlgorithmDoc`), tile-fused `OperatorDag` composability, and MCP `seistect_list_operators` / `seistect_run_operator`.
 
 ---
 
@@ -94,6 +94,7 @@ impl MyGainKernel {
                 execution: ExecutionHint::Pointwise,
                 display: DisplayHints::default(),
                 aliases: vec!["my_gain".into()],
+                doc: None, // Optional inline AlgorithmDoc; built-ins also resolve via seis_ops::docs
             },
         }
     }
@@ -142,7 +143,7 @@ registry.register_brick_kernel(Arc::new(MyGainKernel::new()));
 
 Implement `KernelMeta` + `GridKernel2D` (`crates/seis-ops/src/kernel.rs`) for 2D `[il][xl]` horizon operations (`NaN` = unpicked). The runtime automatically builds and passes an optional continuous `FaultMask2DView<'_>` from all visible 3D `FaultSurface`s, handles Undo checkpointing, and refreshes 2D/3D meshes on commit.
 
-See `HorizonDespikeKernel` and `FaultAwareSurfaceSmoothKernel` in `crates/seis-interp/src/kernels.rs`.
+See `HorizonDespikeKernel`, `FaultAwareSurfaceSmoothKernel`, and `HorizonCurvature2DKernel` in `crates/seis-interp/src/kernels.rs`. Read-only diagnostic surface kernels (`SafetyTier::ReadOnly`) compute curvature/morphometric stats without mutating the horizon's elevation grid.
 
 Register once in `crates/seis-interp/src/kernels.rs`:
 ```rust
@@ -158,7 +159,7 @@ Implement `Operator` (`crates/seis-runtime/src/operator.rs`) directly when an al
 - `plan(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<ExecutionPlan, OpError>` (optional cost/streaming estimator)
 - `execute(&self, req: &OperatorRequest, ws: &WorkspaceReadView, ctx: &ExecContext) -> Result<WorkspaceDelta, OpError>`
 
-See `GridHorizonOperator`, `TrackHorizonOperator`, `FaultCutoffsOperator`, `BuildHorizonRgtOperator`, and `DiscoveryScanOperator` in `crates/seis-runtime/src/builtin_ops.rs`.
+See `crates/seis-runtime/src/builtin_ops.rs`, `extra_ops.rs`, and `phase3_ops.rs` (including Colored Inversion, Ant Tracking, Smooth DTW Well-Tie, Multi-Attribute PCA, Seismic Facies SOM/K-Means, and Multi-Horizon Global RGT).
 
 Register once in `build_default_catalog` (`crates/seis-runtime/src/builtin_ops.rs`):
 ```rust
@@ -292,12 +293,18 @@ Chained 3D `BrickKernel` pipelines (e.g., `Bandpass -> Envelope -> Custom Gain`,
 
 ---
 
-## 5. Universal MCP Discovery & Execution
+## 5. Agent-First Interpretation Suite, Oracles & MCP Discovery
 
-Autonomous agents automatically discover and invoke every built-in and hot-loaded operator via two core MCP tools (no per-algorithm MCP glue required):
+SeisTect ships **68 built-in operators** (37 3D `BrickKernel`s, 3 2D `GridKernel2D`s, and 28 Tier-2 `Operator`s), all carrying non-intrusive `AlgorithmDoc` formulations and citations (`ⓘ Math & Ref`). Autonomous agents automatically discover and invoke every built-in and hot-loaded operator via two core MCP tools (no per-algorithm MCP glue required):
 
-- **`seistect_list_operators`** (`category?`, `backend?`) — returns canonical IDs, descriptions, input/output ports, available backends, and JSON parameter schemas.
+- **`seistect_list_operators`** (`category?`, `backend?`) — returns canonical IDs, descriptions, input/output ports, available backends, JSON parameter schemas, and mathematical documentation (`doc`: `overview`, `formula`, `interpretation_guide`, `references`).
 - **`seistect_run_operator`** (`operator_id`, `inputs?`, `params?`, `output_name?`, `activate?`, `backend_policy?`) — validates, dispatches onto the live desktop `JobManager` (with footer progress bar, canvas HUD, and Cancel) or headless `WorkspaceKernel`, commits `WorkspaceDelta` atomically, and returns structured JSON results.
+
+### Oracle-Gated Geophysical Interpretation & `GeologicalStory`
+- **Fault vs. Bedding Discrimination (`seis.interp.extract_faults`, `verify_fault_oracle`):** Enforces 3D PCA sheet planarity (`<= 0.40`), minimum dip (`>= 28°`), cross-cutting bedding angle on **both** fault sides, and dip-compensated cross-fault seismic reflector breaks — rejecting dipping reflectors, unconformities, border artifacts, and volumetric salt/noise blobs.
+- **Unconformity-First Continuous Horizons (`seis.interp.auto_stratigraphy`):** Tracks angular unconformities first, then enforces dynamic 3D fault barriers (`DynamicFaultBarrier3D`), unconformity bounds, and O(1) geobody occupancy exclusion (`GeobodyOccupancyGrid`). Every unpicked boundary is explicitly classified (`FaultCutoff`, `UnconformityTruncation`, `OnlapDownlap`, `StratigraphicPinchout`, `BodyContact`, `SurveyEdge`, `LowSnrDropout`), and only compact enclosed conformable `LowSnrDropout` holes are healed.
+- **Falsification-First Detectors & Framework Oracle (`seis.interp.full_survey`, `seis.qc.framework_oracle`, `seistect_verify_framework`):** Dead-mute exclusion and coherent host-rock halo checks prevent false salt/DHI claims on salt-free or AGC volumes; `verify_stratigraphic_framework_oracle` cross-validates faults, horizons, cutoffs, and cross-fault block waveform correlations. Multi-GB volumes execute via Nyquist-safe balanced out-of-core reconnaissance strides (`read_recon_volume`) and lift geometries cleanly to full survey coordinates.
+- **Visual Agent Eyes, Anti-Hallucination Evidence Gate & Story (`seistect_render_visual_probe`, `seistect_manage_story`):** Annotated inline/crossline/Z-slice PNG probes render physical axes, calibrated colorbars, fault intersections, horizon polylines with termination badges, pitch-aware solid geobodies, closures, and wells. Promoting any structure to `Confirmed` requires grounded oracle/probe evidence; `seistect://workspace/story` and MCP workflow prompts (`full_seismic_interpretation`, `qc_and_falsify_interpretation`, `author_geological_story`) expose the structured 5-chapter `GeologicalStory` directly to MCP clients and the interactive GPUI **Geological Story Tour** reader.
 
 ---
 

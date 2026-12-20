@@ -18,14 +18,20 @@ use crate::theme::{
 /// - **Right:** Quick `Display` · `Layers (Ctrl+B)` · `Props (Ctrl+I)` · Unified `Ask (RO) / Edit` Mode · `Agent Co-Pilot (Ctrl+L)`
 impl SeisWorkstation {
     pub fn render_ribbon(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = self.volume.survey();
-        let survey_badge = format!(
-            "{} · {}×{}×{}",
-            self.project.name(),
-            s.n_il(),
-            s.n_xl(),
-            s.n_z()
-        );
+        let survey_badge = if !self.project_selected {
+            "No Project".to_string()
+        } else if !self.has_loaded_volume {
+            format!("{} · Blank", self.project.name())
+        } else {
+            let s = self.volume.survey();
+            format!(
+                "{} · {}×{}×{}",
+                self.project.name(),
+                s.n_il(),
+                s.n_xl(),
+                s.n_z()
+            )
+        };
         let listening = self
             .agent_bridge
             .as_ref()

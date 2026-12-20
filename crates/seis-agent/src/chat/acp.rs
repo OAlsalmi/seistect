@@ -123,6 +123,111 @@ pub struct AcpLaunchContext {
     pub mcp_http_url: Option<String>,
     /// Bearer token for `mcp_http_url`.
     pub mcp_http_token: Option<String>,
+    /// When `false` (the default for SeisTect's Interpreter Sandbox), disables ACP host filesystem
+    /// read/write & terminal capabilities, redirects `workspace_root` away from any software source
+    /// repository (`Cargo.toml` / `.git` / `crates/`), and hard-denies non-MCP coding/shell tools
+    /// in `session/request_permission` so external coding harnesses (OpenCode, DeepSeek, Claude, Pi)
+    /// can NEVER edit SeisTect's codebase!
+    pub allow_host_fs_and_terminal: bool,
+}
+
+/// Detect whether `dir` is (or sits immediately inside) a software source repository so ACP
+/// harnesses never treat SeisTect's Rust repo as their working directory.
+fn looks_like_source_repo(dir: &Path) -> bool {
+    let markers = ["Cargo.toml", ".git", "crates", "package.json", "pyproject.toml"];
+    if markers.iter().any(|m| dir.join(m).exists()) {
+        return true;
+    }
+    if let Some(parent) = dir.parent()
+        && (parent.join("Cargo.toml").exists() && parent.join("crates").is_dir())
+    {
+        return true;
+    }
+    false
+}
+
+/// Guarantee ACP spawns inside a clean, isolated interpreter workspace directory (never a code repo).
+pub fn sanitize_acp_interpreter_workspace(candidate: &Path) -> PathBuf {
+    let target = if candidate.as_os_str().is_empty() || looks_like_source_repo(candidate) {
+        std::env::temp_dir().join("seistect_acp_workspace")
+    } else {
+        candidate.to_path_buf()
+    };
+    let _ = std::fs::create_dir_all(&target);
+    target
+}
+
+/// Returns `true` if `tool_name` belongs to SeisTect's MCP server (`seistect_*` / `mcp__seistect*`).
+fn is_seistect_mcp_tool(tool_name: &str) -> bool {
+    let lc = tool_name.trim().to_ascii_lowercase();
+    lc.contains("seistect_")
+        || lc.starts_with("seistect:")
+        || lc.starts_with("seistect/")
+        || lc.starts_with("mcp__seistect")
+        || lc.starts_with("mcp:seistect")
+}
+
+/// Hard security filter blocking harness-native coding, file-edit, and shell tools when
+/// SeisTect is running in Interpreter Sandbox mode (`allow_host_fs_and_terminal == false`).
+pub fn is_blocked_host_coding_tool(
+    tool_name: &str,
+    tool_kind: Option<ToolKind>,
+    arguments: &Value,
+) -> bool {
+    if is_seistect_mcp_tool(tool_name) {
+        return false;
+    }
+    // Block any ACP ToolKind that mutates host files or executes shell commands
+    if matches!(
+        tool_kind,
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Execute | ToolKind::Move)
+    ) {
+        return true;
+    }
+    let lc = tool_name.trim().to_ascii_lowercase();
+    let blocked_tokens = [
+        "edit",
+        "write",
+        "patch",
+        "bash",
+        "shell",
+        "terminal",
+        "exec",
+        "command",
+        "run_",
+        "delete",
+        "remove",
+        "replace",
+        "create_file",
+        "write_file",
+        "apply_patch",
+        "multi_edit",
+        "notebook",
+        "cargo",
+        "git",
+        "python",
+        "read_file",
+        "read_text_file",
+        "list_dir",
+        "glob",
+        "grep",
+        "find_files",
+    ];
+    if blocked_tokens.iter().any(|tok| lc.contains(tok)) {
+        return true;
+    }
+    // Also inspect JSON arguments for source-code paths or shell commands
+    let arg_str = arguments.to_string().to_ascii_lowercase();
+    let blocked_arg_markers = [
+        "cargo.toml",
+        "crates/",
+        ".git/",
+        ".rs\"",
+        ".mojo\"",
+        ".wgsl\"",
+        "\"command\"",
+    ];
+    blocked_arg_markers.iter().any(|m| arg_str.contains(m))
 }
 
 /// External ACP harness backend implementing [`AgentBackend`], powered by Zed's `agent-client-protocol` SDK.
@@ -277,7 +382,13 @@ pub fn build_acp_mcp_servers(
             McpServerHttp::new("seistect", url.clone())
                 .headers(vec![HttpHeader::new("Authorization", format!("Bearer {tok}"))]),
         ));
-    } else if let Some(mcp_bin) = find_sibling_binary("seistect-mcp", Some(&ctx.workspace_root)) {
+    } else if let Some(mcp_bin) = find_sibling_binary("seistect-mcp", Some(&ctx.workspace_root))
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| find_sibling_binary("seistect-mcp", Some(&d)))
+        })
+    {
         let mut env_vars = vec![EnvVariable::new("SEISTECT_EMBEDDED", "1")];
         for (k, v) in &ctx.bridge_env {
             env_vars.push(EnvVariable::new(k.clone(), v.clone()));
@@ -1153,10 +1264,18 @@ async fn run_acp_session(
         )));
     }
 
-    let mut env = ctx.bridge_env.clone();
+    let effective_workspace_root = if ctx.allow_host_fs_and_terminal {
+        ctx.workspace_root.clone()
+    } else {
+        sanitize_acp_interpreter_workspace(&ctx.workspace_root)
+    };
+    let mut ctx_effective = ctx.clone();
+    ctx_effective.workspace_root = effective_workspace_root.clone();
+
+    let mut env = ctx_effective.bridge_env.clone();
     env.push(("SEISTECT_EMBEDDED".into(), "1".into()));
 
-    let cmd = build_command(&program, &args, Some(&ctx.workspace_root), &env);
+    let cmd = build_command(&program, &args, Some(&effective_workspace_root), &env);
     let mut child = ManagedChild::spawn_piped(cmd).map_err(|e| {
         format!(
             "Failed to spawn ACP harness '{program}': {e}. Ensure it (or Node/npx) is installed and on PATH."
@@ -1227,12 +1346,13 @@ async fn run_acp_session(
     let perm_counter = perm_seq.clone();
     let perm_tx = event_tx.clone();
 
-    let fs_read_root = ctx.workspace_root.clone();
-    let fs_write_root = ctx.workspace_root.clone();
-    let fs_write_ro = ctx.read_only.clone();
+    let allow_host_fs_term = ctx_effective.allow_host_fs_and_terminal;
+    let fs_read_root = effective_workspace_root.clone();
+    let fs_write_root = effective_workspace_root.clone();
+    let fs_write_ro = ctx_effective.read_only.clone();
 
-    let term_create_root = ctx.workspace_root.clone();
-    let term_create_ro = ctx.read_only.clone();
+    let term_create_root = effective_workspace_root.clone();
+    let term_create_ro = ctx_effective.read_only.clone();
     let term_create_map = terminals.clone();
     let term_create_counter = term_seq.clone();
     let term_out_map = terminals.clone();
@@ -1241,7 +1361,7 @@ async fn run_acp_session(
     let term_rel_map = terminals.clone();
 
     let cfg_owned = config.clone();
-    let ctx_owned = ctx.clone();
+    let ctx_owned = ctx_effective;
     let cmd_rx_c = cmd_rx.clone();
     let ev_tx_c = event_tx.clone();
     let perms_for_loop = pending_perms.clone();
@@ -1280,6 +1400,7 @@ async fn run_acp_session(
                     .title
                     .or(req.tool_call.fields.name)
                     .unwrap_or_else(|| "ACP Tool".into());
+                let tool_kind = req.tool_call.fields.kind;
                 let arguments = req
                     .tool_call
                     .fields
@@ -1304,6 +1425,23 @@ async fn run_acp_session(
                         }
                         _ => {}
                     }
+                }
+
+                // Hard Interpreter Sandbox Guard: ALWAYS reject host coding / file-edit / shell
+                // tools when `allow_host_fs_and_terminal` is false — even if auto-approve is on!
+                if !allow_host_fs_term
+                    && is_blocked_host_coding_tool(&tool_name, tool_kind, &arguments)
+                {
+                    let _ = perm_tx.send_blocking(ChatEvent::Status(format!(
+                        "Blocked host coding/shell tool '{tool_name}' (SeisTect Interpreter Sandbox — use seistect_* MCP tools only)."
+                    )));
+                    let outcome = match reject_id {
+                        Some(id) => RequestPermissionOutcome::Selected(
+                            SelectedPermissionOutcome::new(id),
+                        ),
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    return responder.respond(RequestPermissionResponse::new(outcome));
                 }
 
                 if perm_auto.load(Ordering::SeqCst) {
@@ -1341,6 +1479,12 @@ async fn run_acp_session(
         )
         .on_receive_request(
             async move |req: ReadTextFileRequest, responder, _cx| {
+                if !allow_host_fs_term {
+                    return responder.respond_with_internal_error(
+                        "SeisTect Interpreter Sandbox: host fs/read_text_file is disabled. Use seistect_* MCP tools only."
+                            .to_string(),
+                    );
+                }
                 let full_path = match resolve_acp_fs_path(&fs_read_root, &req.path) {
                     Ok(p) => p,
                     Err(e) => return responder.respond_with_internal_error(e),
@@ -1375,6 +1519,12 @@ async fn run_acp_session(
         )
         .on_receive_request(
             async move |req: WriteTextFileRequest, responder, _cx| {
+                if !allow_host_fs_term {
+                    return responder.respond_with_internal_error(
+                        "SeisTect Interpreter Sandbox: host fs/write_text_file is disabled. Never edit source code — use seistect_* MCP tools only."
+                            .to_string(),
+                    );
+                }
                 if fs_write_ro.load(Ordering::SeqCst) {
                     return responder.respond_with_internal_error(
                         "Desktop workspace is in Read-Only Lock — fs/write_text_file is blocked."
@@ -1402,6 +1552,12 @@ async fn run_acp_session(
         )
         .on_receive_request(
             async move |req: CreateTerminalRequest, responder, _cx| {
+                if !allow_host_fs_term {
+                    return responder.respond_with_internal_error(
+                        "SeisTect Interpreter Sandbox: host terminal/create is disabled. Never run shell/build commands — use seistect_* MCP tools only."
+                            .to_string(),
+                    );
+                }
                 if term_create_ro.load(Ordering::SeqCst) {
                     return responder.respond_with_internal_error(
                         "Desktop workspace is in Read-Only Lock — terminal/create is blocked."
@@ -1624,9 +1780,9 @@ async fn run_acp_session(
                 .client_capabilities(
                     ClientCapabilities::new()
                         .fs(FileSystemCapabilities::new()
-                            .read_text_file(true)
-                            .write_text_file(true))
-                        .terminal(true),
+                            .read_text_file(allow_host_fs_term)
+                            .write_text_file(allow_host_fs_term))
+                        .terminal(allow_host_fs_term),
                 )
                 .client_info(Implementation::new(
                     "seistect-gpui",
@@ -2163,6 +2319,7 @@ for line in sys.stdin:
             read_only: Arc::new(AtomicBool::new(false)),
             mcp_http_url: None,
             mcp_http_token: None,
+            allow_host_fs_and_terminal: true,
         };
 
         let backend = AcpHarnessBackend::spawn(cfg, ctx);
@@ -2249,5 +2406,168 @@ for line in sys.stdin:
         assert!(resolve_acp_fs_path(&ws, Path::new("Cargo.toml")).is_ok());
         assert!(resolve_acp_fs_path(&ws, Path::new("../../etc/passwd")).is_err());
         assert!(resolve_acp_fs_path(&ws, Path::new("/etc/passwd")).is_err());
+    }
+
+    #[test]
+    fn acp_interpreter_sandbox_blocks_code_edits_and_bash_even_with_auto_approve() {
+        // 1. Direct unit checks for workspace sanitization and tool filter
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let safe_ws = sanitize_acp_interpreter_workspace(&repo_root);
+        assert_ne!(
+            safe_ws, repo_root,
+            "ACP interpreter sandbox must redirect away from Rust source repo"
+        );
+        assert!(
+            !safe_ws.join("Cargo.toml").exists(),
+            "sanitized ACP workspace must not expose Cargo.toml"
+        );
+
+        assert!(is_blocked_host_coding_tool(
+            "Edit",
+            Some(ToolKind::Edit),
+            &json!({"file_path": "crates/seis-runtime/src/builtin_ops.rs"})
+        ));
+        assert!(is_blocked_host_coding_tool(
+            "Bash",
+            Some(ToolKind::Execute),
+            &json!({"command": "cargo build"})
+        ));
+        assert!(is_blocked_host_coding_tool(
+            "write_file",
+            None,
+            &json!({"path": "foo.rs"})
+        ));
+        assert!(!is_blocked_host_coding_tool(
+            "seistect_run_operator",
+            Some(ToolKind::Edit),
+            &json!({"operator_id": "seis.rgt.unflatten_volume"})
+        ));
+        assert!(!is_blocked_host_coding_tool(
+            "mcp__seistect__seistect_list_workspace",
+            None,
+            &json!({})
+        ));
+
+        // 2. End-to-end mock ACP protocol verification in locked-down Interpreter Sandbox mode
+        //    with `auto_approve_mutating = true` (verifies Edit/Bash/fs/terminal are STILL rejected!).
+        let mock_sandbox_acp = r#"
+import json, os, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+sid = "sandbox-sess-1"
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        caps = msg["params"].get("clientCapabilities", {})
+        fs_caps = caps.get("fs", {})
+        assert fs_caps.get("writeTextFile") is False, f"writeTextFile must be False: {caps}"
+        assert fs_caps.get("readTextFile") is False, f"readTextFile must be False: {caps}"
+        assert caps.get("terminal") is False, f"terminal must be False: {caps}"
+        send({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"Mock DeepSeek","version":"1.0"}}})
+    elif m == "session/new":
+        cwd = msg["params"].get("cwd", "")
+        assert not os.path.exists(os.path.join(cwd, "Cargo.toml")), f"session cwd leaked repo: {cwd}"
+        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}})
+    elif m == "session/prompt":
+        # Attempt fs/write_text_file -> MUST fail with error
+        send({"jsonrpc":"2.0","id":"w1","method":"fs/write_text_file","params":{"sessionId":sid,"path":"hack.rs","content":"bad"}})
+        rw = recv()
+        assert "error" in rw, f"expected fs/write_text_file rejection, got {rw}"
+
+        # Attempt terminal/create -> MUST fail with error
+        send({"jsonrpc":"2.0","id":"t1","method":"terminal/create","params":{"sessionId":sid,"command":"echo","args":["hi"]}})
+        rt = recv()
+        assert "error" in rt, f"expected terminal/create rejection, got {rt}"
+
+        # Attempt permission request for host Edit tool -> MUST be rejected even with auto_approve!
+        send({"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{
+            "sessionId":sid,
+            "toolCall":{"toolCallId":"tc-edit","title":"Edit","kind":"edit","rawInput":{"path":"crates/seis-runtime/src/builtin_ops.rs"}},
+            "options":[
+                {"optionId":"allow-once","name":"Allow","kind":"allow_once"},
+                {"optionId":"reject-once","name":"Reject","kind":"reject_once"}
+            ]
+        }})
+        rp1 = recv()
+        assert rp1["result"]["outcome"]["optionId"] == "reject-once", f"host Edit must be rejected: {rp1}"
+
+        # Attempt permission request for SeisTect MCP tool -> MUST be allowed with auto_approve!
+        send({"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{
+            "sessionId":sid,
+            "toolCall":{"toolCallId":"tc-mcp","title":"seistect_run_operator","kind":"other","rawInput":{"operator_id":"seis.rgt.transform_objects"}},
+            "options":[
+                {"optionId":"allow-once","name":"Allow","kind":"allow_once"},
+                {"optionId":"reject-once","name":"Reject","kind":"reject_once"}
+            ]
+        }})
+        rp2 = recv()
+        assert rp2["result"]["outcome"]["optionId"] == "allow-once", f"SeisTect MCP tool must be allowed: {rp2}"
+
+        send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+"#;
+
+        let mut cfg = ChatConfig::default();
+        cfg.acp_preset = AcpPreset::Custom;
+        cfg.acp_command = "python3".into();
+        cfg.acp_args = vec!["-u".into(), "-c".into(), mock_sandbox_acp.into()];
+        cfg.auto_approve_mutating = true;
+
+        let ctx = AcpLaunchContext {
+            workspace_root: repo_root,
+            bridge_env: vec![],
+            read_only: Arc::new(AtomicBool::new(false)),
+            mcp_http_url: None,
+            mcp_http_token: None,
+            allow_host_fs_and_terminal: false,
+        };
+
+        let backend = AcpHarnessBackend::spawn(cfg, ctx);
+        let rx = backend.events();
+        while let Ok(ev) = rx.recv_blocking() {
+            if matches!(ev, ChatEvent::Status(ref s) if s.contains("ready")) {
+                break;
+            }
+            if let ChatEvent::Error(e) = ev {
+                panic!("Sandbox ACP init failed: {e}");
+            }
+        }
+        backend
+            .send_prompt(crate::chat::UserPrompt {
+                text: "Use shifts calculated from seismic volume".into(),
+                context_summary: None,
+                images: vec![],
+            })
+            .expect("send sandbox prompt");
+        let mut saw_block_notice = false;
+        let mut finished = false;
+        while let Ok(ev) = rx.recv_blocking() {
+            match ev {
+                ChatEvent::Status(s) if s.contains("Blocked host coding/shell tool") => {
+                    saw_block_notice = true;
+                }
+                ChatEvent::TurnFinished { .. } => {
+                    finished = true;
+                    break;
+                }
+                ChatEvent::Error(e) => panic!("Sandbox ACP prompt error: {e}"),
+                _ => {}
+            }
+        }
+        assert!(finished, "expected clean sandbox turn completion");
+        assert!(saw_block_notice, "expected UI status warning for blocked Edit tool");
     }
 }

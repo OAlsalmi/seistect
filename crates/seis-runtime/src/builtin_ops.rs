@@ -5,26 +5,29 @@ use std::time::Instant;
 use seis_attrib::{
     WgpuComputeBackend, register_builtin_attribute_kernels, register_wgpu_attribute_kernels,
 };
-use seis_core::{ColormapPreset, TrcKeyZSampling};
+use seis_core::{ColormapPreset, TrcKeyZSampling, VolumeBrick};
 use seis_interp::{
-    GridAlgorithm, GridScope, Horizon3D, HorizonGridConfig, HorizonTracker, SeedPoint, TrackEvent,
-    TrackerConfig, build_horizon_rgt_to_sbrk, grid_horizon, intersect_fault_with_horizon,
-    register_builtin_surface_kernels, run_autonomous_discovery_scan,
+    GridAlgorithm, GridScope, Horizon3D, HorizonGridConfig, HorizonTracker, RgtTransformMapper,
+    RgtUnitsMode, SeedPoint, SeismicTrendInputs, TrackEvent, TrackerConfig, TransformDirection,
+    build_horizon_rgt_to_sbrk, detect_rgt_is_physical, grid_horizon_seismic_guided,
+    intersect_fault_with_horizon, register_builtin_surface_kernels, run_autonomous_discovery_scan,
+    transform_fault_rgt, transform_geobody_rgt, transform_horizon_rgt, transform_pointset_rgt,
+    transform_polygon_rgt, transform_structure_rgt, verify_horizon_oracle,
 };
-use seis_io::{DEFAULT_BRICK_DIM, VolumeRole};
+use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, VolumeRole, VolumeStore};
 use seis_ops::{
     DisplayHints, EnumChoice, ExecContext, ExecutionHint, JobClass, OpError, OperatorCategory,
     OperatorDescriptor, OperatorId, OperatorRegistry, OutputStorage, ParamSpec, PortKind, PortSpec,
-    SafetyTier,
+    SafetyTier, SbrkOutputGuard,
 };
 use serde_json::json;
 
-use crate::operator::{InputBinding, Operator, OperatorRequest, RuntimeCatalog};
+use crate::operator::{ExecutionPlan, InputBinding, Operator, OperatorRequest, RuntimeCatalog};
 use crate::workspace::{DeltaVolumeOutput, UiCommitHints, WorkspaceDelta, WorkspaceReadView};
 
 /// Bridge helper forwarding `ExecContext` cancellation & progress into legacy atomic-based
 /// `seis-interp` algorithms cleanly with zero leaks.
-fn run_with_atomic_bridge<T, F>(ctx: &ExecContext, stage: &str, f: F) -> Result<T, OpError>
+pub(crate) fn run_with_atomic_bridge<T, F>(ctx: &ExecContext, stage: &str, f: F) -> Result<T, OpError>
 where
     F: FnOnce(&AtomicBool, &AtomicU32) -> Result<T, String>,
 {
@@ -59,7 +62,7 @@ where
     res.map_err(OpError::from)
 }
 
-fn find_horizon_in_req<'a>(
+pub(crate) fn find_horizon_in_req<'a>(
     req: &OperatorRequest,
     ws: &'a WorkspaceReadView,
 ) -> Result<&'a Horizon3D, OpError> {
@@ -97,7 +100,7 @@ impl GridHorizonOperator {
                 version: 1,
                 name: "Fault-Aware Horizon Gridding".into(),
                 category: OperatorCategory::Surface,
-                description: "OpendTect/Petrel-grade horizon interpolation (Tensioned Minimum Curvature, Delaunay TIN, or Fault-Aware IDW) with continuous 3D fault barriers and hole-size control.".into(),
+                description: "OpendTect/Petrel-grade fault-aware horizon interpolation: Dip-Guided Seismic-Trend Residual Minimum Curvature (follows 3D SteeringCube dip & locks onto continuous reflectors), Tensioned Minimum Curvature, Delaunay TIN, or Fault-Aware IDW.".into(),
                 safety_tier: SafetyTier::InterpretationEdit,
                 job_class: JobClass::InteractiveFast,
                 inputs: vec![
@@ -134,8 +137,9 @@ impl GridHorizonOperator {
                     ParamSpec::enumeration(
                         "algorithm",
                         "Algorithm",
-                        "minimum_curvature",
+                        "dip_guided_trend",
                         vec![
+                            EnumChoice::new("dip_guided_trend", "Dip-Guided Trend (OpendTect)"),
                             EnumChoice::new("minimum_curvature", "Min Curvature (∇⁴z=0)"),
                             EnumChoice::new("delaunay_tin", "Delaunay TIN"),
                             EnumChoice::new("idw", "Fault-Aware IDW"),
@@ -158,9 +162,42 @@ impl GridHorizonOperator {
                     ParamSpec::float("tension", "Tension", 0.25, 0.05, 0.85),
                     ParamSpec::float("idw_power", "IDW Power", 2.0, 1.0, 6.0).advanced(),
                     ParamSpec::bool("respect_faults", "Respect Fault Barriers", true),
+                    ParamSpec::float("max_fault_tear", "Max Fault Tear", 5.5, 0.5, 50.0)
+                        .with_unit("samples")
+                        .advanced(),
                     ParamSpec::bool("despike_before", "Despike Before Gridding", true),
                     ParamSpec::int("smooth_passes", "Post-Smooth Passes", 0, 0, 10),
-                    ParamSpec::bool("snap_to_seismic", "Snap Filled Cells to Seismic", false),
+                    ParamSpec::bool(
+                        "follow_seismic_trend",
+                        "Follow 3D Seismic Dip Trend",
+                        true,
+                    ),
+                    ParamSpec::bool(
+                        "snap_to_seismic",
+                        "Lock to Continuous Reflector",
+                        true,
+                    ),
+                    ParamSpec::float(
+                        "min_reflector_corr",
+                        "Min Reflector Correlation",
+                        0.58,
+                        0.35,
+                        0.92,
+                    )
+                    .advanced(),
+                    ParamSpec::enumeration(
+                        "snap_event",
+                        "Snap Event Polarity",
+                        "peak",
+                        vec![
+                            EnumChoice::new("peak", "Peak (+)"),
+                            EnumChoice::new("trough", "Trough (-)"),
+                            EnumChoice::new("zero_crossing_pos_neg", "Zero Crossing (+/-)"),
+                            EnumChoice::new("zero_crossing_neg_pos", "Zero Crossing (-/+)"),
+                        ],
+                    )
+                    .advanced(),
+                    ParamSpec::bool("create_copy", "Create Gridded Copy", false).advanced(),
                 ],
                 execution: ExecutionHint::Surface2D,
                 display: DisplayHints {
@@ -170,6 +207,7 @@ impl GridHorizonOperator {
                     accent_hex: Some(0x34d399),
                 },
                 aliases: vec!["grid_horizon".into()],
+                doc: None,
             },
         }
     }
@@ -201,21 +239,37 @@ impl Operator for GridHorizonOperator {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let mut hor = find_horizon_in_req(req, ws)?.clone();
+        let create_copy = p.get_bool("create_copy", false);
+        if create_copy {
+            hor.name = format!("{} (Gridded)", hor.name);
+        }
         let h_name = hor.name.clone();
 
         let max_hole_raw = p.get_usize("max_hole_size", 2500);
+        let snap_event = match p.get_str("snap_event", "peak") {
+            "trough" => TrackEvent::Trough,
+            "zero_crossing" | "zero_crossing_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+            "zero_crossing_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+            _ => TrackEvent::Peak,
+        };
+        let algo = GridAlgorithm::parse(p.get_str("algorithm", "dip_guided_trend"));
+        let follow_trend = p.get_bool("follow_seismic_trend", true)
+            || algo == GridAlgorithm::DipGuidedTrend;
         let cfg = HorizonGridConfig {
-            algorithm: GridAlgorithm::parse(p.get_str("algorithm", "minimum_curvature")),
+            algorithm: algo,
             scope: GridScope::parse(p.get_str("scope", "only_holes")),
             max_hole_size: (max_hole_raw > 0).then_some(max_hole_raw),
             max_search_radius: p.get_f32("max_search_radius", 48.0),
             tension: p.get_f32("tension", 0.25),
             idw_power: p.get_f32("idw_power", 2.0),
             respect_faults: p.get_bool("respect_faults", true),
+            max_fault_tear: p.get_f32("max_fault_tear", 5.5),
             despike_before: p.get_bool("despike_before", true),
             smooth_passes: p.get_usize("smooth_passes", 0),
-            snap_to_seismic: p.get_bool("snap_to_seismic", false),
-            ..Default::default()
+            follow_seismic_trend: follow_trend,
+            snap_to_seismic: p.get_bool("snap_to_seismic", true),
+            snap_event,
+            min_reflector_corr: p.get_f32("min_reflector_corr", 0.58),
         };
 
         let poly = req.inputs.get("polygon").and_then(|b| match b {
@@ -223,26 +277,54 @@ impl Operator for GridHorizonOperator {
             _ => None,
         });
 
-        let snap_brick = if cfg.snap_to_seismic {
+        let full_ok = ws.survey.total_samples() <= 24_000_000;
+        let need_brick = (cfg.snap_to_seismic || cfg.follow_seismic_trend || full_ok) && full_ok;
+        let brick_opt = if need_brick {
             ws.primary_raw_volume()
-                .filter(|v| v.store.survey().total_samples() <= 16_000_000)
                 .map(|v| v.store.read_brick(TrcKeyZSampling::full(&ws.survey)))
         } else {
             None
         };
+        let dip_il_opt = if cfg.follow_seismic_trend && full_ok {
+            ws.volume_by_role(VolumeRole::DipInline)
+                .map(|v| v.store.read_brick(TrcKeyZSampling::full(&ws.survey)))
+        } else {
+            None
+        };
+        let dip_xl_opt = if cfg.follow_seismic_trend && full_ok {
+            ws.volume_by_role(VolumeRole::DipCrossline)
+                .map(|v| v.store.read_brick(TrcKeyZSampling::full(&ws.survey)))
+        } else {
+            None
+        };
+        let coh_opt = if (cfg.follow_seismic_trend || cfg.snap_to_seismic) && full_ok {
+            ws.volume_by_role(VolumeRole::StructureCoherence)
+                .map(|v| v.store.read_brick(TrcKeyZSampling::full(&ws.survey)))
+        } else {
+            None
+        };
+        let trend_in = SeismicTrendInputs {
+            seismic: brick_opt.as_ref(),
+            dip_il: dip_il_opt.as_ref(),
+            dip_xl: dip_xl_opt.as_ref(),
+            coherence: coh_opt.as_ref(),
+        };
 
         let report = run_with_atomic_bridge(ctx, &format!("Gridding {h_name}"), |cb, pu| {
-            grid_horizon(
+            grid_horizon_seismic_guided(
                 &mut hor,
                 &ws.survey,
                 &ws.faults,
                 poly,
-                snap_brick.as_ref(),
+                trend_in,
                 &cfg,
                 Some(cb),
                 Some(pu),
             )
         })?;
+        let oracle = brick_opt
+            .as_ref()
+            .map(|b| verify_horizon_oracle(&hor, b, &ws.survey, &ws.wells, &ws.horizons));
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut delta = WorkspaceDelta::empty(
@@ -251,10 +333,23 @@ impl Operator for GridHorizonOperator {
             self.descriptor.safety_tier,
         );
         delta.upsert_horizons.push(hor);
+        delta.horizon_oracle = oracle.clone();
         delta.elapsed_ms = elapsed_ms;
+        let trend_tag = if report.trend_guided {
+            format!(
+                " · trend-guided (r={:.2}, {} reflector-locked)",
+                report.mean_reflector_corr, report.snapped_cells
+            )
+        } else {
+            String::new()
+        };
         delta.provenance_summary = format!(
-            "Gridded '{h_name}' via {} ({}): +{} cells ({:.1}% coverage, {elapsed_ms:.0} ms)",
-            report.algorithm, report.scope, report.cells_filled, report.coverage_after_pct
+            "Gridded '{h_name}' via {} ({}): +{} cells ({:.1}% coverage, {} fault barriers{trend_tag}, {elapsed_ms:.0} ms)",
+            report.algorithm,
+            report.scope,
+            report.cells_filled,
+            report.coverage_after_pct,
+            report.active_fault_barriers
         );
         delta.ui_hints = UiCommitHints {
             select_horizon_name: Some(h_name.clone()),
@@ -265,7 +360,18 @@ impl Operator for GridHorizonOperator {
             )),
             ..Default::default()
         };
-        delta.report_json = serde_json::to_value(&report).unwrap_or_else(|_| json!({ "ok": true }));
+        delta.report_json = json!({
+            "execution_mode": "live_desktop",
+            "created_copy": create_copy,
+            "report": &report,
+            "oracle": &oracle,
+            "horizon_name": report.horizon_name,
+            "algorithm": report.algorithm,
+            "scope": report.scope,
+            "cells_filled": report.cells_filled,
+            "coverage_after_pct": report.coverage_after_pct,
+            "elapsed_ms": elapsed_ms,
+        });
         Ok(delta)
     }
 }
@@ -319,6 +425,7 @@ impl TrackHorizonOperator {
                 execution: ExecutionHint::GlobalVolume,
                 display: DisplayHints::default(),
                 aliases: vec!["track_horizon".into(), "seed_and_track_horizon".into()],
+                doc: None,
             },
         }
     }
@@ -367,7 +474,13 @@ impl Operator for TrackHorizonOperator {
         ctx.check_cancelled()?;
         load_scope.finish();
 
-        let track_scope = ctx.scope(0.35, 1.0, format!("Tracking {name}"));
+        let track_scope = ctx.scope(0.35, 0.9, format!("Tracking {name}"));
+        let cfg = TrackerConfig {
+            event,
+            min_correlation: min_corr,
+            ..Default::default()
+        };
+        let snapped = HorizonTracker::snap_seed(&brick, seed_il, seed_xl, seed_z, &cfg);
         let mut hor = ws
             .horizon_by_name(&name)
             .cloned()
@@ -377,17 +490,16 @@ impl Operator for TrackHorizonOperator {
         hor.seeds.push(SeedPoint {
             il_idx: seed_il,
             xl_idx: seed_xl,
-            z_idx: seed_z,
+            z_idx: snapped,
         });
-        let cfg = TrackerConfig {
-            event,
-            min_correlation: min_corr,
-            ..Default::default()
-        };
         let tracked =
             HorizonTracker::track_from_seeds_with_faults(&brick, &mut hor, &ws.faults, &cfg);
         ctx.check_cancelled()?;
         track_scope.finish();
+
+        let qc_scope = ctx.scope(0.9, 1.0, format!("Verifying {name} oracle"));
+        let oracle = verify_horizon_oracle(&hor, &brick, &ws.survey, &ws.wells, &ws.horizons);
+        qc_scope.finish();
 
         let pick_count = hor.pick_count();
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -398,21 +510,27 @@ impl Operator for TrackHorizonOperator {
             self.descriptor.safety_tier,
         );
         delta.upsert_horizons.push(hor);
+        delta.horizon_oracle = Some(oracle.clone());
         delta.elapsed_ms = elapsed_ms;
         delta.provenance_summary = format!(
-            "Tracked horizon '{name}' ({tracked} new, {pick_count} total picks, {elapsed_ms:.0} ms)"
+            "Tracked horizon '{name}' ({pick_count} picks, oracle={:.0}%, {elapsed_ms:.0} ms)",
+            oracle.quality_score * 100.0
         );
         delta.ui_hints = UiCommitHints {
             select_horizon_name: Some(name.clone()),
-            focus_grid: Some([seed_il, seed_xl, seed_z.round() as usize]),
+            focus_grid: Some([seed_il, seed_xl, snapped.round().max(0.0) as usize]),
             toast_message: Some(delta.provenance_summary.clone()),
             canvas_summary: Some(format!("Tracked {name} ({pick_count} picks)")),
             ..Default::default()
         };
         delta.report_json = json!({
+            "name": name,
             "horizon": name,
+            "snapped_seed_z": snapped,
+            "pick_count": pick_count,
             "tracked_count": tracked,
             "total_picks": pick_count,
+            "oracle": oracle,
             "elapsed_ms": elapsed_ms,
         });
         Ok(delta)
@@ -458,11 +576,14 @@ impl FaultCutoffsOperator {
                 }],
                 params: vec![
                     ParamSpec::string("horizon_name", "Horizon Name", "", true),
+                    ParamSpec::string("fault_name", "Fault Name (blank=all visible)", "", true)
+                        .advanced(),
                     ParamSpec::bool("save_polygons", "Save Closed Heave Polygons", true),
                 ],
                 execution: ExecutionHint::Surface2D,
                 display: DisplayHints::default(),
                 aliases: vec!["fault_horizon_cutoffs".into(), "fault_cutoffs".into()],
+                doc: None,
             },
         }
     }
@@ -495,15 +616,26 @@ impl Operator for FaultCutoffsOperator {
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let hor = find_horizon_in_req(req, ws)?;
         let save_polygons = p.get_bool("save_polygons", true);
+        let fname = p.get_str("fault_name", "");
+        let target_faults: Vec<&seis_interp::FaultSurface> = if !fname.trim().is_empty() {
+            vec![
+                ws.fault_by_name(fname)
+                    .ok_or_else(|| OpError::MissingInput(format!("Fault '{fname}' not found")))?,
+            ]
+        } else {
+            ws.faults.iter().filter(|f| f.visible).collect()
+        };
 
         let scope = ctx.scope(0.0, 1.0, format!("Intersecting faults with {}", hor.name));
         let mut cutoffs = Vec::new();
         let mut new_polys = Vec::new();
-        let total = ws.faults.len().max(1);
-        for (i, fault) in ws.faults.iter().enumerate() {
+        let mut saved_polygons = Vec::new();
+        let total = target_faults.len().max(1);
+        for (i, fault) in target_faults.iter().enumerate() {
             ctx.check_cancelled()?;
             if let Some(c) = intersect_fault_with_horizon(fault, hor, &ws.survey) {
                 if save_polygons && let Some(poly) = c.to_polygon_3d(fault.color) {
+                    saved_polygons.push(poly.name.clone());
                     new_polys.push(poly);
                 }
                 cutoffs.push(c);
@@ -521,20 +653,28 @@ impl Operator for FaultCutoffsOperator {
         let poly_count = new_polys.len();
         delta.upsert_polygons = new_polys;
         delta.elapsed_ms = elapsed_ms;
-        delta.provenance_summary = format!(
-            "Computed {} fault cutoff(s) on '{}' ({poly_count} heave polygon(s), {elapsed_ms:.0} ms)",
-            cutoffs.len(),
-            hor.name
-        );
+        delta.provenance_summary = if cutoffs.is_empty() {
+            format!("No visible 3D fault planes intersect '{}'", hor.name)
+        } else {
+            format!(
+                "Computed {} fault cutoff(s) on '{}' ({poly_count} heave polygon(s), {elapsed_ms:.0} ms)",
+                cutoffs.len(),
+                hor.name
+            )
+        };
         delta.ui_hints = UiCommitHints {
             toast_message: Some(delta.provenance_summary.clone()),
             canvas_summary: Some(format!("{} fault cutoffs on {}", cutoffs.len(), hor.name)),
+            reveal_new_interp_objects: poly_count > 0,
             ..Default::default()
         };
         delta.report_json = json!({
+            "execution_mode": "live_desktop",
             "horizon": hor.name,
+            "horizon_name": hor.name,
             "cutoff_count": cutoffs.len(),
             "polygons_created": poly_count,
+            "saved_polygons": saved_polygons,
             "cutoffs": cutoffs,
             "elapsed_ms": elapsed_ms,
         });
@@ -577,7 +717,10 @@ impl BuildHorizonRgtOperator {
                     PortSpec::volume_styled("flattened", "Flattened", VolumeRole::Flattened, ColormapPreset::PetrelRwb, true),
                     PortSpec::volume_styled("rgt", "RGT", VolumeRole::RelativeGeologicTime, ColormapPreset::Spectrum, false),
                 ],
-                params: vec![ParamSpec::string("horizon_name", "Reference Horizon", "", true)],
+                params: vec![
+                    ParamSpec::string("horizon_name", "Reference Horizon", "", true),
+                    ParamSpec::bool("open_wheeler", "Open Wheeler View", false),
+                ],
                 execution: ExecutionHint::GlobalVolume,
                 display: DisplayHints {
                     colormap: ColormapPreset::Spectrum,
@@ -586,6 +729,7 @@ impl BuildHorizonRgtOperator {
                     accent_hex: Some(0xf59e0b),
                 },
                 aliases: vec!["build_horizon_rgt".into()],
+                doc: None,
             },
         }
     }
@@ -615,6 +759,8 @@ impl Operator for BuildHorizonRgtOperator {
         ctx: &ExecContext,
     ) -> Result<WorkspaceDelta, OpError> {
         let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let open_wheeler = p.get_bool("open_wheeler", false);
         let ref_hor = find_horizon_in_req(req, ws)?;
         let primary = ws
             .primary_raw_volume()
@@ -633,8 +779,18 @@ impl Operator for BuildHorizonRgtOperator {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
             .collect();
-        let flat_path = dir.join(format!("Flattened_{safe}.sbrk"));
-        let rgt_path = dir.join(format!("RGT_{safe}.sbrk"));
+        let flat_path = dir.join(format!("flattened_{safe}.sbrk"));
+        let rgt_path = dir.join(format!("rgt_{safe}.sbrk"));
+        struct FileCleanupGuard(Option<std::path::PathBuf>);
+        impl Drop for FileCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut flat_guard = FileCleanupGuard(Some(flat_path.clone()));
+        let mut rgt_guard = FileCleanupGuard(Some(rgt_path.clone()));
 
         let res = run_with_atomic_bridge(ctx, &format!("Flattening on {}", ref_hor.name), |cb, pu| {
             build_horizon_rgt_to_sbrk(
@@ -648,6 +804,8 @@ impl Operator for BuildHorizonRgtOperator {
                 Some(pu),
             )
         })?;
+        flat_guard.0 = None;
+        rgt_guard.0 = None;
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut delta = WorkspaceDelta::empty(
@@ -689,11 +847,755 @@ impl Operator for BuildHorizonRgtOperator {
             activate_volume_index: req.activate_output.then_some(0),
             toast_message: Some(delta.provenance_summary.clone()),
             canvas_summary: Some(format!("Horizon RGT ({elapsed_ms:.0} ms)")),
+            open_wheeler_tab: open_wheeler,
             ..Default::default()
         };
+        delta.rgt_oracle = Some(res.report.clone());
         delta.report_json = json!({
             "reference_horizon": res.reference_horizon,
             "rgt_oracle": res.report,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 4b. Inverse RGT / Unflatten Volume Operator (`seis.rgt.unflatten_volume`)
+// =================================================================================================
+
+/// Extract a full-Z sub-column out of a column brick for one `64³` output brick.
+fn extract_col_sub_brick(col: &VolumeBrick, z_start: usize, z_end: usize) -> VolumeBrick {
+    let n_z = z_end.saturating_sub(z_start);
+    let mut out = VolumeBrick::zeros(col.layout.n_il, col.layout.n_xl, n_z);
+    for il in 0..col.layout.n_il {
+        for xl in 0..col.layout.n_xl {
+            let src = col.trace(il, xl);
+            out.trace_mut(il, xl)
+                .copy_from_slice(&src[z_start..z_end]);
+        }
+    }
+    out
+}
+
+fn resolve_trace_volume<'a>(
+    req: &OperatorRequest,
+    ws: &'a WorkspaceReadView,
+    port_key: &str,
+    default_role: Option<VolumeRole>,
+) -> Result<&'a seis_io::VolumeEntry, OpError> {
+    if let Some(b) = req.inputs.get(port_key) {
+        match b {
+            InputBinding::Volume { id } => {
+                return ws
+                    .volume_by_id(seis_io::VolumeId(*id))
+                    .ok_or_else(|| OpError::MissingInput(format!("{port_key} (id={id})")));
+            }
+            InputBinding::VolumeName { name } => {
+                return ws
+                    .volume_by_name(name)
+                    .ok_or_else(|| OpError::MissingInput(format!("{port_key} ('{name}')")));
+            }
+            _ => {
+                return Err(OpError::Validation(format!(
+                    "Port '{port_key}' expects a Volume3D binding"
+                )));
+            }
+        }
+    }
+    if let Some(role) = default_role
+        && let Some(e) = ws.volume_by_role(role)
+    {
+        return Ok(e);
+    }
+    ws.active_volume()
+        .or_else(|| ws.primary_raw_volume())
+        .ok_or_else(|| OpError::MissingInput(port_key.into()))
+}
+
+/// Inverse warp of a flattened-domain volume back into original structural space using the
+/// paired RGT cube (or single-horizon shift field) as the vertical coordinate mapping.
+///
+/// For every original sample `(il, xl, z)` the operator resamples the flattened input volume at
+/// the iso-RGT flat coordinate `u(il, xl, z)`:
+/// `A_orig(il, xl, z) = A_flat(il, xl, u)`, `u = RGT(il, xl, z)` (sample-index units) or
+/// `u = (RGT - z.start) / z.step` (physical-ms RGT created by `seis.rgt.build_horizon_rgt`).
+pub struct UnflattenVolumeOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl UnflattenVolumeOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.rgt.unflatten_volume"),
+                version: 1,
+                name: "Unflatten Volume (Inverse RGT Warp)".into(),
+                category: OperatorCategory::Flattening,
+                description: "Unflattens any flattened-domain volume (seismic, fault likelihood, coherence, etc.) back into original structural Z geometry by inverse vertical warping through the paired RGT cube / vertical shift field.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![
+                    PortSpec::volume("volume", "Flattened Volume").optional_port(),
+                    PortSpec::volume("rgt", "RGT Volume").optional_port(),
+                ],
+                outputs: vec![PortSpec::volume_styled(
+                    "unflattened",
+                    "Unflattened Volume",
+                    VolumeRole::Attribute,
+                    ColormapPreset::Turbo,
+                    false,
+                )],
+                params: vec![ParamSpec::enumeration(
+                    "rgt_units",
+                    "RGT Coordinate Units",
+                    "auto",
+                    vec![
+                        EnumChoice::new("auto", "Auto-detect (physical ms vs sample index)"),
+                        EnumChoice::new("sample_index", "Sample index [0..n_z-1]"),
+                        EnumChoice::new("physical_z", "Physical Z (ms/m; divided by survey z.step)"),
+                    ],
+                )],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints {
+                    colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                    role: VolumeRole::Attribute,
+                    accent_hex: Some(0xf59e0b),
+                },
+                aliases: vec!["unflatten_volume".into(), "unflatten".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for UnflattenVolumeOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for UnflattenVolumeOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
+        let _ = req.params.resolve_against(&self.descriptor.params)?;
+        let input = resolve_trace_volume(req, ws, "volume", None)?;
+        let rgt = resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let dims = |s: &seis_core::SurvInfo| (s.n_il(), s.n_xl(), s.n_z());
+        let expect = (ws.survey.n_il(), ws.survey.n_xl(), ws.survey.n_z());
+        if dims(input.store.survey()) != expect {
+            return Err(OpError::Validation(format!(
+                "Input volume '{}' geometry does not match active survey",
+                input.meta.name
+            )));
+        }
+        if dims(rgt.store.survey()) != expect {
+            return Err(OpError::Validation(format!(
+                "RGT volume '{}' geometry does not match active survey",
+                rgt.meta.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn plan(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+    ) -> Result<ExecutionPlan, OpError> {
+        let _ = req.params.resolve_against(&self.descriptor.params)?;
+        let n_vox = ws.survey.total_samples() as u64;
+        Ok(ExecutionPlan {
+            estimated_ram_bytes: n_vox.saturating_mul(4).min(128 * 1024 * 1024),
+            use_sbrk_streaming: true,
+            total_work_units: Some(n_vox),
+            summary: format!(
+                "Inverse RGT vertical unflatten over {}×{}×{} (streaming columns)",
+                ws.survey.n_il(),
+                ws.survey.n_xl(),
+                ws.survey.n_z()
+            ),
+        })
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let rgt_units_choice = p.get_str("rgt_units", "auto");
+        let input = resolve_trace_volume(req, ws, "volume", None)?;
+        let rgt_entry =
+            resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let survey = ws.survey.clone();
+        let n_il = survey.n_il();
+        let n_xl = survey.n_xl();
+        let n_z = survey.n_z();
+
+        // Robustly detect whether RGT values are physical Z (ms/m) vs sample indices [0..n_z-1]
+        let stats = rgt_entry.store.stats();
+        let units_mode = RgtUnitsMode::parse(rgt_units_choice);
+        let rgt_is_physical = detect_rgt_is_physical(stats.min, stats.max, &survey, units_mode);
+        let z_step = if survey.z.step.abs() > 1e-9 {
+            survey.z.step
+        } else {
+            1.0
+        };
+        let z_start = survey.z.start;
+
+        let output_name = req
+            .output_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{} (Unflattened)", input.meta.name));
+        let safe_stem: String = output_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_stem = safe_stem.trim_matches('_');
+        let safe_stem = if safe_stem.is_empty() {
+            "Unflattened".to_string()
+        } else {
+            safe_stem.to_string()
+        };
+
+        let brick_dim = match &ctx.storage {
+            OutputStorage::BrickedDir { brick_dim, .. } => (*brick_dim).clamp(16, 128),
+            OutputStorage::InMemory => DEFAULT_BRICK_DIM,
+        };
+        let nbi = n_il.div_ceil(brick_dim);
+        let nbx = n_xl.div_ceil(brick_dim);
+        let nbz = n_z.div_ceil(brick_dim);
+
+        let mut guard: Option<SbrkOutputGuard> = None;
+        let mut out_path: Option<std::path::PathBuf> = None;
+        let mut out_mem: Option<VolumeBrick> = None;
+        match &ctx.storage {
+            OutputStorage::BrickedDir { dir, .. } => {
+                std::fs::create_dir_all(dir)?;
+                let path = dir.join(format!("{safe_stem}.sbrk"));
+                guard = Some(SbrkOutputGuard::create(&path, survey.clone(), brick_dim)?);
+                out_path = Some(path);
+            }
+            OutputStorage::InMemory => {
+                out_mem = Some(VolumeBrick::zeros(n_il, n_xl, n_z));
+            }
+        }
+
+        let work_scope = ctx.scope(0.1, 0.92, "Unflattening volume through RGT inverse warp");
+        let total_cols = (nbi * nbx).max(1) as u64;
+        let mut done_cols = 0u64;
+        let mut shift_min = f32::INFINITY;
+        let mut shift_max = f32::NEG_INFINITY;
+        let mut shift_sum = 0.0f64;
+        let mut shift_cnt = 0u64;
+        let mut clamped_samples = 0u64;
+
+        for bi in 0..nbi {
+            for bx in 0..nbx {
+                ctx.check_cancelled()?;
+                let il_start = bi * brick_dim;
+                let il_end = (il_start + brick_dim).min(n_il);
+                let xl_start = bx * brick_dim;
+                let xl_end = (xl_start + brick_dim).min(n_xl);
+                let col_req = TrcKeyZSampling {
+                    il_start,
+                    il_end,
+                    xl_start,
+                    xl_end,
+                    z_start: 0,
+                    z_end: n_z,
+                };
+                let in_col = input.store.read_brick(col_req);
+                let rgt_col = rgt_entry.store.read_brick(col_req);
+                let ni = il_end - il_start;
+                let nx = xl_end - xl_start;
+                let mut out_col = VolumeBrick::zeros(ni, nx, n_z);
+                let z_max_f = (n_z - 1) as f32;
+
+                for li in 0..ni {
+                    for lx in 0..nx {
+                        let src_trc = in_col.trace(li, lx);
+                        let rgt_trc = rgt_col.trace(li, lx);
+                        let dst_trc = out_col.trace_mut(li, lx);
+                        for z in 0..n_z {
+                            let r = rgt_trc[z];
+                            if !r.is_finite() {
+                                dst_trc[z] = 0.0;
+                                continue;
+                            }
+                            let u_raw = if rgt_is_physical {
+                                (r - z_start) / z_step
+                            } else {
+                                r
+                            };
+                            let (u, clamped) = if u_raw < 0.0 {
+                                (0.0, true)
+                            } else if u_raw > z_max_f {
+                                (z_max_f, true)
+                            } else {
+                                (u_raw, false)
+                            };
+                            if clamped {
+                                clamped_samples += 1;
+                            }
+                            let z0 = (u.floor() as usize).min(n_z - 1);
+                            let z1 = (z0 + 1).min(n_z - 1);
+                            let f = (u - z0 as f32).clamp(0.0, 1.0);
+                            dst_trc[z] = src_trc[z0] * (1.0 - f) + src_trc[z1] * f;
+                            let sh = (z as f32) - u;
+                            if sh < shift_min {
+                                shift_min = sh;
+                            }
+                            if sh > shift_max {
+                                shift_max = sh;
+                            }
+                            shift_sum += sh as f64;
+                            shift_cnt += 1;
+                        }
+                    }
+                }
+
+                if let Some(g) = guard.as_mut() {
+                    for bz in 0..nbz {
+                        ctx.check_cancelled()?;
+                        let bz_start = bz * brick_dim;
+                        let bz_end = (bz_start + brick_dim).min(n_z);
+                        let sub = extract_col_sub_brick(&out_col, bz_start, bz_end);
+                        g.write_brick(bi, bx, bz, &sub)?;
+                    }
+                } else if let Some(mem) = out_mem.as_mut() {
+                    for li in 0..ni {
+                        for lx in 0..nx {
+                            mem.trace_mut(il_start + li, xl_start + lx)
+                                .copy_from_slice(out_col.trace(li, lx));
+                        }
+                    }
+                }
+                done_cols += 1;
+                work_scope.set_units(done_cols, total_cols);
+            }
+        }
+        work_scope.finish();
+        ctx.check_cancelled()?;
+
+        let finish_scope = ctx.scope(0.92, 1.0, "Finalizing unflattened volume LOD pyramid");
+        let (store, sbrk_path, storage_label): (
+            Arc<dyn VolumeStore>,
+            Option<std::path::PathBuf>,
+            String,
+        ) = if let Some(g) = guard {
+            let vol = g.finish(&ctx.cancel, &finish_scope)?;
+            (
+                Arc::new(vol),
+                out_path,
+                format!("MMAP {brick_dim}³ SBRK"),
+            )
+        } else {
+            finish_scope.finish();
+            let brick =
+                out_mem.ok_or_else(|| OpError::Io("Unflatten output buffer missing".into()))?;
+            (
+                Arc::new(InMemoryVolume::new(survey.clone(), brick)),
+                None,
+                "RAM".to_string(),
+            )
+        };
+
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        // Avoid overwriting the active Flattened volume role when unflattening a flattened cube
+        let role = if input.meta.role == VolumeRole::Flattened {
+            VolumeRole::Attribute
+        } else {
+            input.meta.role
+        };
+        let default_colormap = if input.meta.role == VolumeRole::Flattened {
+            ColormapPreset::PetrelRwb
+        } else {
+            role.default_colormap()
+        };
+        let symmetric = matches!(input.meta.role, VolumeRole::SeismicRaw | VolumeRole::Flattened);
+        let mean_shift = if shift_cnt > 0 {
+            (shift_sum / shift_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        let shift_min = if shift_min.is_finite() { shift_min } else { 0.0 };
+        let shift_max = if shift_max.is_finite() { shift_max } else { 0.0 };
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        let prov = format!(
+            "Inverse RGT unflatten of '{}' using '{}' ({} RGT units)",
+            input.meta.name,
+            rgt_entry.meta.name,
+            if rgt_is_physical { "physical_z" } else { "sample_index" }
+        );
+        delta.upsert_volumes = vec![DeltaVolumeOutput {
+            port_key: "unflattened".into(),
+            name: output_name.clone(),
+            role,
+            storage_label,
+            provenance: prov.clone(),
+            store,
+            sbrk_path,
+            default_colormap,
+            symmetric,
+        }];
+        delta.elapsed_ms = elapsed_ms;
+        delta.provenance_summary = format!(
+            "Unflattened '{}' -> '{}' via '{}' (shift {:+.2}..{:+.2} samples, {:.1} ms)",
+            input.meta.name, output_name, rgt_entry.meta.name, shift_min, shift_max, elapsed_ms
+        );
+        delta.ui_hints = UiCommitHints {
+            activate_volume_index: req.activate_output.then_some(0),
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!("Unflattened ({elapsed_ms:.0} ms)")),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "input_volume": input.meta.name,
+            "input_volume_id": input.meta.id.0,
+            "rgt_volume": rgt_entry.meta.name,
+            "rgt_volume_id": rgt_entry.meta.id.0,
+            "output_volume": output_name,
+            "rgt_units_mode": if rgt_is_physical { "physical_z" } else { "sample_index" },
+            "rgt_to_flat_samples_scale": if rgt_is_physical { 1.0 / z_step } else { 1.0 },
+            "vertical_shift_samples": {
+                "min": shift_min,
+                "mean": mean_shift,
+                "max": shift_max
+            },
+            "vertical_shift_ms": {
+                "min": shift_min * z_step,
+                "mean": mean_shift * z_step,
+                "max": shift_max * z_step
+            },
+            "clamped_boundary_samples": clamped_samples,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 4c. Flattened ↔ Original Space Interpretation Object Warp (`seis.rgt.transform_objects`)
+// =================================================================================================
+
+/// Warps interpretation objects (Horizons, Faults, 3D Geobodies, Polygons, PointSets, and
+/// GeologicalStructures) cleanly between **Flattened (Wheeler / Stratal)** space and **Original
+/// Structural Space** using the workspace's Relative Geologic Time (RGT) cube.
+pub struct TransformObjectsRgtOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl TransformObjectsRgtOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.rgt.transform_objects"),
+                version: 1,
+                name: "Warp Interps (Flattened ↔ Original Space)".into(),
+                category: OperatorCategory::Flattening,
+                description: "Transforms interpretation objects (Horizons, Faults, watertight 3D Geobodies, Polygons, PointSets, and Structures) between Flattened (Wheeler) space and Original structural space via the paired RGT / shift volume.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::InteractiveFast,
+                inputs: vec![PortSpec::volume("rgt", "RGT Volume").optional_port()],
+                outputs: vec![PortSpec {
+                    key: "report".into(),
+                    label: "Transform Report".into(),
+                    kind: PortKind::ReportJson,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::enumeration(
+                        "direction",
+                        "Transform Direction",
+                        "flattened_to_original",
+                        vec![
+                            EnumChoice::new(
+                                "flattened_to_original",
+                                "Flattened → Original Space (Unflatten)",
+                            ),
+                            EnumChoice::new(
+                                "original_to_flattened",
+                                "Original → Flattened Space (Flatten)",
+                            ),
+                        ],
+                    ),
+                    ParamSpec::enumeration(
+                        "rgt_units",
+                        "RGT Coordinate Units",
+                        "auto",
+                        vec![
+                            EnumChoice::new("auto", "Auto-detect (physical ms/m vs sample index)"),
+                            EnumChoice::new("sample_index", "Sample index [0..n_z-1]"),
+                            EnumChoice::new("physical_z", "Physical Z (ms/m)"),
+                        ],
+                    ),
+                    ParamSpec::string(
+                        "object_types",
+                        "Object Types (all or comma-separated: horizons,faults,geobodies,polygons,point_sets,structures)",
+                        "all",
+                        false,
+                    ),
+                    ParamSpec::string(
+                        "object_names",
+                        "Optional Object Names (comma-separated; empty = all matching)",
+                        "",
+                        false,
+                    )
+                    .advanced(),
+                    ParamSpec::bool(
+                        "create_copy",
+                        "Create Warped Copies (Keep Originals)",
+                        false,
+                    ),
+                ],
+                execution: ExecutionHint::Surface2D,
+                display: DisplayHints {
+                    colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                    role: VolumeRole::Custom,
+                    accent_hex: Some(0x34d399),
+                },
+                aliases: vec![
+                    "transform_objects_rgt".into(),
+                    "unflatten_objects".into(),
+                    "unflatten_interps".into(),
+                ],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for TransformObjectsRgtOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for TransformObjectsRgtOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
+        let _ = req.params.resolve_against(&self.descriptor.params)?;
+        let _ = resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))
+            .map_err(|_| {
+                OpError::MissingInput(
+                    "No RGT volume found in workspace. Run Flattening / Build Horizon RGT / Multi-Horizon RGT first."
+                        .into(),
+                )
+            })?;
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let dir = TransformDirection::parse(p.get_str("direction", "flattened_to_original"));
+        let units = RgtUnitsMode::parse(p.get_str("rgt_units", "auto"));
+        let create_copy = p.get_bool("create_copy", false);
+        let types_raw = p.get_str("object_types", "all").to_ascii_lowercase();
+        let names_raw = p.get_str("object_names", "").trim().to_string();
+
+        let rgt_entry =
+            resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let rgt_store = rgt_entry.store.as_ref();
+        let target_seismic = match dir {
+            TransformDirection::FlattenedToOriginal => ws.primary_raw_volume().map(|v| v.store.as_ref()),
+            TransformDirection::OriginalToFlattened => ws
+                .volume_by_role(VolumeRole::Flattened)
+                .map(|v| v.store.as_ref()),
+        };
+
+        let all_types = types_raw.trim().is_empty() || types_raw.contains("all");
+        let want_type = |key: &str| all_types || types_raw.contains(key);
+        let name_filters: Vec<String> = names_raw
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let want_name = |name: &str| {
+            name_filters.is_empty()
+                || name_filters
+                    .iter()
+                    .any(|f| name.to_ascii_lowercase() == *f)
+        };
+        let suffix = match dir {
+            TransformDirection::FlattenedToOriginal => " (Original)",
+            TransformDirection::OriginalToFlattened => " (Flattened)",
+        };
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        let mut stats_out = Vec::new();
+        let mut mapper = RgtTransformMapper::new(rgt_store, None, units);
+        let scope = ctx.scope(0.0, 1.0, &format!("Warping objects ({})", dir.label()));
+
+        // 1. Horizons (brick-column streamed out-of-core!)
+        if want_type("horizon") {
+            for h in &ws.horizons {
+                ctx.check_cancelled()?;
+                if h.pick_count() == 0 || !want_name(&h.name) {
+                    continue;
+                }
+                let (mut warped, st) =
+                    transform_horizon_rgt(h, rgt_store, target_seismic, dir, units, DEFAULT_BRICK_DIM);
+                if create_copy {
+                    warped.name = format!("{}{suffix}", warped.name);
+                }
+                delta.upsert_horizons.push(warped);
+                stats_out.push(st);
+            }
+        }
+        scope.set_fraction(0.35);
+
+        // 2. Faults
+        if want_type("fault") {
+            for f in &ws.faults {
+                ctx.check_cancelled()?;
+                if f.sticks.is_empty() || !want_name(&f.name) {
+                    continue;
+                }
+                let (mut warped, st) = transform_fault_rgt(f, &mut mapper, dir);
+                if create_copy {
+                    warped.name = format!("{}{suffix}", warped.name);
+                }
+                delta.upsert_faults.push(warped);
+                stats_out.push(st);
+            }
+        }
+        scope.set_fraction(0.55);
+
+        // 3. 3D Geobodies (watertight pull-mask warp!)
+        if want_type("geobody") || want_type("geobodies") || want_type("body") {
+            let mut next_gb_id = ws.next_geobody_id();
+            for gb in &ws.geobodies {
+                ctx.check_cancelled()?;
+                if gb.voxels.is_empty() || !want_name(&gb.name) {
+                    continue;
+                }
+                let (mut warped, st) = transform_geobody_rgt(gb, rgt_store, dir, units);
+                if create_copy {
+                    warped.id = next_gb_id;
+                    next_gb_id += 1;
+                    warped.name = format!("{}{suffix}", warped.name);
+                }
+                delta.upsert_geobodies.push(warped);
+                stats_out.push(st);
+            }
+        }
+        scope.set_fraction(0.75);
+
+        // 4. Polygons
+        if want_type("polygon") {
+            for poly in &ws.polygons {
+                ctx.check_cancelled()?;
+                if poly.vertices.is_empty() || !want_name(&poly.name) {
+                    continue;
+                }
+                let (mut warped, st) = transform_polygon_rgt(poly, &mut mapper, dir);
+                if create_copy {
+                    warped.name = format!("{}{suffix}", warped.name);
+                }
+                delta.upsert_polygons.push(warped);
+                stats_out.push(st);
+            }
+        }
+
+        // 5. PointSets
+        if want_type("point") {
+            for ps in &ws.point_sets {
+                ctx.check_cancelled()?;
+                if ps.points.is_empty() || !want_name(&ps.name) {
+                    continue;
+                }
+                let (mut warped, st) = transform_pointset_rgt(ps, &mut mapper, dir);
+                if create_copy {
+                    warped.name = format!("{}{suffix}", warped.name);
+                }
+                delta.upsert_point_sets.push(warped);
+                stats_out.push(st);
+            }
+        }
+
+        // 6. GeologicalStructures (keeps callouts, spotlight boxes & focus points aligned!)
+        if want_type("structure") && !create_copy {
+            for st in &ws.structures {
+                ctx.check_cancelled()?;
+                if !want_name(&st.name) {
+                    continue;
+                }
+                delta
+                    .upsert_structures
+                    .push(transform_structure_rgt(st, &mut mapper, dir));
+            }
+        }
+        scope.finish();
+
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let total_objs = delta.upsert_horizons.len()
+            + delta.upsert_faults.len()
+            + delta.upsert_geobodies.len()
+            + delta.upsert_polygons.len()
+            + delta.upsert_point_sets.len();
+        delta.elapsed_ms = elapsed_ms;
+        delta.provenance_summary = format!(
+            "Warped {total_objs} interpretation object(s) ({}) via '{}' ({:.0} ms)",
+            dir.label(),
+            rgt_entry.meta.name,
+            elapsed_ms
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!("{} · {total_objs} object(s)", dir.label())),
+            reveal_new_interp_objects: true,
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "direction": dir.as_str(),
+            "rgt_volume": rgt_entry.meta.name,
+            "rgt_is_physical": mapper.rgt_is_physical(),
+            "created_copy": create_copy,
+            "horizons_warped": delta.upsert_horizons.len(),
+            "faults_warped": delta.upsert_faults.len(),
+            "geobodies_warped": delta.upsert_geobodies.len(),
+            "polygons_warped": delta.upsert_polygons.len(),
+            "point_sets_warped": delta.upsert_point_sets.len(),
+            "structures_warped": delta.upsert_structures.len(),
+            "objects": stats_out,
             "elapsed_ms": elapsed_ms,
         });
         Ok(delta)
@@ -733,6 +1635,7 @@ impl DiscoveryScanOperator {
                 execution: ExecutionHint::GlobalVolume,
                 display: DisplayHints::default(),
                 aliases: vec!["discovery_scan".into(), "run_discovery_scan".into()],
+                doc: None,
             },
         }
     }
@@ -798,11 +1701,10 @@ impl Operator for DiscoveryScanOperator {
 }
 
 /// Build the complete default SeisTect [`RuntimeCatalog`] containing:
-/// - All 19 built-in Rust CPU 3D seismic attribute & structural [`seis_ops::BrickKernel`]s
+/// - All 23 built-in Rust CPU 3D seismic attribute, texture, spectral & structural [`seis_ops::BrickKernel`]s
 /// - Optional `wgpu` Compute Shader GPU accelerations under the same canonical IDs
 /// - Built-in 2D surface [`seis_ops::GridKernel2D`]s (`despike`, `fault_smooth`)
-/// - All Tier-2 structural/interpretation [`Operator`]s (`grid_horizon`, `track_horizon`,
-///   `fault_cutoffs`, `build_horizon_rgt`, `discovery_scan`)
+/// - All 20 Tier-2 structural, interpretation, detection, flattening & QC [`Operator`]s
 pub fn build_default_catalog(wgpu_backend: Option<Arc<WgpuComputeBackend>>) -> Arc<RuntimeCatalog> {
     let ops = Arc::new(OperatorRegistry::new());
     register_builtin_attribute_kernels(&ops);
@@ -816,6 +1718,10 @@ pub fn build_default_catalog(wgpu_backend: Option<Arc<WgpuComputeBackend>>) -> A
     catalog.register_operator(Arc::new(TrackHorizonOperator::new()));
     catalog.register_operator(Arc::new(FaultCutoffsOperator::new()));
     catalog.register_operator(Arc::new(BuildHorizonRgtOperator::new()));
+    catalog.register_operator(Arc::new(UnflattenVolumeOperator::new()));
+    catalog.register_operator(Arc::new(TransformObjectsRgtOperator::new()));
     catalog.register_operator(Arc::new(DiscoveryScanOperator::new()));
+    crate::extra_ops::register_extra_operators(&catalog);
+    crate::phase3_ops::register_phase3_operators(&catalog);
     catalog
 }

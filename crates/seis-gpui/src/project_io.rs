@@ -289,6 +289,10 @@ pub struct SavedHorizonMeta {
     pub n_xl: usize,
     pub seeds: Vec<SeedPoint>,
     pub z_grid_rel_path: String,
+    #[serde(default)]
+    pub surface_kind: seis_interp::SurfaceKind,
+    #[serde(default)]
+    pub age_rank: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +384,8 @@ pub fn save_horizons_binary(ws: &ProjectWorkspace, horizons: &[Horizon3D]) -> Re
             n_xl: h.n_xl,
             seeds: h.seeds.clone(),
             z_grid_rel_path: rel,
+            surface_kind: h.surface_kind,
+            age_rank: h.age_rank,
         });
     }
     write_json_atomic(&ws.interp_dir().join("horizons.json"), &metas).map_err(|e| e.to_string())
@@ -416,6 +422,13 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             n_xl: m.n_xl,
             z_grid,
             seeds: m.seeds,
+            surface_kind: m.surface_kind,
+            age_rank: m.age_rank,
+            confidence_grid: Vec::new(),
+            provenance_grid: Vec::new(),
+            termination_grid: Vec::new(),
+            termination_labels: Vec::new(),
+            termination_ref_ids: Vec::new(),
         });
     }
     Ok(out)
@@ -706,6 +719,13 @@ impl SeisWorkstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.project_selected || self.project.is_unassigned() {
+            self.push_toast(
+                ToastLevel::Error,
+                "Select or create a .seistect project before importing SEG-Y",
+            );
+            return;
+        }
         let vol_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -787,7 +807,11 @@ impl SeisWorkstation {
                                 res.textual_header,
                                 msg.clone(),
                             );
-                            this.has_unsaved_changes = true;
+                            if !this.project.is_scratch() {
+                                let _ = this.save_project_to_workspace();
+                            } else {
+                                this.has_unsaved_changes = true;
+                            }
                             this.push_toast(ToastLevel::Success, msg);
                         }
                         Err(e) => {
@@ -906,19 +930,22 @@ impl SeisWorkstation {
 
     pub fn build_project_manifest(&self) -> ProjectManifest {
         let now = unix_now();
-        let volumes: Vec<SavedVolumeEntry> = self
-            .volumes
-            .entries()
-            .iter()
-            .map(|e| SavedVolumeEntry {
-                id: e.meta.id.0,
-                name: e.meta.name.clone(),
-                role: e.meta.role,
-                storage_label: e.meta.storage_label.clone(),
-                provenance: e.meta.provenance.clone(),
-                backing: e.meta.backing.clone(),
-            })
-            .collect();
+        let volumes: Vec<SavedVolumeEntry> = if self.has_loaded_volume {
+            self.volumes
+                .entries()
+                .iter()
+                .map(|e| SavedVolumeEntry {
+                    id: e.meta.id.0,
+                    name: e.meta.name.clone(),
+                    role: e.meta.role,
+                    storage_label: e.meta.storage_label.clone(),
+                    provenance: e.meta.provenance.clone(),
+                    backing: e.meta.backing.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let extra_slices: Vec<SavedExtraSlice> = self
             .extra_slices
             .iter()
@@ -997,11 +1024,18 @@ impl SeisWorkstation {
     /// Save the entire project (volumes as `.sbrk`, binary horizons, interp JSON, full window layout,
     /// Agent Chat history, and provenance) into the active `self.project` working directory.
     pub fn save_project_to_workspace(&mut self) -> Result<String, String> {
+        if self.project.is_unassigned() {
+            return Err("No project selected".to_string());
+        }
         self.sync_runtime_into_active_tab();
         self.project.ensure_dirs().map_err(|e| e.to_string())?;
 
         // 1. Ensure every RAM-backed volume is persisted as an immutable `.sbrk` inside `volumes/`
-        let flushed = self.flush_memory_volumes_to_project()?;
+        let flushed = if self.has_loaded_volume {
+            self.flush_memory_volumes_to_project()?
+        } else {
+            0
+        };
 
         // 2. Write binary horizons + interpretation JSON files
         save_horizons_binary(&self.project, &self.horizons)?;
@@ -1039,6 +1073,10 @@ impl SeisWorkstation {
             &self.synthesis,
         )
         .map_err(|e| e.to_string())?;
+        if let Some(ref story) = self.synthesis.story {
+            write_json_atomic(&self.project.interp_dir().join("story.json"), story)
+                .map_err(|e| e.to_string())?;
+        }
 
         // 3. Write Agent Chat history + provenance log
         save_chat_history(&self.project, &self.agent_chat.messages)?;
@@ -1060,13 +1098,22 @@ impl SeisWorkstation {
         self.last_autosave_at = Some(std::time::Instant::now());
 
         if !self.project.is_scratch() {
-            let s = self.volume.survey();
+            let (survey_name, survey_dims, volume_count) = if self.has_loaded_volume {
+                let s = self.volume.survey();
+                (
+                    s.name.clone(),
+                    [s.n_il(), s.n_xl(), s.n_z()],
+                    self.volumes.len(),
+                )
+            } else {
+                ("Empty Project".to_string(), [0, 0, 0], 0)
+            };
             record_recent_project(RecentProjectEntry {
                 name: self.project.name().to_string(),
                 path: self.project.root().to_path_buf(),
-                survey_name: s.name.clone(),
-                survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
-                volume_count: self.volumes.len(),
+                survey_name,
+                survey_dims,
+                volume_count,
                 last_opened_unix: unix_now(),
             });
             self.recent_projects = load_recent_projects();
@@ -1160,7 +1207,8 @@ impl SeisWorkstation {
             }
         }
 
-        if loaded_vols.is_empty() {
+        let is_blank_project = manifest.volumes.is_empty();
+        if !is_blank_project && loaded_vols.is_empty() {
             return Err(format!(
                 "Could not open any volume in project '{}': {}",
                 manifest.name,
@@ -1168,44 +1216,58 @@ impl SeisWorkstation {
             ));
         }
 
-        let (first_meta, first_store) = loaded_vols.remove(0);
-        let mut reg = VolumeRegistry::new_with_backing(
-            first_meta.name,
-            first_meta.role,
-            first_meta.storage_label,
-            first_meta.provenance,
-            first_meta.backing,
-            first_store,
-        );
-        // Preserve exact VolumeId if first entry wasn't 0
-        if first_meta.id != 0 {
-            let e0 = reg.entries()[0].clone();
-            reg.insert_restored(
-                VolumeId(first_meta.id),
-                e0.meta.name,
-                e0.meta.role,
-                e0.meta.storage_label,
-                e0.meta.provenance,
-                e0.meta.backing,
-                e0.store,
+        let reg = if is_blank_project {
+            let placeholder: Arc<dyn VolumeStore> =
+                Arc::from(crate::state::make_placeholder_volume());
+            VolumeRegistry::new_with_backing(
+                "Empty Project",
+                VolumeRole::SeismicRaw,
+                "No Volume",
+                "No seismic volume loaded",
+                VolumeBacking::Memory,
+                placeholder,
+            )
+        } else {
+            let (first_meta, first_store) = loaded_vols.remove(0);
+            let mut reg = VolumeRegistry::new_with_backing(
+                first_meta.name,
+                first_meta.role,
+                first_meta.storage_label,
+                first_meta.provenance,
+                first_meta.backing,
+                first_store,
             );
-        }
-        for (ve, store) in loaded_vols {
-            reg.insert_restored(
-                VolumeId(ve.id),
-                ve.name,
-                ve.role,
-                ve.storage_label,
-                ve.provenance,
-                ve.backing,
-                store,
-            );
-        }
-        let target_active = VolumeId(manifest.active_volume_id);
-        if !reg.set_active(target_active) {
-            let first_id = reg.entries()[0].meta.id;
-            reg.set_active(first_id);
-        }
+            // Preserve exact VolumeId if first entry wasn't 0
+            if first_meta.id != 0 {
+                let e0 = reg.entries()[0].clone();
+                reg.insert_restored(
+                    VolumeId(first_meta.id),
+                    e0.meta.name,
+                    e0.meta.role,
+                    e0.meta.storage_label,
+                    e0.meta.provenance,
+                    e0.meta.backing,
+                    e0.store,
+                );
+            }
+            for (ve, store) in loaded_vols {
+                reg.insert_restored(
+                    VolumeId(ve.id),
+                    ve.name,
+                    ve.role,
+                    ve.storage_label,
+                    ve.provenance,
+                    ve.backing,
+                    store,
+                );
+            }
+            let target_active = VolumeId(manifest.active_volume_id);
+            if !reg.set_active(target_active) {
+                let first_id = reg.entries()[0].meta.id;
+                reg.set_active(first_id);
+            }
+            reg
+        };
 
         // 2. Load binary horizons + interpretation JSON
         let horizons = load_horizons_binary(&ws)?;
@@ -1291,7 +1353,9 @@ impl SeisWorkstation {
         self.pinned_log_wells = manifest.pinned_log_wells;
         self.pinned_log_tracks = manifest.pinned_log_tracks;
 
-        self.horizons = if horizons.is_empty() {
+        self.horizons = if is_blank_project {
+            horizons
+        } else if horizons.is_empty() {
             vec![Horizon3D::new(
                 "Horizon-1",
                 s.n_il(),
@@ -1301,12 +1365,16 @@ impl SeisWorkstation {
         } else {
             horizons
         };
-        self.faults = if faults.is_empty() {
+        self.faults = if is_blank_project {
+            faults
+        } else if faults.is_empty() {
             vec![FaultSurface::new("Fault-1", [0.95, 0.28, 0.72, 0.85])]
         } else {
             faults
         };
-        self.point_sets = if point_sets.is_empty() {
+        self.point_sets = if is_blank_project {
+            point_sets
+        } else if point_sets.is_empty() {
             vec![PointSet3D::new("Picked Points", [0.22, 0.95, 0.88, 1.0])]
         } else {
             point_sets
@@ -1421,6 +1489,7 @@ impl SeisWorkstation {
                 .clamped(s.n_il(), s.n_xl(), s.n_z());
             self.show_interp_grid_box = lay.show_interp_grid_box;
         } else {
+            self.sidebar_open = true;
             self.expanded_wells = vec![true; self.wells.len()];
             self.interp_grid = InterpGridRegion::full_survey(&s);
             self.show_interp_grid_box = false;
@@ -1445,11 +1514,22 @@ impl SeisWorkstation {
         let proj_root = ws.root().to_path_buf();
         let proj_name = ws.name().to_string();
         self.project = ws;
+        self.project_selected = true;
+        self.has_loaded_volume = !is_blank_project;
         self.current_project_path = Some(proj_root.clone());
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
         self.has_unsaved_changes = false;
         self.pending_autosave_recovery = has_autosave;
+
+        if is_blank_project {
+            self.show_inline = false;
+            self.show_crossline = false;
+            self.show_zslice = false;
+            self.show_bbox = false;
+            self.frame_image = None;
+            self.section_2d_images = [None, None, None];
+        }
 
         self.normalize_all_window_vis();
         self.apply_tab_to_runtime(self.active_viz_tab);
@@ -1464,25 +1544,36 @@ impl SeisWorkstation {
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
         self.mark_frame_dirty();
-        self.refresh_all_slices();
+        if !is_blank_project {
+            self.refresh_all_slices();
+        }
 
+        let (recent_survey, recent_dims, recent_vols) = if is_blank_project {
+            ("Empty Project".to_string(), [0, 0, 0], 0)
+        } else {
+            (s.name.clone(), [s.n_il(), s.n_xl(), s.n_z()], self.volumes.len())
+        };
         record_recent_project(RecentProjectEntry {
             name: proj_name.clone(),
             path: proj_root,
-            survey_name: s.name.clone(),
-            survey_dims: [s.n_il(), s.n_xl(), s.n_z()],
-            volume_count: self.volumes.len(),
+            survey_name: recent_survey,
+            survey_dims: recent_dims,
+            volume_count: recent_vols,
             last_opened_unix: unix_now(),
         });
         self.recent_projects = load_recent_projects();
 
-        let mut summary = format!(
-            "Opened project '{proj_name}' ({} vol(s), {} tab(s), {} horizon(s), {} chat msg(s))",
-            self.volumes.len(),
-            self.viz_tabs.len(),
-            self.horizons.len(),
-            self.agent_chat.messages.len(),
-        );
+        let mut summary = if is_blank_project {
+            format!("Opened blank project '{proj_name}' — import a 3D SEG-Y or load a survey to start")
+        } else {
+            format!(
+                "Opened project '{proj_name}' ({} vol(s), {} tab(s), {} horizon(s), {} chat msg(s))",
+                self.volumes.len(),
+                self.viz_tabs.len(),
+                self.horizons.len(),
+                self.agent_chat.messages.len(),
+            )
+        };
         if let Some(lock) = lock_warn {
             summary.push_str(&format!(" · Warning: locked by PID {} on {}", lock.pid, lock.host));
         }
@@ -1494,7 +1585,7 @@ impl SeisWorkstation {
 
     /// Lightweight metadata/layout/interp autosave (`state/autosave.json`) when dirty.
     pub fn write_autosave_snapshot(&mut self) {
-        if !self.has_unsaved_changes || self.project.is_scratch() {
+        if !self.project_selected || !self.has_unsaved_changes || self.project.is_scratch() {
             return;
         }
         self.sync_runtime_into_active_tab();
@@ -1591,6 +1682,286 @@ impl SeisWorkstation {
         self.project.compact_unused_volumes(&active_rels)
     }
 
+    /// Reset the in-memory workstation to a completely empty blank canvas (no loaded volume,
+    /// no interpretations, single blank 3D tab). When `clear_project` is `true`, also releases the
+    /// active project workspace and re-locks the mandatory Project Selection launcher.
+    pub fn reset_to_blank_state(&mut self, clear_project: bool) {
+        let placeholder: Arc<dyn VolumeStore> = Arc::from(crate::state::make_placeholder_volume());
+        let survey = placeholder.survey().clone();
+        self.volumes = VolumeRegistry::new_with_backing(
+            "Empty Project",
+            VolumeRole::SeismicRaw,
+            "No Volume",
+            "No seismic volume loaded",
+            VolumeBacking::Memory,
+            placeholder.clone(),
+        );
+        self.volume = Box::new(SharedVolume(placeholder));
+        self.storage_label = "No Volume".to_string();
+        self.has_loaded_volume = false;
+        self.header_text.clear();
+        self.original_volume_backup = None;
+        self.baked_kernel_label = None;
+        self.flattener_artifacts = None;
+        self.flatten_original_backup = None;
+        self.flatten_display_mode = FlattenDisplayMode::Original;
+        self.engine.invalidate();
+        self.il_idx = 0;
+        self.xl_idx = 0;
+        self.z_idx = 0;
+        self.show_inline = false;
+        self.show_crossline = false;
+        self.show_zslice = false;
+        self.show_bbox = false;
+        self.vol_render.enabled = false;
+        self.extra_slices.clear();
+        self.dirty_extra_slices = false;
+        self.horizons.clear();
+        self.active_horizon = 0;
+        self.faults.clear();
+        self.active_fault = 0;
+        self.point_sets.clear();
+        self.active_pointset = 0;
+        self.polygons.clear();
+        self.active_polygon = 0;
+        self.wells.clear();
+        self.expanded_wells.clear();
+        self.active_well = 0;
+        self.geobodies.clear();
+        self.hypotheses.clear();
+        self.structures.clear();
+        self.synthesis = GeologicalSynthesis::default();
+        self.highlight.clear();
+        self.undo_stack.clear();
+        self.pick_undo_stack.clear();
+        self.pick_redo_stack.clear();
+        self.recent_canvas_pins.clear();
+        self.interp_grid = InterpGridRegion::full_survey(&survey);
+        self.show_interp_grid_box = false;
+        self.log_tie_cache.clear();
+        self.log_synth_cache.clear();
+        self.trace_fft_cache = None;
+        self.spectral_rgb_cache = None;
+        self.well_section_cache_key = None;
+        self.wheeler_cache_key = None;
+        self.wheeler_values = None;
+        self.horizon_contours_cache.clear();
+        self.frame_image = None;
+        self.section_2d_images = [None, None, None];
+        self.tab_caches.clear();
+        self.vol_uploaded_crop = None;
+        self.vol_pool_resident.clear();
+        self.vol_pool_needs_reset = true;
+        self.random_waypoints = crate::state::default_random_waypoints(&survey);
+        self.agent_chat.messages.clear();
+        self.agent_chat.session_gen = self.agent_chat.session_gen.wrapping_add(1);
+        self.agent_chat.pending_permission = None;
+        self.agent_chat.is_streaming = false;
+        self.agent_chat.stopping = false;
+        self.agent_provenance.clear();
+        self.agent_next_seq = 1;
+        self.agent_ops_count = 0;
+        self.viz_tabs = vec![VizWindow::new_3d(
+            1,
+            1,
+            crate::viz_tabs::WindowVisibility::new_empty_3d(0, 0, 0, &[]),
+        )];
+        self.active_viz_tab = 0;
+        self.secondary_viz_tab = None;
+        self.split_left_tab = None;
+        self.split_right_tab = None;
+        self.tile_split_mode = false;
+        self.next_viz_tab_id = 2;
+        self.camera.reset_isometric();
+        self.has_unsaved_changes = false;
+        self.pending_autosave_recovery = false;
+        self.project_created_unix = None;
+
+        if clear_project {
+            self.project = ProjectWorkspace::unassigned();
+            self.project_selected = false;
+            self.current_project_path = None;
+            self.sidebar_open = false;
+            self.inspector_open = false;
+            self.drawer_open = false;
+            self.agent_chat.open = false;
+            self.project_menu_open = false;
+            self.display_menu_open = false;
+            self.new_window_menu_open = false;
+            self.palette_menu_open = false;
+            self.cmd_palette_open = false;
+            self.export_modal_open = false;
+            self.guide_modal_open = false;
+            self.agent_modal_open = false;
+            self.tree_context_menu = None;
+            self.recent_projects = load_recent_projects();
+            self.status_msg = "Select or create a SeisTect project to begin.".to_string();
+        }
+    }
+
+    /// Close the active project cleanly and return to the mandatory Project Selection screen.
+    pub fn close_project_to_launcher(&mut self) {
+        if !self.project.is_scratch() && !self.has_unsaved_changes {
+            let _ = fs::remove_file(self.project.autosave_path());
+        }
+        self.reset_to_blank_state(true);
+    }
+
+    /// Create a brand-new blank named `.seistect` project at `dir`, initialize its manifest on
+    /// disk immediately, unlock the workspace, and open the blank canvas ready for data import.
+    pub fn create_blank_project_at(&mut self, dir: PathBuf) -> Result<String, String> {
+        let ws = ProjectWorkspace::create_at(&dir, None)
+            .map_err(|e| format!("Failed creating project folder: {e}"))?;
+        self.reset_to_blank_state(false);
+        self.project = ws;
+        self.project_selected = true;
+        self.sidebar_open = true;
+        self.current_project_path = Some(self.project.root().to_path_buf());
+        self.save_project_to_workspace()?;
+        let msg = format!(
+            "Created blank project '{}' -> {}",
+            self.project.name(),
+            self.project.root().display()
+        );
+        self.status_msg = format!(
+            "Project '{}' ready — import a 3D SEG-Y or load a survey to begin.",
+            self.project.name()
+        );
+        Ok(msg)
+    }
+
+    /// Prompt the user for a destination `.seistect` directory and create a new blank project.
+    pub fn create_blank_project_dialog(&mut self) -> bool {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Create New SeisTect Project Folder")
+            .set_file_name("my_survey.seistect")
+            .save_file()
+        {
+            match self.create_blank_project_at(path) {
+                Ok(msg) => {
+                    self.push_toast(ToastLevel::Success, msg);
+                    return true;
+                }
+                Err(err) => {
+                    self.push_toast(ToastLevel::Error, format!("New project failed: {err}"));
+                }
+            }
+        }
+        false
+    }
+
+    /// Pick a 3D SEG-Y file first, then prompt for a dedicated `.seistect` project folder (pre-named
+    /// from the SEG-Y file), create the project on disk, and kick off async bricked import into it.
+    pub fn create_project_from_segy_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(segy_path) = rfd::FileDialog::new()
+            .set_title("Select 3D SEG-Y Volume to Import")
+            .add_filter("SEG-Y Seismic", &["sgy", "segy", "SGY", "SEGY"])
+            .pick_file()
+        else {
+            return;
+        };
+        let stem = segy_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("segy_survey");
+        let suggested = format!("{}.seistect", sanitize_slug(stem));
+        let Some(proj_path) = rfd::FileDialog::new()
+            .set_title("Create SeisTect Project Folder for SEG-Y")
+            .set_file_name(&suggested)
+            .save_file()
+        else {
+            return;
+        };
+        match self.create_blank_project_at(proj_path) {
+            Ok(_) => {
+                self.import_segy_auto_bricked_async(segy_path, window, cx);
+            }
+            Err(err) => {
+                self.push_toast(ToastLevel::Error, format!("New project failed: {err}"));
+            }
+        }
+    }
+
+    /// Create a real `.seistect` project folder on disk and initialize it with Netherlands F3 3D.
+    pub fn create_project_with_f3_dialog(&mut self) -> bool {
+        let Some(proj_path) = rfd::FileDialog::new()
+            .set_title("Create SeisTect Project Folder (F3 Netherlands 3D)")
+            .set_file_name("f3_netherlands_3d.seistect")
+            .save_file()
+        else {
+            return false;
+        };
+        if let Err(err) = self.create_blank_project_at(proj_path) {
+            self.push_toast(ToastLevel::Error, format!("New project failed: {err}"));
+            return false;
+        }
+        self.load_f3_real_dataset();
+        if self.has_loaded_volume {
+            if let Err(err) = self.save_project_to_workspace() {
+                self.push_toast(ToastLevel::Warning, format!("Loaded F3 (save pending): {err}"));
+            } else {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Created project '{}' with F3 Netherlands 3D", self.project.name()),
+                );
+            }
+            true
+        } else {
+            self.push_toast(ToastLevel::Warning, self.status_msg.clone());
+            false
+        }
+    }
+
+    /// Create a real `.seistect` project folder on disk and initialize it with Synthetic Basin 3D.
+    pub fn create_project_with_synthetic_dialog(&mut self) -> bool {
+        let Some(proj_path) = rfd::FileDialog::new()
+            .set_title("Create SeisTect Project Folder (Synthetic Basin 3D)")
+            .set_file_name("synthetic_basin_3d.seistect")
+            .save_file()
+        else {
+            return false;
+        };
+        if let Err(err) = self.create_blank_project_at(proj_path) {
+            self.push_toast(ToastLevel::Error, format!("New project failed: {err}"));
+            return false;
+        }
+        self.reset_synthetic();
+        if let Err(err) = self.save_project_to_workspace() {
+            self.push_toast(
+                ToastLevel::Warning,
+                format!("Loaded Synthetic Basin (save pending): {err}"),
+            );
+        } else {
+            self.push_toast(
+                ToastLevel::Success,
+                format!(
+                    "Created project '{}' with Synthetic Basin 3D",
+                    self.project.name()
+                ),
+            );
+        }
+        true
+    }
+
+    /// Open a specific `.seistect` project path (used by Recent Projects in the Project Launcher).
+    pub fn open_project_by_path(&mut self, dir: PathBuf) -> bool {
+        match self.open_project_from_dir(&dir) {
+            Ok(msg) => {
+                self.push_toast(ToastLevel::Success, msg);
+                true
+            }
+            Err(err) => {
+                self.recent_projects = load_recent_projects();
+                self.push_toast(ToastLevel::Error, format!("Open failed: {err}"));
+                false
+            }
+        }
+    }
+
     /// Save project to its existing working directory, or open Save Project As dialog if scratch.
     pub fn save_project_dialog(&mut self) {
         if !self.project.is_scratch() {
@@ -1605,37 +1976,32 @@ impl SeisWorkstation {
 
     /// Create / save the current workspace as a named `.seistect` project folder.
     pub fn save_project_as_dialog(&mut self) {
-        let suggested = format!(
-            "{}.seistect",
-            sanitize_slug(&self.volume.survey().name)
-        );
+        let base_name = if self.has_loaded_volume {
+            self.volume.survey().name.as_str()
+        } else if !self.project.is_unassigned() {
+            self.project.name()
+        } else {
+            "my_survey"
+        };
+        let suggested = format!("{}.seistect", sanitize_slug(base_name));
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Save SeisTect Project Folder")
             .set_file_name(&suggested)
             .save_file()
         {
             match self.save_project_as_dir(path) {
-                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
+                Ok(msg) => {
+                    self.project_selected = true;
+                    self.push_toast(ToastLevel::Success, msg);
+                }
                 Err(err) => self.push_toast(ToastLevel::Error, format!("Save As failed: {err}")),
             }
         }
     }
 
-    /// Create a brand-new named `.seistect` project working directory (saves active survey into it).
+    /// Create a brand-new empty named `.seistect` project working directory on disk.
     pub fn new_project_dialog(&mut self) {
-        let suggested = format!("{}_project.seistect", sanitize_slug(&self.volume.survey().name));
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("New SeisTect Project Directory")
-            .set_file_name(&suggested)
-            .save_file()
-        {
-            match self.save_project_as_dir(path) {
-                Ok(msg) => self.push_toast(ToastLevel::Success, msg),
-                Err(err) => {
-                    self.push_toast(ToastLevel::Error, format!("New project failed: {err}"))
-                }
-            }
-        }
+        self.create_blank_project_dialog();
     }
 
     /// Open an existing `.seistect` project folder (user can pick the folder directly).
@@ -1779,6 +2145,85 @@ mod tests {
         assert_eq!(reloaded_st[0].kind, "Salt Diapir");
 
         drop(ws);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blank_project_manifest_roundtrip_with_zero_volumes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seistect_blank_proj_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let ws = ProjectWorkspace::create_at(tmp.join("Blank_Study"), None).expect("create blank");
+        let placeholder = crate::state::make_placeholder_volume();
+        let manifest = ProjectManifest {
+            version: PROJECT_MANIFEST_VERSION,
+            name: ws.name().to_string(),
+            created_unix: unix_now(),
+            modified_unix: unix_now(),
+            survey: placeholder.survey().clone(),
+            header_text: String::new(),
+            volumes: Vec::new(),
+            active_volume_id: 0,
+            il_idx: 0,
+            xl_idx: 0,
+            z_idx: 0,
+            z_exaggeration: 1.0,
+            show_bbox: false,
+            smooth_interp: true,
+            primary_attrib: AttributeKind::RawAmplitude,
+            overlay_attrib: AttributeKind::Envelope,
+            overlay_enabled: false,
+            primary_mapper: ColorMapper::default(),
+            overlay_mapper: ColorMapper::default(),
+            vol_render: SavedVolumeRenderParams {
+                enabled: false,
+                deadband: 0.25,
+                density: 1.4,
+                steps: 256,
+                crop_il: [0.0, 1.0],
+                crop_xl: [0.0, 1.0],
+                crop_z: [0.0, 1.0],
+                opacity_mode: VolumeOpacityMode::default(),
+                gradient_weight: 0.0,
+                shadow_strength: 0.22,
+                tricubic: true,
+                empty_space_skipping: true,
+            },
+            extra_slices: Vec::new(),
+            rgb_config: SavedRgbConfig::from_dialog(&RgbBlendDialogState::default()),
+            tracker_cfg: TrackerConfig::default(),
+            dip_guided_tracking: false,
+            random_waypoints: Vec::new(),
+            flattener_params: FlattenerParams::default(),
+            flattener_metrics: None,
+            flatten_display_mode: FlattenDisplayMode::Original,
+            active_horizon: 0,
+            active_fault: 0,
+            active_pointset: 0,
+            active_polygon: 0,
+            active_well: 0,
+            xplot_x_curve: "GR".into(),
+            xplot_y_curve: "RHOB".into(),
+            log_fixed_scale: true,
+            log_wavelet_hz: 28.0,
+            wheeler_cmap: ColormapPreset::SeismicRwb,
+            pinned_log_wells: Vec::new(),
+            pinned_log_tracks: Vec::new(),
+        };
+        write_json_atomic(&ws.manifest_path(), &manifest).expect("write blank manifest");
+        let root = ws.root().to_path_buf();
+        drop(ws);
+
+        let (reopened, lock_warn) = ProjectWorkspace::open(&root).expect("reopen blank project");
+        assert!(lock_warn.is_none());
+        let txt = fs::read_to_string(reopened.manifest_path()).unwrap();
+        let parsed: ProjectManifest = serde_json::from_str(&txt).unwrap();
+        assert_eq!(parsed.name, "Blank_Study");
+        assert!(parsed.volumes.is_empty());
+
+        drop(reopened);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

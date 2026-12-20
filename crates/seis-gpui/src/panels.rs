@@ -711,7 +711,7 @@ impl SeisWorkstation {
                                         false,
                                         cx.listener(move |this, _, _, cx| {
                                             this.active_horizon = hi;
-                                            this.make_active_horizon_surface();
+                                            this.make_active_horizon_surface(cx);
                                             cx.notify();
                                         }),
                                     ))
@@ -723,7 +723,7 @@ impl SeisWorkstation {
                                         false,
                                         cx.listener(move |this, _, _, cx| {
                                             this.active_horizon = hi;
-                                            this.solve_active_horizon_dip_surface();
+                                            this.solve_active_horizon_dip_surface(cx);
                                             cx.notify();
                                         }),
                                     )),
@@ -740,6 +740,24 @@ impl SeisWorkstation {
                                         false,
                                         cx.listener(move |this, _, _, cx| {
                                             this.cycle_horizon_color_mode(hi);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
+                                        "obj-hor-struct-map",
+                                        Icon::Map2D,
+                                        0x34d399,
+                                        "Contour Map",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.active_horizon = hi;
+                                            this.show_horizon_contours = true;
+                                            this.add_map_tab();
+                                            if let Some(tab) = this.active_viz_window_mut() {
+                                                tab.map_mode =
+                                                    crate::viz_tabs::Map2DMode::HorizonStructure;
+                                            }
+                                            this.map_attr_cache_key = None;
                                             cx.notify();
                                         }),
                                     ))
@@ -776,7 +794,8 @@ impl SeisWorkstation {
                                             );
                                         }),
                                     )),
-                            );
+                            )
+                            .child(self.render_contour_controls("obj-hor", cx));
                         root = root.child(h_card);
                     }
                 }
@@ -852,6 +871,54 @@ impl SeisWorkstation {
                         let fname_ask = f.name.clone();
                         let sticks = f.sticks.len();
                         let pts = f.total_points();
+                        let cur_hex = ((f.color[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16
+                            | ((f.color[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8
+                            | (f.color[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                        let mut f_swatches = div().flex().items_center().gap(px(5.));
+                        for (ci, hex) in [
+                            0xf43f5eu32,
+                            0xe879f9,
+                            0xfb923c,
+                            0xfacc15,
+                            0x22d3ee,
+                            0x4ade80,
+                            0xffffff,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            f_swatches = f_swatches.child(
+                                div()
+                                    .id(("flt-col-sw", ci))
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .rounded(px(7.))
+                                    .bg(c(hex))
+                                    .border_1()
+                                    .border_color(if cur_hex == hex {
+                                        rgb(0xffffff)
+                                    } else {
+                                        c(0x0b0e14)
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+                                            let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+                                            let b = (hex & 0xff) as f32 / 255.0;
+                                            if let Some(flt) = this.faults.get_mut(fi) {
+                                                flt.color = [r, g, b, 0.92];
+                                                this.has_unsaved_changes = true;
+                                                this.dirty_interp = true;
+                                                this.dirty_section_2d = true;
+                                                this.mark_frame_dirty();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        }
                         let f_card = card("SELECTED FAULT")
                             .child(
                                 div()
@@ -872,22 +939,43 @@ impl SeisWorkstation {
                                             .child(format!("{sticks} sticks · {pts} pts")),
                                     ),
                             )
-                            .child(icon_action_button(
-                                "obj-flt-ask",
-                                Icon::Bolt,
-                                0xa78bfa,
-                                "✦ Ask Agent about Fault",
-                                false,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.insert_text_into_chat_composer(
-                                        &format!(
-                                            "Evaluate fault \"{fname_ask}\" (index={fi}) throw, dip, and trap sealing from seismic:"
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ));
+                            .child(f_swatches)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.))
+                                    .child(icon_action_button(
+                                        "obj-flt-pick",
+                                        Icon::Fault,
+                                        ACCENT_FAULT,
+                                        "Pick Stick",
+                                        self.interaction_mode == InteractionMode::PickFaultStick,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.active_fault = fi;
+                                            if let Some(flt) = this.faults.get_mut(fi) {
+                                                flt.start_new_stick();
+                                            }
+                                            this.interaction_mode = InteractionMode::PickFaultStick;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(icon_action_button(
+                                        "obj-flt-ask",
+                                        Icon::Bolt,
+                                        0xa78bfa,
+                                        "✦ Ask Agent",
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.insert_text_into_chat_composer(
+                                                &format!(
+                                                    "Evaluate fault \"{fname_ask}\" (index={fi}) throw, dip, and trap sealing from seismic:"
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            );
                         root = root.child(f_card);
                     }
                 }
@@ -1091,6 +1179,40 @@ impl SeisWorkstation {
                 let is_raw = matches!(preset, AttributeKind::RawAmplitude);
                 let selected = is_raw && matches!(self.primary_attrib, AttributeKind::RawAmplitude);
                 let name = preset.display_name().to_string();
+                let doc_op_id =
+                    seis_attrib::attribute_kind_to_operator_call(&preset_c).map(|(id, _)| id.to_string());
+                let mut right_box = div().flex().items_center().gap(px(5.)).child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(c(TEXT_MUTED))
+                        .child(if is_raw {
+                            if selected { "●" } else { "" }
+                        } else {
+                            "Configure →"
+                        }),
+                );
+                if let Some(doc_id) = doc_op_id {
+                    right_box = right_box.child(
+                        div()
+                            .id(("pattr-doc", i))
+                            .px(px(4.))
+                            .py(px(0.5))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(rgba(0x38bdf828)))
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(c(TEXT_MUTED))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.algo_doc_modal_op_id = Some(doc_id.clone());
+                                    cx.notify();
+                                }),
+                            )
+                            .child("ⓘ"),
+                    );
+                }
                 attr_card = attr_card.child(
                     div()
                         .id(("pattr", i))
@@ -1135,16 +1257,7 @@ impl SeisWorkstation {
                             }),
                         )
                         .child(name)
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(c(TEXT_MUTED))
-                                .child(if is_raw {
-                                    if selected { "●" } else { "" }
-                                } else {
-                                    "Configure →"
-                                }),
-                        ),
+                        .child(right_box),
                 );
             }
         }
@@ -1641,6 +1754,7 @@ impl SeisWorkstation {
             .child(vol_card)
             .child(gsd_card)
             .child(attr_card)
+            .child(self.render_operator_runner_card(cx))
             .child(derived_card)
             .child(cmap_card)
             .into_any_element()
@@ -1816,6 +1930,7 @@ impl SeisWorkstation {
                         }),
                     )),
             )
+            .child(self.render_contour_controls("int-hor", cx))
             .child(
                 div()
                     .flex()
@@ -1909,6 +2024,50 @@ impl SeisWorkstation {
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Follow 3D Seismic Trend"),
+                            )
+                            .child(toggle_switch(
+                                "sw-grid-trend",
+                                self.grid_follow_seismic_trend
+                                    || self.grid_algo == seis_interp::GridAlgorithm::DipGuidedTrend,
+                                ACCENT_BLUE,
+                                cx.listener(|this, _, _, cx| {
+                                    this.grid_follow_seismic_trend =
+                                        !this.grid_follow_seismic_trend;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Lock to Continuous Reflector"),
+                            )
+                            .child(toggle_switch(
+                                "sw-grid-snap-refl",
+                                self.grid_snap_to_seismic,
+                                ACCENT_HORIZON,
+                                cx.listener(|this, _, _, cx| {
+                                    this.grid_snap_to_seismic = !this.grid_snap_to_seismic;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .gap(px(5.))
                             .child(icon_action_button(
                                 "btn-grid-horizon",
@@ -1928,7 +2087,7 @@ impl SeisWorkstation {
                                 "Fault Cutoffs",
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    this.compute_fault_cutoffs_for_active_horizon();
+                                    this.compute_fault_cutoffs_for_active_horizon(cx);
                                     cx.notify();
                                 }),
                             )),
@@ -2225,7 +2384,7 @@ impl SeisWorkstation {
                         "Verify Oracles",
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.run_all_geoscientific_oracles();
+                            this.run_all_geoscientific_oracles(cx);
                             cx.notify();
                         }),
                     )),
@@ -2988,7 +3147,7 @@ impl SeisWorkstation {
                 "Run Well-Tie Oracle QC",
                 true,
                 cx.listener(|this, _, _, cx| {
-                    this.run_all_geoscientific_oracles();
+                    this.run_all_geoscientific_oracles(cx);
                     cx.notify();
                 }),
             ))
@@ -3922,58 +4081,151 @@ impl SeisWorkstation {
     }
 
     pub fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let gpu_tag = if self.last_render_px.0 > 0 {
-            format!(
-                "GPU {:.1}ms · {}% ({}×{}){}",
-                self.last_render_ms,
-                self.last_scale_pct,
-                self.last_render_px.0,
-                self.last_render_px.1,
-                if self.last_was_preview { " fast" } else { "" }
-            )
-        } else {
-            "GPU ready".into()
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(px(11.))
+                .bg(c(BORDER_SUBTLE))
+                .flex_shrink_0()
         };
 
-        // Live 3D cursor world X / Y (m) readout when cursor is inside the 3D viewport!
-        let cursor_xy_text: Option<String> = if let Some(h) = self.hovered_hit {
-            let s = self.volume.survey();
-            let w = s.grid_to_world(h.il_f, h.xl_f, h.z_f);
-            Some(format!(
-                "X {:.1} m  Y {:.1} m  Z {:.0} {}",
-                w[0],
-                w[1],
-                w[2],
-                s.z_domain.unit_label()
-            ))
-        } else if let Some((lx, ly)) = self.viewport_cursor_xy {
-            let b = self.viewport_bounds.get();
-            let bw = f32::from(b.size.width).max(1.0);
-            let bh = f32::from(b.size.height).max(1.0);
-            let ndc_x = (lx / bw) * 2.0 - 1.0;
-            let ndc_y = 1.0 - (ly / bh) * 2.0;
-            let (ro, rd) = self.camera.screen_ray(ndc_x, ndc_y, bw / bh);
-            let s = self.volume.survey();
-            let he = s.scene_half_extents(self.z_exaggeration);
-            if rd.y.abs() > 1e-5 {
-                let t = -ro.y / rd.y;
-                if t > 0.0 {
-                    let p = ro + rd * t;
-                    let il_f = ((p.z / he.z.max(1e-4)) * 0.5 + 0.5)
-                        * s.n_il().saturating_sub(1) as f32;
-                    let xl_f = ((p.x / he.x.max(1e-4)) * 0.5 + 0.5)
-                        * s.n_xl().saturating_sub(1) as f32;
-                    let z_f = (s.n_z() / 2) as f32;
-                    let w = s.grid_to_world(il_f, xl_f, z_f);
-                    Some(format!("X {:.1} m  Y {:.1} m", w[0], w[1]))
-                } else {
-                    Some(format!("Cursor X {:.0}  Y {:.0}", lx, ly))
-                }
-            } else {
-                Some(format!("Cursor X {:.0}  Y {:.0}", lx, ly))
-            }
-        } else {
+        // Live 3D cursor world X / Y / Z readout in fixed-width cells so numbers never jitter
+        // or shift neighboring footer items when values cross digit counts or go to zero/idle.
+        let cursor_pill: Option<AnyElement> = if !self.has_loaded_volume {
             None
+        } else {
+            let z_unit = self.volume.survey().z_domain.unit_label();
+            let (lbl_x, val_x, unit_x, lbl_y, val_y, unit_y, val_z, active) =
+                if let Some(h) = self.hovered_hit {
+                    let s = self.volume.survey();
+                    let w = s.grid_to_world(h.il_f, h.xl_f, h.z_f);
+                    (
+                        "X",
+                        format!("{:.1}", w[0]),
+                        "m",
+                        "Y",
+                        format!("{:.1}", w[1]),
+                        "m",
+                        format!("{:.0}", w[2]),
+                        true,
+                    )
+                } else if let Some((lx, ly)) = self.viewport_cursor_xy {
+                    let b = self.viewport_bounds.get();
+                    let bw = f32::from(b.size.width).max(1.0);
+                    let bh = f32::from(b.size.height).max(1.0);
+                    let ndc_x = (lx / bw) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (ly / bh) * 2.0;
+                    let (ro, rd) = self.camera.screen_ray(ndc_x, ndc_y, bw / bh);
+                    let s = self.volume.survey();
+                    let he = s.scene_half_extents(self.z_exaggeration);
+                    if rd.y.abs() > 1e-5 {
+                        let t = -ro.y / rd.y;
+                        if t > 0.0 {
+                            let p = ro + rd * t;
+                            let il_f = ((p.z / he.z.max(1e-4)) * 0.5 + 0.5)
+                                * s.n_il().saturating_sub(1) as f32;
+                            let xl_f = ((p.x / he.x.max(1e-4)) * 0.5 + 0.5)
+                                * s.n_xl().saturating_sub(1) as f32;
+                            let z_f = (s.n_z() / 2) as f32;
+                            let w = s.grid_to_world(il_f, xl_f, z_f);
+                            (
+                                "X",
+                                format!("{:.1}", w[0]),
+                                "m",
+                                "Y",
+                                format!("{:.1}", w[1]),
+                                "m",
+                                "—".to_string(),
+                                true,
+                            )
+                        } else {
+                            (
+                                "X",
+                                format!("{:.0}", lx),
+                                "px",
+                                "Y",
+                                format!("{:.0}", ly),
+                                "px",
+                                "—".to_string(),
+                                true,
+                            )
+                        }
+                    } else {
+                        (
+                            "X",
+                            format!("{:.0}", lx),
+                            "px",
+                            "Y",
+                            format!("{:.0}", ly),
+                            "px",
+                            "—".to_string(),
+                            true,
+                        )
+                    }
+                } else {
+                    (
+                        "X",
+                        "—".to_string(),
+                        "m",
+                        "Y",
+                        "—".to_string(),
+                        "m",
+                        "—".to_string(),
+                        false,
+                    )
+                };
+
+            let val_col = if active { c(0x7dd3fc) } else { c(TEXT_MUTED) };
+            let dim_col = c(TEXT_MUTED);
+            let coord_cell = |lbl: &'static str, val: String, unit: &'static str, vw: f32, uw: f32| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .w(px(9.))
+                            .text_color(dim_col)
+                            .child(lbl),
+                    )
+                    .child(
+                        div()
+                            .w(px(vw))
+                            .flex()
+                            .justify_end()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(val_col)
+                            .child(val),
+                    )
+                    .child(
+                        div()
+                            .w(px(uw))
+                            .text_color(dim_col)
+                            .child(unit),
+                    )
+            };
+
+            Some(
+                div()
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded(px(4.))
+                    .bg(c(0x132033))
+                    .border_1()
+                    .border_color(c(0x284366))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(coord_cell(lbl_x, val_x, unit_x, 66., 15.))
+                    .child(coord_cell(lbl_y, val_y, unit_y, 66., 15.))
+                    .child(coord_cell("Z", val_z, z_unit, 40., 16.))
+                    .into_any_element(),
+            )
         };
 
         let compute_pill: Option<AnyElement> = self.last_compute_info.as_ref().map(|(op, ms)| {
@@ -3991,50 +4243,175 @@ impl SeisWorkstation {
                 .bg(c(0x102b23))
                 .border_1()
                 .border_color(c(0x226652))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
                 .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(c(0x34d399))
-                .child(format!("⚡ {op}: {dur}"))
+                .child(
+                    div()
+                        .max_w(px(130.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(format!("⚡ {op}:")),
+                )
+                .child(
+                    div()
+                        .w(px(50.))
+                        .flex()
+                        .justify_end()
+                        .whitespace_nowrap()
+                        .child(dur),
+                )
                 .into_any_element()
         });
 
-        let mut right_bar = div().flex().items_center().gap(px(8.));
-        if let Some(xy) = cursor_xy_text {
-            right_bar = right_bar.child(
+        let mcp_status = if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
+            if self.agent_read_only { "RO" } else { "Live" }
+        } else {
+            "Off"
+        };
+
+        // Fixed-width GPU telemetry cells so frame time, preview scale %, resolution, and
+        // "fast" preview badge never shift adjacent footer elements.
+        let (gpu_ms_txt, gpu_scale_txt, gpu_res_txt, gpu_fast_txt) = if self.last_render_px.0 > 0 {
+            (
+                format!("{:.1}ms", self.last_render_ms),
+                format!("{}%", self.last_scale_pct),
+                format!("{}×{}", self.last_render_px.0, self.last_render_px.1),
+                if self.last_was_preview { "fast" } else { "" },
+            )
+        } else {
+            ("ready".into(), "—".into(), "—".into(), "")
+        };
+
+        let gpu_group = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_MUTED))
+            .child(div().flex_shrink_0().child("GPU"))
+            .child(
                 div()
-                    .px(px(7.))
-                    .py(px(1.5))
-                    .rounded(px(4.))
-                    .bg(c(0x132033))
-                    .border_1()
-                    .border_color(c(0x284366))
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(c(0x7dd3fc))
-                    .child(xy),
+                    .w(px(48.))
+                    .flex()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(gpu_ms_txt),
+            )
+            .child(div().flex_shrink_0().child("·"))
+            .child(
+                div()
+                    .w(px(32.))
+                    .flex()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(gpu_scale_txt),
+            )
+            .child(
+                div()
+                    .w(px(76.))
+                    .flex()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(format!("({gpu_res_txt})")),
+            )
+            .child(
+                div()
+                    .w(px(26.))
+                    .flex()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .text_color(c(0xfbbf24))
+                    .child(gpu_fast_txt),
             );
+
+        let proj_group = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_MUTED))
+            .child(
+                div()
+                    .max_w(px(120.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(format!("Proj: {}", self.project.name())),
+            )
+            .child(
+                div()
+                    .w(px(7.))
+                    .text_color(c(0xfbbf24))
+                    .child(if self.has_unsaved_changes { "*" } else { "" }),
+            );
+
+        let mcp_group = div()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .flex_shrink_0()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_MUTED))
+            .child("MCP")
+            .child(
+                div()
+                    .w(px(24.))
+                    .whitespace_nowrap()
+                    .child(mcp_status),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .child(format!("({} ops)", self.agent_ops_count)),
+            );
+
+        let storage_group = div()
+            .min_w(px(30.))
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_MUTED))
+            .child(self.storage_label.clone());
+
+        let backend_group = div()
+            .w(px(62.))
+            .flex()
+            .justify_end()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_size(px(10.5))
+            .text_color(c(TEXT_MUTED))
+            .child(self.engine.backend_name().to_string());
+
+        let mut right_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .flex_shrink_0();
+        if let Some(pill) = cursor_pill {
+            right_bar = right_bar.child(pill);
         }
         if let Some(pill) = compute_pill {
             right_bar = right_bar.child(pill);
         }
-        right_bar = right_bar.child(
-            div()
-                .text_size(px(10.5))
-                .text_color(c(TEXT_MUTED))
-                .child(format!(
-                    "Proj: {}{}  ·  MCP {} ({} ops)  ·  {gpu_tag}  ·  {}  ·  {}",
-                    self.project.name(),
-                    if self.has_unsaved_changes { "*" } else { "" },
-                    if self.agent_bridge.as_ref().is_some_and(|b| b.is_listening()) {
-                        if self.agent_read_only { "RO" } else { "Live" }
-                    } else {
-                        "Off"
-                    },
-                    self.agent_ops_count,
-                    self.storage_label,
-                    self.engine.backend_name()
-                )),
-        );
+        right_bar = right_bar
+            .child(proj_group)
+            .child(sep())
+            .child(mcp_group)
+            .child(sep())
+            .child(gpu_group)
+            .child(sep())
+            .child(storage_group)
+            .child(sep())
+            .child(backend_group);
 
         let msg_lc = self.status_msg.to_ascii_lowercase();
         let status_col = if msg_lc.contains("fail")
@@ -4050,6 +4427,8 @@ impl SeisWorkstation {
         };
 
         let mut left_status = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -4057,18 +4436,14 @@ impl SeisWorkstation {
         if let Some((job, extra_pending)) = self.job_manager.footer_summary() {
             let secs = job.elapsed_secs();
             let jid = job.id;
-            let track_w = 112.0f32;
-            let rate_suffix = job
-                .rate_label
-                .as_deref()
-                .map(|r| format!(" · {r}"))
-                .unwrap_or_default();
+            let track_w = 108.0f32;
+            let rate_txt = job.rate_label.clone().unwrap_or_default();
             let stage_display = if job.stage.is_empty() || job.stage == job.label {
                 job.label.clone()
             } else {
                 format!("{} — {}", job.label, job.stage)
             };
-            let (job_text, bar_fill) = if let Some(frac) = job.fraction() {
+            let (pct_txt, bar_fill) = if let Some(frac) = job.fraction() {
                 let pct = job.percent_u32().unwrap_or(0);
                 let fill_w = if frac <= 0.0 {
                     0.0
@@ -4076,7 +4451,7 @@ impl SeisWorkstation {
                     (track_w * frac).max(3.0)
                 };
                 (
-                    format!("{stage_display} · {pct}%{rate_suffix} · {secs:.1}s"),
+                    format!("{pct}%"),
                     div()
                         .absolute()
                         .top_0()
@@ -4092,7 +4467,7 @@ impl SeisWorkstation {
                 let phase = (secs * 0.9) % 2.0;
                 let t = if phase <= 1.0 { phase } else { 2.0 - phase };
                 (
-                    format!("{stage_display} · {secs:.1}s"),
+                    "…".into(),
                     div()
                         .absolute()
                         .top_0()
@@ -4108,6 +4483,7 @@ impl SeisWorkstation {
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                .flex_shrink_0()
                 .px(px(7.))
                 .py(px(1.5))
                 .rounded(px(4.))
@@ -4128,14 +4504,19 @@ impl SeisWorkstation {
                         .w(px(6.))
                         .h(px(6.))
                         .rounded(px(3.))
-                        .bg(c(ACCENT_BLUE)),
+                        .bg(c(ACCENT_BLUE))
+                        .flex_shrink_0(),
                 )
                 .child(
                     div()
+                        .w(px(185.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
                         .text_size(px(10.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(0x93c5fd))
-                        .child(job_text),
+                        .child(stage_display),
                 )
                 .child(
                     div()
@@ -4147,11 +4528,50 @@ impl SeisWorkstation {
                         .border_1()
                         .border_color(rgba(0x60a5fa55))
                         .overflow_hidden()
+                        .flex_shrink_0()
                         .child(bar_fill),
+                )
+                .child(
+                    div()
+                        .w(px(32.))
+                        .flex()
+                        .justify_end()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(0x93c5fd))
+                        .child(pct_txt),
+                )
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex()
+                        .justify_end()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(10.))
+                        .text_color(c(0x93c5fd))
+                        .child(rate_txt),
+                )
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex()
+                        .justify_end()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(10.))
+                        .text_color(c(0x93c5fd))
+                        .child(format!("{secs:.1}s")),
                 );
             if extra_pending > 0 {
                 pill = pill.child(
                     div()
+                        .w(px(24.))
+                        .flex()
+                        .justify_center()
+                        .flex_shrink_0()
                         .px(px(4.))
                         .py(px(0.5))
                         .rounded(px(3.))
@@ -4165,6 +4585,7 @@ impl SeisWorkstation {
             pill = pill.child(
                 div()
                     .id("status-cancel-jm-job-btn")
+                    .flex_shrink_0()
                     .px(px(5.))
                     .py(px(0.5))
                     .rounded(px(3.))
@@ -4188,15 +4609,15 @@ impl SeisWorkstation {
         } else if let Some(job) = &self.active_job {
             let secs = job.started_at.elapsed().as_secs_f32();
             let pct = job.progress_pct.load(std::sync::atomic::Ordering::Relaxed);
-            let track_w = 112.0f32;
-            let (job_text, bar_fill) = if pct <= 100 {
+            let track_w = 108.0f32;
+            let (pct_txt, bar_fill) = if pct <= 100 {
                 let fill_w = if pct == 0 {
                     0.0
                 } else {
                     (track_w * (pct as f32 / 100.0)).max(3.0)
                 };
                 (
-                    format!("{} · {pct}% · {secs:.1}s", job.label),
+                    format!("{pct}%"),
                     div()
                         .absolute()
                         .top_0()
@@ -4213,7 +4634,7 @@ impl SeisWorkstation {
                 let phase = (secs * 0.9) % 2.0;
                 let t = if phase <= 1.0 { phase } else { 2.0 - phase };
                 (
-                    format!("{} · {secs:.1}s", job.label),
+                    "…".into(),
                     div()
                         .absolute()
                         .top_0()
@@ -4229,6 +4650,7 @@ impl SeisWorkstation {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .flex_shrink_0()
                     .px(px(7.))
                     .py(px(1.5))
                     .rounded(px(4.))
@@ -4240,14 +4662,19 @@ impl SeisWorkstation {
                             .w(px(6.))
                             .h(px(6.))
                             .rounded(px(3.))
-                            .bg(c(ACCENT_BLUE)),
+                            .bg(c(ACCENT_BLUE))
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
+                            .w(px(185.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(0x93c5fd))
-                            .child(job_text),
+                            .child(job.label.clone()),
                     )
                     .child(
                         div()
@@ -4259,11 +4686,36 @@ impl SeisWorkstation {
                             .border_1()
                             .border_color(rgba(0x60a5fa55))
                             .overflow_hidden()
+                            .flex_shrink_0()
                             .child(bar_fill),
                     )
                     .child(
                         div()
+                            .w(px(32.))
+                            .flex()
+                            .justify_end()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0x93c5fd))
+                            .child(pct_txt),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex()
+                            .justify_end()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .text_color(c(0x93c5fd))
+                            .child(format!("{secs:.1}s")),
+                    )
+                    .child(
+                        div()
                             .id("status-cancel-job-btn")
+                            .flex_shrink_0()
                             .px(px(5.))
                             .py(px(0.5))
                             .rounded(px(3.))
@@ -4289,6 +4741,7 @@ impl SeisWorkstation {
             left_status = left_status.child(
                 div()
                     .id("status-jobs-history-btn")
+                    .flex_shrink_0()
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(3.))
@@ -4313,6 +4766,7 @@ impl SeisWorkstation {
         if self.has_unsaved_changes {
             left_status = left_status.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(5.))
                     .py(px(1.))
                     .rounded(px(3.))
@@ -4327,12 +4781,15 @@ impl SeisWorkstation {
         }
         left_status = left_status.child(
             div()
+                .flex_1()
+                .min_w_0()
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .text_color(status_col)
                 .child(self.status_msg.clone()),
         );
 
-        div()
+        let mut footer = div()
             .w_full()
             .h(px(26.))
             .px(px(12.))
@@ -4346,8 +4803,15 @@ impl SeisWorkstation {
             .text_size(px(11.))
             .text_color(c(TEXT_MUTED))
             .child(left_status)
-            .child(right_bar)
-            .into_any_element()
+            .child(right_bar);
+        footer
+            .text_style()
+            .get_or_insert_with(Default::default)
+            .font_features = Some(gpui::FontFeatures(std::sync::Arc::new(vec![(
+            "tnum".to_string(),
+            1,
+        )])));
+        footer.into_any_element()
     }
 
     /// Floating severity-styled toast banner (auto-fades after 6s, clickable to dismiss).
@@ -4443,6 +4907,16 @@ impl SeisWorkstation {
                 "Unsaved Changes — Open Project?",
                 "Loading another project file will replace your current unsaved interpretations.",
                 "Open Project",
+            ),
+            crate::state::PendingConfirm::NewProject => (
+                "Unsaved Changes — Create New Project?",
+                "Creating a new blank project will close the current workspace and discard unsaved interpretations. Save first (Ctrl+S) or continue.",
+                "New Project",
+            ),
+            crate::state::PendingConfirm::CloseProject => (
+                "Unsaved Changes — Close Project?",
+                "Returning to the Project Selection screen will discard unsaved interpretations. Save first (Ctrl+S) or continue.",
+                "Close Project",
             ),
             crate::state::PendingConfirm::ClearHorizon(_) => (
                 "Clear Active Horizon?",
@@ -4601,6 +5075,195 @@ impl SeisWorkstation {
                 )
                 .into_any_element(),
         )
+    }
+    /// Compact shared Elevation Contour controls (Toggle + Physical Interval presets + Opacity slider)
+    /// used in both the Horizon Object Properties card and the Interpretation panel.
+    fn render_contour_controls(&self, id_prefix: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let (eff_interval, _, _) = self.effective_contour_params();
+        let unit = self.volume.survey().z_domain.unit_label();
+        let iv_lbl = if (eff_interval - eff_interval.round()).abs() < 0.05 {
+            format!("{:.0} {unit}", eff_interval.round())
+        } else {
+            format!("{eff_interval:.1} {unit}")
+        };
+        let mut box_el = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .pt(px(4.))
+            .border_t_1()
+            .border_color(c(BORDER_SUBTLE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Elevation Contours"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(c(0x131b29))
+                                    .text_size(px(9.))
+                                    .text_color(c(ACCENT_HORIZON))
+                                    .child(if self.contour_interval.is_none() {
+                                        format!("Auto · {iv_lbl}")
+                                    } else {
+                                        iv_lbl
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        (id_prefix, 1usize),
+                        self.show_horizon_contours,
+                        ACCENT_HORIZON,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_horizon_contours = !this.show_horizon_contours;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        if self.show_horizon_contours {
+            let presets: &[(Option<f32>, &str)] = &[
+                (None, "Auto"),
+                (Some(5.0), "5"),
+                (Some(10.0), "10"),
+                (Some(20.0), "20"),
+                (Some(25.0), "25"),
+                (Some(50.0), "50"),
+                (Some(100.0), "100"),
+            ];
+            let mut row = div().flex().flex_wrap().gap(px(3.));
+            for (pi, &(val, lbl)) in presets.iter().enumerate() {
+                let active = match (self.contour_interval, val) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                    _ => false,
+                };
+                row = row.child(
+                    div()
+                        .id((id_prefix, 10 + pi))
+                        .px(px(6.))
+                        .py(px(2.5))
+                        .rounded(px(4.))
+                        .bg(if active { c(ACCENT_HORIZON) } else { c(BG_CONTROL) })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(c(ACCENT_HORIZON))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .cursor_pointer()
+                        .text_size(px(9.5))
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active { rgb(0x0b0e14) } else { c(TEXT_SECONDARY) })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.contour_interval = val;
+                                this.horizon_contours_cache.clear();
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }),
+                        )
+                        .child(lbl),
+                );
+            }
+            let lbl_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Contour Labels"),
+                )
+                .child(div().flex().gap(px(3.)).children(
+                    crate::state::ContourLabelMode::ALL.into_iter().enumerate().map(|(mi, mode)| {
+                        let active = self.contour_label_mode == mode;
+                        div()
+                            .id((id_prefix, 40 + mi))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(if active { c(ACCENT_HORIZON) } else { c(BG_CONTROL) })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(c(ACCENT_HORIZON))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_size(px(9.))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if active { rgb(0x0b0e14) } else { c(TEXT_SECONDARY) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.contour_label_mode = mode;
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(mode.label())
+                    }),
+                ));
+            box_el = box_el.child(row).child(lbl_row).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .child(div().text_color(c(TEXT_SECONDARY)).child("Contour Strength"))
+                            .child(
+                                div()
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(format!("{:.0}%", self.contour_opacity * 100.0)),
+                            ),
+                    )
+                    .child(sleek_slider(
+                        (id_prefix, 2usize),
+                        self.contour_opacity.clamp(0.0, 1.0),
+                        ACCENT_HORIZON,
+                        cx.listener(|this, t: &f32, _, cx| {
+                            this.contour_opacity = t.clamp(0.0, 1.0);
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        box_el.into_any_element()
     }
 }
 

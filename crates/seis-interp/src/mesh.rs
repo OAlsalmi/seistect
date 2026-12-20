@@ -240,11 +240,11 @@ pub fn build_interp_geometry_studio(
             let mi0 = out.mesh_indices.len();
             let l0 = out.line_vertices.len();
             append_fault_geometry(survey, z_exaggeration, f, &mut out);
-            // Emit crisp 3D fault-horizon cutoff traces where this fault cuts visible horizons
+            // Emit crisp 3D fault-horizon cutoff curves where this fault cuts visible horizons
             let cutoff_col = [
-                (f.color[0] * 0.55 + 0.45).min(1.0),
-                (f.color[1] * 0.55 + 0.45).min(1.0),
-                (f.color[2] * 0.55 + 0.45).min(1.0),
+                (f.color[0] * 0.72 + 0.28).min(1.0),
+                (f.color[1] * 0.72 + 0.28).min(1.0),
+                (f.color[2] * 0.72 + 0.28).min(1.0),
                 1.0,
             ];
             for h in horizons {
@@ -252,19 +252,16 @@ pub fn build_interp_geometry_studio(
                     continue;
                 }
                 if let Some(cutoff) = crate::fault::intersect_fault_with_horizon(f, h, survey) {
-                    let lift = Vec3::Y * 0.0025;
-                    for w in cutoff.trace_points.windows(2) {
-                        let a = grid_to_scene(survey, w[0][0], w[0][1], w[0][2], z_exag_val(z_exaggeration)) + lift;
-                        let b = grid_to_scene(survey, w[1][0], w[1][1], w[1][2], z_exag_val(z_exaggeration)) + lift;
-                        out.line_vertices.push(InterpLineVertex {
-                            pos: a.to_array(),
-                            color: cutoff_col,
-                        });
-                        out.line_vertices.push(InterpLineVertex {
-                            pos: b.to_array(),
-                            color: cutoff_col,
-                        });
-                    }
+                    let lift = Vec3::Y * 0.0022;
+                    let pts: Vec<Vec3> = cutoff
+                        .trace_points
+                        .iter()
+                        .map(|p| {
+                            grid_to_scene(survey, p[0], p[1], p[2], z_exag_val(z_exaggeration))
+                                + lift
+                        })
+                        .collect();
+                    append_polyline_tube(&pts, 0.0022, 6, cutoff_col, &mut out);
                 }
             }
             let gref = GeometryRef::Fault(f.name.clone());
@@ -326,7 +323,7 @@ pub fn build_interp_geometry_studio(
         }
     }
 
-    // Crisp 3D intersection contours where horizons & smooth geobodies cut active seismic slices
+    // Crisp 3D intersection curves & tubes where horizons, faults & smooth geobodies cut active seismic slices
     if opts.show_slice_intersections
         && let Some((slice_idx, slice_vis)) = opts.active_slices
     {
@@ -334,6 +331,7 @@ pub fn build_interp_geometry_studio(
             survey,
             z_exaggeration,
             horizons,
+            faults,
             geobodies,
             max_fault_tear,
             slice_idx,
@@ -470,12 +468,14 @@ fn apply_structure_style_to_range(
     }
 }
 
-/// Emit crisp glowing 3D intersection curves where horizons and smooth geobodies cut active seismic slices.
+/// Emit crisp glowing 3D intersection curves & tubes where horizons, faults and smooth geobodies
+/// cut active seismic slices.
 #[allow(clippy::too_many_arguments)]
 fn append_slice_intersection_curves(
     survey: &SurvInfo,
     z_exag: f32,
     horizons: &[Horizon3D],
+    faults: &[FaultSurface],
     geobodies: &[Geobody3D],
     max_tear: f32,
     slice_idx: [usize; 3],
@@ -529,7 +529,46 @@ fn append_slice_intersection_curves(
         }
     }
 
-    // 2. Geobody perimeter contours on active visible Inline, Crossline, and Z slices
+    // 2. Crisp 3D Fault-Plane intersection traces directly on active visible Inline, Crossline & Z slices
+    for flt in faults {
+        if !flt.visible {
+            continue;
+        }
+        let Some(mesh) = flt.build_grid_mesh(8, 24) else {
+            continue;
+        };
+        if mesh.cols < 2 {
+            continue;
+        }
+        let cut_col = [
+            (flt.color[0] * 0.88 + 0.12).min(1.0),
+            (flt.color[1] * 0.88 + 0.12).min(1.0),
+            (flt.color[2] * 0.88 + 0.12).min(1.0),
+            1.0,
+        ];
+        for (ax, idx_v, vis) in [
+            (SliceAxis::Inline, il_idx as f32, show_il),
+            (SliceAxis::Crossline, xl_idx as f32, show_xl),
+            (SliceAxis::ZSlice, z_idx as f32, show_z),
+        ] {
+            if !vis {
+                continue;
+            }
+            let segs = mesh.slice_at_plane_3d(ax, idx_v);
+            if segs.is_empty() {
+                continue;
+            }
+            for chain in crate::fault::chain_3d_segments(&segs, 0.35) {
+                let pts: Vec<Vec3> = chain
+                    .iter()
+                    .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
+                    .collect();
+                append_polyline_tube(&pts, 0.0025, 6, cut_col, out);
+            }
+        }
+    }
+
+    // 3. Geobody perimeter contours on active visible Inline, Crossline, and Z slices
     for gb in geobodies {
         if !gb.visible || gb.voxels.is_empty() {
             continue;
@@ -704,10 +743,12 @@ fn apply_highlight_to_range(
         HighlightVisual::Normal => {}
         HighlightVisual::Highlighted(_accent) => {
             for v in &mut out.mesh_vertices[mesh_start..] {
+                let was_contour_surf = v.color[3] >= 0.85 && v.color[3] < 0.995;
                 v.color[0] = (v.color[0] * 0.85 + 0.18).min(1.0);
                 v.color[1] = (v.color[1] * 0.85 + 0.18).min(1.0);
                 v.color[2] = (v.color[2] * 0.85 + 0.18).min(1.0);
-                v.color[3] = (v.color[3] * 1.15).clamp(0.45, 1.0);
+                let max_a = if was_contour_surf { 0.985 } else { 1.0 };
+                v.color[3] = (v.color[3] * 1.15).clamp(0.45, max_a);
             }
             for v in &mut out.line_vertices[line_start..] {
                 v.color[0] = (v.color[0] * 0.8 + 0.24).min(1.0);
@@ -873,7 +914,12 @@ fn append_horizon_mesh(
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                 }
                 HorizonColorMode::SolidColor => {
-                    [horizon.color[0], horizon.color[1], horizon.color[2], horizon.color[3].max(0.95)]
+                    [
+                        horizon.color[0],
+                        horizon.color[1],
+                        horizon.color[2],
+                        horizon.color[3].clamp(0.95, 0.985),
+                    ]
                 }
                 HorizonColorMode::AmplitudeDraped => {
                     let v = horizon.draped_attr.get(idx_cell).copied().unwrap_or(0.0);
@@ -1124,72 +1170,195 @@ fn recompute_smooth_normals_range(
     }
 }
 
+/// Smooth parallel-transport cylindrical 3D tube along an arbitrary polyline, immune to 1px
+/// WebGPU line-width limits and seismic-slice Z-fighting.
+fn append_polyline_tube(
+    raw_pts: &[Vec3],
+    radius: f32,
+    sides: usize,
+    color: [f32; 4],
+    out: &mut InterpSceneGeometry,
+) {
+    let sides = sides.max(4);
+    let mut pts: Vec<Vec3> = Vec::with_capacity(raw_pts.len());
+    for &p in raw_pts {
+        if pts
+            .last()
+            .is_none_or(|prev| (*prev - p).length_squared() > 1e-10)
+        {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 2 {
+        return;
+    }
+
+    let base = out.mesh_vertices.len() as u32;
+    let mut prev_u = Vec3::ZERO;
+
+    for (i, &p) in pts.iter().enumerate() {
+        let dir = if i == 0 {
+            (pts[1] - p).normalize_or_zero()
+        } else if i + 1 == pts.len() {
+            (p - pts[i - 1]).normalize_or_zero()
+        } else {
+            let d0 = (p - pts[i - 1]).normalize_or_zero();
+            let d1 = (pts[i + 1] - p).normalize_or_zero();
+            let bis = (d0 + d1).normalize_or_zero();
+            if bis.length_squared() > 1e-6 { bis } else { d1 }
+        };
+        let dir = if dir.length_squared() > 1e-6 {
+            dir
+        } else {
+            -Vec3::Y
+        };
+
+        let u = if i == 0 || prev_u.length_squared() < 1e-4 {
+            let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+            dir.cross(ref_v).normalize_or_zero()
+        } else {
+            let proj = prev_u - dir * prev_u.dot(dir);
+            if proj.length_squared() > 1e-6 {
+                proj.normalize()
+            } else {
+                let ref_v = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+                dir.cross(ref_v).normalize_or_zero()
+            }
+        };
+        prev_u = u;
+        let v = dir.cross(u).normalize_or_zero();
+
+        for s in 0..sides {
+            let ang = (s as f32 / sides as f32) * std::f32::consts::TAU;
+            let n = (u * ang.cos() + v * ang.sin()).normalize_or_zero();
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: (p + n * radius).to_array(),
+                normal: n.to_array(),
+                color,
+            });
+        }
+    }
+
+    let sides_u32 = sides as u32;
+    for i in 0..(pts.len() - 1) as u32 {
+        for s in 0..sides_u32 {
+            let sn = (s + 1) % sides_u32;
+            let a = base + i * sides_u32 + s;
+            let b = base + i * sides_u32 + sn;
+            let c = base + (i + 1) * sides_u32 + s;
+            let d = base + (i + 1) * sides_u32 + sn;
+            out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+}
+
 fn append_fault_geometry(
     survey: &SurvInfo,
     z_exag: f32,
     fault: &FaultSurface,
     out: &mut InterpSceneGeometry,
 ) {
-    let stick_col = [fault.color[0], fault.color[1], fault.color[2], 0.92];
-    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.74];
+    // Sleek, crisp fault styling: fine-gauge 3D tubes protrude cleanly off slices (zero Z-fighting)
+    // without bulky pipes or oversized beads.
+    let stick_col = [
+        (fault.color[0] * 0.92 + 0.08).min(1.0),
+        (fault.color[1] * 0.92 + 0.08).min(1.0),
+        (fault.color[2] * 0.92 + 0.08).min(1.0),
+        1.0,
+    ];
+    let pin_col = [
+        (fault.color[0] * 0.80 + 0.20).min(1.0),
+        (fault.color[1] * 0.80 + 0.20).min(1.0),
+        (fault.color[2] * 0.80 + 0.20).min(1.0),
+        1.0,
+    ];
+    let rim_col = [
+        (fault.color[0] * 0.88 + 0.12).min(1.0),
+        (fault.color[1] * 0.88 + 0.12).min(1.0),
+        (fault.color[2] * 0.88 + 0.12).min(1.0),
+        1.0,
+    ];
+    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.70];
 
     // Build strike-ordered, twist-free Catmull-Rom lofted fault grid shared with structural math
     const U_SUBDIVS: usize = 8;
     const V_SEGS: usize = 24;
-    let Some(mesh) = fault.build_grid_mesh(U_SUBDIVS, V_SEGS) else {
-        return;
-    };
+    let mut is_lofted = false;
+    if let Some(mesh) = fault.build_grid_mesh(U_SUBDIVS, V_SEGS) {
+        // 1. Lofted 3D Fault Surface Mesh (emitted first for clean vertex layout)
+        if mesh.cols >= 2 && mesh.rows >= 2 {
+            is_lofted = true;
+            let base_v = out.mesh_vertices.len();
+            let base_i = out.mesh_indices.len();
+            let rows = mesh.rows;
 
-    // Smooth curved stick guide lines
-    for stick_pts in &mesh.ordered_sticks {
-        let scene_pts: Vec<Vec3> = stick_pts
-            .iter()
-            .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
-            .collect();
-        for w in scene_pts.windows(2) {
-            out.line_vertices.push(InterpLineVertex {
-                pos: w[0].to_array(),
-                color: stick_col,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: w[1].to_array(),
-                color: stick_col,
-            });
+            for p in &mesh.points {
+                let sp = grid_to_scene(survey, p[0], p[1], p[2], z_exag);
+                out.mesh_vertices.push(InterpMeshVertex {
+                    pos: sp.to_array(),
+                    normal: [0.0, 1.0, 0.0],
+                    color: surf_col,
+                });
+            }
+            for c_idx in 0..(mesh.cols - 1) {
+                for r in 0..(rows - 1) {
+                    let a = (base_v + c_idx * rows + r) as u32;
+                    let b = (base_v + (c_idx + 1) * rows + r) as u32;
+                    let c = (base_v + c_idx * rows + (r + 1)) as u32;
+                    let d = (base_v + (c_idx + 1) * rows + (r + 1)) as u32;
+                    out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
+                }
+            }
+
+            recompute_smooth_normals_range(
+                &mut out.mesh_vertices,
+                &out.mesh_indices[base_i..],
+                base_v,
+                false,
+            );
+
+            // Delicate top & bottom border edges framing the fault plane
+            let top_edge: Vec<Vec3> = (0..mesh.cols)
+                .map(|c| {
+                    let p = mesh.get(c, 0);
+                    grid_to_scene(survey, p[0], p[1], p[2], z_exag)
+                })
+                .collect();
+            let bot_edge: Vec<Vec3> = (0..mesh.cols)
+                .map(|c| {
+                    let p = mesh.get(c, rows - 1);
+                    grid_to_scene(survey, p[0], p[1], p[2], z_exag)
+                })
+                .collect();
+            append_polyline_tube(&top_edge, 0.0016, 6, rim_col, out);
+            append_polyline_tube(&bot_edge, 0.0016, 6, rim_col, out);
+        }
+
+        // 2. Fine-gauge 3D tubes along every picked fault stick (clean ~2.5px width, zero Z-fighting)
+        let stick_r = if is_lofted { 0.0022 } else { 0.0026 };
+        for stick_pts in &mesh.ordered_sticks {
+            let scene_pts: Vec<Vec3> = stick_pts
+                .iter()
+                .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
+                .collect();
+            append_polyline_tube(&scene_pts, stick_r, 6, stick_col, out);
         }
     }
 
-    if mesh.cols < 2 || mesh.rows < 2 {
-        return;
-    }
-
-    let base_v = out.mesh_vertices.len();
-    let base_i = out.mesh_indices.len();
-    let rows = mesh.rows;
-
-    for p in &mesh.points {
-        let sp = grid_to_scene(survey, p[0], p[1], p[2], z_exag);
-        out.mesh_vertices.push(InterpMeshVertex {
-            pos: sp.to_array(),
-            normal: [0.0, 1.0, 0.0],
-            color: surf_col,
-        });
-    }
-    for c_idx in 0..(mesh.cols - 1) {
-        for r in 0..(rows - 1) {
-            let a = (base_v + c_idx * rows + r) as u32;
-            let b = (base_v + (c_idx + 1) * rows + r) as u32;
-            let c = (base_v + c_idx * rows + (r + 1)) as u32;
-            let d = (base_v + (c_idx + 1) * rows + (r + 1)) as u32;
-            out.mesh_indices.extend_from_slice(&[a, b, d, a, d, c]);
+    // 3. Subtle 3D control-point nodes (larger only for a lone 1-point pick until point #2 is placed)
+    for stick in &fault.sticks {
+        let pin_r = if stick.points.len() == 1 {
+            0.0052
+        } else if is_lofted {
+            0.0030
+        } else {
+            0.0036
+        };
+        for &[il, xl, z] in &stick.points {
+            let sp = grid_to_scene(survey, il, xl, z, z_exag);
+            append_smooth_sphere(sp, pin_r, pin_col, out);
         }
     }
-
-    recompute_smooth_normals_range(
-        &mut out.mesh_vertices,
-        &out.mesh_indices[base_i..],
-        base_v,
-        false,
-    );
 }
 
 #[inline]
@@ -1779,7 +1948,7 @@ fn append_geobody_geometry(
         body.color[1],
         body.color[2],
         if body.color[3] >= 0.85 {
-            body.color[3].max(0.96)
+            1.0
         } else {
             body.color[3]
         },
@@ -2009,16 +2178,48 @@ mod tests {
         fault.add_pick(11.0, 12.0, 13.0);
 
         let geom = build_interp_geometry(&survey, 1.0, &[], 5.0, &[fault], &[], &[]);
-        // Lofted across 9 columns x 24 rows = 216 vertices
-        assert_eq!(geom.mesh_vertices.len(), 9 * 24);
-        // Dipping fault normals MUST have a significant non-zero Y component (not fake vertical!)
-        let avg_abs_ny: f32 = geom
-            .mesh_vertices
+        // Lofted surface occupies the first 9 columns x 24 rows = 216 vertices, followed by
+        // solid 3D rim tubes, stick tubes, and pick spheres so faults are unmistakably visible.
+        assert!(geom.mesh_vertices.len() > 9 * 24);
+        // Dipping fault surface normals MUST have a significant non-zero Y component (not fake vertical!)
+        let surf_verts = &geom.mesh_vertices[..(9 * 24)];
+        let avg_abs_ny: f32 = surf_verts
             .iter()
             .map(|v| v.normal[1].abs())
             .sum::<f32>()
-            / geom.mesh_vertices.len() as f32;
+            / surf_verts.len() as f32;
         assert!(avg_abs_ny > 0.2, "expected true dipping fault normals, got avg |ny|={avg_abs_ny}");
+    }
+
+    #[test]
+    fn single_pick_and_single_stick_faults_emit_visible_3d_tubes_and_pins() {
+        let survey = SurvInfo {
+            name: "SingleStick".into(),
+            inline: RangeStep::new(1, 16, 1),
+            crossline: RangeStep::new(1, 16, 1),
+            z: ZRange::new(0.0, 4.0, 16),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        // Even a single picked point must produce a visible 3D sphere pin
+        let mut f1 = FaultSurface::new("F_OnePt", [0.95, 0.28, 0.72, 1.0]);
+        f1.add_pick(5.0, 6.0, 4.0);
+        let g1 = build_interp_geometry(&survey, 1.0, &[], 5.0, &[f1.clone()], &[], &[]);
+        assert!(
+            g1.mesh_vertices.len() >= 42 && !g1.mesh_indices.is_empty(),
+            "single fault pick must emit visible 3D pin mesh"
+        );
+
+        // Adding a second pick on the same stick must also emit a solid 3D stick tube
+        f1.add_pick(5.0, 9.0, 11.0);
+        let g2 = build_interp_geometry(&survey, 1.0, &[], 5.0, &[f1], &[], &[]);
+        assert!(
+            g2.mesh_vertices.len() > g1.mesh_vertices.len() * 2,
+            "single fault stick must emit 3D cylindrical tube + pins"
+        );
     }
 
     #[test]

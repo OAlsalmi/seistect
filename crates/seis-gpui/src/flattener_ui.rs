@@ -1098,6 +1098,129 @@ impl SeisWorkstation {
             root = root.child(results_card);
         }
 
+        // Bidirectional Flattened ↔ Original Space Warp card (available whenever ANY RGT cube exists:
+        // Hale/Wu 2022 Flattener, Single-Horizon RGT, or Multi-Horizon Global RGT!)
+        if self
+            .volumes
+            .get_by_role(seis_io::VolumeRole::RelativeGeologicTime)
+            .is_some()
+        {
+            let warp_card = card("FLATTENED ↔ ORIGINAL SPACE WARP")
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_MUTED))
+                        .child("Interpret horizons, faults, channels, or geobodies on Flattened stratal slices, then return them cleanly to Original structural Z (or warp any volume via RGT)."),
+                )
+                .child(icon_action_button(
+                    "btn-unflatten-interps",
+                    Icon::Cube3D,
+                    0xffffff,
+                    "Return All Interps → Original Space",
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        let req = seis_runtime::OperatorRequest::new("seis.rgt.transform_objects")
+                            .with_params(
+                                seis_ops::ParamMap::new()
+                                    .with(
+                                        "direction",
+                                        seis_ops::ParamValue::Enum("flattened_to_original".into()),
+                                    )
+                                    .with("object_types", seis_ops::ParamValue::String("all".into()))
+                                    .with("create_copy", seis_ops::ParamValue::Bool(false)),
+                            )
+                            .with_backend_policy(this.op_backend_policy);
+                        if let Err(err) = this.submit_operator_job(
+                            req,
+                            seis_runtime::JobOrigin::UserUi,
+                            None,
+                            Some("Returning interps → Original Space".into()),
+                            cx,
+                        ) {
+                            this.push_toast(
+                                crate::state::ToastLevel::Error,
+                                format!("Unflatten interps failed: {err}"),
+                            );
+                        }
+                        if this.flatten_display_mode == FlattenDisplayMode::Flattened {
+                            this.set_flatten_display_mode(FlattenDisplayMode::Original);
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.))
+                        .child(icon_action_button(
+                            "btn-flatten-interps",
+                            Icon::Layers,
+                            ACCENT_HORIZON,
+                            "Warp Interps → Flattened",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let req =
+                                    seis_runtime::OperatorRequest::new("seis.rgt.transform_objects")
+                                        .with_params(
+                                            seis_ops::ParamMap::new()
+                                                .with(
+                                                    "direction",
+                                                    seis_ops::ParamValue::Enum(
+                                                        "original_to_flattened".into(),
+                                                    ),
+                                                )
+                                                .with(
+                                                    "object_types",
+                                                    seis_ops::ParamValue::String("all".into()),
+                                                )
+                                                .with("create_copy", seis_ops::ParamValue::Bool(false)),
+                                        )
+                                        .with_backend_policy(this.op_backend_policy);
+                                if let Err(err) = this.submit_operator_job(
+                                    req,
+                                    seis_runtime::JobOrigin::UserUi,
+                                    None,
+                                    Some("Warping interps → Flattened Space".into()),
+                                    cx,
+                                ) {
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Error,
+                                        format!("Flatten interps failed: {err}"),
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(icon_action_button(
+                            "btn-unflatten-vol",
+                            Icon::Cube3D,
+                            ACCENT_ZSLICE,
+                            "Unflatten Active Volume",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let req =
+                                    seis_runtime::OperatorRequest::new("seis.rgt.unflatten_volume")
+                                        .activate(true)
+                                        .with_backend_policy(this.op_backend_policy);
+                                if let Err(err) = this.submit_operator_job(
+                                    req,
+                                    seis_runtime::JobOrigin::UserUi,
+                                    None,
+                                    Some("Unflattening active volume via RGT".into()),
+                                    cx,
+                                ) {
+                                    this.push_toast(
+                                        crate::state::ToastLevel::Error,
+                                        format!("Unflatten volume failed: {err}"),
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                );
+            root = root.child(warp_card);
+        }
+
         // Suppress unused rgba warning cleanly if not needed
         let _ = rgba(0x00000000);
         root.into_any_element()

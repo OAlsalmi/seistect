@@ -244,14 +244,22 @@ fn dispatch_jsonrpc_over_http(req: &Value, executor: &HttpMcpExecutor) -> Option
             "protocolVersion": "2024-11-05",
             "capabilities": {
                 "tools": { "listChanged": false },
-                "resources": { "subscribe": false, "listChanged": false }
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false }
             },
             "serverInfo": {
                 "name": "seistect-mcp",
                 "version": env!("CARGO_PKG_VERSION")
-            }
+            },
+            "instructions": crate::chat::SEISTECT_GEOSCIENCE_PLAYBOOK
         })),
         "ping" => Ok(json!({})),
+        "prompts/list" => Ok(json!({ "prompts": McpServer::prompt_definitions() })),
+        "prompts/get" => {
+            let pname = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            McpServer::get_prompt(pname, params.get("arguments"))
+                .ok_or_else(|| (-32602, format!("Unknown prompt '{pname}'")))
+        }
         "tools/list" => {
             let tools: Vec<Value> = McpServer::tool_definitions()
                 .into_iter()
@@ -264,6 +272,11 @@ fn dispatch_jsonrpc_over_http(req: &Value, executor: &HttpMcpExecutor) -> Option
                 {
                     "uri": "seistect://workspace/summary",
                     "name": "SeisTect Workspace Summary",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "seistect://workspace/story",
+                    "name": "SeisTect Interactive Geological Story & Synthesis",
                     "mimeType": "application/json"
                 },
                 {
@@ -282,6 +295,26 @@ fn dispatch_jsonrpc_over_http(req: &Value, executor: &HttpMcpExecutor) -> Option
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             let cmd = match uri {
                 "seistect://workspace/summary" => Some(AgentCommand::ListWorkspace),
+                "seistect://workspace/story" => Some(AgentCommand::ManageStory {
+                    action: "get".into(),
+                    title: None,
+                    executive_summary: None,
+                    data_quality_caveats: None,
+                    chapter_id: None,
+                    chapter_heading: None,
+                    chapter_category: None,
+                    chapter_narrative: None,
+                    beat_id: None,
+                    beat_title: None,
+                    beat_claim: None,
+                    beat_confidence: None,
+                    beat_oracle_verified: None,
+                    beat_focus_grid: None,
+                    beat_slice_axis: None,
+                    beat_linked_structures: None,
+                    beat_probe_path: None,
+                    beat_alternatives: None,
+                }),
                 "seistect://workspace/provenance" => Some(AgentCommand::GetProvenanceLog),
                 "seistect://workspace/ui_state" => Some(AgentCommand::GetLiveUiState),
                 _ => None,

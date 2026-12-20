@@ -6017,6 +6017,8 @@ name = "seis-runtime"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
+ "rayon",
+ "rustfft",
  "seis-attrib",
  "seis-core",
  "seis-interp",

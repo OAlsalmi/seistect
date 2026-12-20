@@ -80,6 +80,8 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_render_visual_probe"
         | "seistect_open_window"
         | "seistect_manage_structures"
+        | "seistect_manage_story"
+        | "seistect_verify_framework"
         | "seistect_highlight_structures"
         | "seistect_query_seismic"
         | "seistect_undo_turn"
@@ -113,7 +115,9 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_run_frequency_forward_model"
         | "seistect_set_crossplot" => ToolCategory::Wells,
 
-        "seistect_build_horizon_rgt" | "seistect_verify_rgt" => ToolCategory::Rgt,
+        "seistect_build_horizon_rgt"
+        | "seistect_verify_rgt"
+        | "seistect_transform_rgt_domain" => ToolCategory::Rgt,
 
         "seistect_set_camera"
         | "seistect_select_volume"
@@ -418,7 +422,7 @@ mod tests {
     fn progressive_registry_starts_compact_and_discovers_categories() {
         let mut reg = ProgressiveToolRegistry::new(false);
         let initial = reg.active_tools();
-        assert!(initial.len() <= 14, "expected compact core set, got {}", initial.len());
+        assert!(initial.len() <= 16, "expected compact core set, got {}", initial.len());
         assert!(initial.iter().any(|t| t.name == "seistect_discover_tools"));
         assert!(!initial.iter().any(|t| t.name == "seistect_launch_app"));
         assert!(!initial.iter().any(|t| t.name == "seistect_compute_attribute"));

@@ -586,11 +586,15 @@ impl SeisWorkstation {
             || cloud_sup.is_supported();
 
         if any_seismic_sup || !filter_compat {
-            let vol_count_str = format!(
-                "{} vol · {} slices",
-                self.volumes.len(),
-                3 + self.extra_slices.len()
-            );
+            let vol_count_str = if !self.has_loaded_volume {
+                "0 vol".to_string()
+            } else {
+                format!(
+                    "{} vol · {} slices",
+                    self.volumes.len(),
+                    3 + self.extra_slices.len()
+                )
+            };
             let mut surveys_sec = tree_section_header(
                 "tree-sec-surveys",
                 Icon::Cube3D,
@@ -600,22 +604,30 @@ impl SeisWorkstation {
                 ACCENT_ZSLICE,
                 any_seismic_sup,
                 active_kind.map(|k| k.badge()),
-                Some((
-                    "tree-add-slice-hdr",
-                    "+ Slice",
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_add_slice_dialog(SliceAxis::Inline, None);
-                        cx.notify();
-                    })),
-                )),
+                if self.has_loaded_volume {
+                    Some((
+                        "tree-add-slice-hdr",
+                        "+ Slice",
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_add_slice_dialog(SliceAxis::Inline, None);
+                            cx.notify();
+                        })),
+                    ))
+                } else {
+                    None
+                },
                 cx.listener(|this, _, _, cx| {
                     this.tree_open_surveys = !this.tree_open_surveys;
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_surveys {
+            if self.tree_open_surveys && !self.has_loaded_volume {
+                surveys_sec = surveys_sec.child(empty_tree_hint(
+                    "No seismic volume loaded yet — import a 3D SEG-Y or load a survey from the canvas.",
+                ));
+            } else if self.tree_open_surveys {
                 let active_vol_id = self.volumes.active_id();
                 let is_3d_tab = active_kind == Some(VizWindowKind::Scene3D);
                 let any_primary_shown = active_tab.as_ref().is_some_and(|t| {

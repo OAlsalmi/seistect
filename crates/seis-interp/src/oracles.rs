@@ -74,6 +74,8 @@ pub struct WellMarkerMistie {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizonOracleReport {
     pub horizon_name: String,
+    #[serde(default)]
+    pub surface_kind: crate::horizon::SurfaceKind,
     pub pick_count: usize,
     pub coverage_pct: f32,
     pub mean_neighbor_corr: f32,
@@ -81,6 +83,8 @@ pub struct HorizonOracleReport {
     pub p95_step_dz_samples: f32,
     pub stratigraphic_crossings: Vec<(String, usize)>,
     pub well_misties: Vec<WellMarkerMistie>,
+    #[serde(default)]
+    pub termination_summary: crate::horizon::TerminationSummary,
     pub quality_score: f32,
     pub passed: bool,
     pub diagnostics: Vec<String>,
@@ -214,39 +218,43 @@ pub fn verify_horizon_oracle(
         dzs[((dzs.len() - 1) as f32 * 0.95) as usize]
     };
 
-    // Stratigraphic crossing checks against other horizons (compare mean Z ordering)
+    // Stratigraphic crossing checks against other horizons:
+    // Prefer explicit `age_rank`; else determine ordering ONLY across overlapping traces (fixes
+    // false positives on dipping horizons spanning overlapping global Z ranges).
     let mut stratigraphic_crossings = Vec::new();
-    let mean_z_self = {
-        let mut s = 0.0f64;
-        let mut c = 0usize;
-        for &v in &horizon.z_grid {
-            if v.is_finite() {
-                s += v as f64;
-                c += 1;
-            }
-        }
-        if c > 0 { (s / c as f64) as f32 } else { 0.0 }
-    };
-
     for other in other_horizons {
         if other.name == horizon.name || other.pick_count() == 0 {
             continue;
         }
-        let mut s = 0.0f64;
-        let mut c = 0usize;
-        for &v in &other.z_grid {
-            if v.is_finite() {
-                s += v as f64;
-                c += 1;
+        let mut overlap_diffs: Vec<f32> = Vec::new();
+        for il in 0..n_il.min(other.n_il) {
+            for xl in 0..n_xl.min(other.n_xl) {
+                if let (Some(za), Some(zb)) = (horizon.get(il, xl), other.get(il, xl)) {
+                    overlap_diffs.push(za - zb);
+                }
             }
         }
-        let mean_z_other = (s / c.max(1) as f64) as f32;
-        let expect_above = mean_z_self < mean_z_other;
+        if overlap_diffs.is_empty() {
+            continue;
+        }
+        let expect_above = match (horizon.age_rank, other.age_rank) {
+            (Some(a), Some(b)) if a != b => a < b,
+            _ => {
+                overlap_diffs.sort_by(|a, b| a.total_cmp(b));
+                overlap_diffs[overlap_diffs.len() / 2] < 0.0
+            }
+        };
+        // Small 0.5-sample sub-sample snap tolerance prevents false positives at exact pinchout/onlap contacts
+        let tol = if horizon.surface_kind.is_unconformity() || other.surface_kind.is_unconformity() {
+            0.5
+        } else {
+            0.25
+        };
         let mut cross = 0usize;
         for il in 0..n_il.min(other.n_il) {
             for xl in 0..n_xl.min(other.n_xl) {
                 if let (Some(za), Some(zb)) = (horizon.get(il, xl), other.get(il, xl))
-                    && ((expect_above && za > zb) || (!expect_above && za < zb))
+                    && ((expect_above && za > zb + tol) || (!expect_above && za < zb - tol))
                 {
                     cross += 1;
                 }
@@ -257,33 +265,43 @@ pub fn verify_horizon_oracle(
         }
     }
 
-    // Well-marker misties
+    // Deviated well-trajectory marker misties: interpolate wellbore (il, xl) at each marker Z!
     let mut well_misties = Vec::new();
     for w in wells {
-        let Some(&top) = w.trajectory.first() else {
+        if w.trajectory.is_empty() {
             continue;
-        };
-        let il = top[0].round().clamp(0.0, (n_il - 1) as f32) as usize;
-        let xl = top[1].round().clamp(0.0, (n_xl - 1) as f32) as usize;
-        let Some(hz_idx) = horizon.get(il, xl) else {
-            continue;
-        };
-        let hz_val = survey.z.start + hz_idx * survey.z.step;
-        if let Some(best_m) = w
-            .markers
-            .iter()
-            .min_by(|a, b| (a.z_value - hz_val).abs().total_cmp(&(b.z_value - hz_val).abs()))
-        {
-            well_misties.push(WellMarkerMistie {
+        }
+        let mut best_mistie: Option<WellMarkerMistie> = None;
+        for m in &w.markers {
+            let m_z_idx = (m.z_value - survey.z.start) / survey.z.step.max(1e-5);
+            // Interpolate deviated well trajectory (il, xl) at `m_z_idx`
+            let (il_f, xl_f) = interpolate_well_xy_at_z(&w.trajectory, m_z_idx);
+            let il = il_f.round().clamp(0.0, (n_il - 1) as f32) as usize;
+            let xl = xl_f.round().clamp(0.0, (n_xl - 1) as f32) as usize;
+            let Some(hz_idx) = horizon.get(il, xl) else {
+                continue;
+            };
+            let hz_val = survey.z.start + hz_idx * survey.z.step;
+            let cand = WellMarkerMistie {
                 well_name: w.name.clone(),
-                marker_name: best_m.name.clone(),
+                marker_name: m.name.clone(),
                 horizon_z: hz_val,
-                marker_z: best_m.z_value,
-                mistie_z: hz_val - best_m.z_value,
-            });
+                marker_z: m.z_value,
+                mistie_z: hz_val - m.z_value,
+            };
+            if best_mistie
+                .as_ref()
+                .is_none_or(|b| cand.mistie_z.abs() < b.mistie_z.abs())
+            {
+                best_mistie = Some(cand);
+            }
+        }
+        if let Some(bm) = best_mistie {
+            well_misties.push(bm);
         }
     }
 
+    let termination_summary = horizon.termination_summary();
     let mut diagnostics = Vec::new();
     let mut score = 0.0f32;
     score += (coverage_pct / 100.0).clamp(0.0, 1.0) * 0.25;
@@ -314,6 +332,7 @@ pub fn verify_horizon_oracle(
     let passed = pick_count > 0 && mean_corr >= 0.55 && total_cross == 0;
     HorizonOracleReport {
         horizon_name: horizon.name.clone(),
+        surface_kind: horizon.surface_kind,
         pick_count,
         coverage_pct,
         mean_neighbor_corr: mean_corr,
@@ -321,9 +340,40 @@ pub fn verify_horizon_oracle(
         p95_step_dz_samples: p95_dz,
         stratigraphic_crossings,
         well_misties,
+        termination_summary,
         quality_score: score.clamp(0.0, 1.0),
         passed,
         diagnostics,
+    }
+}
+
+/// Linearly interpolate deviated wellbore `(il, xl)` coordinates at a target Z sample index.
+fn interpolate_well_xy_at_z(trajectory: &[[f32; 3]], z_idx: f32) -> (f32, f32) {
+    if trajectory.len() == 1 {
+        return (trajectory[0][0], trajectory[0][1]);
+    }
+    for w in trajectory.windows(2) {
+        let z0 = w[0][2];
+        let z1 = w[1][2];
+        let lo = z0.min(z1);
+        let hi = z0.max(z1);
+        if z_idx >= lo && z_idx <= hi {
+            let dz = (z1 - z0).abs();
+            let t = if dz > 1e-5 { (z_idx - z0) / (z1 - z0) } else { 0.0 };
+            let t = t.clamp(0.0, 1.0);
+            return (
+                w[0][0] + (w[1][0] - w[0][0]) * t,
+                w[0][1] + (w[1][1] - w[0][1]) * t,
+            );
+        }
+    }
+    // Outside trajectory span: clamp to nearest endpoint
+    let first = trajectory.first().unwrap();
+    let last = trajectory.last().unwrap();
+    if (z_idx - first[2]).abs() <= (z_idx - last[2]).abs() {
+        (first[0], first[1])
+    } else {
+        (last[0], last[1])
     }
 }
 
@@ -1335,6 +1385,774 @@ pub fn verify_slice_parameter_stability(
         min_corr,
         stable,
         diagnostic,
+    }
+}
+
+/// Kinematic check summary for one `(fault, horizon)` intersection inside [`FaultOracleReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultHorizonKinematicCheck {
+    pub horizon_name: String,
+    pub fault_style: String,
+    pub mean_throw_z: f32,
+    pub mean_heave_m: f32,
+    pub trace_length_m: f32,
+}
+
+/// Quantitative Fault Integrity & Fault-vs-Bedding Discrimination Oracle report.
+///
+/// Prevents dipping reflectors, angular unconformities, channel edges, and volumetric noise/salt
+/// blobs from being misclassified as faults by enforcing:
+/// 1. 3D sheet planarity (`thickness_to_width_ratio = sqrt(λ3 / λ2)`),
+/// 2. Minimum apparent fault dip angle,
+/// 3. Cross-cutting angle against undisturbed local host bedding on BOTH fault blocks,
+/// 4. Dip-compensated cross-fault seismic waveform break / measurable reflector throw,
+/// 5. Multi-horizon kinematic consistency when horizons intersect the fault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultOracleReport {
+    pub fault_name: String,
+    pub stick_count: usize,
+    pub z_span_samples: f32,
+    pub fault_strike_deg: f32,
+    pub fault_dip_deg: f32,
+    /// `sqrt(λ3 / λ2)` from 3D physical PCA (`< 0.35` = crisp planar/curviplanar sheet; `> 0.50` = volumetric blob).
+    pub thickness_to_width_ratio: f32,
+    /// Median cross-cutting angle (degrees) between fault normal and local host bedding normal.
+    pub bedding_cross_angle_deg: f32,
+    /// Minimum of Side-A and Side-B median cross-cutting angles (catches angular unconformities parallel to one side!).
+    pub min_side_bedding_angle_deg: f32,
+    /// Median along-block trace correlation (confirms structured stratigraphy exists near the fault).
+    pub along_block_corr: f32,
+    /// Median dip-compensated cross-fault correlation at zero fault throw.
+    pub across_fault_corr: f32,
+    /// Estimated vertical throw in samples from lagged cross-fault correlation.
+    pub estimated_throw_samples: f32,
+    /// True when `survey.z_domain == TimeMs` (apparent dip uses nominal 2000 m/s conversion).
+    pub time_domain_dip_caveat: bool,
+    pub horizon_checks: Vec<FaultHorizonKinematicCheck>,
+    pub consistent_kinematics: bool,
+    pub quality_score: f32,
+    pub passed: bool,
+    pub rejection_reasons: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Exact 3x3 symmetric Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvectors_cols)`.
+fn eigen_sym_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..24 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        for &(i, j) in &[(0, 2), (1, 2)] {
+            if a[i][j].abs() > max_off {
+                max_off = a[i][j].abs();
+                p = i;
+                q = j;
+            }
+        }
+        if max_off < 1e-12 {
+            break;
+        }
+        let theta = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let c = theta.cos();
+        let s = theta.sin();
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+            let vrp = v[r][p];
+            let vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
+    let vals = [a[order[0]][order[0]], a[order[1]][order[1]], a[order[2]][order[2]]];
+    let vecs = [
+        [v[0][order[0]], v[1][order[0]], v[2][order[0]]],
+        [v[0][order[1]], v[1][order[1]], v[2][order[1]]],
+        [v[0][order[2]], v[1][order[2]], v[2][order[2]]],
+    ];
+    (vals, vecs)
+}
+
+/// Estimate local bedding slope `(dz/d_il, dz/d_xl)` directly from seismic gradients when
+/// precomputed GST dip volumes are not passed to [`verify_fault_oracle`].
+fn local_seismic_bedding_dip(seismic: &VolumeBrick, il: usize, xl: usize, z: usize) -> (f32, f32) {
+    let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+    if il == 0 || il + 1 >= n_il || xl == 0 || xl + 1 >= n_xl || z < 2 || z + 2 >= n_z {
+        return (0.0, 0.0);
+    }
+    let mut j_iz = 0.0f64;
+    let mut j_xz = 0.0f64;
+    let mut j_zz = 0.0f64;
+    let i0 = il.saturating_sub(1).max(1);
+    let i1 = (il + 1).min(n_il - 2);
+    let x0 = xl.saturating_sub(1).max(1);
+    let x1 = (xl + 1).min(n_xl - 2);
+    let z0 = z.saturating_sub(2).max(1);
+    let z1 = (z + 2).min(n_z - 2);
+    for qi in i0..=i1 {
+        for qx in x0..=x1 {
+            for qz in z0..=z1 {
+                let gi = 0.5 * (seismic.get(qi + 1, qx, qz) - seismic.get(qi - 1, qx, qz)) as f64;
+                let gx = 0.5 * (seismic.get(qi, qx + 1, qz) - seismic.get(qi, qx - 1, qz)) as f64;
+                let gz = 0.5 * (seismic.get(qi, qx, qz + 1) - seismic.get(qi, qx, qz - 1)) as f64;
+                j_iz += gi * gz;
+                j_xz += gx * gz;
+                j_zz += gz * gz;
+            }
+        }
+    }
+    if j_zz < 1e-10 {
+        (0.0, 0.0)
+    } else {
+        let p_il = (-j_iz / j_zz).clamp(-3.5, 3.5) as f32;
+        let p_xl = (-j_xz / j_zz).clamp(-3.5, 3.5) as f32;
+        (p_il, p_xl)
+    }
+}
+
+#[inline]
+fn sample_trace_linear_oracle(trc: &[f32], z: f32) -> f32 {
+    let z = z.clamp(0.0, (trc.len() - 1) as f32);
+    let i0 = z.floor() as usize;
+    let i1 = (i0 + 1).min(trc.len() - 1);
+    let f = z - i0 as f32;
+    trc[i0] * (1.0 - f) + trc[i1] * f
+}
+
+/// Run the **Fault Integrity & Fault-vs-Bedding Oracle** on an interpreted [`FaultSurface`].
+///
+/// Rejects dipping beds, angular unconformities, and volumetric noise/salt blobs that do not
+/// form a thin, steeply cross-cutting discontinuity with measurable reflector offset.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fault_oracle(
+    fault: &crate::fault::FaultSurface,
+    seismic: &VolumeBrick,
+    dip_il: Option<&VolumeBrick>,
+    dip_xl: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    horizons: &[Horizon3D],
+    min_dip_deg: f32,
+    min_bedding_cross_angle_deg: f32,
+) -> FaultOracleReport {
+    let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+    let d_il = (survey.inline_bin_size as f64).max(1.0);
+    let d_xl = (survey.crossline_bin_size as f64).max(1.0);
+    let (dz_m, time_caveat) = match survey.z_domain {
+        seis_core::ZDomain::DepthMeters => (survey.z.step as f64, false),
+        seis_core::ZDomain::DepthFeet => (survey.z.step as f64 * 0.3048, false),
+        seis_core::ZDomain::TimeMs => (survey.z.step as f64, true), // nominal 2000 m/s (1 ms TWT = 1 m)
+    };
+
+    let pts: Vec<[f32; 3]> = if let Some(mesh) = fault.build_grid_mesh(6, 16) {
+        mesh.points
+    } else {
+        fault
+            .sticks
+            .iter()
+            .flat_map(|s| s.points.iter().copied())
+            .collect()
+    };
+
+    if pts.len() < 4 || n_il < 5 || n_xl < 5 || n_z < 8 {
+        return FaultOracleReport {
+            fault_name: fault.name.clone(),
+            stick_count: fault.sticks.len(),
+            z_span_samples: 0.0,
+            fault_strike_deg: 0.0,
+            fault_dip_deg: 0.0,
+            thickness_to_width_ratio: 1.0,
+            bedding_cross_angle_deg: 0.0,
+            min_side_bedding_angle_deg: 0.0,
+            along_block_corr: 0.0,
+            across_fault_corr: 1.0,
+            estimated_throw_samples: 0.0,
+            time_domain_dip_caveat: time_caveat,
+            horizon_checks: Vec::new(),
+            consistent_kinematics: true,
+            quality_score: 0.0,
+            passed: false,
+            rejection_reasons: vec!["Insufficient fault geometry points (< 4).".into()],
+            diagnostics: vec!["Insufficient fault geometry points.".into()],
+        };
+    }
+
+    // 1. 3D physical PCA -> sheet planarity & plane normal
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    let mut mean = [0.0f64; 3];
+    for p in &pts {
+        z_min = z_min.min(p[2]);
+        z_max = z_max.max(p[2]);
+        mean[0] += p[0] as f64 * d_il;
+        mean[1] += p[1] as f64 * d_xl;
+        mean[2] += p[2] as f64 * dz_m;
+    }
+    let nf = pts.len() as f64;
+    mean[0] /= nf;
+    mean[1] /= nf;
+    mean[2] /= nf;
+
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in &pts {
+        let q = [
+            p[0] as f64 * d_il - mean[0],
+            p[1] as f64 * d_xl - mean[1],
+            p[2] as f64 * dz_m - mean[2],
+        ];
+        for r in 0..3 {
+            for c in 0..3 {
+                cov[r][c] += q[r] * q[c];
+            }
+        }
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            cov[r][c] /= nf.max(1.0);
+        }
+    }
+
+    let (evals, evecs) = eigen_sym_3x3(cov);
+    let l2 = evals[1].max(1e-9);
+    let l3 = evals[2].max(0.0);
+    let thickness_to_width_ratio = (l3 / l2).sqrt() as f32;
+
+    // Smallest eigenvector is the physical normal to the fault plane
+    let mut n_fault = evecs[2];
+    let n_len = (n_fault[0] * n_fault[0] + n_fault[1] * n_fault[1] + n_fault[2] * n_fault[2])
+        .sqrt()
+        .max(1e-12);
+    n_fault = [n_fault[0] / n_len, n_fault[1] / n_len, n_fault[2] / n_len];
+    let fault_dip_deg = n_fault[2].abs().clamp(0.0, 1.0).acos().to_degrees() as f32;
+
+    // Horizontal normal & strike direction in grid space
+    let h_len = n_fault[0].hypot(n_fault[1]);
+    let (nh_il, nh_xl, sh_il, sh_xl) = if h_len > 1e-5 {
+        let ni = (n_fault[0] / h_len) as f32;
+        let nx = (n_fault[1] / h_len) as f32;
+        (ni, nx, -nx, ni)
+    } else {
+        (1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    };
+    let fault_strike_deg = ((sh_xl as f64).atan2(sh_il as f64).to_degrees()
+        + survey.azimuth_deg as f64)
+        .rem_euclid(180.0) as f32;
+
+    // 2. Sample flanking host bedding dips & dip-compensated cross-fault seismic break
+    let stride = (pts.len() / 48).max(1);
+    let mut side_a_angles: Vec<f32> = Vec::new();
+    let mut side_b_angles: Vec<f32> = Vec::new();
+    let mut along_corrs: Vec<f32> = Vec::new();
+    let mut across_corrs: Vec<f32> = Vec::new();
+    let mut best_lags: Vec<f32> = Vec::new();
+    let mut lag_gains: Vec<f32> = Vec::new();
+    let mut win_a = [0.0f32; 17];
+    let mut win_b = [0.0f32; 17];
+    let mut win_s = [0.0f32; 17];
+
+    for p in pts.iter().step_by(stride) {
+        let zc = p[2].clamp(8.0, (n_z.saturating_sub(9)) as f32);
+        let z_i = zc.round() as usize;
+
+        // Evaluate undisturbed host bedding angle on Side A and Side B (step 3 traces, fallback 2 traces)
+        let mut flank_dip_a: Option<(f32, f32)> = None;
+        let mut flank_dip_b: Option<(f32, f32)> = None;
+        for &(sign, is_a) in &[(1.0f32, true), (-1.0f32, false)] {
+            let mut picked_ij: Option<(usize, usize)> = None;
+            for &step in &[3.0f32, 2.0f32] {
+                let qi = (p[0] + sign * step * nh_il).round() as isize;
+                let qx = (p[1] + sign * step * nh_xl).round() as isize;
+                if qi >= 1 && qx >= 1 && qi < n_il as isize - 1 && qx < n_xl as isize - 1 {
+                    picked_ij = Some((qi as usize, qx as usize));
+                    break;
+                }
+            }
+            let Some((qi, qx)) = picked_ij else {
+                continue;
+            };
+            let (pi, px) = if let (Some(dil), Some(dxl)) = (dip_il, dip_xl) {
+                (dil.get(qi, qx, z_i), dxl.get(qi, qx, z_i))
+            } else {
+                local_seismic_bedding_dip(seismic, qi, qx, z_i)
+            };
+            if !pi.is_finite() || !px.is_finite() {
+                continue;
+            }
+            let bx = pi as f64 * dz_m / d_il;
+            let by = px as f64 * dz_m / d_xl;
+            let bz = -1.0f64;
+            let blen = (bx * bx + by * by + bz * bz).sqrt().max(1e-12);
+            let n_bed = [bx / blen, by / blen, bz / blen];
+            let dot = (n_fault[0] * n_bed[0] + n_fault[1] * n_bed[1] + n_fault[2] * n_bed[2])
+                .abs()
+                .clamp(0.0, 1.0);
+            let angle_deg = dot.acos().to_degrees() as f32;
+            if is_a {
+                side_a_angles.push(angle_deg);
+                flank_dip_a = Some((pi, px));
+            } else {
+                side_b_angles.push(angle_deg);
+                flank_dip_b = Some((pi, px));
+            }
+        }
+
+        // Dip-compensated cross-fault seismic waveform correlation (steps ±3 traces, fallback ±2 traces)
+        let mut ab_pair: Option<(isize, isize, isize, isize)> = None;
+        for &step in &[3.0f32, 2.0f32] {
+            let ai = (p[0] + step * nh_il).round() as isize;
+            let ax = (p[1] + step * nh_xl).round() as isize;
+            let bi = (p[0] - step * nh_il).round() as isize;
+            let bx = (p[1] - step * nh_xl).round() as isize;
+            if ai >= 0
+                && ax >= 0
+                && bi >= 0
+                && bx >= 0
+                && (ai as usize) < n_il
+                && (ax as usize) < n_xl
+                && (bi as usize) < n_il
+                && (bx as usize) < n_xl
+            {
+                ab_pair = Some((ai, ax, bi, bx));
+                break;
+            }
+        }
+        if let Some((ai, ax, bi, bx)) = ab_pair {
+            let si = (ai as f32 + 2.0 * sh_il).round() as isize;
+            let sx = (ax as f32 + 2.0 * sh_xl).round() as isize;
+            let trc_a = seismic.trace(ai as usize, ax as usize);
+            let trc_b = seismic.trace(bi as usize, bx as usize);
+
+            // Dip-predicted shift between B and A if the bed were completely continuous (zero fault throw)
+            let (p_il_avg, p_xl_avg) = match (flank_dip_a, flank_dip_b) {
+                (Some((a1, a2)), Some((b1, b2))) => (0.5 * (a1 + b1), 0.5 * (a2 + b2)),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => (0.0, 0.0),
+            };
+            let d_il_ab = (bi - ai) as f32;
+            let d_xl_ab = (bx - ax) as f32;
+            let z_b_expected = (zc + p_il_avg * d_il_ab + p_xl_avg * d_xl_ab)
+                .clamp(8.0, (n_z.saturating_sub(9)) as f32);
+
+            let mut rms_a = 0.0f32;
+            let mut rms_b = 0.0f32;
+            for k in 0..17 {
+                let off = k as f32 - 8.0;
+                win_a[k] = sample_trace_linear_oracle(trc_a, zc + off);
+                win_b[k] = sample_trace_linear_oracle(trc_b, z_b_expected + off);
+                rms_a += win_a[k] * win_a[k];
+                rms_b += win_b[k] * win_b[k];
+            }
+            // Skip dead-zero water-column / mute boundary trace pairs!
+            if rms_a > 1e-8 && rms_b > 1e-8 {
+                let r_zero_throw = pearson_corr(&win_a, &win_b);
+                across_corrs.push(r_zero_throw);
+
+                // Along-block reference correlation (dip-compensated along strike on side A)
+                if si >= 0 && sx >= 0 && (si as usize) < n_il && (sx as usize) < n_xl {
+                    let trc_s = seismic.trace(si as usize, sx as usize);
+                    let z_s_exp = (zc + p_il_avg * (si - ai) as f32 + p_xl_avg * (sx - ax) as f32)
+                        .clamp(8.0, (n_z.saturating_sub(9)) as f32);
+                    let mut rms_s = 0.0f32;
+                    for k in 0..17 {
+                        let off = k as f32 - 8.0;
+                        win_s[k] = sample_trace_linear_oracle(trc_s, z_s_exp + off);
+                        rms_s += win_s[k] * win_s[k];
+                    }
+                    if rms_s > 1e-8 {
+                        along_corrs.push(pearson_corr(&win_a, &win_s));
+                    }
+                }
+
+                // Search non-zero vertical throw lags [-12..+12] around dip-expected Z
+                let mut best_r = r_zero_throw;
+                let mut best_lag = 0isize;
+                for lag in -12isize..=12 {
+                    if lag == 0 {
+                        continue;
+                    }
+                    let zb_l = z_b_expected + lag as f32;
+                    if zb_l < 8.0 || zb_l > (n_z.saturating_sub(9)) as f32 {
+                        continue;
+                    }
+                    for k in 0..17 {
+                        win_b[k] = sample_trace_linear_oracle(trc_b, zb_l + (k as f32 - 8.0));
+                    }
+                    let r = pearson_corr(&win_a, &win_b);
+                    if r > best_r {
+                        best_r = r;
+                        best_lag = lag;
+                    }
+                }
+                best_lags.push(best_lag.abs() as f32);
+                lag_gains.push((best_r - r_zero_throw).max(0.0));
+            }
+        }
+    }
+
+    let median_f32 = |v: &mut Vec<f32>, default: f32| -> f32 {
+        if v.is_empty() {
+            return default;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    let has_both_bedding_sides = !side_a_angles.is_empty() && !side_b_angles.is_empty();
+    let has_measured_waveform = across_corrs.len() >= 2;
+    let mut both_angles = side_a_angles.clone();
+    both_angles.extend_from_slice(&side_b_angles);
+    let med_a = median_f32(&mut side_a_angles, fault_dip_deg);
+    let med_b = median_f32(&mut side_b_angles, fault_dip_deg);
+    let bedding_cross_angle_deg = median_f32(&mut both_angles, fault_dip_deg);
+    let min_side_bedding_angle_deg = med_a.min(med_b);
+    let along_block_corr = median_f32(&mut along_corrs, if has_measured_waveform { 0.65 } else { 0.0 });
+    let across_fault_corr = median_f32(&mut across_corrs, 1.0);
+    let estimated_throw_samples = median_f32(&mut best_lags, 0.0);
+    let med_lag_gain = median_f32(&mut lag_gains, 0.0);
+    let z_span_samples = (z_max - z_min).max(0.0);
+
+    // 3. Multi-horizon kinematic consistency check
+    let mut horizon_checks = Vec::new();
+    let mut normal_cnt = 0usize;
+    let mut reverse_cnt = 0usize;
+    for h in horizons {
+        if let Some(cut) = crate::fault::intersect_fault_with_horizon(fault, h, survey) {
+            if cut.fault_style == "normal" {
+                normal_cnt += 1;
+            } else if cut.fault_style == "reverse" {
+                reverse_cnt += 1;
+            }
+            horizon_checks.push(FaultHorizonKinematicCheck {
+                horizon_name: h.name.clone(),
+                fault_style: cut.fault_style,
+                mean_throw_z: cut.mean_throw_z,
+                mean_heave_m: cut.mean_heave_m,
+                trace_length_m: cut.trace_length_m,
+            });
+        }
+    }
+    let consistent_kinematics = !(normal_cnt > 0 && reverse_cnt > 0);
+
+    // 4. Hard Fault-vs-Bedding & Planarity Gates
+    let mut rejection_reasons = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    let min_dip = min_dip_deg.clamp(15.0, 80.0);
+    let min_cross = min_bedding_cross_angle_deg.clamp(10.0, 70.0);
+    let min_side_cross = (min_cross * 0.75).max(14.0);
+
+    if thickness_to_width_ratio > 0.40 {
+        rejection_reasons.push(format!(
+            "Volumetric/non-planar cluster (thickness/width = {:.2} > 0.40); resembles chaotic blob/salt rather than a fault sheet.",
+            thickness_to_width_ratio
+        ));
+    }
+    if z_span_samples < 4.0 {
+        rejection_reasons.push(format!(
+            "Insufficient vertical persistence ({:.1} samples < 4.0).",
+            z_span_samples
+        ));
+    }
+    if fault_dip_deg < min_dip {
+        rejection_reasons.push(format!(
+            "Apparent dip {:.1}° < minimum fault dip {:.1}° (resembles bedding/unconformity).",
+            fault_dip_deg, min_dip
+        ));
+    }
+    if bedding_cross_angle_deg < min_cross {
+        rejection_reasons.push(format!(
+            "Sub-parallel to host bedding (cross-cut angle {:.1}° < {:.1}°); likely dipping reflector or unconformity, not a fault.",
+            bedding_cross_angle_deg, min_cross
+        ));
+    } else if min_side_bedding_angle_deg < min_side_cross {
+        rejection_reasons.push(format!(
+            "Parallel to strata on one side (min side angle {:.1}° < {:.1}°); characteristic of an angular unconformity rather than a fault.",
+            min_side_bedding_angle_deg, min_side_cross
+        ));
+    }
+
+    let corr_drop = if has_measured_waveform {
+        along_block_corr - across_fault_corr
+    } else {
+        0.0
+    };
+    if !has_both_bedding_sides || !has_measured_waveform {
+        rejection_reasons.push(
+            "Insufficient interior live flanking traces on both sides of candidate plane (survey-edge or mute-boundary artifact)."
+                .into(),
+        );
+    } else {
+        let has_waveform_break =
+            corr_drop >= 0.10 || (estimated_throw_samples >= 1.5 && med_lag_gain >= 0.08) || across_fault_corr < 0.72;
+        if !has_waveform_break {
+            rejection_reasons.push(format!(
+                "No dip-compensated reflector break across plane (along r={:.2}, across r={:.2}, est throw={:.1} samp).",
+                along_block_corr, across_fault_corr, estimated_throw_samples
+            ));
+        }
+    }
+
+    if !consistent_kinematics {
+        diagnostics.push(format!(
+            "Mixed throw kinematics across horizons ({normal_cnt} normal vs {reverse_cnt} reverse); verify structural inversion or fault-block correlation."
+        ));
+    }
+    if time_caveat {
+        diagnostics.push(
+            "TimeMs domain without velocity model: apparent dip uses nominal 2000 m/s (1 ms = 1 m)."
+                .into(),
+        );
+    }
+    if rejection_reasons.is_empty() {
+        diagnostics.push(format!(
+            "Verified fault sheet (dip {:.0}°, strike {:.0}°, bedding cross-cut {:.0}°, planarity {:.2}, est throw {:.1} samp).",
+            fault_dip_deg,
+            fault_strike_deg,
+            bedding_cross_angle_deg,
+            thickness_to_width_ratio,
+            estimated_throw_samples
+        ));
+    } else {
+        diagnostics.extend(rejection_reasons.iter().cloned());
+    }
+
+    let passed = rejection_reasons.is_empty();
+    let planarity_sc = (1.0 - thickness_to_width_ratio / 0.45).clamp(0.0, 1.0);
+    let cross_sc = (bedding_cross_angle_deg / 60.0).clamp(0.0, 1.0);
+    let break_sc = ((corr_drop / 0.35).max(med_lag_gain / 0.30)).clamp(0.0, 1.0);
+    let kin_sc = if consistent_kinematics { 1.0 } else { 0.5 };
+    let quality_score = (0.30 * planarity_sc + 0.35 * cross_sc + 0.25 * break_sc + 0.10 * kin_sc)
+        .clamp(0.0, 1.0);
+
+    FaultOracleReport {
+        fault_name: fault.name.clone(),
+        stick_count: fault.sticks.len(),
+        z_span_samples,
+        fault_strike_deg,
+        fault_dip_deg,
+        thickness_to_width_ratio,
+        bedding_cross_angle_deg,
+        min_side_bedding_angle_deg,
+        along_block_corr,
+        across_fault_corr,
+        estimated_throw_samples,
+        time_domain_dip_caveat: time_caveat,
+        horizon_checks,
+        consistent_kinematics,
+        quality_score,
+        passed,
+        rejection_reasons,
+        diagnostics,
+    }
+}
+
+/// Cross-fault horizon block correlation entry checking that footwall and hanging-wall picks
+/// assigned to the same horizon exhibit matching seismic waveforms across the fault cutoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossFaultHorizonCorrelation {
+    pub fault_name: String,
+    pub horizon_name: String,
+    pub fault_style: String,
+    pub mean_throw_z: f32,
+    pub mean_heave_m: f32,
+    pub cross_block_waveform_corr: f32,
+    pub consistent: bool,
+}
+
+/// Global Structural & Stratigraphic Framework Oracle report cross-validating all faults,
+/// all horizons, all fault-horizon cutoffs, cross-fault waveform ties, and age ordering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StratigraphicFrameworkOracleReport {
+    pub fault_reports: Vec<FaultOracleReport>,
+    pub horizon_reports: Vec<HorizonOracleReport>,
+    pub cross_fault_correlations: Vec<CrossFaultHorizonCorrelation>,
+    pub faults_passed: usize,
+    pub faults_total: usize,
+    pub horizons_passed: usize,
+    pub horizons_total: usize,
+    pub framework_score: f32,
+    pub passed: bool,
+    pub contradictions: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Run the global **Structural & Stratigraphic Framework Consistency Oracle** across all
+/// interpreted faults, horizons, and wells.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_stratigraphic_framework_oracle(
+    faults: &[crate::fault::FaultSurface],
+    horizons: &[Horizon3D],
+    seismic: &VolumeBrick,
+    dip_il: Option<&VolumeBrick>,
+    dip_xl: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    wells: &[WellBore],
+) -> StratigraphicFrameworkOracleReport {
+    let mut fault_reports = Vec::with_capacity(faults.len());
+    let mut contradictions = Vec::new();
+    let mut warnings = Vec::new();
+
+    for flt in faults {
+        let rep = verify_fault_oracle(flt, seismic, dip_il, dip_xl, survey, horizons, 28.0, 22.0);
+        if !rep.passed {
+            contradictions.push(format!(
+                "Fault '{}' failed bedding-separation / integrity oracle: {}",
+                flt.name,
+                rep.rejection_reasons.join("; ")
+            ));
+        }
+        if !rep.consistent_kinematics {
+            warnings.push(format!(
+                "Fault '{}' shows mixed normal/reverse throw across intersected horizons — verify inversion vs mis-correlation.",
+                flt.name
+            ));
+        }
+        fault_reports.push(rep);
+    }
+
+    let mut horizon_reports = Vec::with_capacity(horizons.len());
+    for (i, h) in horizons.iter().enumerate() {
+        let others: Vec<Horizon3D> = horizons
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .map(|(_, o)| o.clone())
+            .collect();
+        let rep = verify_horizon_oracle(h, seismic, survey, wells, &others);
+        if !rep.stratigraphic_crossings.is_empty() {
+            contradictions.push(format!(
+                "Horizon '{}' crosses other surface(s): {:?}",
+                h.name, rep.stratigraphic_crossings
+            ));
+        }
+        if !rep.passed {
+            warnings.push(format!(
+                "Horizon '{}' failed integrity oracle (r={:.2}, cov={:.1}%).",
+                h.name, rep.mean_neighbor_corr, rep.coverage_pct
+            ));
+        }
+        horizon_reports.push(rep);
+    }
+
+    // Cross-fault horizon waveform correlation across every (fault, horizon) cutoff
+    let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+    let mut cross_fault_correlations = Vec::new();
+    let mut wf = [0.0f32; 13];
+    let mut wh = [0.0f32; 13];
+
+    for flt in faults {
+        for h in horizons {
+            if let Some(cut) = crate::fault::intersect_fault_with_horizon(flt, h, survey) {
+                let mut pair_corrs = Vec::new();
+                let n_pairs = cut.footwall_cutoff.len().min(cut.hangingwall_cutoff.len());
+                for k in 0..n_pairs {
+                    let fw = cut.footwall_cutoff[k];
+                    let hw = cut.hangingwall_cutoff[k];
+                    let fi = (fw[0].round() as isize).clamp(0, n_il as isize - 1) as usize;
+                    let fx = (fw[1].round() as isize).clamp(0, n_xl as isize - 1) as usize;
+                    let hi = (hw[0].round() as isize).clamp(0, n_il as isize - 1) as usize;
+                    let hx = (hw[1].round() as isize).clamp(0, n_xl as isize - 1) as usize;
+                    if fw[2] < 6.0
+                        || fw[2] > (n_z.saturating_sub(7)) as f32
+                        || hw[2] < 6.0
+                        || hw[2] > (n_z.saturating_sub(7)) as f32
+                    {
+                        continue;
+                    }
+                    let tf = seismic.trace(fi, fx);
+                    let th = seismic.trace(hi, hx);
+                    for s in 0..13 {
+                        let off = s as f32 - 6.0;
+                        wf[s] = sample_trace_linear_oracle(tf, fw[2] + off);
+                        wh[s] = sample_trace_linear_oracle(th, hw[2] + off);
+                    }
+                    pair_corrs.push(pearson_corr(&wf, &wh));
+                }
+                let med_r = if pair_corrs.is_empty() {
+                    1.0
+                } else {
+                    pair_corrs.sort_by(|a, b| a.total_cmp(b));
+                    pair_corrs[pair_corrs.len() / 2]
+                };
+                let consistent = med_r >= 0.45;
+                if !consistent && !pair_corrs.is_empty() {
+                    warnings.push(format!(
+                        "Low cross-fault waveform tie (r={med_r:.2}) for horizon '{}' across fault '{}' (throw {:.1} {}) — check hanging-wall correlation.",
+                        h.name,
+                        flt.name,
+                        cut.mean_throw_z,
+                        survey.z_domain.unit_label()
+                    ));
+                }
+                cross_fault_correlations.push(CrossFaultHorizonCorrelation {
+                    fault_name: flt.name.clone(),
+                    horizon_name: h.name.clone(),
+                    fault_style: cut.fault_style,
+                    mean_throw_z: cut.mean_throw_z,
+                    mean_heave_m: cut.mean_heave_m,
+                    cross_block_waveform_corr: med_r,
+                    consistent,
+                });
+            }
+        }
+    }
+
+    let faults_passed = fault_reports.iter().filter(|r| r.passed).count();
+    let horizons_passed = horizon_reports.iter().filter(|r| r.passed).count();
+    let f_score = if fault_reports.is_empty() {
+        1.0
+    } else {
+        fault_reports.iter().map(|r| r.quality_score).sum::<f32>() / fault_reports.len() as f32
+    };
+    let h_score = if horizon_reports.is_empty() {
+        1.0
+    } else {
+        horizon_reports.iter().map(|r| r.quality_score).sum::<f32>() / horizon_reports.len() as f32
+    };
+    let cut_score = if cross_fault_correlations.is_empty() {
+        1.0
+    } else {
+        cross_fault_correlations
+            .iter()
+            .map(|c| c.cross_block_waveform_corr.clamp(0.0, 1.0))
+            .sum::<f32>()
+            / cross_fault_correlations.len() as f32
+    };
+    let framework_score = (0.40 * h_score + 0.35 * f_score + 0.25 * cut_score
+        - (contradictions.len() as f32 * 0.15))
+        .clamp(0.0, 1.0);
+    let passed = contradictions.is_empty()
+        && faults_passed == fault_reports.len()
+        && horizons_passed == horizon_reports.len();
+
+    StratigraphicFrameworkOracleReport {
+        fault_reports,
+        horizon_reports,
+        cross_fault_correlations,
+        faults_passed,
+        faults_total: faults.len(),
+        horizons_passed,
+        horizons_total: horizons.len(),
+        framework_score,
+        passed,
+        contradictions,
+        warnings,
     }
 }
 

@@ -10,46 +10,57 @@ pub mod mesh;
 pub mod oracles;
 pub mod pointset;
 pub mod polygon;
+pub mod rgt_transform;
+pub mod stratigraphy;
 pub mod structure;
 pub mod well;
 
 pub use detectors::{
-    FaultExtractParams, detect_gas_dhi_anomalies, detect_horizon_closures, detect_salt_diapirs,
-    extract_fault_surfaces,
+    DhiDetectContext, FaultExtractParams, OrientedFaultExtractResult, OrientedFaultInputs,
+    detect_gas_dhi_anomalies, detect_gas_dhi_anomalies_gated, detect_horizon_closures,
+    detect_horizon_closures_with_faults, detect_salt_diapirs, extract_fault_surfaces,
+    extract_fault_surfaces_oriented,
 };
 pub use fault::{
-    FaultBarrierField, FaultGridMesh, FaultHorizonCutoff, FaultStick, FaultSurface,
-    build_continuous_fault_barriers, intersect_fault_with_horizon, segments_intersect_2d,
+    DynamicFaultBarrier3D, FaultBarrierField, FaultGridMesh, FaultHorizonCutoff, FaultStick,
+    FaultSurface, build_continuous_fault_barriers, chain_2d_segments, chain_3d_segments,
+    intersect_fault_with_horizon, segments_intersect_2d,
 };
 pub use geobody::{Geobody3D, extract_geobodies};
 pub use gridding::{
-    GridAlgorithm, GridScope, HorizonGridConfig, HorizonGridReport, grid_horizon,
+    GridAlgorithm, GridScope, HorizonGridConfig, HorizonGridReport, SeismicTrendInputs,
+    grid_horizon, grid_horizon_seismic_guided,
 };
 pub use horizon::{
     GridInterpMode, GridInterpReport, Horizon3D, HorizonColorMode, HorizonTracker,
-    InterpGridRegion, SeedPoint, TrackEvent, TrackerConfig, despike_horizon_grid,
-    make_surface_biharmonic,
+    InterpGridRegion, PickProvenance, SeedPoint, SurfaceKind, TerminationKind, TerminationSummary,
+    TrackEvent, TrackerConfig, TrackingConstraints, despike_horizon_grid, make_surface_biharmonic,
 };
 pub use horizon_ops::{
-    HorizonAttrMode, HorizonAttributeMap, StratalRgbProbe, WheelerSection, build_wheeler_section,
-    compute_derived_normalized_amplitude, compute_isopach, extract_horizon_attribute,
-    extract_horizon_rgb_probe, extract_proportional_stratal_slice, extract_rgt_stratal_slice,
-    extract_stratal_rgb_probe,
+    ContourLabel, ContourPolyline, HorizonAttrMode, HorizonAttributeMap, HorizonContourSet,
+    StratalRgbProbe, WheelerSection, build_wheeler_section, compute_derived_normalized_amplitude,
+    compute_isopach, extract_horizon_attribute, extract_horizon_contours,
+    extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
+    extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
+    recommend_contour_interval,
 };
 pub use hypothesis::{
     DiscoveryScanResult, EvidenceItem, FindingStatus, GeologicalHypothesis,
     run_autonomous_discovery_scan,
 };
 pub use kernels::{
-    FaultAwareSurfaceSmoothKernel, HorizonDespikeKernel, register_builtin_surface_kernels,
+    FaultAwareSurfaceSmoothKernel, HorizonCurvature2DKernel, HorizonDespikeKernel,
+    SurfaceCurvMetric, register_builtin_surface_kernels,
 };
 pub use oracles::{
     AttributeQcStopGateReport, AttributeRedundancyPair, AttributeStabilityCheck,
-    BrickedHorizonRgtResult, FrequencySweepReport, FrequencySweepStep, HorizonOracleReport,
-    RgtOracleReport, SeismicFaciesType, TimeDepthTable, WellMarkerMistie, WellTieReport,
-    build_horizon_rgt_to_sbrk, compute_well_tie_oracle, evaluate_attribute_qc_stop_gate,
-    run_frequency_sweep_forward_model, verify_horizon_oracle, verify_rgt_oracle,
-    verify_rgt_oracle_store, verify_slice_parameter_stability,
+    BrickedHorizonRgtResult, CrossFaultHorizonCorrelation, FaultHorizonKinematicCheck,
+    FaultOracleReport, FrequencySweepReport, FrequencySweepStep, HorizonOracleReport,
+    RgtOracleReport, SeismicFaciesType, StratigraphicFrameworkOracleReport, TimeDepthTable,
+    WellMarkerMistie, WellTieReport, build_horizon_rgt_to_sbrk, compute_well_tie_oracle,
+    evaluate_attribute_qc_stop_gate, run_frequency_sweep_forward_model, verify_fault_oracle,
+    verify_horizon_oracle, verify_rgt_oracle, verify_rgt_oracle_store,
+    verify_slice_parameter_stability, verify_stratigraphic_framework_oracle,
 };
 pub use mesh::{
     InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, MeshBuildOptions,
@@ -60,11 +71,22 @@ pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
 pub use polygon::{
     Polygon3D, PolygonMetrics, PolygonRoiStats, compute_polygon_roi_stats, triangulate_polygon_3d,
 };
+pub use rgt_transform::{
+    ObjectTransformStats, RgtTransformMapper, RgtUnitsMode, TransformDirection,
+    detect_rgt_is_physical, map_z_on_rgt_trace, rgt_value_to_flat_index, transform_fault_rgt,
+    transform_geobody_rgt, transform_horizon_rgt, transform_pointset_rgt, transform_polygon_rgt,
+    transform_structure_rgt,
+};
+pub use stratigraphy::{
+    AutoStratigraphyConfig, AutoStratigraphyResult, StratigraphyInputs,
+    auto_interpret_stratigraphy, classify_horizon_terminations, detect_unconformity_horizons,
+    heal_conformable_dropouts,
+};
 pub use structure::{
-    GeologicalStructure, GeologicalSynthesis, GeometryRef, HighlightState, HighlightVisual,
-    StructureRenderMode, StructureScanMode, StructureScanParams, StructureStatus,
-    canonical_kind_label, default_color_for_structure_kind, seismic_structure_scan,
-    structure_kind_accent_hex, summarize_structure_categories,
+    GeologicalStory, GeologicalStructure, GeologicalSynthesis, GeometryRef, HighlightState,
+    HighlightVisual, StoryBeat, StoryChapter, StructureRenderMode, StructureScanMode,
+    StructureScanParams, StructureStatus, canonical_kind_label, default_color_for_structure_kind,
+    seismic_structure_scan, structure_kind_accent_hex, summarize_structure_categories,
 };
 pub use well::{
     WellBore, WellLogCurve, WellMarker, generate_synthetic_well, generate_synthetic_wells,

@@ -1,3 +1,5 @@
+pub mod advanced_structural;
+pub mod advanced_trace;
 pub mod backend;
 pub mod dip;
 pub mod engine;
@@ -11,6 +13,16 @@ pub mod spectral;
 pub mod streaming;
 pub mod volume_op;
 
+pub use advanced_structural::{
+    AberrancyKernel, EigenCoherenceC3Kernel, FaultEnhanceKernel, FaultLikelihoodKernel,
+    ReflectorConvergenceKernel, ShapeCurvatureKernel, SofKuwaharaKernel,
+    register_phase2_structural_kernels,
+};
+pub use advanced_trace::{
+    CosinePhaseKernel, PhaseRotateKernel, PseudoReliefKernel, SpectralWhiteningKernel,
+    ThinBedIndicatorKernel, TraceAgcKernel, WeightedFreqBandwidthKernel,
+    register_phase1_trace_kernels,
+};
 pub use backend::{
     CBrickView, CBrickViewMut, ComputeBackend, CustomKernelInfo, CustomKernelParam, RustCpuBackend,
 };
@@ -23,8 +35,10 @@ pub use geometry::{
 };
 pub use gpu_compute::WgpuComputeBackend;
 pub use kernels::{
-    BuiltinAttrKernel, DipSteeredMedianKernel, GstDipSetKernel,
-    register_builtin_attribute_kernels, register_wgpu_attribute_kernels,
+    BuiltinAttrKernel, DipSteeredMedianKernel, GlcmTexture3DKernel, GsdSpectralRgbKernel,
+    GstDipSetKernel, IsaMatchingPursuitKernel, LowFreqShadowKernel,
+    attribute_kind_to_operator_call, register_builtin_attribute_kernels,
+    register_wgpu_attribute_kernels,
 };
 pub use graph::{
     AttributeDag, DagOp, SpectralRgbResult, compute_gsd_rgb, compute_gsd_rgb_with_backend,

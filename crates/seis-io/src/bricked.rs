@@ -1,7 +1,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +37,10 @@ static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static LZ4_DECOMP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static RAW_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ENCODE_BRICK_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static ENCODE_SHUFFLE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ENCODE_LZ4_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Debug, Error)]
@@ -46,10 +54,10 @@ pub enum BrickedError {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct BrickEntry {
-    offset: u64,
-    stored_len: u32,
-    flags: u32,
+pub(crate) struct BrickEntry {
+    pub(crate) offset: u64,
+    pub(crate) stored_len: u32,
+    pub(crate) flags: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -179,24 +187,148 @@ enum BrickedFormat {
     },
 }
 
-/// Lossless 4-plane byte shuffle of little-endian `f32` samples (groups exponent & high mantissa
-/// bytes together for much stronger LZ4 compression on seismic data).
-fn shuffle_f32_to_bytes(src: &[f32], dst: &mut Vec<u8>) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shuffle_f32_to_bytes_avx2(src: &[f32], p0: &mut [u8], p1: &mut [u8], p2: &mut [u8], p3: &mut [u8]) {
+    use std::arch::x86_64::*;
+
     let n = src.len();
-    dst.resize(n * 4, 0);
-    let (p0, rest) = dst.split_at_mut(n);
-    let (p1, rest) = rest.split_at_mut(n);
-    let (p2, p3) = rest.split_at_mut(n);
-    for (i, &v) in src.iter().enumerate() {
-        let b = v.to_le_bytes();
+    let shuf_mask = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    );
+    let perm_mask = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    let src_bytes = src.as_ptr() as *const u8;
+    let p0_ptr = p0.as_mut_ptr();
+    let p1_ptr = p1.as_mut_ptr();
+    let p2_ptr = p2.as_mut_ptr();
+    let p3_ptr = p3.as_mut_ptr();
+
+    let n16 = n & !15;
+    let mut i = 0usize;
+    while i < n16 {
+        unsafe {
+            let v_lo = _mm256_loadu_si256(src_bytes.add(i * 4) as *const __m256i);
+            let v_hi = _mm256_loadu_si256(src_bytes.add(i * 4 + 32) as *const __m256i);
+            let s_lo = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v_lo, shuf_mask), perm_mask);
+            let s_hi = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v_hi, shuf_mask), perm_mask);
+            let u_lo = _mm256_unpacklo_epi64(s_lo, s_hi); // lane0: p0[0..16], lane1: p2[0..16]
+            let u_hi = _mm256_unpackhi_epi64(s_lo, s_hi); // lane0: p1[0..16], lane1: p3[0..16]
+            _mm_storeu_si128(p0_ptr.add(i) as *mut __m128i, _mm256_castsi256_si128(u_lo));
+            _mm_storeu_si128(p2_ptr.add(i) as *mut __m128i, _mm256_extracti128_si256::<1>(u_lo));
+            _mm_storeu_si128(p1_ptr.add(i) as *mut __m128i, _mm256_castsi256_si128(u_hi));
+            _mm_storeu_si128(p3_ptr.add(i) as *mut __m128i, _mm256_extracti128_si256::<1>(u_hi));
+        }
+        i += 16;
+    }
+    while i < n {
+        let b = src[i].to_le_bytes();
         p0[i] = b[0];
         p1[i] = b[1];
         p2[i] = b[2];
         p3[i] = b[3];
+        i += 1;
     }
 }
 
-/// Exact lossless inverse of [`shuffle_f32_to_bytes`] (bounds-free slice zip for auto-vectorization).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn unshuffle_bytes_to_f32_sse2(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let n = out.len();
+    let p0_ptr = p0.as_ptr();
+    let p1_ptr = p1.as_ptr();
+    let p2_ptr = p2.as_ptr();
+    let p3_ptr = p3.as_ptr();
+    let out_bytes = out.as_mut_ptr() as *mut u8;
+
+    let n16 = n & !15;
+    let mut i = 0usize;
+    while i < n16 {
+        unsafe {
+            let m0 = _mm_loadu_si128(p0_ptr.add(i) as *const __m128i);
+            let m1 = _mm_loadu_si128(p1_ptr.add(i) as *const __m128i);
+            let m2 = _mm_loadu_si128(p2_ptr.add(i) as *const __m128i);
+            let m3 = _mm_loadu_si128(p3_ptr.add(i) as *const __m128i);
+            let t01_lo = _mm_unpacklo_epi8(m0, m1);
+            let t01_hi = _mm_unpackhi_epi8(m0, m1);
+            let t23_lo = _mm_unpacklo_epi8(m2, m3);
+            let t23_hi = _mm_unpackhi_epi8(m2, m3);
+            let o0 = _mm_unpacklo_epi16(t01_lo, t23_lo);
+            let o1 = _mm_unpackhi_epi16(t01_lo, t23_lo);
+            let o2 = _mm_unpacklo_epi16(t01_hi, t23_hi);
+            let o3 = _mm_unpackhi_epi16(t01_hi, t23_hi);
+            _mm_storeu_si128(out_bytes.add(i * 4) as *mut __m128i, o0);
+            _mm_storeu_si128(out_bytes.add(i * 4 + 16) as *mut __m128i, o1);
+            _mm_storeu_si128(out_bytes.add(i * 4 + 32) as *mut __m128i, o2);
+            _mm_storeu_si128(out_bytes.add(i * 4 + 48) as *mut __m128i, o3);
+        }
+        i += 16;
+    }
+    while i < n {
+        out[i] = f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+        i += 1;
+    }
+}
+
+/// Lossless 4-plane byte shuffle of little-endian `f32` samples (groups exponent & high mantissa
+/// bytes together for much stronger LZ4 compression on seismic data).
+///
+/// Uses runtime-dispatched AVX2 SIMD on x86_64 (16 `f32`s / 64 bytes per iteration) with an
+/// 8-wide scalar fallback on other architectures.
+fn shuffle_f32_to_bytes(src: &[f32], dst: &mut Vec<u8>) {
+    let n = src.len();
+    let need = n * 4;
+    if dst.len() != need {
+        dst.resize(need, 0);
+    }
+    let (p0, rest) = dst.split_at_mut(n);
+    let (p1, rest) = rest.split_at_mut(n);
+    let (p2, p3) = rest.split_at_mut(n);
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above; slices all have length `n`.
+        unsafe {
+            shuffle_f32_to_bytes_avx2(src, p0, p1, p2, p3);
+        }
+        return;
+    }
+
+    let n8 = n & !7;
+    let mut i = 0;
+    while i < n8 {
+        let s = &src[i..i + 8];
+        let mut b0 = [0u8; 8];
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        let mut b3 = [0u8; 8];
+        for k in 0..8 {
+            let le = s[k].to_le_bytes();
+            b0[k] = le[0];
+            b1[k] = le[1];
+            b2[k] = le[2];
+            b3[k] = le[3];
+        }
+        p0[i..i + 8].copy_from_slice(&b0);
+        p1[i..i + 8].copy_from_slice(&b1);
+        p2[i..i + 8].copy_from_slice(&b2);
+        p3[i..i + 8].copy_from_slice(&b3);
+        i += 8;
+    }
+    while i < n {
+        let b = src[i].to_le_bytes();
+        p0[i] = b[0];
+        p1[i] = b[1];
+        p2[i] = b[2];
+        p3[i] = b[3];
+        i += 1;
+    }
+}
+
+/// Exact lossless inverse of [`shuffle_f32_to_bytes`] (SSE2 SIMD on x86_64, 8-wide scalar fallback).
 fn unshuffle_bytes_to_f32(src: &[u8], n: usize) -> Result<Vec<f32>, BrickedError> {
     if src.len() != n * 4 {
         return Err(BrickedError::InvalidFormat(format!(
@@ -210,49 +342,397 @@ fn unshuffle_bytes_to_f32(src: &[u8], n: usize) -> Result<Vec<f32>, BrickedError
     let p2 = &src[2 * n..3 * n];
     let p3 = &src[3 * n..4 * n];
     let mut out = vec![0.0f32; n];
-    for i in 0..n {
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 is guaranteed on x86_64 and checked above; slices all have length `n`.
+        unsafe {
+            unshuffle_bytes_to_f32_sse2(p0, p1, p2, p3, &mut out);
+        }
+        return Ok(out);
+    }
+
+    let n8 = n & !7;
+    let mut i = 0;
+    while i < n8 {
+        let b0 = &p0[i..i + 8];
+        let b1 = &p1[i..i + 8];
+        let b2 = &p2[i..i + 8];
+        let b3 = &p3[i..i + 8];
+        let dst = &mut out[i..i + 8];
+        for k in 0..8 {
+            dst[k] = f32::from_le_bytes([b0[k], b1[k], b2[k], b3[k]]);
+        }
+        i += 8;
+    }
+    while i < n {
         out[i] = f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+        i += 1;
     }
     Ok(out)
 }
 
-fn encode_brick_v2(
+/// Per-brick streaming statistics accumulator (parallel-reducible across bricks).
+#[derive(Debug, Clone)]
+pub struct BrickStats {
+    pub min_val: f32,
+    pub max_val: f32,
+    pub sum_sq: f64,
+    pub valid_count: u64,
+    pub abs_samples: Vec<f32>,
+}
+
+impl Default for BrickStats {
+    fn default() -> Self {
+        Self {
+            min_val: f32::INFINITY,
+            max_val: f32::NEG_INFINITY,
+            sum_sq: 0.0,
+            valid_count: 0,
+            abs_samples: Vec::new(),
+        }
+    }
+}
+
+/// Pre-encoded `SEISBRK2` brick ready for sequential zero-CPU write into [`BrickedVolumeWriter`].
+#[derive(Debug, Clone)]
+pub struct EncodedBrick {
+    flags: u32,
+    payload: Vec<u8>,
+    stats: Option<BrickStats>,
+}
+
+/// Compute per-trace stats and non-zero bitmask in a vectorization-friendly pass (zero `%` in
+/// the inner loop; `abs_samples` uses a separate strided jump loop).
+#[inline]
+pub(crate) fn accumulate_trace_stats(
+    trc: &[f32],
+    stats: &mut BrickStats,
+    non_zero_bits: &mut u32,
+    stride: usize,
+    countdown: &mut usize,
+) {
+    let mut nz_bits = 0u32;
+    let mut all_finite = true;
+    for &v in trc {
+        let bits = v.to_bits();
+        nz_bits |= bits;
+        if (bits & 0x7F80_0000) == 0x7F80_0000 {
+            all_finite = false;
+        }
+    }
+    *non_zero_bits |= nz_bits;
+
+    if all_finite {
+        let mut mn = stats.min_val;
+        let mut mx = stats.max_val;
+        let mut ssq = 0.0f64;
+        for &v in trc {
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+            let vf = v as f64;
+            ssq += vf * vf;
+        }
+        stats.min_val = mn;
+        stats.max_val = mx;
+        stats.sum_sq += ssq;
+        stats.valid_count += trc.len() as u64;
+
+        let mut pos = *countdown;
+        while pos < trc.len() {
+            stats.abs_samples.push(trc[pos].abs());
+            pos += stride;
+        }
+        *countdown = pos - trc.len();
+    } else {
+        let mut mn = stats.min_val;
+        let mut mx = stats.max_val;
+        let mut ssq = 0.0f64;
+        let mut cnt = 0u64;
+        let mut cd = *countdown;
+        for &v in trc {
+            if v.is_finite() {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                let vf = v as f64;
+                ssq += vf * vf;
+                if cd == 0 {
+                    stats.abs_samples.push(v.abs());
+                    cd = stride;
+                }
+                cd -= 1;
+                cnt += 1;
+            }
+        }
+        stats.min_val = mn;
+        stats.max_val = mx;
+        stats.sum_sq += ssq;
+        stats.valid_count += cnt;
+        *countdown = cd;
+    }
+}
+
+/// Compress a fully-populated padded `b^3` brick buffer into an [`EncodedBrick`] using
+/// thread-local shuffle and LZ4 scratch buffers (safe to call from Rayon workers).
+fn compress_padded_brick_tls(
     brick_buf: &[f32],
-    shuffle_scratch: &mut Vec<u8>,
-    file: &mut File,
-) -> Result<BrickEntry, BrickedError> {
-    if brick_buf.iter().all(|v| v.to_bits() == 0) {
-        return Ok(BrickEntry {
-            offset: 0,
-            stored_len: 0,
+    any_nonzero: bool,
+    stats: Option<BrickStats>,
+) -> EncodedBrick {
+    if !any_nonzero {
+        return EncodedBrick {
             flags: BRICK_FLAG_ZERO,
-        });
+            payload: Vec::new(),
+            stats,
+        };
     }
 
     let raw_len = brick_buf.len() * 4;
-    shuffle_f32_to_bytes(brick_buf, shuffle_scratch);
-    let compressed = lz4_flex::block::compress(shuffle_scratch);
-    let offset = file.stream_position()?;
+    ENCODE_SHUFFLE_SCRATCH.with(|shuf_cell| {
+        ENCODE_LZ4_SCRATCH.with(|lz4_cell| {
+            let mut shuf = shuf_cell.borrow_mut();
+            let mut lz4 = lz4_cell.borrow_mut();
+            shuffle_f32_to_bytes(brick_buf, &mut shuf);
+            let max_out = lz4_flex::block::get_maximum_output_size(raw_len);
+            if lz4.len() < max_out {
+                lz4.resize(max_out, 0);
+            }
+            if let Ok(comp_len) = lz4_flex::block::compress_into(&shuf[..raw_len], &mut lz4)
+                && comp_len < raw_len
+            {
+                return EncodedBrick {
+                    flags: BRICK_FLAG_SHUFFLED_LZ4,
+                    payload: lz4[..comp_len].to_vec(),
+                    stats,
+                };
+            }
+            let mut raw_bytes = vec![0u8; raw_len];
+            for (dst, &v) in raw_bytes.chunks_exact_mut(4).zip(brick_buf.iter()) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            EncodedBrick {
+                flags: BRICK_FLAG_RAW_F32,
+                payload: raw_bytes,
+                stats,
+            }
+        })
+    })
+}
 
-    if compressed.len() < raw_len {
-        file.write_all(&compressed)?;
-        Ok(BrickEntry {
-            offset,
-            stored_len: compressed.len() as u32,
-            flags: BRICK_FLAG_SHUFFLED_LZ4,
-        })
-    } else {
-        let mut raw_bytes = Vec::with_capacity(raw_len);
-        for &v in brick_buf {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
+/// Pack, optionally gather stats, byte-shuffle, and LZ4-compress a brick directly out of a
+/// row-major `[slab_ni][slab_nx][slab_nz]` slab buffer (safe & allocation-light on Rayon workers).
+///
+/// For full interior `b×b×b` bricks this avoids zero-filling the `b^3` scratch buffer altogether.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_brick_from_slab(
+    slab: &[f32],
+    slab_nx: usize,
+    slab_nz: usize,
+    x_off: usize,
+    z_off: usize,
+    ni: usize,
+    nx: usize,
+    nz: usize,
+    brick_dim: usize,
+    stats_stride_phase: Option<(u64, u64)>,
+) -> EncodedBrick {
+    let b = brick_dim;
+    let brick_elems = b * b * b;
+    ENCODE_BRICK_SCRATCH.with(|cell| {
+        let mut brick_buf = cell.borrow_mut();
+        if brick_buf.len() != brick_elems {
+            brick_buf.resize(brick_elems, 0.0);
         }
-        file.write_all(&raw_bytes)?;
-        Ok(BrickEntry {
-            offset,
-            stored_len: raw_len as u32,
-            flags: BRICK_FLAG_RAW_F32,
-        })
+        let is_full = ni == b && nx == b && nz == b;
+        if !is_full {
+            brick_buf.fill(0.0);
+        }
+
+        let mut non_zero_bits = 0u32;
+        let stats = if let Some((stride_u64, phase_u64)) = stats_stride_phase {
+            let stride = (stride_u64 as usize).max(1);
+            let mut countdown = (phase_u64 as usize) % stride;
+            let mut st = BrickStats::default();
+            for i in 0..ni {
+                let row_base = i * slab_nx + x_off;
+                let dst_i = i * b;
+                for x in 0..nx {
+                    let src_start = (row_base + x) * slab_nz + z_off;
+                    let src = &slab[src_start..src_start + nz];
+                    let dst_off = (dst_i + x) * b;
+                    brick_buf[dst_off..dst_off + nz].copy_from_slice(src);
+                    accumulate_trace_stats(src, &mut st, &mut non_zero_bits, stride, &mut countdown);
+                }
+            }
+            Some(st)
+        } else {
+            for i in 0..ni {
+                let row_base = i * slab_nx + x_off;
+                let dst_i = i * b;
+                for x in 0..nx {
+                    let src_start = (row_base + x) * slab_nz + z_off;
+                    let src = &slab[src_start..src_start + nz];
+                    let dst_off = (dst_i + x) * b;
+                    brick_buf[dst_off..dst_off + nz].copy_from_slice(src);
+                    for &v in src {
+                        non_zero_bits |= v.to_bits();
+                    }
+                }
+            }
+            None
+        };
+
+        compress_padded_brick_tls(&brick_buf, non_zero_bits != 0, stats)
+    })
+}
+
+/// Pack, gather stats, byte-shuffle, and LZ4-compress a [`VolumeBrick`] matching a LOD-0 brick
+/// window (safe to call from Rayon workers).
+pub fn encode_brick_from_sub(
+    sub: &VolumeBrick,
+    brick_dim: usize,
+    stats_stride_phase: Option<(u64, u64)>,
+) -> EncodedBrick {
+    encode_brick_from_slab(
+        &sub.data,
+        sub.layout.n_xl,
+        sub.layout.n_z,
+        0,
+        0,
+        sub.layout.n_il,
+        sub.layout.n_xl,
+        sub.layout.n_z,
+        brick_dim,
+        stats_stride_phase,
+    )
+}
+
+#[inline]
+fn finite_avg_8(vals: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    let mut cnt = 0u32;
+    for &v in vals {
+        if v.is_finite() {
+            sum += v;
+            cnt += 1;
+        }
     }
+    if cnt > 0 { sum / cnt as f32 } else { 0.0 }
+}
+
+/// Fast 2×2×2 box downsample from a `[src_ni][src_nx][src_nz]` row-major slab into a destination
+/// `[dst_ni_cap][dst_nx][dst_nz]` buffer starting at `(dst_i_off, dst_x_off)`.
+///
+/// Uses an unbranched 4-trace contiguous fast path for interior samples (auto-vectorizable) and
+/// falls back cleanly for non-finite values or odd survey boundaries.
+#[allow(clippy::too_many_arguments)]
+pub fn downsample_slab_2x2x2(
+    src: &[f32],
+    src_ni: usize,
+    src_nx: usize,
+    src_nz: usize,
+    dst: &mut [f32],
+    dst_nx: usize,
+    dst_nz: usize,
+    dst_i_off: usize,
+    dst_x_off: usize,
+) {
+    let out_ni = src_ni.div_ceil(2);
+    let out_nx = src_nx.div_ceil(2);
+    let z_pairs = src_nz / 2;
+    let z_has_odd = (src_nz & 1) != 0;
+
+    let dst_row_stride = dst_nx * dst_nz;
+    let dst_slice = &mut dst[dst_i_off * dst_row_stride..(dst_i_off + out_ni) * dst_row_stride];
+
+    dst_slice
+        .par_chunks_mut(dst_row_stride)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let pi0 = r * 2;
+            let has_pi1 = pi0 + 1 < src_ni;
+            let row0 = pi0 * src_nx;
+            let row1 = (pi0 + 1) * src_nx;
+
+            for c in 0..out_nx {
+                let px0 = c * 2;
+                let has_px1 = px0 + 1 < src_nx;
+                let dst_off = (dst_x_off + c) * dst_nz;
+                let d_trc = &mut dst_row[dst_off..dst_off + dst_nz];
+
+                if has_pi1 && has_px1 {
+                    let t00 = &src[(row0 + px0) * src_nz..(row0 + px0 + 1) * src_nz];
+                    let t01 = &src[(row0 + px0 + 1) * src_nz..(row0 + px0 + 2) * src_nz];
+                    let t10 = &src[(row1 + px0) * src_nz..(row1 + px0 + 1) * src_nz];
+                    let t11 = &src[(row1 + px0 + 1) * src_nz..(row1 + px0 + 2) * src_nz];
+
+                    for lz2 in 0..z_pairs {
+                        let z = lz2 * 2;
+                        let a = t00[z]
+                            + t00[z + 1]
+                            + t01[z]
+                            + t01[z + 1]
+                            + t10[z]
+                            + t10[z + 1]
+                            + t11[z]
+                            + t11[z + 1];
+                        if a.is_finite() {
+                            d_trc[lz2] = a * 0.125;
+                        } else {
+                            d_trc[lz2] = finite_avg_8(&[
+                                t00[z],
+                                t00[z + 1],
+                                t01[z],
+                                t01[z + 1],
+                                t10[z],
+                                t10[z + 1],
+                                t11[z],
+                                t11[z + 1],
+                            ]);
+                        }
+                    }
+                    if z_has_odd {
+                        let z = src_nz - 1;
+                        let a = t00[z] + t01[z] + t10[z] + t11[z];
+                        d_trc[z_pairs] = if a.is_finite() {
+                            a * 0.25
+                        } else {
+                            finite_avg_8(&[t00[z], t01[z], t10[z], t11[z]])
+                        };
+                    }
+                } else {
+                    let pi_end = (pi0 + 2).min(src_ni);
+                    let px_end = (px0 + 2).min(src_nx);
+                    for lz2 in 0..dst_nz {
+                        let pz0 = lz2 * 2;
+                        let pz_end = (pz0 + 2).min(src_nz);
+                        let mut sum = 0.0f32;
+                        let mut cnt = 0u32;
+                        for pi in pi0..pi_end {
+                            for px in px0..px_end {
+                                let base = (pi * src_nx + px) * src_nz;
+                                for pz in pz0..pz_end {
+                                    let v = src[base + pz];
+                                    if v.is_finite() {
+                                        sum += v;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                        }
+                        d_trc[lz2] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                    }
+                }
+            }
+        });
 }
 
 fn decode_brick_slice(
@@ -296,38 +776,645 @@ fn decode_brick_slice(
     }
 }
 
-fn read_brick_from_file(
-    file: &mut File,
+#[cfg(unix)]
+pub(crate) fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    offset: u64,
+    mut buf: &mut [u8],
+) -> std::io::Result<()> {
+    let mut pos = offset;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading brick",
+            ));
+        }
+        pos += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+pub(crate) fn write_all_at_file(file: &File, offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    let mut pos = offset;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole brick",
+            ));
+        }
+        pos += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+/// Borrow the current worker thread's reusable `brick_dim^3` brick scratch buffer (zero alloc).
+pub(crate) fn with_tls_brick_buf_dim<R>(brick_dim: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    let brick_elems = brick_dim * brick_dim * brick_dim;
+    ENCODE_BRICK_SCRATCH.with(|cell| {
+        let mut brick_buf = cell.borrow_mut();
+        if brick_buf.len() != brick_elems {
+            brick_buf.resize(brick_elems, 0.0);
+        }
+        f(&mut brick_buf)
+    })
+}
+
+/// Reusable compressed brick payload slot (grows once, never reallocates or zero-fills per brick).
+#[derive(Default)]
+pub(crate) struct ReusableBrickBuf {
+    pub(crate) flags: u32,
+    pub(crate) len: usize,
+    pub(crate) buf: Vec<u8>,
+}
+
+/// Compress a padded `b^3` brick directly into a recycled [`ReusableBrickBuf`] using AVX2 byte
+/// shuffle + `lz4_flex::block::compress_into` (zero heap allocation once warmed up).
+pub(crate) fn compress_padded_brick_into(
+    brick_buf: &[f32],
+    any_nonzero: bool,
+    out: &mut ReusableBrickBuf,
+) {
+    if !any_nonzero {
+        out.flags = BRICK_FLAG_ZERO;
+        out.len = 0;
+        return;
+    }
+    let raw_len = brick_buf.len() * 4;
+    let max_out = lz4_flex::block::get_maximum_output_size(raw_len).max(raw_len);
+    if out.buf.len() < max_out {
+        out.buf.resize(max_out, 0);
+    }
+    ENCODE_SHUFFLE_SCRATCH.with(|shuf_cell| {
+        let mut shuf = shuf_cell.borrow_mut();
+        shuffle_f32_to_bytes(brick_buf, &mut shuf);
+        if let Ok(comp_len) = lz4_flex::block::compress_into(&shuf[..raw_len], &mut out.buf)
+            && comp_len < raw_len
+        {
+            out.flags = BRICK_FLAG_SHUFFLED_LZ4;
+            out.len = comp_len;
+            return;
+        }
+        for (dst, &v) in out.buf[..raw_len].chunks_exact_mut(4).zip(brick_buf.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        out.flags = BRICK_FLAG_RAW_F32;
+        out.len = raw_len;
+    });
+}
+
+/// Assemble up to 8 `(b/2)^3` octants into thread-local `b^3` scratch, optionally downsample
+/// 2×2×2 into `next_octant_out`, and compress into a recycled [`ReusableBrickBuf`].
+pub(crate) fn assemble_octant_brick_into(
+    b: usize,
+    octants: &[Option<&[f32]>; 8],
+    ni: usize,
+    nx: usize,
+    nz: usize,
+    next_octant_out: Option<&mut [f32]>,
+    out: &mut ReusableBrickBuf,
+) {
+    let hb = b / 2;
+    let brick_elems = b * b * b;
+    ENCODE_BRICK_SCRATCH.with(|cell| {
+        let mut brick_buf = cell.borrow_mut();
+        if brick_buf.len() != brick_elems {
+            brick_buf.resize(brick_elems, 0.0);
+        }
+        let any_present = octants.iter().any(|o| o.is_some());
+        if !any_present {
+            if let Some(next_oct) = next_octant_out {
+                next_oct.fill(0.0);
+            }
+            out.flags = BRICK_FLAG_ZERO;
+            out.len = 0;
+            return;
+        }
+
+        let is_full = ni == b && nx == b && nz == b && octants.iter().all(|o| o.is_some());
+        if !is_full {
+            brick_buf.fill(0.0);
+        }
+
+        let mut nz_bits = 0u32;
+        for ci in 0..2 {
+            let li0 = ci * hb;
+            if li0 >= ni {
+                continue;
+            }
+            let li_len = (ni - li0).min(hb);
+            for cx in 0..2 {
+                let lx0 = cx * hb;
+                if lx0 >= nx {
+                    continue;
+                }
+                let lx_len = (nx - lx0).min(hb);
+                for cz in 0..2 {
+                    let lz0 = cz * hb;
+                    if lz0 >= nz {
+                        continue;
+                    }
+                    let lz_len = (nz - lz0).min(hb);
+                    let Some(oct) = octants[ci * 4 + cx * 2 + cz] else {
+                        continue;
+                    };
+                    for r in 0..li_len {
+                        let dst_i = (li0 + r) * b;
+                        let src_r = r * hb;
+                        for c in 0..lx_len {
+                            let src_off = (src_r + c) * hb;
+                            let src_slice = &oct[src_off..src_off + lz_len];
+                            let dst_off = (dst_i + lx0 + c) * b + lz0;
+                            brick_buf[dst_off..dst_off + lz_len].copy_from_slice(src_slice);
+                            for &v in src_slice {
+                                nz_bits |= v.to_bits();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(next_oct) = next_octant_out {
+            if nz_bits == 0 {
+                next_oct.fill(0.0);
+            } else {
+                downsample_brick_to_octant(&brick_buf, b, ni, nx, nz, next_oct);
+            }
+        }
+
+        compress_padded_brick_into(&brick_buf, nz_bits != 0, out);
+    });
+}
+
+fn write_all_vectored_slices(file: &mut File, slices: &[&[u8]]) -> std::io::Result<()> {
+    const MAX_IOV: usize = 512;
+    for chunk in slices.chunks(MAX_IOV) {
+        let mut idx = 0usize;
+        let mut off_in_first = 0usize;
+        while idx < chunk.len() {
+            let mut iovs: Vec<IoSlice<'_>> = Vec::with_capacity(chunk.len() - idx);
+            iovs.push(IoSlice::new(&chunk[idx][off_in_first..]));
+            for s in &chunk[idx + 1..] {
+                iovs.push(IoSlice::new(s));
+            }
+            let n = file.write_vectored(&iovs)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored returned 0",
+                ));
+            }
+            let mut rem = n;
+            while idx < chunk.len() && rem > 0 {
+                let avail = chunk[idx].len() - off_in_first;
+                if rem >= avail {
+                    rem -= avail;
+                    idx += 1;
+                    off_in_first = 0;
+                } else {
+                    off_in_first += rem;
+                    rem = 0;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation compression + direct positional `pwrite` from thread-local scratch buffers.
+///
+/// Safe to invoke concurrently from all Rayon workers on a shared `&File` + `&AtomicU64`.
+fn pwrite_padded_brick_direct(
+    file: &File,
+    write_pos: &AtomicU64,
+    brick_buf: &[f32],
+    any_nonzero: bool,
+) -> Result<BrickEntry, BrickedError> {
+    if !any_nonzero {
+        return Ok(BrickEntry {
+            offset: 0,
+            stored_len: 0,
+            flags: BRICK_FLAG_ZERO,
+        });
+    }
+
+    let raw_len = brick_buf.len() * 4;
+    ENCODE_SHUFFLE_SCRATCH.with(|shuf_cell| {
+        ENCODE_LZ4_SCRATCH.with(|lz4_cell| {
+            let mut shuf = shuf_cell.borrow_mut();
+            let mut lz4 = lz4_cell.borrow_mut();
+            shuffle_f32_to_bytes(brick_buf, &mut shuf);
+            let max_out = lz4_flex::block::get_maximum_output_size(raw_len);
+            if lz4.len() < max_out {
+                lz4.resize(max_out, 0);
+            }
+            if let Ok(comp_len) = lz4_flex::block::compress_into(&shuf[..raw_len], &mut lz4)
+                && comp_len < raw_len
+            {
+                let offset = write_pos.fetch_add(comp_len as u64, Ordering::Relaxed);
+                write_all_at_file(file, offset, &lz4[..comp_len])?;
+                return Ok(BrickEntry {
+                    offset,
+                    stored_len: comp_len as u32,
+                    flags: BRICK_FLAG_SHUFFLED_LZ4,
+                });
+            }
+
+            // Raw fallback reuses `shuf` scratch (already `raw_len` bytes) -> zero heap alloc.
+            for (dst, &v) in shuf[..raw_len].chunks_exact_mut(4).zip(brick_buf.iter()) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            let offset = write_pos.fetch_add(raw_len as u64, Ordering::Relaxed);
+            write_all_at_file(file, offset, &shuf[..raw_len])?;
+            Ok(BrickEntry {
+                offset,
+                stored_len: raw_len as u32,
+                flags: BRICK_FLAG_RAW_F32,
+            })
+        })
+    })
+}
+
+/// Downsample an L2-resident padded `b^3` brick (`0..ni × 0..nx × 0..nz` valid) 2×2×2 directly
+/// into an `hb^3` octant buffer (`hb = b / 2`, zero-padded outside valid half-dims).
+pub(crate) fn downsample_brick_to_octant(
+    brick_buf: &[f32],
+    b: usize,
+    ni: usize,
+    nx: usize,
+    nz: usize,
+    out_octant: &mut [f32],
+) {
+    let hb = b / 2;
+    let out_ni = ni.div_ceil(2);
+    let out_nx = nx.div_ceil(2);
+    let out_nz = nz.div_ceil(2);
+
+    if ni == b && nx == b && nz == b {
+        // Interior fast path (~90%+ of bricks): 4 contiguous L2-resident traces, zero branches.
+        for r in 0..hb {
+            let row0 = (r * 2) * b;
+            let row1 = (r * 2 + 1) * b;
+            let dst_r = r * hb;
+            for c in 0..hb {
+                let t00 = (row0 + c * 2) * b;
+                let t01 = (row0 + c * 2 + 1) * b;
+                let t10 = (row1 + c * 2) * b;
+                let t11 = (row1 + c * 2 + 1) * b;
+                let dst_off = (dst_r + c) * hb;
+                let d = &mut out_octant[dst_off..dst_off + hb];
+                for z in 0..hb {
+                    let pz = z * 2;
+                    let s = brick_buf[t00 + pz]
+                        + brick_buf[t00 + pz + 1]
+                        + brick_buf[t01 + pz]
+                        + brick_buf[t01 + pz + 1]
+                        + brick_buf[t10 + pz]
+                        + brick_buf[t10 + pz + 1]
+                        + brick_buf[t11 + pz]
+                        + brick_buf[t11 + pz + 1];
+                    d[z] = if s.is_finite() {
+                        s * 0.125
+                    } else {
+                        finite_avg_8(&[
+                            brick_buf[t00 + pz],
+                            brick_buf[t00 + pz + 1],
+                            brick_buf[t01 + pz],
+                            brick_buf[t01 + pz + 1],
+                            brick_buf[t10 + pz],
+                            brick_buf[t10 + pz + 1],
+                            brick_buf[t11 + pz],
+                            brick_buf[t11 + pz + 1],
+                        ])
+                    };
+                }
+            }
+        }
+    } else {
+        out_octant.fill(0.0);
+        for r in 0..out_ni {
+            let pi0 = r * 2;
+            let pi1 = (pi0 + 2).min(ni);
+            let dst_r = r * hb;
+            for c in 0..out_nx {
+                let px0 = c * 2;
+                let px1 = (px0 + 2).min(nx);
+                let dst_off = (dst_r + c) * hb;
+                for z in 0..out_nz {
+                    let pz0 = z * 2;
+                    let pz1 = (pz0 + 2).min(nz);
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0u32;
+                    for pi in pi0..pi1 {
+                        for px in px0..px1 {
+                            let base = (pi * b + px) * b;
+                            for pz in pz0..pz1 {
+                                let v = brick_buf[base + pz];
+                                if v.is_finite() {
+                                    sum += v;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    out_octant[dst_off + z] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                }
+            }
+        }
+    }
+}
+
+/// Lock-free, thread-safe positional brick read (`pread`) reusing thread-local raw read scratch.
+fn read_brick_at(
+    file: &File,
     entry: BrickEntry,
     brick_elems: usize,
 ) -> Result<Vec<f32>, BrickedError> {
     if entry.flags == BRICK_FLAG_ZERO || entry.stored_len == 0 {
         return Ok(vec![0.0f32; brick_elems]);
     }
-    file.seek(SeekFrom::Start(entry.offset))?;
-    let mut raw = vec![0u8; entry.stored_len as usize];
-    file.read_exact(&mut raw)?;
-    decode_brick_slice(&raw, entry.flags, brick_elems)
+    let len = entry.stored_len as usize;
+    RAW_READ_SCRATCH.with(|cell| {
+        let mut raw = cell.borrow_mut();
+        if raw.len() < len {
+            raw.resize(len, 0);
+        }
+        read_exact_at_file(file, entry.offset, &mut raw[..len])?;
+        decode_brick_slice(&raw[..len], entry.flags, brick_elems)
+    })
+}
+
+/// Parallel-safe 2×2×2 box downsample of up to 8 child bricks written directly via `pwrite`
+/// from thread-local LZ4 scratch buffers (zero heap payload allocation).
+#[allow(clippy::too_many_arguments)]
+fn build_and_pwrite_lod_brick_parallel(
+    file: &File,
+    write_pos: &AtomicU64,
+    prev: &LodLevelMeta,
+    next_n_il: usize,
+    next_n_xl: usize,
+    next_n_z: usize,
+    b: usize,
+    bi: usize,
+    bx: usize,
+    bz: usize,
+) -> Result<BrickEntry, BrickedError> {
+    let brick_elems = b * b * b;
+    let mut children: [Option<Vec<f32>>; 8] = Default::default();
+    let mut any_non_zero = false;
+    for ci in 0..2 {
+        let pbi = bi * 2 + ci;
+        if pbi >= prev.bricks_il {
+            continue;
+        }
+        for cx in 0..2 {
+            let pbx = bx * 2 + cx;
+            if pbx >= prev.bricks_xl {
+                continue;
+            }
+            for cz in 0..2 {
+                let pbz = bz * 2 + cz;
+                if pbz >= prev.bricks_z {
+                    continue;
+                }
+                let p_entry = prev.entries[prev.brick_index(pbi, pbx, pbz)];
+                if p_entry.flags != BRICK_FLAG_ZERO {
+                    let data = read_brick_at(file, p_entry, brick_elems)?;
+                    children[ci * 4 + cx * 2 + cz] = Some(data);
+                    any_non_zero = true;
+                }
+            }
+        }
+    }
+
+    if !any_non_zero {
+        return Ok(BrickEntry {
+            offset: 0,
+            stored_len: 0,
+            flags: BRICK_FLAG_ZERO,
+        });
+    }
+
+    let il0 = bi * b;
+    let xl0 = bx * b;
+    let z0 = bz * b;
+    let ni = (il0 + b).min(next_n_il) - il0;
+    let nx = (xl0 + b).min(next_n_xl) - xl0;
+    let nz = (z0 + b).min(next_n_z) - z0;
+
+    ENCODE_BRICK_SCRATCH.with(|cell| {
+        let mut brick_buf = cell.borrow_mut();
+        if brick_buf.len() != brick_elems {
+            brick_buf.resize(brick_elems, 0.0);
+        }
+        brick_buf.fill(0.0);
+
+        let mut nz_bits = 0u32;
+
+        if b.is_multiple_of(2) {
+            let hb = b / 2;
+            for ci in 0..2 {
+                let li_start = ci * hb;
+                if li_start >= ni {
+                    continue;
+                }
+                let li_end = (li_start + hb).min(ni);
+                let pbi_base = (bi * 2 + ci) * b;
+
+                for cx in 0..2 {
+                    let lx_start = cx * hb;
+                    if lx_start >= nx {
+                        continue;
+                    }
+                    let lx_end = (lx_start + hb).min(nx);
+                    let pbx_base = (bx * 2 + cx) * b;
+
+                    for cz in 0..2 {
+                        let lz_start = cz * hb;
+                        if lz_start >= nz {
+                            continue;
+                        }
+                        let lz_end = (lz_start + hb).min(nz);
+                        let pbz_base = (bz * 2 + cz) * b;
+
+                        let Some(cbuf) = children[ci * 4 + cx * 2 + cz].as_ref() else {
+                            continue;
+                        };
+
+                        let full_i = pbi_base + (li_end - li_start) * 2 <= prev.n_il;
+                        let full_x = pbx_base + (lx_end - lx_start) * 2 <= prev.n_xl;
+                        let full_z = pbz_base + (lz_end - lz_start) * 2 <= prev.n_z;
+
+                        if full_i && full_x && full_z {
+                            for li in li_start..li_end {
+                                let pli = (li - li_start) * 2;
+                                let row0 = pli * b;
+                                let row1 = (pli + 1) * b;
+                                for lx in lx_start..lx_end {
+                                    let plx = (lx - lx_start) * 2;
+                                    let t00 = (row0 + plx) * b;
+                                    let t01 = (row0 + plx + 1) * b;
+                                    let t10 = (row1 + plx) * b;
+                                    let t11 = (row1 + plx + 1) * b;
+                                    let dst_off = (li * b + lx) * b;
+                                    for lz in lz_start..lz_end {
+                                        let plz = (lz - lz_start) * 2;
+                                        let s = cbuf[t00 + plz]
+                                            + cbuf[t00 + plz + 1]
+                                            + cbuf[t01 + plz]
+                                            + cbuf[t01 + plz + 1]
+                                            + cbuf[t10 + plz]
+                                            + cbuf[t10 + plz + 1]
+                                            + cbuf[t11 + plz]
+                                            + cbuf[t11 + plz + 1];
+                                        let val = if s.is_finite() {
+                                            s * 0.125
+                                        } else {
+                                            finite_avg_8(&[
+                                                cbuf[t00 + plz],
+                                                cbuf[t00 + plz + 1],
+                                                cbuf[t01 + plz],
+                                                cbuf[t01 + plz + 1],
+                                                cbuf[t10 + plz],
+                                                cbuf[t10 + plz + 1],
+                                                cbuf[t11 + plz],
+                                                cbuf[t11 + plz + 1],
+                                            ])
+                                        };
+                                        brick_buf[dst_off + lz] = val;
+                                        nz_bits |= val.to_bits();
+                                    }
+                                }
+                            }
+                        } else {
+                            let valid_i = prev.n_il.saturating_sub(pbi_base).min(b);
+                            let valid_x = prev.n_xl.saturating_sub(pbx_base).min(b);
+                            let valid_z = prev.n_z.saturating_sub(pbz_base).min(b);
+                            for li in li_start..li_end {
+                                let pli0 = (li - li_start) * 2;
+                                let pli1 = (pli0 + 2).min(valid_i);
+                                for lx in lx_start..lx_end {
+                                    let plx0 = (lx - lx_start) * 2;
+                                    let plx1 = (plx0 + 2).min(valid_x);
+                                    let dst_off = (li * b + lx) * b;
+                                    for lz in lz_start..lz_end {
+                                        let plz0 = (lz - lz_start) * 2;
+                                        let plz1 = (plz0 + 2).min(valid_z);
+                                        let mut sum = 0.0f32;
+                                        let mut cnt = 0u32;
+                                        for pli in pli0..pli1 {
+                                            for plx in plx0..plx1 {
+                                                let base = (pli * b + plx) * b;
+                                                for plz in plz0..plz1 {
+                                                    let v = cbuf[base + plz];
+                                                    if v.is_finite() {
+                                                        sum += v;
+                                                        cnt += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let val = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                                        brick_buf[dst_off + lz] = val;
+                                        nz_bits |= val.to_bits();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for li in 0..ni {
+                let pi_base = (il0 + li) * 2;
+                for lx in 0..nx {
+                    let px_base = (xl0 + lx) * 2;
+                    let dst_off = (li * b + lx) * b;
+                    for lz in 0..nz {
+                        let pz_base = (z0 + lz) * 2;
+                        let mut sum = 0.0f32;
+                        let mut cnt = 0u32;
+                        for di in 0..2 {
+                            let pi = pi_base + di;
+                            if pi >= prev.n_il {
+                                continue;
+                            }
+                            let ci = (pi / b) - bi * 2;
+                            let pli = pi % b;
+                            for dx in 0..2 {
+                                let px = px_base + dx;
+                                if px >= prev.n_xl {
+                                    continue;
+                                }
+                                let cx = (px / b) - bx * 2;
+                                let plx = px % b;
+                                for dz in 0..2 {
+                                    let pz = pz_base + dz;
+                                    if pz >= prev.n_z {
+                                        continue;
+                                    }
+                                    let cz = (pz / b) - bz * 2;
+                                    let plz = pz % b;
+                                    let v = children[ci * 4 + cx * 2 + cz]
+                                        .as_ref()
+                                        .map(|buf| buf[(pli * b + plx) * b + plz])
+                                        .unwrap_or(0.0);
+                                    if v.is_finite() {
+                                        sum += v;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let val = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                        brick_buf[dst_off + lz] = val;
+                        nz_bits |= val.to_bits();
+                    }
+                }
+            }
+        }
+
+        pwrite_padded_brick_direct(file, write_pos, &brick_buf, nz_bits != 0)
+    })
 }
 
 /// Streaming out-of-core `SEISBRK2` brick writer.
 ///
-/// Writes lossless byte-shuffled LZ4 `64^3` `f32` bricks (with zero-brick skipping and per-brick
-/// raw fallback) incrementally to a temporary file, generates `2x` and `4x` 3D LOD mipmaps
-/// out-of-core on [`finish`], patches final `VolumeStats` and brick directory offset, atomically
-/// renames into place, and opens a zero-copy `Mmap` [`BrickedVolume`].
+/// Supports zero-allocation parallel positional `pwrite` directly from Rayon worker thread-local
+/// AVX2-shuffled LZ4 scratch buffers, optional in-flight `2x`/`4x` LOD mipmaps, and parallel
+/// `pread` + `pwrite` fallback LOD construction on [`finish`].
 pub struct BrickedVolumeWriter {
     final_path: PathBuf,
     tmp_path: PathBuf,
     survey: SurvInfo,
     brick_dim: usize,
     lod0: LodLevelMeta,
+    lod1: Option<LodLevelMeta>,
+    lod2: Option<LodLevelMeta>,
+    lod1_complete: bool,
+    lod2_complete: bool,
     lod_count_offset: u64,
     index_offset_pos: u64,
     stats_offset: u64,
     file: Option<File>,
-    brick_buf: Vec<f32>,
-    shuffle_scratch: Vec<u8>,
+    write_pos: AtomicU64,
     // Streaming stats accumulators over LOD-0 valid in-survey samples
     min_val: f32,
     max_val: f32,
@@ -359,7 +1446,6 @@ impl BrickedVolumeWriter {
         }
 
         let lod0 = LodLevelMeta::new(survey.n_il(), survey.n_xl(), survey.n_z(), b);
-        let brick_elems = b * b * b;
 
         let name_bytes = survey.name.as_bytes();
         let mut header = Vec::with_capacity(256);
@@ -412,13 +1498,14 @@ impl BrickedVolumeWriter {
             std::process::id()
         ));
 
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .read(true)
             .write(true)
             .open(&tmp_path)?;
-        file.write_all(&header)?;
+        write_all_at_file(&file, 0, &header)?;
+        let write_pos = header.len() as u64;
 
         let total_voxels = (survey.n_il() as u64)
             .saturating_mul(survey.n_xl() as u64)
@@ -431,12 +1518,15 @@ impl BrickedVolumeWriter {
             survey,
             brick_dim: b,
             lod0,
+            lod1: None,
+            lod2: None,
+            lod1_complete: false,
+            lod2_complete: false,
             lod_count_offset,
             index_offset_pos,
             stats_offset,
             file: Some(file),
-            brick_buf: vec![0.0f32; brick_elems],
-            shuffle_scratch: Vec::with_capacity(brick_elems * 4),
+            write_pos: AtomicU64::new(write_pos),
             min_val: f32::INFINITY,
             max_val: f32::NEG_INFINITY,
             sum_sq: 0.0,
@@ -455,12 +1545,61 @@ impl BrickedVolumeWriter {
         self.brick_dim
     }
 
+    pub fn sample_stride(&self) -> u64 {
+        self.sample_stride
+    }
+
     pub fn brick_counts(&self) -> (usize, usize, usize) {
         (self.lod0.bricks_il, self.lod0.bricks_xl, self.lod0.bricks_z)
     }
 
     pub fn total_bricks(&self) -> usize {
         self.lod0.entries.len()
+    }
+
+    /// Expected `(n_il, n_xl, n_z)` for LOD level `lod` (`1` = 2x, `2` = 4x), or `None` if this
+    /// survey is too small to require that LOD level.
+    pub fn expected_lod_dims(&self, lod: usize) -> Option<(usize, usize, usize)> {
+        let b = self.brick_dim;
+        let mut n_il = self.lod0.n_il;
+        let mut n_xl = self.lod0.n_xl;
+        let mut n_z = self.lod0.n_z;
+        if lod == 0 {
+            return Some((n_il, n_xl, n_z));
+        }
+        if lod > 2 {
+            return None;
+        }
+        for _ in 0..lod {
+            if n_il <= b && n_xl <= b && n_z <= b {
+                return None;
+            }
+            n_il = n_il.div_ceil(2).max(1);
+            n_xl = n_xl.div_ceil(2).max(1);
+            n_z = n_z.div_ceil(2).max(1);
+        }
+        Some((n_il, n_xl, n_z))
+    }
+
+    /// Pre-allocate LOD metadata for in-flight LOD construction (`lod = 1` or `2`).
+    pub fn enable_inflight_lod(&mut self, lod: usize) -> Option<(usize, usize, usize)> {
+        let (n_il, n_xl, n_z) = self.expected_lod_dims(lod)?;
+        let meta = LodLevelMeta::new(n_il, n_xl, n_z, self.brick_dim);
+        match lod {
+            1 => self.lod1 = Some(meta),
+            2 => self.lod2 = Some(meta),
+            _ => return None,
+        }
+        Some((n_il, n_xl, n_z))
+    }
+
+    /// Mark an in-flight LOD level (`1` or `2`) complete so [`finish`] skips rebuilding it.
+    pub fn mark_inflight_lod_complete(&mut self, lod: usize) {
+        match lod {
+            1 if self.lod1.is_some() => self.lod1_complete = true,
+            2 if self.lod2.is_some() => self.lod2_complete = true,
+            _ => {}
+        }
     }
 
     /// Return the exact valid survey sampling window covered by LOD-0 brick `(bi, bx, bz)`.
@@ -477,6 +1616,274 @@ impl BrickedVolumeWriter {
             z_start: z0,
             z_end: (z0 + b).min(self.survey.n_z()),
         }
+    }
+
+    /// Borrow the worker's reusable `b^3` brick scratch buffer without heap allocations.
+    pub(crate) fn with_tls_brick_buf<R>(&self, f: impl FnOnce(&mut [f32]) -> R) -> R {
+        with_tls_brick_buf_dim(self.brick_dim, f)
+    }
+
+    /// Sequentially stream a batch of recycled compressed brick buffers straight to the file via
+    /// `write_vectored` (`writev` — zero `BufWriter` copy, zero `to_vec()` malloc, zero `inode_lock`
+    /// contention), recording all `BrickEntry` metadata and merging optional LOD-0 stats.
+    pub(crate) fn append_reusable_batch(
+        &mut self,
+        lod: usize,
+        coords: &[(usize, usize, usize)],
+        bufs: &[ReusableBrickBuf],
+        stats: Option<Vec<BrickStats>>,
+    ) -> Result<(), BrickedError> {
+        debug_assert_eq!(coords.len(), bufs.len());
+        if let Some(stats_vec) = stats {
+            for st in stats_vec {
+                self.merge_stats(st);
+            }
+        }
+
+        let start_pos = self.write_pos.load(Ordering::Relaxed);
+        let mut cur_pos = start_pos;
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(bufs.len());
+        let mut entries: Vec<BrickEntry> = Vec::with_capacity(bufs.len());
+
+        for b in bufs {
+            if b.flags == BRICK_FLAG_ZERO || b.len == 0 {
+                entries.push(BrickEntry {
+                    offset: 0,
+                    stored_len: 0,
+                    flags: BRICK_FLAG_ZERO,
+                });
+            } else {
+                let offset = cur_pos;
+                let stored_len = b.len as u32;
+                cur_pos += stored_len as u64;
+                slices.push(&b.buf[..b.len]);
+                entries.push(BrickEntry {
+                    offset,
+                    stored_len,
+                    flags: b.flags,
+                });
+            }
+        }
+
+        if !slices.is_empty() {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| BrickedError::InvalidFormat("writer already finalized".into()))?;
+            file.seek(SeekFrom::Start(start_pos))?;
+            write_all_vectored_slices(file, &slices)?;
+            self.write_pos.store(cur_pos, Ordering::Release);
+        }
+
+        match lod {
+            0 => {
+                for (&(bi, bx, bz), entry) in coords.iter().zip(entries) {
+                    let idx = self.lod0.brick_index(bi, bx, bz);
+                    self.lod0.entries[idx] = entry;
+                }
+            }
+            1 => {
+                if let Some(lvl) = self.lod1.as_mut() {
+                    for (&(bi, bx, bz), entry) in coords.iter().zip(entries) {
+                        let idx = lvl.brick_index(bi, bx, bz);
+                        lvl.entries[idx] = entry;
+                    }
+                }
+            }
+            2 => {
+                if let Some(lvl) = self.lod2.as_mut() {
+                    for (&(bi, bx, bz), entry) in coords.iter().zip(entries) {
+                        let idx = lvl.brick_index(bi, bx, bz);
+                        lvl.entries[idx] = entry;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Compress and `pwrite` a padded `b^3` brick directly from thread-local scratch (thread-safe
+    /// via `&self` so all Rayon threads write concurrently with zero heap allocations).
+    pub(crate) fn pwrite_padded_brick(
+        &self,
+        brick_buf: &[f32],
+        any_nonzero: bool,
+    ) -> Result<BrickEntry, BrickedError> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| BrickedError::InvalidFormat("writer already finalized".into()))?;
+        pwrite_padded_brick_direct(file, &self.write_pos, brick_buf, any_nonzero)
+    }
+
+    /// Pack, gather stats, compress, and `pwrite` a `VolumeBrick` directly (thread-safe via `&self`).
+    pub(crate) fn pwrite_brick_from_sub(
+        &self,
+        sub: &VolumeBrick,
+        stats_stride_phase: Option<(u64, u64)>,
+    ) -> Result<(BrickEntry, Option<BrickStats>), BrickedError> {
+        let b = self.brick_dim;
+        let ni = sub.layout.n_il;
+        let nx = sub.layout.n_xl;
+        let nz = sub.layout.n_z;
+        self.with_tls_brick_buf(|brick_buf| {
+            let is_full = ni == b && nx == b && nz == b;
+            if !is_full {
+                brick_buf.fill(0.0);
+            }
+            let mut non_zero_bits = 0u32;
+            let stats = if let Some((stride_u64, phase_u64)) = stats_stride_phase {
+                let stride = (stride_u64 as usize).max(1);
+                let mut countdown = (phase_u64 as usize) % stride;
+                let mut st = BrickStats::default();
+                for i in 0..ni {
+                    let dst_i = i * b;
+                    for x in 0..nx {
+                        let trc = sub.trace(i, x);
+                        let dst_off = (dst_i + x) * b;
+                        brick_buf[dst_off..dst_off + nz].copy_from_slice(trc);
+                        accumulate_trace_stats(
+                            trc,
+                            &mut st,
+                            &mut non_zero_bits,
+                            stride,
+                            &mut countdown,
+                        );
+                    }
+                }
+                Some(st)
+            } else {
+                for i in 0..ni {
+                    let dst_i = i * b;
+                    for x in 0..nx {
+                        let trc = sub.trace(i, x);
+                        let dst_off = (dst_i + x) * b;
+                        brick_buf[dst_off..dst_off + nz].copy_from_slice(trc);
+                        for &v in trc {
+                            non_zero_bits |= v.to_bits();
+                        }
+                    }
+                }
+                None
+            };
+            let entry = self.pwrite_padded_brick(brick_buf, non_zero_bits != 0)?;
+            Ok((entry, stats))
+        })
+    }
+
+    #[inline]
+    fn merge_stats(&mut self, st: BrickStats) {
+        if st.valid_count == 0 {
+            return;
+        }
+        if st.min_val < self.min_val {
+            self.min_val = st.min_val;
+        }
+        if st.max_val > self.max_val {
+            self.max_val = st.max_val;
+        }
+        self.sum_sq += st.sum_sq;
+        self.valid_count += st.valid_count;
+        self.abs_samples.extend_from_slice(&st.abs_samples);
+    }
+
+    /// Record a LOD-0 `BrickEntry` + optional `BrickStats` produced by [`pwrite_padded_brick`].
+    #[inline]
+    pub(crate) fn record_lod0_entry(
+        &mut self,
+        bi: usize,
+        bx: usize,
+        bz: usize,
+        entry: BrickEntry,
+        stats: Option<BrickStats>,
+    ) {
+        if let Some(st) = stats {
+            self.merge_stats(st);
+        }
+        let idx = self.lod0.brick_index(bi, bx, bz);
+        self.lod0.entries[idx] = entry;
+    }
+
+    /// Record an in-flight LOD-1 or LOD-2 `BrickEntry` produced by [`pwrite_padded_brick`].
+    #[inline]
+    pub(crate) fn record_lod_entry(
+        &mut self,
+        lod: usize,
+        bi: usize,
+        bx: usize,
+        bz: usize,
+        entry: BrickEntry,
+    ) {
+        match lod {
+            1 => {
+                if let Some(lvl) = self.lod1.as_mut() {
+                    let idx = lvl.brick_index(bi, bx, bz);
+                    lvl.entries[idx] = entry;
+                }
+            }
+            2 => {
+                if let Some(lvl) = self.lod2.as_mut() {
+                    let idx = lvl.brick_index(bi, bx, bz);
+                    lvl.entries[idx] = entry;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn append_encoded_payload(&mut self, encoded: &EncodedBrick) -> Result<BrickEntry, BrickedError> {
+        if encoded.flags == BRICK_FLAG_ZERO || encoded.payload.is_empty() {
+            return Ok(BrickEntry {
+                offset: 0,
+                stored_len: 0,
+                flags: BRICK_FLAG_ZERO,
+            });
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| BrickedError::InvalidFormat("writer already finalized".into()))?;
+        let stored_len = encoded.payload.len() as u32;
+        let offset = self
+            .write_pos
+            .fetch_add(stored_len as u64, Ordering::Relaxed);
+        write_all_at_file(file, offset, &encoded.payload)?;
+        Ok(BrickEntry {
+            offset,
+            stored_len,
+            flags: encoded.flags,
+        })
+    }
+
+    /// Append a pre-encoded LOD-0 brick (produced via [`encode_brick_from_slab`] or
+    /// [`encode_brick_from_sub`]).
+    pub fn write_encoded_brick(
+        &mut self,
+        bi: usize,
+        bx: usize,
+        bz: usize,
+        mut encoded: EncodedBrick,
+    ) -> Result<(), BrickedError> {
+        let stats = encoded.stats.take();
+        let entry = self.append_encoded_payload(&encoded)?;
+        self.record_lod0_entry(bi, bx, bz, entry, stats);
+        Ok(())
+    }
+
+    /// Append a pre-encoded in-flight LOD-1 or LOD-2 brick (`lod = 1` or `2`).
+    pub fn write_encoded_lod_brick(
+        &mut self,
+        lod: usize,
+        bi: usize,
+        bx: usize,
+        bz: usize,
+        encoded: EncodedBrick,
+    ) -> Result<(), BrickedError> {
+        let entry = self.append_encoded_payload(&encoded)?;
+        self.record_lod_entry(lod, bi, bx, bz, entry);
+        Ok(())
     }
 
     /// Write LOD-0 brick `(bi, bx, bz)` whose dimensions match `self.brick_sampling(bi, bx, bz)`.
@@ -497,46 +1904,15 @@ impl BrickedVolumeWriter {
                 sub.layout.n_il, sub.layout.n_xl, sub.layout.n_z
             )));
         }
-
-        let b = self.brick_dim;
-        self.brick_buf.fill(0.0);
-        for i in 0..ni {
-            for x in 0..nx {
-                let trc = sub.trace(i, x);
-                let dst_off = (i * b + x) * b;
-                self.brick_buf[dst_off..dst_off + nz].copy_from_slice(trc);
-                for &v in trc {
-                    if v.is_finite() {
-                        if v < self.min_val {
-                            self.min_val = v;
-                        }
-                        if v > self.max_val {
-                            self.max_val = v;
-                        }
-                        let vf = v as f64;
-                        self.sum_sq += vf * vf;
-                        if self.valid_count.is_multiple_of(self.sample_stride) {
-                            self.abs_samples.push(v.abs());
-                        }
-                        self.valid_count += 1;
-                    }
-                }
-            }
-        }
-
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| BrickedError::InvalidFormat("writer already finalized".into()))?;
-        file.seek(SeekFrom::End(0))?;
-        let entry = encode_brick_v2(&self.brick_buf, &mut self.shuffle_scratch, file)?;
-        let idx = self.lod0.brick_index(bi, bx, bz);
-        self.lod0.entries[idx] = entry;
+        let phase = self.valid_count % self.sample_stride;
+        let (entry, stats) = self.pwrite_brick_from_sub(sub, Some((self.sample_stride, phase)))?;
+        self.record_lod0_entry(bi, bx, bz, entry, stats);
         Ok(())
     }
 
-    /// Generate 2x/4x 3D LOD mipmaps out-of-core, write the brick directory, patch header stats,
-    /// atomically move `.sbrk` into place, and return an opened `BrickedVolume`.
+    /// Generate 2x/4x 3D LOD mipmaps out-of-core (skipping any built in-flight), write the brick
+    /// directory, patch header stats, atomically move `.sbrk` into place, and return an opened
+    /// `BrickedVolume`.
     pub fn finish(self) -> Result<BrickedVolume, BrickedError> {
         self.finish_with_progress(None, None, 0, 100)
     }
@@ -600,16 +1976,26 @@ impl BrickedVolumeWriter {
         };
 
         let b = self.brick_dim;
-        let brick_elems = b * b * b;
         let mut levels = vec![self.lod0.clone()];
+        if self.lod1_complete
+            && let Some(l1) = self.lod1.take()
+        {
+            levels.push(l1);
+            if self.lod2_complete
+                && let Some(l2) = self.lod2.take()
+            {
+                levels.push(l2);
+            }
+        }
 
-        // Pre-compute total LOD bricks across levels 1..3 for smooth progress reporting.
+        // Pre-compute remaining LOD bricks to build for smooth progress reporting.
         let mut total_lod_bricks: usize = 0;
         {
-            let mut pn_il = self.lod0.n_il;
-            let mut pn_xl = self.lod0.n_xl;
-            let mut pn_z = self.lod0.n_z;
-            for _ in 0..2 {
+            let last = levels.last().unwrap();
+            let mut pn_il = last.n_il;
+            let mut pn_xl = last.n_xl;
+            let mut pn_z = last.n_z;
+            for _ in levels.len()..3 {
                 if pn_il <= b && pn_xl <= b && pn_z <= b {
                     break;
                 }
@@ -621,130 +2007,56 @@ impl BrickedVolumeWriter {
         }
         let mut done_lod_bricks: usize = 0;
 
-        if let Some(mut file) = self.file.take() {
-            // Out-of-core 2x and 4x LOD pyramid construction (reads at most 8 child bricks = 8 MiB at a time)
+        if let Some(file) = self.file.take() {
+            // Parallel out-of-core construction for any remaining LOD levels (lock-free `pread`
+            // + zero-alloc parallel `pwrite` directly from thread-local LZ4 scratch buffers).
             while levels.len() < 3 {
                 let prev = levels.last().unwrap().clone();
                 if prev.n_il <= b && prev.n_xl <= b && prev.n_z <= b {
                     break;
                 }
+
                 let next_n_il = prev.n_il.div_ceil(2).max(1);
                 let next_n_xl = prev.n_xl.div_ceil(2).max(1);
                 let next_n_z = prev.n_z.div_ceil(2).max(1);
                 let mut next_lvl = LodLevelMeta::new(next_n_il, next_n_xl, next_n_z, b);
+                let row_pairs: Vec<(usize, usize)> = (0..next_lvl.bricks_xl)
+                    .flat_map(|bx| (0..next_lvl.bricks_z).map(move |bz| (bx, bz)))
+                    .collect();
 
                 for bi in 0..next_lvl.bricks_il {
                     if is_cancelled() {
                         drop(file);
                         return Err(BrickedError::Cancelled);
                     }
-                    for bx in 0..next_lvl.bricks_xl {
-                        for bz in 0..next_lvl.bricks_z {
-                            // Load up to 8 child bricks from `prev`
-                            let mut children: [Option<Vec<f32>>; 8] = Default::default();
-                            let mut any_non_zero = false;
-                            for ci in 0..2 {
-                                let pbi = bi * 2 + ci;
-                                if pbi >= prev.bricks_il {
-                                    continue;
-                                }
-                                for cx in 0..2 {
-                                    let pbx = bx * 2 + cx;
-                                    if pbx >= prev.bricks_xl {
-                                        continue;
-                                    }
-                                    for cz in 0..2 {
-                                        let pbz = bz * 2 + cz;
-                                        if pbz >= prev.bricks_z {
-                                            continue;
-                                        }
-                                        let p_entry =
-                                            prev.entries[prev.brick_index(pbi, pbx, pbz)];
-                                        if p_entry.flags != BRICK_FLAG_ZERO {
-                                            let data =
-                                                read_brick_from_file(&mut file, p_entry, brick_elems)?;
-                                            children[ci * 4 + cx * 2 + cz] = Some(data);
-                                            any_non_zero = true;
-                                        }
-                                    }
-                                }
-                            }
+                    let written_row: Result<Vec<((usize, usize), BrickEntry)>, BrickedError> =
+                        row_pairs
+                            .par_iter()
+                            .map(|&(bx, bz)| {
+                                let entry = build_and_pwrite_lod_brick_parallel(
+                                    &file,
+                                    &self.write_pos,
+                                    &prev,
+                                    next_n_il,
+                                    next_n_xl,
+                                    next_n_z,
+                                    b,
+                                    bi,
+                                    bx,
+                                    bz,
+                                )?;
+                                Ok(((bx, bz), entry))
+                            })
+                            .collect();
+                    let written_row = written_row?;
 
-                            let dst_idx = next_lvl.brick_index(bi, bx, bz);
-                            if !any_non_zero {
-                                next_lvl.entries[dst_idx] = BrickEntry {
-                                    offset: 0,
-                                    stored_len: 0,
-                                    flags: BRICK_FLAG_ZERO,
-                                };
-                                done_lod_bricks += 1;
-                                continue;
-                            }
-
-                            self.brick_buf.fill(0.0);
-                            let il0 = bi * b;
-                            let xl0 = bx * b;
-                            let z0 = bz * b;
-                            let ni = (il0 + b).min(next_n_il) - il0;
-                            let nx = (xl0 + b).min(next_n_xl) - xl0;
-                            let nz = (z0 + b).min(next_n_z) - z0;
-
-                            for li in 0..ni {
-                                let pi_base = (il0 + li) * 2;
-                                for lx in 0..nx {
-                                    let px_base = (xl0 + lx) * 2;
-                                    let dst_off = (li * b + lx) * b;
-                                    for lz in 0..nz {
-                                        let pz_base = (z0 + lz) * 2;
-                                        let mut sum = 0.0f32;
-                                        let mut cnt = 0u32;
-                                        for di in 0..2 {
-                                            let pi = pi_base + di;
-                                            if pi >= prev.n_il {
-                                                continue;
-                                            }
-                                            let ci = (pi / b) - bi * 2;
-                                            let pli = pi % b;
-                                            for dx in 0..2 {
-                                                let px = px_base + dx;
-                                                if px >= prev.n_xl {
-                                                    continue;
-                                                }
-                                                let cx = (px / b) - bx * 2;
-                                                let plx = px % b;
-                                                for dz in 0..2 {
-                                                    let pz = pz_base + dz;
-                                                    if pz >= prev.n_z {
-                                                        continue;
-                                                    }
-                                                    let cz = (pz / b) - bz * 2;
-                                                    let plz = pz % b;
-                                                    let v = children[ci * 4 + cx * 2 + cz]
-                                                        .as_ref()
-                                                        .map(|buf| buf[(pli * b + plx) * b + plz])
-                                                        .unwrap_or(0.0);
-                                                    if v.is_finite() {
-                                                        sum += v;
-                                                        cnt += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        self.brick_buf[dst_off + lz] =
-                                            if cnt > 0 { sum / cnt as f32 } else { 0.0 };
-                                    }
-                                }
-                            }
-
-                            file.seek(SeekFrom::End(0))?;
-                            let entry =
-                                encode_brick_v2(&self.brick_buf, &mut self.shuffle_scratch, &mut file)?;
-                            next_lvl.entries[dst_idx] = entry;
-                            done_lod_bricks += 1;
-                            if total_lod_bricks > 0 && done_lod_bricks.is_multiple_of(8) {
-                                on_progress(done_lod_bricks as u64, total_lod_bricks as u64);
-                            }
-                        }
+                    for ((bx, bz), entry) in written_row {
+                        let dst_idx = next_lvl.brick_index(bi, bx, bz);
+                        next_lvl.entries[dst_idx] = entry;
+                        done_lod_bricks += 1;
+                    }
+                    if total_lod_bricks > 0 {
+                        on_progress(done_lod_bricks as u64, total_lod_bricks as u64);
                     }
                 }
                 levels.push(next_lvl);
@@ -756,7 +2068,7 @@ impl BrickedVolumeWriter {
             }
 
             // Append compact Brick Directory at end of file
-            let index_offset = file.seek(SeekFrom::End(0))?;
+            let index_offset = self.write_pos.load(Ordering::Acquire);
             let mut dir_bytes = Vec::new();
             for lvl in &levels {
                 dir_bytes.extend_from_slice(&(lvl.n_il as u32).to_le_bytes());
@@ -771,20 +2083,17 @@ impl BrickedVolumeWriter {
                     dir_bytes.extend_from_slice(&e.flags.to_le_bytes());
                 }
             }
-            file.write_all(&dir_bytes)?;
+            write_all_at_file(&file, index_offset, &dir_bytes)?;
 
             // Patch header `lod_count`, `index_offset`, and `VolumeStats`
-            file.seek(SeekFrom::Start(self.lod_count_offset))?;
-            file.write_all(&(levels.len() as u32).to_le_bytes())?;
-            file.seek(SeekFrom::Start(self.index_offset_pos))?;
-            file.write_all(&index_offset.to_le_bytes())?;
-            file.seek(SeekFrom::Start(self.stats_offset))?;
-            file.write_all(&stats.min.to_le_bytes())?;
-            file.write_all(&stats.max.to_le_bytes())?;
-            file.write_all(&stats.rms.to_le_bytes())?;
-            file.write_all(&stats.p98_abs.to_le_bytes())?;
-            file.flush()?;
-            let _ = file.sync_data();
+            write_all_at_file(&file, self.lod_count_offset, &(levels.len() as u32).to_le_bytes())?;
+            write_all_at_file(&file, self.index_offset_pos, &index_offset.to_le_bytes())?;
+            let mut stats_bytes = [0u8; 16];
+            stats_bytes[0..4].copy_from_slice(&stats.min.to_le_bytes());
+            stats_bytes[4..8].copy_from_slice(&stats.max.to_le_bytes());
+            stats_bytes[8..12].copy_from_slice(&stats.rms.to_le_bytes());
+            stats_bytes[12..16].copy_from_slice(&stats.p98_abs.to_le_bytes());
+            write_all_at_file(&file, self.stats_offset, &stats_bytes)?;
             // Drop handle before rename (essential on Windows).
         }
 
@@ -853,13 +2162,27 @@ impl BrickedVolume {
     ) -> Result<Self, BrickedError> {
         let mut writer = BrickedVolumeWriter::create(path, store.survey().clone(), brick_dim)?;
         let (bi_n, bx_n, bz_n) = writer.brick_counts();
+        let stride = writer.sample_stride();
+        let row_pairs: Vec<(usize, usize)> = (0..bx_n)
+            .flat_map(|bx| (0..bz_n).map(move |bz| (bx, bz)))
+            .collect();
+
         for bi in 0..bi_n {
-            for bx in 0..bx_n {
-                for bz in 0..bz_n {
-                    let samp = writer.brick_sampling(bi, bx, bz);
-                    let sub = store.read_brick(samp);
-                    writer.write_brick(bi, bx, bz, &sub)?;
-                }
+            let written_row: Result<Vec<((usize, usize), BrickEntry, Option<BrickStats>)>, BrickedError> =
+                row_pairs
+                    .par_iter()
+                    .map(|&(bx, bz)| {
+                        let samp = writer.brick_sampling(bi, bx, bz);
+                        let sub = store.read_brick(samp);
+                        let brick_id = ((bi * bx_n + bx) * bz_n + bz) as u64;
+                        let phase = brick_id.wrapping_mul(131_071) % stride;
+                        let (entry, stats) =
+                            writer.pwrite_brick_from_sub(&sub, Some((stride, phase)))?;
+                        Ok(((bx, bz), entry, stats))
+                    })
+                    .collect();
+            for ((bx, bz), entry, stats) in written_row? {
+                writer.record_lod0_entry(bi, bx, bz, entry, stats);
             }
         }
         writer.finish()
@@ -1752,5 +3075,33 @@ mod tests {
 
         drop(v2);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn simd_byte_shuffle_roundtrip_bit_exact_across_lengths() {
+        for &n in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 255, 1024, 4096] {
+            let src: Vec<f32> = (0..n)
+                .map(|i| {
+                    let bits = ((i as u32).wrapping_mul(0x9E37_79B9)) ^ 0x3F80_0000;
+                    f32::from_bits(bits)
+                })
+                .collect();
+            let mut shuf = Vec::new();
+            shuffle_f32_to_bytes(&src, &mut shuf);
+            assert_eq!(shuf.len(), n * 4);
+            // Verify plane layout matches reference byte-by-byte
+            for (i, &v) in src.iter().enumerate() {
+                let le = v.to_le_bytes();
+                assert_eq!(shuf[i], le[0]);
+                assert_eq!(shuf[n + i], le[1]);
+                assert_eq!(shuf[2 * n + i], le[2]);
+                assert_eq!(shuf[3 * n + i], le[3]);
+            }
+            let back = unshuffle_bytes_to_f32(&shuf, n).expect("unshuffle");
+            assert_eq!(back.len(), n);
+            for (a, b) in src.iter().zip(back.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
     }
 }

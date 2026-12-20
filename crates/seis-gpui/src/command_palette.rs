@@ -88,6 +88,21 @@ enum PaletteAction {
     ToggleDrawer,
 }
 
+impl PaletteAction {
+    /// Canonical operator ID or alias for the non-intrusive "Learn more (Math & Ref)" popover.
+    fn doc_op_id(&self) -> Option<String> {
+        match self {
+            Self::RunCatalogOperator(id) => Some(id.clone()),
+            Self::StreamAttribute(key) => Some((*key).to_string()),
+            Self::InterpretFullSurvey => Some("seis.detect.full_survey_pipeline".into()),
+            Self::MakeHorizonSurface => Some("seis.interp.make_surface".into()),
+            Self::FindClosures => Some("seis.detect.horizon_closures".into()),
+            Self::RunOracles => Some("seis.qc.verify_horizon".into()),
+            _ => None,
+        }
+    }
+}
+
 fn all_palette_commands() -> Vec<PaletteCommand> {
     let statics: Vec<StaticPaletteCommand> = vec![
         // 1. Agent-First Seismic Structure Interpretation
@@ -564,18 +579,27 @@ fn filtered_palette_commands(
     let q = query.trim().to_ascii_lowercase();
     let mut all = all_palette_commands();
 
-    // Dynamically project hot-loaded Mojo ABI v3/v1 plugins & surface/flattener operators
-    // directly from `RuntimeCatalog` — zero manual UI registration needed for new algorithms!
+    // Dynamically project ALL registered operators & hot-loaded Mojo ABI v3/v1 plugins
+    // directly from `RuntimeCatalog` (skipping IDs already exposed as static StreamAttribute rows).
+    let static_stream_keys: std::collections::HashSet<String> = all
+        .iter()
+        .filter_map(|c| match &c.action {
+            PaletteAction::StreamAttribute(k) => Some(k.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
     for entry in catalog.catalog(None, None) {
-        let is_dynamic = entry.is_plugin
-            || matches!(
-                entry.descriptor.category,
-                seis_ops::OperatorCategory::Surface | seis_ops::OperatorCategory::Custom
-            );
-        if !is_dynamic {
+        let op_id = entry.descriptor.id.0.clone();
+        let already_static = !entry.is_plugin
+            && (static_stream_keys.contains(&op_id.to_ascii_lowercase())
+                || entry
+                    .descriptor
+                    .aliases
+                    .iter()
+                    .any(|a| static_stream_keys.contains(&a.to_ascii_lowercase())));
+        if already_static {
             continue;
         }
-        let op_id = entry.descriptor.id.0.clone();
         let backends = entry
             .available_backends
             .iter()
@@ -585,7 +609,10 @@ fn filtered_palette_commands(
         let cat = if entry.is_plugin {
             "PLUGINS & MOJO ABI v3".to_string()
         } else {
-            format!("OPERATORS · {}", entry.descriptor.category.label().to_uppercase())
+            format!(
+                "OPERATORS · {}",
+                entry.descriptor.category.label().to_uppercase()
+            )
         };
         all.push(PaletteCommand {
             id: format!("cmd-op-{op_id}"),
@@ -742,16 +769,16 @@ impl SeisWorkstation {
                 self.run_full_survey_interpretation_async(window, cx);
             }
             PaletteAction::MakeHorizonSurface => {
-                self.make_active_horizon_surface();
+                self.make_active_horizon_surface(cx);
             }
             PaletteAction::DipHorizonSurface => {
-                self.solve_active_horizon_dip_surface();
+                self.solve_active_horizon_dip_surface(cx);
             }
             PaletteAction::CycleHorizonColorMode => {
                 self.cycle_horizon_color_mode(self.active_horizon);
             }
             PaletteAction::FindClosures => {
-                self.run_horizon_closures_now();
+                self.run_horizon_closures_now(cx);
             }
             PaletteAction::ExportReport => {
                 self.export_geological_report_dialog();
@@ -767,10 +794,10 @@ impl SeisWorkstation {
                 }
             }
             PaletteAction::RunOracles => {
-                self.run_all_geoscientific_oracles();
+                self.run_all_geoscientific_oracles(cx);
             }
             PaletteAction::NewProject => {
-                self.new_project_dialog();
+                self.request_confirm_or_run(PendingConfirm::NewProject, window, cx);
             }
             PaletteAction::OpenProject => {
                 self.request_confirm_or_run(PendingConfirm::OpenProject, window, cx);
@@ -946,65 +973,89 @@ impl SeisWorkstation {
                 }
                 let is_sel = idx == sel;
                 let action = item.action.clone();
-                list = list.child(
-                    div()
-                        .id(("cmd-palette-item", idx))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(6.))
-                        .bg(if is_sel {
-                            c(BG_ACTIVE_TINT)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(|s| s.bg(c(BG_HOVER)))
-                        .border_1()
-                        .border_color(if is_sel {
-                            c(ACCENT_BLUE)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.execute_palette_action(action.clone(), window, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded(px(4.))
-                                .flex_shrink_0()
-                                .bg(c(item.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .child(item.title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(item.subtitle),
-                                ),
-                        ),
-                );
+                let doc_id_opt = action.doc_op_id();
+                let mut row_el = div()
+                    .id(("cmd-palette-item", idx))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .bg(if is_sel {
+                        c(BG_ACTIVE_TINT)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .border_1()
+                    .border_color(if is_sel {
+                        c(ACCENT_BLUE)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute_palette_action(action.clone(), window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded(px(4.))
+                            .flex_shrink_0()
+                            .bg(c(item.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(item.title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(item.subtitle),
+                            ),
+                    );
+                if let Some(doc_id) = doc_id_opt {
+                    row_el = row_el.child(
+                        div()
+                            .id(("cmd-palette-doc", idx))
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(rgba(0x38bdf814))
+                            .hover(|s| s.bg(rgba(0x38bdf834)))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(c(ACCENT_ZSLICE))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.algo_doc_modal_op_id = Some(doc_id.clone());
+                                    cx.notify();
+                                }),
+                            )
+                            .child("ⓘ"),
+                    );
+                }
+                list = list.child(row_el);
             }
         }
 
@@ -1171,9 +1222,11 @@ impl SeisWorkstation {
                         "pm-new",
                         Icon::Plus,
                         ACCENT_BLUE,
-                        "New Project...",
+                        "New Blank Project...",
                         "Ctrl+N",
-                        Box::new(|this, _, _| this.new_project_dialog()),
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::NewProject, window, cx)
+                        }),
                     ))
                     .child(row(
                         "pm-open",
@@ -1183,6 +1236,16 @@ impl SeisWorkstation {
                         "Ctrl+O",
                         Box::new(|this, window, cx| {
                             this.request_confirm_or_run(PendingConfirm::OpenProject, window, cx)
+                        }),
+                    ))
+                    .child(row(
+                        "pm-switch",
+                        Icon::Refresh,
+                        TEXT_SECONDARY,
+                        "Switch / Close Project...",
+                        "",
+                        Box::new(|this, window, cx| {
+                            this.request_confirm_or_run(PendingConfirm::CloseProject, window, cx)
                         }),
                     ))
                     .child(row(
@@ -1274,7 +1337,7 @@ impl SeisWorkstation {
     pub fn render_display_menu_popover(&self, cx: &mut Context<Self>) -> AnyElement {
         let item = |id: &'static str,
                     dot: u32,
-                    label: &'static str,
+                    label: &str,
                     active: bool,
                     cb: Box<dyn Fn(&mut SeisWorkstation)>| {
             div()
@@ -1307,7 +1370,7 @@ impl SeisWorkstation {
                             div()
                                 .text_size(px(11.))
                                 .text_color(c(TEXT_PRIMARY))
-                                .child(label),
+                                .child(label.to_string()),
                         ),
                 )
                 .child(
@@ -1417,7 +1480,15 @@ impl SeisWorkstation {
                     .child(item(
                         "dm-contours",
                         ACCENT_HORIZON,
-                        "Horizon Elevation Contours",
+                        &{
+                            let (iv, _, _) = self.effective_contour_params();
+                            let u = self.volume.survey().z_domain.unit_label();
+                            if (iv - iv.round()).abs() < 0.05 {
+                                format!("Horizon Contours ({:.0} {u})", iv.round())
+                            } else {
+                                format!("Horizon Contours ({iv:.1} {u})")
+                            }
+                        },
                         self.show_horizon_contours,
                         Box::new(|t| {
                             t.show_horizon_contours = !t.show_horizon_contours;

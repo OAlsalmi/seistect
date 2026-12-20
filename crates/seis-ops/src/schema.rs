@@ -83,10 +83,12 @@ pub enum OperatorCategory {
     AmplitudeEnergy,
     FrequencyWaveform,
     GeometryContinuity,
+    Conditioning,
     Structural,
     Surface,
     Flattening,
     Detection,
+    MachineLearning,
     WellLogs,
     QualityControl,
     Io,
@@ -99,10 +101,12 @@ impl OperatorCategory {
             Self::AmplitudeEnergy => "Amplitude / Energy",
             Self::FrequencyWaveform => "Frequency / Waveform",
             Self::GeometryContinuity => "Geometry / Continuity",
+            Self::Conditioning => "Conditioning & Resolution",
             Self::Structural => "Structural / Faults",
             Self::Surface => "Horizons & Surfaces",
             Self::Flattening => "3D Flattening & RGT",
             Self::Detection => "Geobodies & Detection",
+            Self::MachineLearning => "ML & Quantitative Interp",
             Self::WellLogs => "Wells & Rock Physics",
             Self::QualityControl => "QC & Oracles",
             Self::Io => "Import / Export",
@@ -805,6 +809,24 @@ impl ParamMap {
     }
 }
 
+/// Optional mathematical documentation & peer-reviewed literature references attached to an
+/// operator descriptor for non-intrusive "Learn more" UI cards and MCP metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlgorithmDoc {
+    /// Concise explanation of what geological/physical property the algorithm measures.
+    #[serde(default)]
+    pub overview: String,
+    /// Mathematical formulation & variable definitions (clean Unicode math).
+    #[serde(default)]
+    pub formula: String,
+    /// Practical interpretation tips, colormaps, and pitfalls/caveats.
+    #[serde(default)]
+    pub interpretation_guide: String,
+    /// Peer-reviewed geophysical papers, textbooks, or SEG Wiki citations.
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
 /// Complete self-describing contract for any SeisTect operator (Rust, wgpu, Mojo, or External).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperatorDescriptor {
@@ -831,6 +853,9 @@ pub struct OperatorDescriptor {
     /// Optional legacy alias keys (e.g. `"rms"`, `"gst_dip_set"`) for backwards compatibility.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Optional mathematical formulation, interpretation guide, and geophysical citations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<AlgorithmDoc>,
 }
 
 fn default_version() -> u32 {
@@ -844,6 +869,14 @@ fn default_job_class() -> JobClass {
 }
 
 impl OperatorDescriptor {
+    /// Resolve this operator's mathematical documentation & citations: uses explicit plugin/descriptor
+    /// `doc` if supplied, otherwise falls back to SeisTect's built-in geophysical reference catalog.
+    pub fn effective_doc(&self) -> Option<AlgorithmDoc> {
+        self.doc
+            .clone()
+            .or_else(|| crate::docs::builtin_algorithm_doc(self.id.as_str()))
+    }
+
     /// Generate a JSON Schema object describing `params` for MCP / AI tool discovery.
     pub fn params_json_schema(&self) -> Value {
         let mut props = Map::new();

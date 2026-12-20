@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -6,19 +7,49 @@ use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
 use crate::fault::{
-    FaultBarrierField, FaultHorizonCutoff, FaultSurface, build_continuous_fault_barriers,
-    intersect_fault_with_horizon,
+    DynamicFaultBarrier3D, FaultBarrierField, FaultHorizonCutoff, FaultSurface,
+    build_continuous_fault_barriers, intersect_fault_with_horizon,
 };
-use crate::horizon::{Horizon3D, InterpGridRegion, TrackEvent, despike_horizon_grid};
+use crate::horizon::{
+    Horizon3D, InterpGridRegion, PickProvenance, TrackEvent, despike_horizon_grid,
+};
 use crate::polygon::Polygon3D;
+
+/// Optional 3D seismic + Background SteeringCube context for OpendTect-grade dip-guided
+/// continuous-reflector gridding.
+#[derive(Clone, Copy, Default)]
+pub struct SeismicTrendInputs<'a> {
+    pub seismic: Option<&'a VolumeBrick>,
+    pub dip_il: Option<&'a VolumeBrick>,
+    pub dip_xl: Option<&'a VolumeBrick>,
+    pub coherence: Option<&'a VolumeBrick>,
+}
+
+impl<'a> SeismicTrendInputs<'a> {
+    #[inline]
+    pub fn has_dip(&self) -> bool {
+        self.dip_il.is_some() && self.dip_xl.is_some()
+    }
+
+    #[inline]
+    pub fn has_trend_source(&self) -> bool {
+        self.has_dip() || self.seismic.is_some()
+    }
+}
 
 /// OpendTect / Petrel-grade horizon gridding & surface interpolation algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GridAlgorithm {
+    /// OpendTect-inspired Dip-Steered Seismic-Trend Residual Minimum Curvature:
+    /// solves a Background-SteeringCube dip-trend surface `Z_trend` (re-sampled at live Z),
+    /// grids control-pick residuals via fault-blocked tensioned biharmonic minimum curvature
+    /// (`∇⁴r = 0`), and locks onto continuous seismic reflectors via wavelet-gated sub-sample
+    /// wavefront refinement.
+    #[default]
+    DipGuidedTrend,
     /// Smith & Wessel (1990) tensioned biharmonic minimum curvature (`∇⁴z = 0`) with continuous
     /// fault-plane barriers. Preserves anticline/syncline curvature without flattening domes.
-    #[default]
     MinimumCurvature,
     /// Fault-respecting 2D Delaunay Triangulated Irregular Network (TIN) with optional max-edge
     /// cutoff. Fast, exact at every pick, zero overshoot.
@@ -28,7 +59,8 @@ pub enum GridAlgorithm {
 }
 
 impl GridAlgorithm {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
+        Self::DipGuidedTrend,
         Self::MinimumCurvature,
         Self::DelaunayTin,
         Self::InverseDistance,
@@ -36,14 +68,16 @@ impl GridAlgorithm {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::MinimumCurvature => "Min Curvature",
-            Self::DelaunayTin => "Delaunay TIN",
+            Self::DipGuidedTrend => "Dip Trend",
+            Self::MinimumCurvature => "Min Curv",
+            Self::DelaunayTin => "Delaunay",
             Self::InverseDistance => "Fault IDW",
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::DipGuidedTrend => "dip_guided_trend",
             Self::MinimumCurvature => "minimum_curvature",
             Self::DelaunayTin => "delaunay_tin",
             Self::InverseDistance => "idw",
@@ -52,6 +86,9 @@ impl GridAlgorithm {
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "dip_guided_trend" | "dip_trend" | "dip_steered" | "seismic_trend" | "trend" => {
+                Self::DipGuidedTrend
+            }
             "delaunay" | "delaunay_tin" | "tin" | "triangulation" => Self::DelaunayTin,
             "idw" | "inverse_distance" | "fault_idw" => Self::InverseDistance,
             _ => Self::MinimumCurvature,
@@ -141,15 +178,33 @@ pub struct HorizonGridConfig {
     pub despike_before: bool,
     /// Optional fault-preserving post-gridding smoothing passes (`0` = exact pick preservation).
     pub smooth_passes: usize,
-    /// Snap newly filled cells (within ±2 samples) to the nearest seismic event when a brick is provided.
+    /// Follow 3D seismic dip trend (`Background SteeringCube` residual gridding) even when
+    /// using `MinimumCurvature`, `DelaunayTin`, or `InverseDistance`. Always active for
+    /// [`GridAlgorithm::DipGuidedTrend`].
+    #[serde(default = "default_true")]
+    pub follow_seismic_trend: bool,
+    /// Lock newly filled cells onto continuous seismic reflectors via OpendTect MPE-style
+    /// wavelet-correlated sub-sample wavefront refinement when seismic is provided.
     pub snap_to_seismic: bool,
     pub snap_event: TrackEvent,
+    /// Minimum zero-mean Pearson waveform correlation required to lock a gridded cell onto
+    /// a continuous seismic reflector (cells below this stay smoothly on the dip trend).
+    #[serde(default = "default_min_reflector_corr")]
+    pub min_reflector_corr: f32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_min_reflector_corr() -> f32 {
+    0.58
 }
 
 impl Default for HorizonGridConfig {
     fn default() -> Self {
         Self {
-            algorithm: GridAlgorithm::MinimumCurvature,
+            algorithm: GridAlgorithm::DipGuidedTrend,
             scope: GridScope::OnlyHoles,
             max_hole_size: Some(2500),
             max_search_radius: 48.0,
@@ -159,13 +214,16 @@ impl Default for HorizonGridConfig {
             max_fault_tear: 5.5,
             despike_before: true,
             smooth_passes: 0,
-            snap_to_seismic: false,
+            follow_seismic_trend: true,
+            snap_to_seismic: true,
             snap_event: TrackEvent::Peak,
+            min_reflector_corr: 0.58,
         }
     }
 }
 
-/// Quantitative report returned by [`grid_horizon`] for UI feedback and MCP/AI agent QC.
+/// Quantitative report returned by [`grid_horizon`] / [`grid_horizon_seismic_guided`] for UI
+/// feedback and MCP/AI agent QC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizonGridReport {
     pub horizon_name: String,
@@ -178,6 +236,12 @@ pub struct HorizonGridReport {
     pub coverage_after_pct: f32,
     pub despiked_cells: usize,
     pub snapped_cells: usize,
+    #[serde(default)]
+    pub trend_guided: bool,
+    #[serde(default)]
+    pub mean_reflector_corr: f32,
+    #[serde(default)]
+    pub rms_dip_residual: f32,
     pub holes_filled_count: usize,
     pub holes_preserved_count: usize,
     pub active_fault_barriers: usize,
@@ -194,8 +258,8 @@ fn set_pct(progress_pct: Option<&AtomicU32>, pct: u32) {
 
 /// Run OpendTect/Petrel-grade fault-aware horizon gridding & interpolation in-place on `horizon`.
 ///
-/// Supports cooperative cancellation (`cancel`) and live `0..=100%` progress (`progress_pct`)
-/// so both interactive UI jobs and MCP tool calls stay responsive on multi-GB surveys.
+/// Convenience entry point delegating to [`grid_horizon_seismic_guided`] when only raw seismic
+/// (or purely geometric picks) are supplied.
 #[allow(clippy::too_many_arguments)]
 pub fn grid_horizon(
     horizon: &mut Horizon3D,
@@ -207,6 +271,52 @@ pub fn grid_horizon(
     cancel: Option<&AtomicBool>,
     progress_pct: Option<&AtomicU32>,
 ) -> Result<HorizonGridReport, String> {
+    let trend = SeismicTrendInputs {
+        seismic: seismic_brick,
+        dip_il: None,
+        dip_xl: None,
+        coherence: None,
+    };
+    grid_horizon_seismic_guided(
+        horizon,
+        survey,
+        faults,
+        polygon_mask,
+        trend,
+        cfg,
+        cancel,
+        progress_pct,
+    )
+}
+
+/// Run OpendTect-grade **Dip-Guided Continuous-Reflector Horizon Gridding** in-place on `horizon`.
+///
+/// Follows industry best practices inspired by OpendTect's Dip-Steering + Continuous Curvature +
+/// MPE Event Tracker workflow:
+/// 1. Fault-safe 3×3 MAD despiking before gridding (preserves seed picks and real fault throws).
+/// 2. Continuous 3D fault-plane barrier construction (`FaultBarrierField` + `DynamicFaultBarrier3D`).
+/// 3. **Background SteeringCube Seismic Trend + Residual Gridding**: iteratively solves a
+///    fault-blocked weighted dip-integration surface `Z_trend` (re-sampling the 3D SteeringCube
+///    at live Z with 3×3 median background filtering), then interpolates exact pick residuals
+///    `r = Z_pick - Z_trend` via the selected fault-blocked solver (`MinimumCurvature`,
+///    `DelaunayTin`, or `InverseDistance`) so every control pick is honored exactly while
+///    unpicked areas follow the true 3D seismic structural trend.
+/// 4. **Wavelet-Locked Continuous-Reflector Refinement**: prioritizes newly gridded traces in
+///    coherence/correlation wavefront order and sub-sample locks cells whose waveform correlates
+///    strongly (`>= min_reflector_corr`) with neighboring traces and the seed reference wavelet,
+///    leaving dimmed/noisy pockets smoothly on the seismic trend.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_horizon_seismic_guided(
+    horizon: &mut Horizon3D,
+    survey: &SurvInfo,
+    faults: &[FaultSurface],
+    polygon_mask: Option<&Polygon3D>,
+    trend: SeismicTrendInputs<'_>,
+    cfg: &HorizonGridConfig,
+    cancel: Option<&AtomicBool>,
+    progress_pct: Option<&AtomicU32>,
+) -> Result<HorizonGridReport, String> {
+    let seismic_brick = trend.seismic;
     let t0 = Instant::now();
     set_pct(progress_pct, 2);
 
@@ -293,6 +403,7 @@ pub fn grid_horizon(
     }
     set_pct(progress_pct, 24);
 
+    horizon.ensure_metadata_grids();
     let before_valid: Vec<bool> = horizon.z_grid.iter().map(|v| v.is_finite()).collect();
     let max_z = survey.n_z().saturating_sub(1) as f32;
     let search_r = if cfg.max_search_radius > 0.0 {
@@ -303,49 +414,157 @@ pub fn grid_horizon(
 
     // 4. Execute selected interpolation algorithm over `target_mask` (progress 24..84%)
     let target_count = target_mask.iter().filter(|&&b| b).count();
+    let use_trend = (cfg.algorithm == GridAlgorithm::DipGuidedTrend || cfg.follow_seismic_trend)
+        && trend.has_trend_source();
+    let mut trend_guided = false;
+    let mut rms_dip_residual = 0.0f32;
+
     if target_count > 0 {
-        match cfg.algorithm {
-            GridAlgorithm::MinimumCurvature => {
-                solve_minimum_curvature_masked(
-                    &mut horizon.z_grid,
-                    n_il,
-                    n_xl,
-                    &target_mask,
-                    &barriers,
-                    search_r.ceil() as usize,
-                    cfg.tension,
-                    cfg.max_fault_tear,
-                    max_z,
-                    cancel,
-                    progress_pct,
-                )?;
+        if use_trend {
+            // OpendTect-grade Background-SteeringCube Trend + Residual Fault-Blocked Gridding:
+            // Step 4A: Solve smooth 3D dip-trend surface Z_trend honoring fault barriers
+            if let Some(z_trend) = solve_seismic_dip_trend_surface(
+                &horizon.z_grid,
+                n_il,
+                n_xl,
+                &target_mask,
+                &barriers,
+                trend,
+                search_r.ceil() as usize,
+                max_z,
+                cancel,
+                progress_pct,
+            )? {
+                trend_guided = true;
+                // Step 4B: Compute exact control-pick residuals r = Z_pick - Z_trend
+                let mut res_grid = vec![f32::NAN; total_cells];
+                let mut res_target = vec![false; total_cells];
+                for idx in 0..total_cells {
+                    if before_valid[idx] && z_trend[idx].is_finite() {
+                        res_grid[idx] = horizon.z_grid[idx] - z_trend[idx];
+                    } else if target_mask[idx] && z_trend[idx].is_finite() {
+                        res_target[idx] = true;
+                    }
+                }
+                // Step 4C: Interpolate signed residuals via chosen fault-blocked base solver
+                let base_algo = match cfg.algorithm {
+                    GridAlgorithm::DipGuidedTrend => GridAlgorithm::MinimumCurvature,
+                    other => other,
+                };
+                match base_algo {
+                    GridAlgorithm::MinimumCurvature | GridAlgorithm::DipGuidedTrend => {
+                        solve_minimum_curvature_masked(
+                            &mut res_grid,
+                            n_il,
+                            n_xl,
+                            &res_target,
+                            &barriers,
+                            search_r.ceil() as usize,
+                            cfg.tension,
+                            cfg.max_fault_tear,
+                            -max_z,
+                            max_z,
+                            cancel,
+                            progress_pct,
+                        )?;
+                    }
+                    GridAlgorithm::DelaunayTin => {
+                        solve_delaunay_tin_masked(
+                            &mut res_grid,
+                            n_il,
+                            n_xl,
+                            &res_target,
+                            &barriers,
+                            search_r,
+                            -max_z,
+                            max_z,
+                            cancel,
+                            progress_pct,
+                        )?;
+                    }
+                    GridAlgorithm::InverseDistance => {
+                        solve_fault_idw_masked(
+                            &mut res_grid,
+                            n_il,
+                            n_xl,
+                            &res_target,
+                            &barriers,
+                            search_r,
+                            cfg.idw_power.clamp(0.5, 6.0),
+                            -max_z,
+                            max_z,
+                            cancel,
+                            progress_pct,
+                        )?;
+                    }
+                }
+                // Step 4D: Recombine Z = Z_trend + r (exact at picks, seismic-trend-guided between!)
+                for idx in 0..total_cells {
+                    if res_target[idx] {
+                        let r = if res_grid[idx].is_finite() {
+                            res_grid[idx]
+                        } else {
+                            0.0
+                        };
+                        horizon.z_grid[idx] = (z_trend[idx] + r).clamp(0.0, max_z);
+                        horizon.provenance_grid[idx] = PickProvenance::Gridded;
+                    }
+                }
             }
-            GridAlgorithm::DelaunayTin => {
-                solve_delaunay_tin_masked(
-                    &mut horizon.z_grid,
-                    n_il,
-                    n_xl,
-                    &target_mask,
-                    &barriers,
-                    search_r,
-                    max_z,
-                    cancel,
-                    progress_pct,
-                )?;
+        }
+
+        if !trend_guided {
+            match cfg.algorithm {
+                GridAlgorithm::DipGuidedTrend | GridAlgorithm::MinimumCurvature => {
+                    solve_minimum_curvature_masked(
+                        &mut horizon.z_grid,
+                        n_il,
+                        n_xl,
+                        &target_mask,
+                        &barriers,
+                        search_r.ceil() as usize,
+                        cfg.tension,
+                        cfg.max_fault_tear,
+                        0.0,
+                        max_z,
+                        cancel,
+                        progress_pct,
+                    )?;
+                }
+                GridAlgorithm::DelaunayTin => {
+                    solve_delaunay_tin_masked(
+                        &mut horizon.z_grid,
+                        n_il,
+                        n_xl,
+                        &target_mask,
+                        &barriers,
+                        search_r,
+                        0.0,
+                        max_z,
+                        cancel,
+                        progress_pct,
+                    )?;
+                }
+                GridAlgorithm::InverseDistance => {
+                    solve_fault_idw_masked(
+                        &mut horizon.z_grid,
+                        n_il,
+                        n_xl,
+                        &target_mask,
+                        &barriers,
+                        search_r,
+                        cfg.idw_power.clamp(0.5, 6.0),
+                        0.0,
+                        max_z,
+                        cancel,
+                        progress_pct,
+                    )?;
+                }
             }
-            GridAlgorithm::InverseDistance => {
-                solve_fault_idw_masked(
-                    &mut horizon.z_grid,
-                    n_il,
-                    n_xl,
-                    &target_mask,
-                    &barriers,
-                    search_r,
-                    cfg.idw_power.clamp(0.5, 6.0),
-                    max_z,
-                    cancel,
-                    progress_pct,
-                )?;
+            for idx in 0..total_cells {
+                if !before_valid[idx] && horizon.z_grid[idx].is_finite() {
+                    horizon.provenance_grid[idx] = PickProvenance::Gridded;
+                }
             }
         }
     }
@@ -366,28 +585,36 @@ pub fn grid_horizon(
         );
     }
 
-    // 6. Optional seismic event snapping on newly filled cells only (original picks stay pinned!)
+    // 6. OpendTect MPE-style Wavelet-Locked Continuous-Reflector Refinement on newly gridded cells
+    //    (original picks stay pinned; dimmed/low-correlation pockets remain smoothly on dip trend!)
     let mut snapped_cells = 0usize;
-    if cfg.snap_to_seismic
-        && let Some(brick) = seismic_brick
-    {
-        for il in 0..n_il.min(brick.layout.n_il) {
-            for xl in 0..n_xl.min(brick.layout.n_xl) {
-                let idx = il * n_xl + xl;
-                if !before_valid[idx] && horizon.z_grid[idx].is_finite() {
-                    let z_est = horizon.z_grid[idx];
-                    if let Some(snapped) = snap_near_event(brick.trace(il, xl), z_est, 2, cfg.snap_event)
-                        && (snapped - z_est).abs() <= 1.8
-                    {
-                        horizon.z_grid[idx] = snapped.clamp(0.0, max_z);
-                        snapped_cells += 1;
-                    }
-                }
-            }
-        }
-    }
+    let mut mean_reflector_corr = 0.0f32;
     if let Some(brick) = seismic_brick {
+        if cfg.snap_to_seismic {
+            let dyn_faults = if cfg.respect_faults && !faults.is_empty() {
+                Some(DynamicFaultBarrier3D::from_faults(n_il, n_xl, faults))
+            } else {
+                None
+            };
+            let (locked, avg_r) = refine_gridded_on_continuous_reflector(
+                horizon,
+                &before_valid,
+                brick,
+                trend.coherence,
+                &barriers,
+                dyn_faults.as_ref(),
+                cfg.snap_event,
+                cfg.min_reflector_corr.clamp(0.35, 0.92),
+                max_z,
+            );
+            snapped_cells = locked;
+            mean_reflector_corr = avg_r;
+        }
         horizon.refresh_draped_amplitude(brick);
+    }
+    if trend.has_trend_source() {
+        rms_dip_residual =
+            measure_surface_dip_residual(&horizon.z_grid, n_il, n_xl, &barriers, trend);
     }
     set_pct(progress_pct, 92);
 
@@ -418,6 +645,9 @@ pub fn grid_horizon(
         coverage_after_pct,
         despiked_cells,
         snapped_cells,
+        trend_guided,
+        mean_reflector_corr,
+        rms_dip_residual,
         holes_filled_count,
         holes_preserved_count,
         active_fault_barriers: barriers.active_fault_count,
@@ -603,7 +833,8 @@ fn solve_minimum_curvature_masked(
     max_reach: usize,
     tension: f32,
     max_tear: f32,
-    max_z: f32,
+    clamp_min: f32,
+    clamp_max: f32,
     cancel: Option<&AtomicBool>,
     progress_pct: Option<&AtomicU32>,
 ) -> Result<(), String> {
@@ -650,7 +881,11 @@ fn solve_minimum_curvature_masked(
             let ni = ni as usize;
             let nx = nx as usize;
             let nidx = ni * n_xl + nx;
-            if !target_mask[nidx] || barriers.wall[nidx] || dist[nidx] != u32::MAX {
+            if !target_mask[nidx]
+                || barriers.wall[nidx]
+                || barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                || dist[nidx] != u32::MAX
+            {
                 continue;
             }
             dist[nidx] = d + 1;
@@ -668,8 +903,8 @@ fn solve_minimum_curvature_masked(
         return Ok(());
     }
 
-    let z_lo = (min_known - max_tear * 2.0).max(0.0);
-    let z_hi = (max_known + max_tear * 2.0).min(max_z);
+    let z_lo = (min_known - max_tear * 2.0).max(clamp_min);
+    let z_hi = (max_known + max_tear * 2.0).min(clamp_max);
     let tension = tension.clamp(0.05, 0.85);
     let omega_lap = 1.45f32;
     let omega_bih = 1.32f32;
@@ -689,7 +924,10 @@ fn solve_minimum_curvature_masked(
                     let nx = xl as isize + dx;
                     if ni >= 0 && nx >= 0 && ni < n_il as isize && nx < n_xl as isize {
                         let nidx = ni as usize * n_xl + nx as usize;
-                        if !barriers.wall[nidx] && vals[nidx].is_finite() {
+                        if !barriers.wall[nidx]
+                            && !barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                            && vals[nidx].is_finite()
+                        {
                             sum += vals[nidx];
                             cnt += 1.0;
                         }
@@ -704,14 +942,16 @@ fn solve_minimum_curvature_masked(
     }
     set_pct(progress_pct, 36);
 
-    // Step 3: Tensioned 13-point Biharmonic Red-Black SOR
+    // Step 3: Tensioned 13-point Biharmonic Red-Black SOR (ray-blocked across 1-cell fault walls!)
     let max_iters = (max_reach * 4).clamp(48, 220);
-    let get_v = |buf: &[f32], il: isize, xl: isize| -> Option<f32> {
+    let get_v = |buf: &[f32], src_il: isize, src_xl: isize, il: isize, xl: isize| -> Option<f32> {
         if il < 0 || xl < 0 || il >= n_il as isize || xl >= n_xl as isize {
             return None;
         }
         let nidx = il as usize * n_xl + xl as usize;
-        if barriers.wall[nidx] {
+        if barriers.wall[nidx]
+            || barriers.segment_blocked([src_il as f32, src_xl as f32], [il as f32, xl as f32])
+        {
             return None;
         }
         let v = buf[nidx];
@@ -738,10 +978,10 @@ fn solve_minimum_curvature_masked(
 
                 // Harmonic 4-neighbor average
                 let n1 = [
-                    get_v(&vals, ii - 1, xx),
-                    get_v(&vals, ii + 1, xx),
-                    get_v(&vals, ii, xx - 1),
-                    get_v(&vals, ii, xx + 1),
+                    get_v(&vals, ii, xx, ii - 1, xx),
+                    get_v(&vals, ii, xx, ii + 1, xx),
+                    get_v(&vals, ii, xx, ii, xx - 1),
+                    get_v(&vals, ii, xx, ii, xx + 1),
                 ];
                 let mut h_sum = 0.0f32;
                 let mut h_cnt = 0.0f32;
@@ -758,16 +998,16 @@ fn solve_minimum_curvature_masked(
                 let z_target = if let (Some(u), Some(d), Some(l), Some(r)) =
                     (n1[0], n1[1], n1[2], n1[3])
                     && let (Some(ul), Some(ur), Some(dl), Some(dr)) = (
-                        get_v(&vals, ii - 1, xx - 1),
-                        get_v(&vals, ii - 1, xx + 1),
-                        get_v(&vals, ii + 1, xx - 1),
-                        get_v(&vals, ii + 1, xx + 1),
+                        get_v(&vals, ii, xx, ii - 1, xx - 1),
+                        get_v(&vals, ii, xx, ii - 1, xx + 1),
+                        get_v(&vals, ii, xx, ii + 1, xx - 1),
+                        get_v(&vals, ii, xx, ii + 1, xx + 1),
                     )
                     && let (Some(uu), Some(dd), Some(ll), Some(rr)) = (
-                        get_v(&vals, ii - 2, xx),
-                        get_v(&vals, ii + 2, xx),
-                        get_v(&vals, ii, xx - 2),
-                        get_v(&vals, ii, xx + 2),
+                        get_v(&vals, ii, xx, ii - 2, xx),
+                        get_v(&vals, ii, xx, ii + 2, xx),
+                        get_v(&vals, ii, xx, ii, xx - 2),
+                        get_v(&vals, ii, xx, ii, xx + 2),
                     )
                 {
                     let z_bih = (8.0 * (u + d + l + r)
@@ -806,7 +1046,8 @@ fn solve_delaunay_tin_masked(
     target_mask: &[bool],
     barriers: &FaultBarrierField,
     max_edge_dist: f32,
-    max_z: f32,
+    clamp_min: f32,
+    clamp_max: f32,
     cancel: Option<&AtomicBool>,
     progress_pct: Option<&AtomicU32>,
 ) -> Result<(), String> {
@@ -845,13 +1086,13 @@ fn solve_delaunay_tin_masked(
             continue;
         }
 
-        // Reject any triangle whose edges cross a continuous 3D fault plane barrier!
+        // Reject any triangle whose edges cross a continuous 3D fault plane or tear-cliff wall!
         let pa = [a[0], a[1]];
         let pb = [b[0], b[1]];
         let pc = [c[0], c[1]];
-        if barriers.segment_crosses_fault(pa, pb)
-            || barriers.segment_crosses_fault(pb, pc)
-            || barriers.segment_crosses_fault(pc, pa)
+        if barriers.segment_blocked(pa, pb)
+            || barriers.segment_blocked(pb, pc)
+            || barriers.segment_blocked(pc, pa)
         {
             continue;
         }
@@ -880,7 +1121,7 @@ fn solve_delaunay_tin_masked(
                 let w1 = ((c[1] - a[1]) * (py - c[0]) + (a[0] - c[0]) * (px - c[1])) * inv_denom;
                 let w2 = 1.0 - w0 - w1;
                 if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    let z_val = (w0 * a[2] + w1 * b[2] + w2 * c[2]).clamp(0.0, max_z);
+                    let z_val = (w0 * a[2] + w1 * b[2] + w2 * c[2]).clamp(clamp_min, clamp_max);
                     z_grid[idx] = z_val;
                 }
             }
@@ -901,7 +1142,8 @@ fn solve_fault_idw_masked(
     barriers: &FaultBarrierField,
     search_radius: f32,
     power: f32,
-    max_z: f32,
+    clamp_min: f32,
+    clamp_max: f32,
     cancel: Option<&AtomicBool>,
     progress_pct: Option<&AtomicU32>,
 ) -> Result<(), String> {
@@ -956,8 +1198,8 @@ fn solve_fault_idw_masked(
                     if d2 > r_sq || d2 < 1e-8 {
                         continue;
                     }
-                    // Line-of-sight fault barrier check: never blend footwall & hanging-wall picks!
-                    if barriers.segment_crosses_fault(q, [s[0], s[1]]) {
+                    // Line-of-sight fault barrier check (includes tear-cliff walls): never blend across faults!
+                    if barriers.segment_blocked(q, [s[0], s[1]]) {
                         continue;
                     }
                     let w = 1.0 / (d2 as f64).powf(half_p as f64);
@@ -972,7 +1214,7 @@ fn solve_fault_idw_masked(
     }
 
     for (idx, v) in out_vals {
-        z_grid[idx] = v.clamp(0.0, max_z);
+        z_grid[idx] = v.clamp(clamp_min, clamp_max);
     }
     set_pct(progress_pct, 84);
     Ok(())
@@ -1282,65 +1524,657 @@ fn smooth_respecting_barriers(
     }
 }
 
-fn snap_near_event(trc: &[f32], z_est: f32, half_win: usize, event: TrackEvent) -> Option<f32> {
-    let n_z = trc.len();
-    if n_z < 3 {
-        return None;
-    }
-    let center = (z_est.round() as isize).clamp(1, (n_z - 2) as isize);
-    let lo = (center - half_win as isize).max(1) as usize;
-    let hi = (center + half_win as isize).min((n_z - 2) as isize) as usize;
-    let mut best: Option<(f32, f32)> = None;
-    let mut consider = |z_cand: f32| {
-        let d = (z_cand - z_est).abs();
-        if best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, z_cand));
-        }
-    };
-    let parabolic = |z: usize, v0: f32, v1: f32, v2: f32| -> f32 {
-        let denom = v0 - 2.0 * v1 + v2;
-        if denom.abs() < 1e-6 {
-            z as f32
-        } else {
-            let delta = (0.5 * (v0 - v2) / denom).clamp(-0.5, 0.5);
-            z as f32 + delta
-        }
-    };
-    match event {
-        TrackEvent::Peak => {
-            for z in lo..=hi {
-                let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
-                if v1 >= v0 && v1 >= v2 && v1 > 0.0 {
-                    consider(parabolic(z, v0, v1, v2));
-                }
-            }
-        }
-        TrackEvent::Trough => {
-            for z in lo..=hi {
-                let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
-                if v1 <= v0 && v1 <= v2 && v1 < 0.0 {
-                    consider(parabolic(z, -v0, -v1, -v2));
-                }
-            }
-        }
-        TrackEvent::ZeroCrossingPosNeg => {
-            for z in lo..=hi {
-                if trc[z] >= 0.0 && trc[z + 1] < 0.0 {
-                    let f = trc[z] / (trc[z] - trc[z + 1]).max(1e-6);
-                    consider(z as f32 + f);
-                }
-            }
-        }
-        TrackEvent::ZeroCrossingNegPos => {
-            for z in lo..=hi {
-                if trc[z] <= 0.0 && trc[z + 1] > 0.0 {
-                    let f = (-trc[z]) / (trc[z + 1] - trc[z]).max(1e-6);
-                    consider(z as f32 + f);
-                }
-            }
+/// Sample local seismic bedding dip `(p_il, p_xl)` (samples/trace) and continuity weight `[0..1]`
+/// at `(il, xl, z_f)` either from a precomputed GST SteeringCube or on-the-fly from a local
+/// 3×3×5 least-squares seismic gradient tensor.
+fn sample_local_dip_and_coh(
+    il: usize,
+    xl: usize,
+    z_f: f32,
+    trend: SeismicTrendInputs<'_>,
+) -> (f32, f32, f32) {
+    if let (Some(dil), Some(dxl)) = (trend.dip_il, trend.dip_xl) {
+        let di = il.min(dil.layout.n_il.saturating_sub(1));
+        let dx = xl.min(dil.layout.n_xl.saturating_sub(1));
+        let n_z = dil.layout.n_z;
+        if n_z > 0 {
+            let zc = z_f.clamp(0.0, (n_z - 1) as f32);
+            let z0 = zc.floor() as usize;
+            let z1 = (z0 + 1).min(n_z - 1);
+            let f = zc - z0 as f32;
+            let pi = (dil.get(di, dx, z0) * (1.0 - f) + dil.get(di, dx, z1) * f).clamp(-4.5, 4.5);
+            let px = (dxl.get(di, dx, z0) * (1.0 - f) + dxl.get(di, dx, z1) * f).clamp(-4.5, 4.5);
+            let c = trend
+                .coherence
+                .map(|cb| {
+                    let ci = il.min(cb.layout.n_il.saturating_sub(1));
+                    let cx = xl.min(cb.layout.n_xl.saturating_sub(1));
+                    let cz0 = z0.min(cb.layout.n_z.saturating_sub(1));
+                    let cz1 = z1.min(cb.layout.n_z.saturating_sub(1));
+                    (cb.get(ci, cx, cz0) * (1.0 - f) + cb.get(ci, cx, cz1) * f).clamp(0.0, 1.0)
+                })
+                .unwrap_or(0.85);
+            return (
+                if pi.is_finite() { pi } else { 0.0 },
+                if px.is_finite() { px } else { 0.0 },
+                if c.is_finite() { c } else { 0.5 },
+            );
         }
     }
-    best.map(|(_, z)| z)
+
+    // On-the-fly 3D local gradient structure tensor (fast fallback when GST cubes aren't precomputed)
+    let Some(seis) = trend.seismic else {
+        return (0.0, 0.0, 0.5);
+    };
+    let (n_il, n_xl, n_z) = (seis.layout.n_il, seis.layout.n_xl, seis.layout.n_z);
+    if n_il < 3 || n_xl < 3 || n_z < 5 {
+        return (0.0, 0.0, 0.5);
+    }
+    let ci = il.clamp(1, n_il - 2);
+    let cx = xl.clamp(1, n_xl - 2);
+    let cz = (z_f.round() as isize).clamp(2, (n_z - 3) as isize) as usize;
+
+    let mut g_zz = 0.0f64;
+    let mut g_iz = 0.0f64;
+    let mut g_xz = 0.0f64;
+    let mut g_ii = 0.0f64;
+    let mut g_xx = 0.0f64;
+    for di in -1isize..=1 {
+        let qi = (ci as isize + di).clamp(1, (n_il - 2) as isize) as usize;
+        for dx in -1isize..=1 {
+            let qx = (cx as isize + dx).clamp(1, (n_xl - 2) as isize) as usize;
+            let trc_c = seis.trace(qi, qx);
+            let trc_im = seis.trace(qi - 1, qx);
+            let trc_ip = seis.trace(qi + 1, qx);
+            let trc_xm = seis.trace(qi, qx - 1);
+            let trc_xp = seis.trace(qi, qx + 1);
+            for dz in -2isize..=2 {
+                let qz = (cz as isize + dz).clamp(1, (n_z - 2) as isize) as usize;
+                let gi = 0.5 * (trc_ip[qz] - trc_im[qz]) as f64;
+                let gx = 0.5 * (trc_xp[qz] - trc_xm[qz]) as f64;
+                let gz = 0.5 * (trc_c[qz + 1] - trc_c[qz - 1]) as f64;
+                g_zz += gz * gz;
+                g_iz += gi * gz;
+                g_xz += gx * gz;
+                g_ii += gi * gi;
+                g_xx += gx * gx;
+            }
+        }
+    }
+    if g_zz < 1e-10 {
+        return (0.0, 0.0, 0.25);
+    }
+    let reg = 0.02 * (g_zz + g_ii + g_xx).max(1e-10);
+    let p_il = (-g_iz / (g_zz + reg)).clamp(-3.5, 3.5) as f32;
+    let p_xl = (-g_xz / (g_zz + reg)).clamp(-3.5, 3.5) as f32;
+    let total_e = (g_zz + g_ii + g_xx).max(1e-10);
+    let coh = (g_zz / total_e).sqrt().clamp(0.15, 1.0) as f32;
+    (p_il, p_xl, coh)
+}
+
+/// Fault-safe 3×3 median Background Steering filter on a 2D horizon-level dip field (inspired by
+/// OpendTect's Background SteeringCube: suppresses local trace noise while keeping real structural dips).
+fn median_filter_dip_plane(
+    src: &[f32],
+    valid: &[bool],
+    barriers: &FaultBarrierField,
+    n_il: usize,
+    n_xl: usize,
+) -> Vec<f32> {
+    let mut dst = src.to_vec();
+    let mut buf = [0.0f32; 9];
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let idx = il * n_xl + xl;
+            if !valid[idx] || barriers.wall[idx] {
+                continue;
+            }
+            let mut cnt = 0usize;
+            for di in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let ni = il as isize + di;
+                    let nx = xl as isize + dx;
+                    if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                        continue;
+                    }
+                    let ni = ni as usize;
+                    let nx = nx as usize;
+                    let nidx = ni * n_xl + nx;
+                    if valid[nidx]
+                        && !barriers.wall[nidx]
+                        && !barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                    {
+                        buf[cnt] = src[nidx];
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt >= 3 {
+                buf[..cnt].sort_by(|a, b| a.total_cmp(b));
+                dst[idx] = buf[cnt / 2];
+            }
+        }
+    }
+    dst
+}
+
+/// Solve an OpendTect-style Background-SteeringCube **Seismic Dip-Trend Surface** `Z_trend(il, xl)`
+/// over all active cells (control picks + reachable `target_mask`), strictly blocked across
+/// `FaultBarrierField`. Softly anchored at control picks (`anchor_w = 0.06`) so each fault block
+/// floats at the right stratigraphic level while remaining smoothly aligned to the 3D dip field,
+/// ready for exact residual minimum-curvature gridding!
+#[allow(clippy::too_many_arguments)]
+fn solve_seismic_dip_trend_surface(
+    z_picks: &[f32],
+    n_il: usize,
+    n_xl: usize,
+    target_mask: &[bool],
+    barriers: &FaultBarrierField,
+    trend: SeismicTrendInputs<'_>,
+    max_reach: usize,
+    max_z: f32,
+    cancel: Option<&AtomicBool>,
+    progress_pct: Option<&AtomicU32>,
+) -> Result<Option<Vec<f32>>, String> {
+    let total = n_il * n_xl;
+    let mut vals = z_picks.to_vec();
+    let mut dist = vec![u32::MAX; total];
+    let mut domain = vec![false; total];
+    let mut queue = VecDeque::new();
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let idx = il * n_xl + xl;
+            if z_picks[idx].is_finite() {
+                dist[idx] = 0;
+                domain[idx] = true;
+                queue.push_back((il, xl));
+            }
+        }
+    }
+    if queue.is_empty() {
+        return Ok(None);
+    }
+
+    // Step 1: Dip-steered multi-source BFS warm start strictly inside each fault block!
+    const DIRS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    let reach_u32 = max_reach.max(1) as u32;
+    while let Some((il, xl)) = queue.pop_front() {
+        let idx = il * n_xl + xl;
+        let d = dist[idx];
+        if d >= reach_u32 {
+            continue;
+        }
+        let zc = vals[idx];
+        let (p_il, p_xl, _) = sample_local_dip_and_coh(il, xl, zc, trend);
+        for &(di, dx) in &DIRS4 {
+            let ni = il as isize + di;
+            let nx = xl as isize + dx;
+            if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                continue;
+            }
+            let ni = ni as usize;
+            let nx = nx as usize;
+            let nidx = ni * n_xl + nx;
+            if !target_mask[nidx]
+                || barriers.wall[nidx]
+                || barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                || dist[nidx] != u32::MAX
+            {
+                continue;
+            }
+            dist[nidx] = d + 1;
+            vals[nidx] = (zc + p_il * di as f32 + p_xl * dx as f32).clamp(0.0, max_z);
+            domain[nidx] = true;
+            queue.push_back((ni, nx));
+        }
+    }
+
+    let domain_cells: Vec<(usize, usize)> = (0..n_il)
+        .flat_map(|il| (0..n_xl).map(move |xl| (il, xl)))
+        .filter(|&(il, xl)| domain[il * n_xl + xl])
+        .collect();
+    if domain_cells.is_empty() {
+        return Ok(None);
+    }
+
+    let mut dip_i_raw = vec![0.0f32; total];
+    let mut dip_x_raw = vec![0.0f32; total];
+    let mut coh_plane = vec![0.5f32; total];
+    let omega = 1.46f32;
+    let outer_stages = 4usize;
+    let inner_sweeps = 34usize;
+
+    // Step 2: Iterative Background-SteeringCube Weighted Dip Integration PDE
+    for stage in 0..outer_stages {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Cancelled".into());
+        }
+        set_pct(progress_pct, 25 + (stage as u32) * 8);
+
+        for &(il, xl) in &domain_cells {
+            let idx = il * n_xl + xl;
+            let (pi, px, c) = sample_local_dip_and_coh(il, xl, vals[idx], trend);
+            dip_i_raw[idx] = pi;
+            dip_x_raw[idx] = px;
+            coh_plane[idx] = c;
+        }
+        let dip_i = median_filter_dip_plane(&dip_i_raw, &domain, barriers, n_il, n_xl);
+        let dip_x = median_filter_dip_plane(&dip_x_raw, &domain, barriers, n_il, n_xl);
+
+        for sweep in 0..inner_sweeps {
+            if sweep % 8 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Cancelled".into());
+            }
+            let mut max_delta = 0.0f32;
+            for parity in 0..2 {
+                for &(il, xl) in &domain_cells {
+                    if (il + xl) % 2 != parity {
+                        continue;
+                    }
+                    let idx = il * n_xl + xl;
+                    let mut num = 0.0f32;
+                    let mut den = 0.0f32;
+                    let c_self = coh_plane[idx];
+
+                    // Soft anchor at control picks keeps Z_trend tied to the right fault-block
+                    // datum without introducing sharp local kinks (residual biharmonic handles exact fit!)
+                    if z_picks[idx].is_finite() {
+                        let w_pin = 0.08f32;
+                        num += w_pin * z_picks[idx];
+                        den += w_pin;
+                    }
+
+                    for &(di, dx) in &DIRS4 {
+                        let ni = il as isize + di;
+                        let nx = xl as isize + dx;
+                        if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                            continue;
+                        }
+                        let ni = ni as usize;
+                        let nx = nx as usize;
+                        let nidx = ni * n_xl + nx;
+                        if !domain[nidx]
+                            || barriers.wall[nidx]
+                            || barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                        {
+                            continue;
+                        }
+                        // Midpoint Background Steering dip between (il,xl) and (ni,nx):
+                        // Z(il,xl) ≈ Z(ni,nx) - p_il * di - p_xl * dx
+                        let p_il_mid = 0.5 * (dip_i[idx] + dip_i[nidx]);
+                        let p_xl_mid = 0.5 * (dip_x[idx] + dip_x[nidx]);
+                        let z_pred = vals[nidx] - p_il_mid * di as f32 - p_xl_mid * dx as f32;
+                        let w = (c_self * coh_plane[nidx]).clamp(0.18, 1.0);
+                        num += w * z_pred;
+                        den += w;
+                    }
+
+                    if den > 1e-5 {
+                        let target = (num / den).clamp(0.0, max_z);
+                        let next = (vals[idx] + omega * (target - vals[idx])).clamp(0.0, max_z);
+                        max_delta = max_delta.max((next - vals[idx]).abs());
+                        vals[idx] = next;
+                    }
+                }
+            }
+            if max_delta < 1e-3 {
+                break;
+            }
+        }
+    }
+    set_pct(progress_pct, 58);
+    Ok(Some(vals))
+}
+
+#[derive(Clone, Copy)]
+struct RefineNode {
+    score: f32,
+    il: usize,
+    xl: usize,
+}
+impl PartialEq for RefineNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.il == other.il && self.xl == other.xl
+    }
+}
+impl Eq for RefineNode {}
+impl PartialOrd for RefineNode {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RefineNode {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.score.total_cmp(&other.score)
+    }
+}
+
+#[inline]
+fn sample_trc_linear(trc: &[f32], z: f32) -> f32 {
+    let n = trc.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let zc = z.clamp(0.0, (n - 1) as f32);
+    let i0 = zc.floor() as usize;
+    let i1 = (i0 + 1).min(n - 1);
+    let f = zc - i0 as f32;
+    trc[i0] * (1.0 - f) + trc[i1] * f
+}
+
+fn zero_mean_pearson(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n < 3 {
+        return 0.0;
+    }
+    let inv = 1.0 / n as f64;
+    let ma = a[..n].iter().map(|&v| v as f64).sum::<f64>() * inv;
+    let mb = b[..n].iter().map(|&v| v as f64).sum::<f64>() * inv;
+    let mut num = 0.0f64;
+    let mut da = 0.0f64;
+    let mut db = 0.0f64;
+    for i in 0..n {
+        let xa = a[i] as f64 - ma;
+        let xb = b[i] as f64 - mb;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    let den = (da * db).sqrt();
+    if den < 1e-10 {
+        0.0
+    } else {
+        (num / den).clamp(-1.0, 1.0) as f32
+    }
+}
+
+/// OpendTect MPE-style wavelet-locked continuous-reflector refinement over newly gridded cells.
+///
+/// Propagates outward in correlation-prioritized wavefront order from existing control picks,
+/// locking gridded cells within `±2.5` samples onto the exact parabolic sub-sample reflector
+/// ONLY when local waveform correlation (`>= min_corr`), global seed-wavelet match, amplitude
+/// continuity, coherence, and 3D fault barriers all pass. Dimmed or incoherent zones remain
+/// smoothly on the seismic-trend surface (`PickProvenance::Gridded`).
+#[allow(clippy::too_many_arguments)]
+fn refine_gridded_on_continuous_reflector(
+    horizon: &mut Horizon3D,
+    before_valid: &[bool],
+    brick: &VolumeBrick,
+    coherence: Option<&VolumeBrick>,
+    barriers: &FaultBarrierField,
+    dyn_faults: Option<&DynamicFaultBarrier3D>,
+    event: TrackEvent,
+    min_corr: f32,
+    max_z: f32,
+) -> (usize, f32) {
+    const HW: usize = 5;
+    const WLEN: usize = HW * 2 + 1;
+
+    let n_il = horizon.n_il.min(brick.layout.n_il);
+    let n_xl = horizon.n_xl.min(brick.layout.n_xl);
+    let n_z = brick.layout.n_z;
+    if n_il < 2 || n_xl < 2 || n_z < WLEN + 2 {
+        return (0, 0.0);
+    }
+
+    // 1. Build median reference wavelet & amplitude from existing high-confidence control picks
+    let mut ref_samples: [Vec<f32>; WLEN] = std::array::from_fn(|_| Vec::new());
+    let mut ref_amps: Vec<f32> = Vec::new();
+    let total_picks = before_valid.iter().filter(|&&b| b).count();
+    let sample_stride = (total_picks / 256).max(1);
+    let mut seen_p = 0usize;
+
+    let mut visited = vec![false; horizon.n_il * horizon.n_xl];
+    let mut heap = BinaryHeap::new();
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let idx = il * horizon.n_xl + xl;
+            if before_valid[idx] && horizon.z_grid[idx].is_finite() {
+                visited[idx] = true;
+                heap.push(RefineNode {
+                    score: 1.0,
+                    il,
+                    xl,
+                });
+                if seen_p % sample_stride == 0 {
+                    let z = horizon.z_grid[idx];
+                    let trc = brick.trace(il, xl);
+                    ref_amps.push(sample_trc_linear(trc, z).abs());
+                    for k in 0..WLEN {
+                        ref_samples[k].push(sample_trc_linear(trc, z + k as f32 - HW as f32));
+                    }
+                }
+                seen_p += 1;
+            }
+        }
+    }
+    if ref_amps.is_empty() {
+        return (0, 0.0);
+    }
+    ref_amps.sort_by(|a, b| a.total_cmp(b));
+    let ref_amp = ref_amps[ref_amps.len() / 2].max(1e-5);
+    let mut ref_wave = [0.0f32; WLEN];
+    for k in 0..WLEN {
+        ref_samples[k].sort_by(|a, b| a.total_cmp(b));
+        ref_wave[k] = ref_samples[k][ref_samples[k].len() / 2];
+    }
+
+    // 2. Wavefront correlation-prioritized continuous-reflector locking
+    const DIRS8: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+    let min_ref_corr = (min_corr - 0.14).max(0.32);
+    let mut src_win = [0.0f32; WLEN];
+    let mut dst_win = [0.0f32; WLEN];
+    let mut locked_cnt = 0usize;
+    let mut corr_sum = 0.0f64;
+
+    while let Some(node) = heap.pop() {
+        let idx = node.il * horizon.n_xl + node.xl;
+        let z_src = horizon.z_grid[idx];
+        let src_trc = brick.trace(node.il, node.xl);
+        for k in 0..WLEN {
+            src_win[k] = sample_trc_linear(src_trc, z_src + k as f32 - HW as f32);
+        }
+
+        for &(di, dx) in &DIRS8 {
+            let ni = node.il as isize + di;
+            let nx = node.xl as isize + dx;
+            if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                continue;
+            }
+            let ni = ni as usize;
+            let nx = nx as usize;
+            let nidx = ni * horizon.n_xl + nx;
+            if visited[nidx] || before_valid[nidx] || !horizon.z_grid[nidx].is_finite() {
+                continue;
+            }
+            if barriers.wall[nidx]
+                || barriers.segment_blocked([node.il as f32, node.xl as f32], [ni as f32, nx as f32])
+            {
+                continue;
+            }
+            let z_est = horizon.z_grid[nidx];
+            if let Some(df) = dyn_faults
+                && df
+                    .segment_crosses_fault_3d(
+                        [node.il as f32, node.xl as f32, z_src],
+                        [ni as f32, nx as f32, z_est],
+                    )
+                    .is_some()
+            {
+                continue;
+            }
+            if let Some(coh) = coherence {
+                let zi = (z_est.round() as usize).min(coh.layout.n_z.saturating_sub(1));
+                let cv = coh.get(
+                    ni.min(coh.layout.n_il.saturating_sub(1)),
+                    nx.min(coh.layout.n_xl.saturating_sub(1)),
+                    zi,
+                );
+                if cv.is_finite() && cv < 0.28 {
+                    visited[nidx] = true;
+                    continue;
+                }
+            }
+
+            let dst_trc = brick.trace(ni, nx);
+            // Evaluate all matching event candidates within ±2.5 samples of trend elevation `z_est`
+            let center = (z_est.round() as isize).clamp(1, (n_z - 2) as isize);
+            let lo = (center - 2).max(1) as usize;
+            let hi = (center + 2).min((n_z - 2) as isize) as usize;
+
+            let parabolic = |z: usize, v0: f32, v1: f32, v2: f32| -> f32 {
+                let denom = v0 - 2.0 * v1 + v2;
+                if denom.abs() < 1e-6 {
+                    z as f32
+                } else {
+                    z as f32 + (0.5 * (v0 - v2) / denom).clamp(-0.5, 0.5)
+                }
+            };
+
+            let mut best: Option<(f32, f32, f32)> = None; // (combined_score, z_cand, r_nb)
+            let mut eval_cand = |z_cand: f32| {
+                if (z_cand - z_est).abs() > 2.5 {
+                    return;
+                }
+                let amp = sample_trc_linear(dst_trc, z_cand).abs();
+                let is_zero_x = matches!(
+                    event,
+                    TrackEvent::ZeroCrossingPosNeg | TrackEvent::ZeroCrossingNegPos
+                );
+                if !is_zero_x && (amp < ref_amp * 0.16 || amp > ref_amp * 6.0) {
+                    return;
+                }
+                for k in 0..WLEN {
+                    dst_win[k] = sample_trc_linear(dst_trc, z_cand + k as f32 - HW as f32);
+                }
+                let r_nb = zero_mean_pearson(&src_win, &dst_win);
+                let r_ref = zero_mean_pearson(&ref_wave, &dst_win);
+                if r_nb >= min_corr && r_ref >= min_ref_corr {
+                    let dist_pen = 0.04 * (z_cand - z_est).abs();
+                    let sc = 0.65 * r_nb + 0.35 * r_ref - dist_pen;
+                    if best.is_none_or(|(bs, _, _)| sc > bs) {
+                        best = Some((sc, z_cand, r_nb));
+                    }
+                }
+            };
+
+            match event {
+                TrackEvent::Peak => {
+                    for z in lo..=hi {
+                        let (v0, v1, v2) = (dst_trc[z - 1], dst_trc[z], dst_trc[z + 1]);
+                        if v1 >= v0 && v1 >= v2 && v1 > 0.0 {
+                            eval_cand(parabolic(z, v0, v1, v2));
+                        }
+                    }
+                }
+                TrackEvent::Trough => {
+                    for z in lo..=hi {
+                        let (v0, v1, v2) = (dst_trc[z - 1], dst_trc[z], dst_trc[z + 1]);
+                        if v1 <= v0 && v1 <= v2 && v1 < 0.0 {
+                            eval_cand(parabolic(z, -v0, -v1, -v2));
+                        }
+                    }
+                }
+                TrackEvent::ZeroCrossingPosNeg => {
+                    for z in lo..=hi {
+                        if dst_trc[z] >= 0.0 && dst_trc[z + 1] < 0.0 {
+                            let f = dst_trc[z] / (dst_trc[z] - dst_trc[z + 1]).max(1e-6);
+                            eval_cand(z as f32 + f);
+                        }
+                    }
+                }
+                TrackEvent::ZeroCrossingNegPos => {
+                    for z in lo..=hi {
+                        if dst_trc[z] <= 0.0 && dst_trc[z + 1] > 0.0 {
+                            let f = (-dst_trc[z]) / (dst_trc[z + 1] - dst_trc[z]).max(1e-6);
+                            eval_cand(z as f32 + f);
+                        }
+                    }
+                }
+            }
+
+            visited[nidx] = true;
+            if let Some((sc, z_locked, r_nb)) = best {
+                horizon.z_grid[nidx] = z_locked.clamp(0.0, max_z);
+                horizon.provenance_grid[nidx] = PickProvenance::Tracked;
+                horizon.confidence_grid[nidx] = sc.clamp(0.0, 1.0);
+                locked_cnt += 1;
+                corr_sum += r_nb as f64;
+                heap.push(RefineNode {
+                    score: sc,
+                    il: ni,
+                    xl: nx,
+                });
+            }
+        }
+    }
+
+    let mean_r = if locked_cnt > 0 {
+        (corr_sum / locked_cnt as f64) as f32
+    } else {
+        0.0
+    };
+    (locked_cnt, mean_r)
+}
+
+/// Measure RMS alignment error (in samples/trace) between the gridded horizon's local slopes
+/// and the 3D seismic dip trend (ignoring fault-barrier edges).
+fn measure_surface_dip_residual(
+    z_grid: &[f32],
+    n_il: usize,
+    n_xl: usize,
+    barriers: &FaultBarrierField,
+    trend: SeismicTrendInputs<'_>,
+) -> f32 {
+    let mut sq = 0.0f64;
+    let mut cnt = 0usize;
+    let step = ((n_il * n_xl) / 4096).max(1).isqrt().max(1);
+    for il in (0..n_il.saturating_sub(1)).step_by(step) {
+        for xl in (0..n_xl.saturating_sub(1)).step_by(step) {
+            let idx = il * n_xl + xl;
+            let zc = z_grid[idx];
+            if !zc.is_finite() || barriers.wall[idx] {
+                continue;
+            }
+            let (pi, px, _) = sample_local_dip_and_coh(il, xl, zc, trend);
+            let idx_i = (il + 1) * n_xl + xl;
+            if z_grid[idx_i].is_finite()
+                && !barriers.wall[idx_i]
+                && !barriers.segment_blocked([il as f32, xl as f32], [(il + 1) as f32, xl as f32])
+            {
+                let dz = z_grid[idx_i] - zc;
+                let err = (dz - pi) as f64;
+                sq += err * err;
+                cnt += 1;
+            }
+            let idx_x = il * n_xl + (xl + 1);
+            if z_grid[idx_x].is_finite()
+                && !barriers.wall[idx_x]
+                && !barriers.segment_blocked([il as f32, xl as f32], [il as f32, (xl + 1) as f32])
+            {
+                let dz = z_grid[idx_x] - zc;
+                let err = (dz - px) as f64;
+                sq += err * err;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        (sq / cnt as f64).sqrt() as f32
+    }
 }
 
 #[cfg(test)]
@@ -1453,5 +2287,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dip_guided_trend_recovers_hidden_anticline_crest_on_continuous_reflector() {
+        let (n_il, n_xl, n_z) = (40, 40, 80);
+        let survey = test_survey(n_il, n_xl, n_z);
+        let mut seismic = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut coh = VolumeBrick::zeros(n_il, n_xl, n_z);
+        coh.data.fill(0.95);
+
+        // True buried 4-way anticline whose crest sits right in the middle of an unpicked interior!
+        let true_z = |il: f32, xl: f32| -> f32 {
+            let di = il - 20.0;
+            let dx = xl - 20.0;
+            44.0 - 12.0 * (-(di * di + dx * dx) / 72.0).exp()
+        };
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let z0 = true_z(il as f32, xl as f32);
+                let pi = 0.5 * (true_z(il as f32 + 1.0, xl as f32) - true_z(il as f32 - 1.0, xl as f32));
+                let px = 0.5 * (true_z(il as f32, xl as f32 + 1.0) - true_z(il as f32, xl as f32 - 1.0));
+                for z in 0..n_z {
+                    let dz = z as f32 - z0;
+                    // Ricker-like continuous reflector peaking at z == z0
+                    let u = dz * 0.42;
+                    let ricker = (1.0 - 2.0 * u * u) * (-u * u).exp();
+                    let bg = 0.25 * ((dz * 0.55).cos());
+                    seismic.set(il, xl, z, ricker + bg);
+                    dip_il.set(il, xl, z, pi);
+                    dip_xl.set(il, xl, z, px);
+                }
+            }
+        }
+
+        // Give picks ONLY on the outer flank ring (radius >= 12 traces — crest is 100% unpicked!)
+        let mut h_geom = Horizon3D::new("GeomOnly", n_il, n_xl, [0.8, 0.4, 0.2, 1.0]);
+        let mut h_dip = Horizon3D::new("DipTrend", n_il, n_xl, [0.2, 0.9, 0.5, 1.0]);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let r = ((il as f32 - 20.0).powi(2) + (xl as f32 - 20.0).powi(2)).sqrt();
+                if r >= 12.0 {
+                    let zt = true_z(il as f32, xl as f32);
+                    h_geom.set(il, xl, zt);
+                    h_dip.set(il, xl, zt);
+                }
+            }
+        }
+
+        // Plain geometric Minimum Curvature cuts across the flank and flattens the buried crest!
+        let cfg_geom = HorizonGridConfig {
+            algorithm: GridAlgorithm::MinimumCurvature,
+            scope: GridScope::OnlyHoles,
+            max_hole_size: None,
+            follow_seismic_trend: false,
+            snap_to_seismic: false,
+            despike_before: false,
+            ..Default::default()
+        };
+        grid_horizon(&mut h_geom, &survey, &[], None, None, &cfg_geom, None, None).unwrap();
+
+        // OpendTect Dip-Guided Trend + Continuous-Reflector Refinement follows the seismic dip
+        // right up over the crest and locks onto the continuous reflector!
+        let cfg_dip = HorizonGridConfig {
+            algorithm: GridAlgorithm::DipGuidedTrend,
+            scope: GridScope::OnlyHoles,
+            max_hole_size: None,
+            follow_seismic_trend: true,
+            snap_to_seismic: true,
+            snap_event: TrackEvent::Peak,
+            despike_before: false,
+            ..Default::default()
+        };
+        let trend = SeismicTrendInputs {
+            seismic: Some(&seismic),
+            dip_il: Some(&dip_il),
+            dip_xl: Some(&dip_xl),
+            coherence: Some(&coh),
+        };
+        let rep = grid_horizon_seismic_guided(
+            &mut h_dip,
+            &survey,
+            &[],
+            None,
+            trend,
+            &cfg_dip,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let z_true_crest = true_z(20.0, 20.0);
+        let z_geom_crest = h_geom.get(20, 20).expect("geom crest");
+        let z_dip_crest = h_dip.get(20, 20).expect("dip crest");
+        let err_geom = (z_geom_crest - z_true_crest).abs();
+        let err_dip = (z_dip_crest - z_true_crest).abs();
+        assert!(rep.trend_guided, "expected seismic trend guidance");
+        assert!(rep.snapped_cells > 200, "expected continuous reflector locking across crest");
+        assert!(
+            rep.mean_reflector_corr > 0.88,
+            "expected high reflector correlation, got {}",
+            rep.mean_reflector_corr
+        );
+        assert!(
+            err_dip < 0.35 && err_dip < err_geom * 0.2,
+            "DipGuidedTrend must accurately recover buried anticline crest (true={z_true_crest:.2}, dip={z_dip_crest:.2} err={err_dip:.2} vs geom={z_geom_crest:.2} err={err_geom:.2})"
+        );
     }
 }

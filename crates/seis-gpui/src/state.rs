@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,14 +16,13 @@ use seis_attrib::{
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_agent::{WorkspaceSnapshot, WorkspaceUndoStack};
 use seis_interp::{
-    FaultExtractParams, FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis,
-    GeologicalStructure, GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState,
-    Horizon3D, HorizonOracleReport, HorizonTracker, InterpGridRegion, MeshBuildOptions,
-    PointSet3D, Polygon3D, RgtOracleReport, SeedPoint, StructureStatus, TrackerConfig, WellBore,
+    FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GeologicalStructure,
+    GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState, Horizon3D,
+    HorizonOracleReport, HorizonTracker, InterpGridRegion, MeshBuildOptions, PointSet3D,
+    Polygon3D, RgtOracleReport, SeedPoint, StructureStatus, TrackerConfig, WellBore,
     WellTieReport, build_interp_geometry_studio, canonical_kind_label, compute_polygon_roi_stats,
-    default_color_for_structure_kind, detect_gas_dhi_anomalies, detect_horizon_closures,
-    detect_salt_diapirs, extract_fault_surfaces, generate_synthetic_pointsets,
-    generate_synthetic_wells, parse_las_2_0, run_autonomous_discovery_scan,
+    default_color_for_structure_kind, generate_synthetic_pointsets, generate_synthetic_wells,
+    parse_las_2_0, run_autonomous_discovery_scan,
 };
 use seis_io::{
     BrickedVolume, DEFAULT_BRICK_DIM, InMemoryVolume, ProjectWorkspace, RandomLineSection,
@@ -52,6 +51,30 @@ use crate::render_worker::{
 };
 use crate::slice_dialog::SceneSliceObject;
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
+
+/// Controls which contour lines receive elevation annotations in 3D viewports & 2D horizon maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContourLabelMode {
+    /// Annotate every contour level (major index contours with units + minor contours wherever clear).
+    #[default]
+    AllContours,
+    /// Annotate only major index contours (every 5th minor interval).
+    MajorOnly,
+    /// Hide numeric contour annotations while keeping contour lines visible.
+    Off,
+}
+
+impl ContourLabelMode {
+    pub const ALL: [Self; 3] = [Self::AllContours, Self::MajorOnly, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllContours => "All",
+            Self::MajorOnly => "Major",
+            Self::Off => "Off",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionMode {
@@ -104,6 +127,8 @@ pub enum PendingConfirm {
     LoadSynthetic,
     OpenSegy,
     OpenProject,
+    NewProject,
+    CloseProject,
     ClearHorizon(usize),
     ClearFault(usize),
     ClearPolygon(usize),
@@ -297,6 +322,18 @@ pub struct SeisWorkstation {
     pub smooth_interp: bool,
     pub show_horizon_contours: bool,
     pub contour_opacity: f32,
+    /// Optional explicit contour interval in survey physical Z units (`ms`/`m`/`ft`); `None` = Auto.
+    pub contour_interval: Option<f32>,
+    /// Controls 3D & 2D contour elevation annotations (`AllContours`, `MajorOnly`, or `Off`).
+    pub contour_label_mode: ContourLabelMode,
+    /// Per-horizon cached Marching-Squares elevation contours & cartographic labels for 3D + 2D rendering.
+    pub horizon_contours_cache: HashMap<
+        usize,
+        (
+            (usize, u32, u32, u32, u32, u64),
+            Arc<seis_interp::HorizonContourSet>,
+        ),
+    >,
     pub show_slice_intersections: bool,
     pub show_well_log_ribbons: bool,
     pub vol_render: VolumeRenderParams,
@@ -363,6 +400,8 @@ pub struct SeisWorkstation {
     pub grid_max_hole_size: usize,
     pub grid_search_radius: f32,
     pub grid_respect_faults: bool,
+    pub grid_follow_seismic_trend: bool,
+    pub grid_snap_to_seismic: bool,
     pub grid_drag_start: Option<(SliceAxis, f32, f32, f32)>,
     pub wells: Vec<WellBore>,
     pub active_well: usize,
@@ -526,6 +565,12 @@ pub struct SeisWorkstation {
     pub pick_redo_stack: Vec<crate::export_hub::PickRedoEntry>,
     pub focus_handle: gpui::FocusHandle,
     pub project: ProjectWorkspace,
+    /// `true` once the user has explicitly opened or created a real `.seistect` project.
+    /// While `false`, the mandatory Project Selection gate blocks workspace interaction.
+    pub project_selected: bool,
+    /// `true` once a real seismic volume has been loaded/imported into the active project.
+    /// While `false`, the canvas stays blank and no placeholder data is rendered or saved.
+    pub has_loaded_volume: bool,
     pub project_created_unix: Option<u64>,
     pub recent_projects: Vec<RecentProjectEntry>,
     pub last_autosave_at: Option<Instant>,
@@ -550,6 +595,8 @@ pub struct SeisWorkstation {
         (u64, std::sync::mpsc::SyncSender<seis_agent::LiveBridgeResponse>),
     >,
     pub jobs_popover_open: bool,
+    /// Optional operator ID currently displayed in the non-intrusive "Learn more (Math & Ref)" popover.
+    pub algo_doc_modal_op_id: Option<String>,
     pub op_backend_policy: seis_ops::BackendPolicy,
     pub mojo_plugin_id: Option<seis_ops::PluginId>,
     pub active_op_inspector_id: Option<seis_ops::OperatorId>,
@@ -666,170 +713,41 @@ impl SeisWorkstation {
         };
         let tracker_cfg = TrackerConfig::default();
 
-        // Automatically launch with the real open-source Netherlands Offshore F3 Block 3D survey
-        // + 4 real LAS 2.0 wells when `data/f3/f3_netherlands_3d.sbrk` is present, falling back
-        // gracefully to Synthetic Basin 3D otherwise.
-        let (
-            volume,
-            primary_backing,
-            storage_label,
-            header_text,
-            status_msg,
-            il_idx,
-            xl_idx,
-            z_idx,
-            horizons,
-            faults,
-            point_sets,
-            wells,
-            structures,
-            synthesis,
-        ): (
-            Box<dyn VolumeStore>,
-            VolumeBacking,
-            String,
-            String,
-            String,
-            usize,
-            usize,
-            usize,
-            Vec<Horizon3D>,
-            Vec<FaultSurface>,
-            Vec<PointSet3D>,
-            Vec<WellBore>,
-            Vec<GeologicalStructure>,
-            GeologicalSynthesis,
-        ) = if let Some(f3) = crate::f3_dataset::try_load_f3_dataset() {
-            (
-                f3.volume,
-                VolumeBacking::LinkedBricked { path: f3.sbrk_path },
-                f3.storage_label,
-                f3.header_text,
-                f3.status_msg,
-                f3.il_idx,
-                f3.xl_idx,
-                f3.z_idx,
-                f3.horizons,
-                f3.faults,
-                f3.point_sets,
-                f3.wells,
-                f3.structures,
-                f3.synthesis,
-            )
-        } else {
-            let volume = generate_synthetic_volume(&SyntheticConfig::default());
-            let survey = volume.survey().clone();
-            let il_idx = survey.n_il() / 2;
-            let xl_idx = survey.n_xl() / 2;
-            let z_idx = (survey.n_z() as f32 * 0.53) as usize;
-
-            let mut hor = Horizon3D::new(
-                "Reservoir Top (MPE)",
-                survey.n_il(),
-                survey.n_xl(),
-                [1.0, 0.78, 0.22, 0.96],
-            );
-            let brick_ref = volume.brick();
-            let seed_il = (survey.n_il() as f32 * 0.38) as usize;
-            let seed_xl = (survey.n_xl() as f32 * 0.45) as usize;
-            let approx_z = survey.n_z() as f32 * 0.355;
-            let snapped_z =
-                HorizonTracker::snap_seed(brick_ref, seed_il, seed_xl, approx_z, &tracker_cfg);
-            hor.seeds.push(SeedPoint {
-                il_idx: seed_il,
-                xl_idx: seed_xl,
-                z_idx: snapped_z,
-            });
-            let initial_picks = HorizonTracker::track_from_seeds(brick_ref, &mut hor, &tracker_cfg);
-
-            let mut hor2 = Horizon3D::new(
-                "Deep Carbonate",
-                survey.n_il(),
-                survey.n_xl(),
-                [0.35, 0.78, 1.0, 0.92],
-            );
-            let s2_z = HorizonTracker::snap_seed(
-                brick_ref,
-                seed_il,
-                seed_xl,
-                survey.n_z() as f32 * 0.73,
-                &tracker_cfg,
-            );
-            hor2.seeds.push(SeedPoint {
-                il_idx: seed_il,
-                xl_idx: seed_xl,
-                z_idx: s2_z,
-            });
-            let _ = HorizonTracker::track_from_seeds(brick_ref, &mut hor2, &tracker_cfg);
-            hor2.visible = false;
-
-            let wells = generate_synthetic_wells(&survey);
-            let faults = vec![FaultSurface::new("Normal Fault-1", [0.95, 0.28, 0.72, 0.85])];
-            let point_sets = generate_synthetic_pointsets(&survey);
-            let mut st_hor = GeologicalStructure::new(
-                1,
-                "Reservoir Top (MPE)",
-                "Horizon",
-                [seed_il, seed_xl, snapped_z.round() as usize],
-            );
-            st_hor.color = hor.color;
-            st_hor.roi_min = [0, 0, (snapped_z.round() as usize).saturating_sub(10)];
-            st_hor.roi_max = [
-                survey.n_il().saturating_sub(1),
-                survey.n_xl().saturating_sub(1),
-                ((snapped_z.round() as usize) + 10).min(survey.n_z().saturating_sub(1)),
-            ];
-            st_hor.summary = format!("Anticline reservoir reflector ({initial_picks} MPE traces).");
-            st_hor.attach_member(GeometryRef::Horizon(hor.name.clone()));
-
-            let status = format!(
-                "Synthetic Basin 3D · MPE tracked {initial_picks} traces · {} wells · 3D/2D/Log views ready",
-                wells.len()
-            );
-            (
-                Box::new(volume),
-                VolumeBacking::Memory,
-                "RAM Cube".into(),
-                default_synthetic_notes().into(),
-                status,
-                il_idx,
-                xl_idx,
-                z_idx,
-                vec![hor, hor2],
-                faults,
-                point_sets,
-                wells,
-                vec![st_hor],
-                GeologicalSynthesis::default(),
-            )
-        };
+        // Launch cleanly onto a blank canvas with NO auto-loaded F3/synthetic data and NO
+        // temporary/scratch directory on disk. The user must open or create a real `.seistect`
+        // project from the mandatory Project Selection screen before starting work.
+        let volume: Box<dyn VolumeStore> = make_placeholder_volume();
+        let primary_backing = VolumeBacking::Memory;
+        let storage_label = "No Volume".to_string();
+        let header_text = String::new();
+        let status_msg = "Select or create a SeisTect project to begin.".to_string();
+        let il_idx = 0usize;
+        let xl_idx = 0usize;
+        let z_idx = 0usize;
+        let horizons: Vec<Horizon3D> = Vec::new();
+        let faults: Vec<FaultSurface> = Vec::new();
+        let point_sets: Vec<PointSet3D> = Vec::new();
+        let wells: Vec<WellBore> = Vec::new();
+        let structures: Vec<GeologicalStructure> = Vec::new();
+        let synthesis = GeologicalSynthesis::default();
 
         let survey = volume.survey().clone();
-        let project = ProjectWorkspace::create_scratch(format!("{} (Scratch)", survey.name))
-            .unwrap_or_else(|_| {
-                ProjectWorkspace::create_at(
-                    std::env::temp_dir().join(format!("seistect_scratch_{}", std::process::id())),
-                    Some("Untitled".into()),
-                )
-                .expect("create fallback scratch project")
-            });
+        let project = ProjectWorkspace::unassigned();
         let recent_projects = load_recent_projects();
         let primary_arc: Arc<dyn VolumeStore> = Arc::from(volume);
         let volumes = VolumeRegistry::new_with_backing(
-            format!("{} (Raw)", survey.name),
+            "Empty Project",
             VolumeRole::SeismicRaw,
             storage_label.clone(),
-            "Survey Primary Seismic",
+            "No seismic volume loaded",
             primary_backing,
             primary_arc.clone(),
         );
         let volume: Box<dyn VolumeStore> = Box::new(SharedVolume(primary_arc));
-        let st = volume.stats();
-        let clip_b = ColorMapper::recommended_symmetric_clip(st.rms, st.p98_abs);
         let primary_mapper = ColorMapper {
             preset: ColormapPreset::PetrelRwb,
-            clip_min: -clip_b,
-            clip_max: clip_b,
+            clip_min: -1.0,
+            clip_max: 1.0,
             symmetric: true,
             reverse: false,
             opacity: 1.0,
@@ -856,57 +774,13 @@ impl SeisWorkstation {
         let zslice_prim =
             Arc::new(engine.get_slice(volume.as_ref(), &primary_attrib, SliceAxis::ZSlice, z_idx));
 
-        let expanded_wells = vec![true; wells.len()];
+        let expanded_wells: Vec<bool> = Vec::new();
         let random_waypoints = default_random_waypoints(&survey);
         let random_section = RandomLineSection::empty();
 
-        // Open cleanly with live seismic slices + primary horizon visible immediately (never a blank black box!).
-        let mut horizons = horizons;
-        let mut faults = faults;
-        let mut point_sets = point_sets;
-        let mut wells = wells;
-        for (i, h) in horizons.iter_mut().enumerate() {
-            h.visible = i == 0;
-        }
-        for f in &mut faults {
-            f.visible = true;
-        }
-        for p in &mut point_sets {
-            p.visible = false;
-        }
-        for w in &mut wells {
-            w.visible = false;
-        }
-
-        // Seed 3 default closable visualization tabs (live 3D Window 1, 2D Inline #1, explicit Well Logs)
-        let well_curve_counts: Vec<usize> = wells.iter().map(|w| w.logs.len()).collect();
-        let mut init_3d_vis = WindowVisibility::new_empty_3d(
-            horizons.len(),
-            faults.len(),
-            point_sets.len(),
-            &well_curve_counts,
-        );
-        init_3d_vis.show_inline = true;
-        init_3d_vis.show_crossline = true;
-        if let Some(first_h) = init_3d_vis.horizons.first_mut() {
-            *first_h = true;
-        }
-        for fv in &mut init_3d_vis.faults {
-            *fv = true;
-        }
-        let mut init_2d_vis = init_3d_vis.clone();
-        init_2d_vis.show_crossline = false;
-        let log_vis = WindowVisibility::new_explicit_logs(
-            horizons.len(),
-            faults.len(),
-            point_sets.len(),
-            &well_curve_counts,
-        );
-        let viz_tabs = vec![
-            VizWindow::new_3d(1, 1, init_3d_vis),
-            VizWindow::new_2d(2, 1, SliceAxis::Inline, init_2d_vis),
-            VizWindow::new_logs(3, 1, "Well Logs", log_vis),
-        ];
+        // Single clean empty 3D stage behind the mandatory Project Selection gate.
+        let init_3d_vis = WindowVisibility::new_empty_3d(0, 0, 0, &[]);
+        let viz_tabs = vec![VizWindow::new_3d(1, 1, init_3d_vis)];
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -924,13 +798,16 @@ impl SeisWorkstation {
             xl_idx,
             z_idx,
             z_exaggeration: 1.0,
-            show_inline: true,
-            show_crossline: true,
+            show_inline: false,
+            show_crossline: false,
             show_zslice: false,
-            show_bbox: true,
+            show_bbox: false,
             smooth_interp: true,
             show_horizon_contours: true,
-            contour_opacity: 0.30,
+            contour_opacity: 0.78,
+            contour_interval: None,
+            contour_label_mode: ContourLabelMode::AllContours,
+            horizon_contours_cache: HashMap::new(),
             show_slice_intersections: true,
             show_well_log_ribbons: true,
             vol_render: VolumeRenderParams::default(),
@@ -976,11 +853,13 @@ impl SeisWorkstation {
             interp_grid_use_polygon_mask: false,
             interp_grid_snap_after_interp: true,
             interp_grid_smooth_passes: 1,
-            grid_algo: seis_interp::GridAlgorithm::MinimumCurvature,
+            grid_algo: seis_interp::GridAlgorithm::DipGuidedTrend,
             grid_scope: seis_interp::GridScope::OnlyHoles,
             grid_max_hole_size: 2500,
             grid_search_radius: 48.0,
             grid_respect_faults: true,
+            grid_follow_seismic_trend: true,
+            grid_snap_to_seismic: true,
             grid_drag_start: None,
             wells,
             active_well: 0,
@@ -1062,7 +941,7 @@ impl SeisWorkstation {
             ribbon_tab: RibbonTab::Home,
             inspector_view: InspectorView::Object,
             ribbon_collapsed: false,
-            sidebar_open: true,
+            sidebar_open: false,
             inspector_open: false,
             sidebar_tab: SidebarTab::ObjectTree,
             drawer_open: false,
@@ -1096,7 +975,7 @@ impl SeisWorkstation {
             context_menu_slice: None,
             colorbar_dragging: false,
             colorbar_last_y: 0.0,
-            mojo_source_path: crate::mojo_studio::resolve_mojo_asset("mojo/seis_kernels.mojo"),
+            mojo_source_path: crate::mojo_studio::resolve_mojo_asset("mojo/seis_kernels_v3.mojo"),
             mojo_cli_path: crate::mojo_studio::detect_mojo_cli(),
             native_cc_path: crate::mojo_studio::detect_native_cc(),
             mojo_build_log: String::new(),
@@ -1122,6 +1001,8 @@ impl SeisWorkstation {
             pick_redo_stack: Vec::new(),
             focus_handle,
             project,
+            project_selected: false,
+            has_loaded_volume: false,
             project_created_unix: None,
             recent_projects,
             last_autosave_at: None,
@@ -1142,6 +1023,7 @@ impl SeisWorkstation {
             job_manager,
             pending_agent_replies: std::collections::HashMap::new(),
             jobs_popover_open: false,
+            algo_doc_modal_op_id: None,
             op_backend_policy: seis_ops::BackendPolicy::AutoFastest,
             mojo_plugin_id: None,
             active_op_inspector_id: None,
@@ -1159,11 +1041,11 @@ impl SeisWorkstation {
             viz_tabs,
             tab_caches: std::collections::HashMap::new(),
             active_viz_tab: 0,
-            secondary_viz_tab: Some(1),
-            split_left_tab: Some(0),
-            split_right_tab: Some(1),
+            secondary_viz_tab: None,
+            split_left_tab: None,
+            split_right_tab: None,
             tile_split_mode: false,
-            next_viz_tab_id: 4,
+            next_viz_tab_id: 2,
             sidebar_width: 248.0,
             inspector_width: 292.0,
             drawer_height: 230.0,
@@ -1183,6 +1065,14 @@ impl SeisWorkstation {
             expanded_hypotheses: HashSet::new(),
             agent_chat: AgentChatState::new(window, cx),
         };
+        if let Ok(dir) = std::env::var("SEISTECT_OPEN_PROJECT")
+            && !dir.trim().is_empty()
+        {
+            let dir = std::path::PathBuf::from(dir.trim());
+            if let Err(err) = ws.open_project_from_dir(&dir) {
+                eprintln!("SEISTECT_OPEN_PROJECT failed to open {}: {err}", dir.display());
+            }
+        }
         if ws.agent_chat.open {
             ws.restart_agent_chat_backend(window, cx);
         }
@@ -1193,6 +1083,124 @@ impl SeisWorkstation {
         self.agent_read_only = read_only;
         self.agent_read_only_flag
             .store(read_only, Ordering::SeqCst);
+    }
+
+    /// Resolve effective `(interval_phys, spacing_world_y, origin_world_y)` for 3D shader & 2D map contours.
+    ///
+    /// When `self.contour_interval` is `None` (Auto), selects a clean cartographic interval based
+    /// on the visible/active horizon's vertical relief so every horizon shows ~14–22 crisp minor
+    /// contours (3–5 major index contours) snapped to exact physical TWT/Depth multiples.
+    pub fn effective_contour_params(&self) -> (f32, f32, f32) {
+        let survey = self.volume.survey();
+        let z_total_phys = ((survey.n_z().saturating_sub(1)).max(1) as f32) * survey.z.step;
+        let interval_phys = if let Some(v) = self.contour_interval.filter(|v| v.is_finite() && *v > 0.0) {
+            v
+        } else {
+            // Measure vertical relief of visible horizons (prefer active horizon if visible & picked)
+            let mut relief_phys = 0.0f32;
+            if let Some(h) = self.horizons.get(self.active_horizon)
+                && h.visible
+                && let Some((lo, hi)) = h.z_bounds()
+            {
+                relief_phys = (hi - lo) * survey.z.step;
+            }
+            if relief_phys <= 1e-3 {
+                for h in &self.horizons {
+                    if h.visible
+                        && let Some((lo, hi)) = h.z_bounds()
+                    {
+                        relief_phys = relief_phys.max((hi - lo) * survey.z.step);
+                    }
+                }
+            }
+            if relief_phys <= 1e-3 {
+                relief_phys = z_total_phys * 0.18;
+            }
+            seis_interp::recommend_contour_interval(relief_phys)
+        };
+
+        let hy = survey.scene_half_extents(self.z_exaggeration).y;
+        let spacing_world_y = (interval_phys / z_total_phys.max(1e-4)) * (2.0 * hy);
+        let origin_world_y = hy * (1.0 + 2.0 * survey.z.start / z_total_phys.max(1e-4));
+        (interval_phys, spacing_world_y.clamp(0.001, 2.0), origin_world_y)
+    }
+
+    /// Return cached fault-tear-respecting Marching-Squares elevation contours & cartographic
+    /// annotations for horizon `h_idx` (recomputed only when picks, interval, or fault tear change).
+    pub fn ensure_horizon_contours(
+        &mut self,
+        h_idx: usize,
+    ) -> Option<Arc<seis_interp::HorizonContourSet>> {
+        let h = self.horizons.get(h_idx)?;
+        if h.pick_count() < 4 {
+            return None;
+        }
+        let (zlo, zhi) = h.z_bounds()?;
+        let (interval_phys, _, _) = self.effective_contour_params();
+        let max_tear = self.tracker_cfg.max_fault_tear_samples;
+        // 32-sample fingerprint catches in-place smoothing / reflector-snapping edits too
+        let mut fp = 0xcbf29ce484222325u64;
+        let len = h.z_grid.len();
+        let step = (len / 32).max(1);
+        for v in h.z_grid.iter().step_by(step) {
+            fp ^= v.to_bits() as u64;
+            fp = fp.wrapping_mul(0x100000001b3);
+        }
+        let key = (
+            h.pick_count(),
+            zlo.to_bits(),
+            zhi.to_bits(),
+            interval_phys.to_bits(),
+            max_tear.to_bits(),
+            fp,
+        );
+        if let Some((prev_key, cset)) = self.horizon_contours_cache.get(&h_idx)
+            && *prev_key == key
+        {
+            return Some(cset.clone());
+        }
+        let survey = self.volume.survey().clone();
+        let cset = Arc::new(seis_interp::extract_horizon_contours(
+            h,
+            &survey,
+            Some(interval_phys),
+            max_tear,
+        ));
+        self.horizon_contours_cache
+            .insert(h_idx, (key, cset.clone()));
+        Some(cset)
+    }
+
+    /// Warm cached elevation contours & labels for every visible 3D horizon (0 ms hit on orbit/pan).
+    pub fn ensure_visible_horizon_contours(&mut self) {
+        if !self.show_horizon_contours || self.contour_label_mode == ContourLabelMode::Off {
+            return;
+        }
+        let n = self.horizons.len();
+        self.horizon_contours_cache.retain(|&idx, _| idx < n);
+        for h_idx in 0..n {
+            if self.horizons[h_idx].visible && self.horizons[h_idx].pick_count() >= 4 {
+                let _ = self.ensure_horizon_contours(h_idx);
+            }
+        }
+    }
+
+    /// Return cached fault-tear-respecting Marching-Squares elevation contours for the active
+    /// (or first visible) horizon for fast 2D Map rendering.
+    pub fn ensure_active_horizon_contours(&mut self) -> Option<Arc<seis_interp::HorizonContourSet>> {
+        let h_idx = if self
+            .horizons
+            .get(self.active_horizon)
+            .is_some_and(|h| h.pick_count() >= 4)
+        {
+            self.active_horizon
+        } else {
+            self.horizons
+                .iter()
+                .position(|h| h.visible && h.pick_count() >= 4)
+                .or_else(|| self.horizons.iter().position(|h| h.pick_count() >= 4))?
+        };
+        self.ensure_horizon_contours(h_idx)
     }
 
     pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {
@@ -1225,6 +1233,8 @@ impl SeisWorkstation {
             | PendingConfirm::LoadSynthetic
             | PendingConfirm::OpenSegy
             | PendingConfirm::OpenProject
+            | PendingConfirm::NewProject
+            | PendingConfirm::CloseProject
             | PendingConfirm::QuitApp => self.has_unsaved_changes,
         };
         if needs_confirm {
@@ -1246,6 +1256,12 @@ impl SeisWorkstation {
             PendingConfirm::LoadSynthetic => self.reset_synthetic(),
             PendingConfirm::OpenSegy => self.open_segy_dialog(window, cx),
             PendingConfirm::OpenProject => self.open_project_dialog(),
+            PendingConfirm::NewProject => {
+                self.create_blank_project_dialog();
+            }
+            PendingConfirm::CloseProject => {
+                self.close_project_to_launcher();
+            }
             PendingConfirm::ClearHorizon(hi) => {
                 if let Some(h) = self.horizons.get_mut(hi) {
                     let name = h.name.clone();
@@ -1474,7 +1490,7 @@ impl SeisWorkstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.renderer_err.is_some() {
+        if self.renderer_err.is_some() || !self.project_selected || !self.has_loaded_volume {
             return;
         }
         let Some(tab) = self.viz_tabs.get(tab_idx).cloned() else {
@@ -1718,6 +1734,7 @@ impl SeisWorkstation {
             }
         }
 
+        let (_, contour_spacing_world_y, contour_origin_world_y) = self.effective_contour_params();
         let params = RenderFrameParams {
             camera: tab_camera,
             show_inline: show_il,
@@ -1733,6 +1750,8 @@ impl SeisWorkstation {
             volume: vol_params,
             show_horizon_contours: self.show_horizon_contours,
             contour_opacity: self.contour_opacity,
+            contour_spacing_world_y,
+            contour_origin_world_y,
             background: [0.04, 0.05, 0.07],
         };
 
@@ -2160,6 +2179,33 @@ impl SeisWorkstation {
         self.refresh_slice_inner(axis, false);
     }
 
+    /// Evaluate a live 2D slice for any [`AttributeKind`], routing all built-in attributes through
+    /// the unified [`seis_ops::OperatorRegistry`] (`BrickKernel`s — Rust CPU, `wgpu` Compute, or
+    /// hot-loaded Mojo ABI v3 plugins) and falling back to `AttributeEngine::get_slice` for Raw
+    /// Amplitude and legacy ABI v1 Custom kernels.
+    pub fn eval_live_attribute_slice(
+        &mut self,
+        store: &Arc<dyn VolumeStore>,
+        kind: &AttributeKind,
+        axis: SliceAxis,
+        idx: usize,
+    ) -> SliceData {
+        if let Some((op_id, params)) = seis_attrib::attribute_kind_to_operator_call(kind)
+            && let Ok(slice) = self.engine.get_slice_for_operator(
+                &self.op_catalog.ops,
+                op_id,
+                &params,
+                self.op_backend_policy,
+                std::slice::from_ref(store),
+                axis,
+                idx,
+            )
+        {
+            return slice;
+        }
+        self.engine.get_slice(store.as_ref(), kind, axis, idx)
+    }
+
     fn refresh_slice_inner(&mut self, axis: SliceAxis, force_lod_preview: bool) {
         let s = self.volume.survey();
         let total_voxels = s.n_il().saturating_mul(s.n_xl()).saturating_mul(s.n_z());
@@ -2169,20 +2215,24 @@ impl SeisWorkstation {
             && self.volume.lod_count() > 1
             && total_voxels >= 8_000_000;
         let idx = self.slice_index(axis);
+        let active_store = self.volumes.active().store.clone();
+        let prim_kind = self.primary_attrib.clone();
         let prim = if use_lod_preview {
             Arc::new(self.volume.read_slice_lod(axis, idx, 1))
         } else {
-            Arc::new(
-                self.engine
-                    .get_slice(self.volume.as_ref(), &self.primary_attrib, axis, idx),
-            )
+            Arc::new(self.eval_live_attribute_slice(&active_store, &prim_kind, axis, idx))
         };
-        let ovl = self.overlay_enabled.then(|| {
-            Arc::new(
-                self.engine
-                    .get_slice(self.volume.as_ref(), &self.overlay_attrib, axis, idx),
-            )
-        });
+        let ovl = if self.overlay_enabled {
+            let ovl_kind = self.overlay_attrib.clone();
+            Some(Arc::new(self.eval_live_attribute_slice(
+                &active_store,
+                &ovl_kind,
+                axis,
+                idx,
+            )))
+        } else {
+            None
+        };
         self.slice_preview_lod_axes[axis as usize] = use_lod_preview;
         match axis {
             SliceAxis::Inline => {
@@ -2343,8 +2393,27 @@ impl SeisWorkstation {
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
-        self.has_unsaved_changes = false;
-        self.current_project_path = None;
+        self.has_loaded_volume = true;
+        self.wells.clear();
+        self.expanded_wells.clear();
+        self.active_well = 0;
+        self.geobodies.clear();
+        self.hypotheses.clear();
+        self.structures.clear();
+        self.synthesis = GeologicalSynthesis::default();
+        self.highlight.clear();
+        self.undo_stack.clear();
+        self.recent_canvas_pins.clear();
+        if self.project.is_scratch() {
+            self.has_unsaved_changes = false;
+            self.current_project_path = None;
+        } else {
+            self.has_unsaved_changes = true;
+            self.current_project_path = Some(self.project.root().to_path_buf());
+        }
+        self.show_inline = true;
+        self.show_crossline = true;
+        self.show_bbox = true;
         self.log_tie_cache.clear();
         self.log_synth_cache.clear();
         self.trace_fft_cache = None;
@@ -2353,6 +2422,20 @@ impl SeisWorkstation {
         self.invalidate_all_tab_2d_caches();
         self.tab_caches.clear();
         self.normalize_all_window_vis();
+        for tab in &mut self.viz_tabs {
+            if tab.kind == VizWindowKind::Scene3D
+                && !tab.vis.show_inline
+                && !tab.vis.show_crossline
+                && !tab.vis.show_zslice
+                && !tab.vis.show_cloud
+            {
+                tab.vis.show_inline = true;
+                tab.vis.show_crossline = true;
+            }
+        }
+        self.apply_tab_to_runtime(self.active_viz_tab);
+        self.camera.reset_isometric();
+        self.sync_camera_to_active_3d_tab();
         self.random_waypoints = default_random_waypoints(&survey);
         self.dirty_random_section = true;
         self.dirty_random_img = true;
@@ -2582,206 +2665,153 @@ impl SeisWorkstation {
         self.dirty_frame = true;
     }
 
-    /// Petrel-style **"Make Surface"** on the active horizon: despikes cycle-skips and runs
-    /// fault-aware Convergent Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`)
-    /// so tracking holes disappear cleanly while preserving dome curvature & fault scarps!
-    pub fn make_active_horizon_surface(&mut self) {
-        if self.active_horizon >= self.horizons.len() {
+    /// Petrel-style **"Make Surface"** on the active horizon via `seis.interp.make_surface` on the
+    /// unified [`seis_runtime::JobManager`]: despikes cycle-skips and runs fault-aware Convergent
+    /// Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`).
+    pub fn make_active_horizon_surface(&mut self, cx: &mut Context<Self>) {
+        let Some(hor) = self.horizons.get(self.active_horizon) else {
             return;
+        };
+        let hname = hor.name.clone();
+        let params = seis_ops::ParamMap::new()
+            .with("horizon_name", seis_ops::ParamValue::String(hname.clone()))
+            .with("max_radius", seis_ops::ParamValue::Int(0))
+            .with("snap_to_seismic", seis_ops::ParamValue::Bool(false));
+        let req = seis_runtime::OperatorRequest::new("seis.interp.make_surface")
+            .with_params(params)
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(format!("Make Surface '{hname}'")),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("Make Surface failed: {err}"));
         }
-        self.push_undo_checkpoint("Make Surface (Biharmonic)", None);
-        let survey = self.volume.survey().clone();
-        let brick = self.volume.read_brick(survey.full_sampling());
-        let before = self.horizons[self.active_horizon].pick_count();
-        let max_radius = (survey.n_il().max(survey.n_xl()) / 3).clamp(16, 48);
-        let t0 = Instant::now();
-        let after = HorizonTracker::make_surface(
-            &brick,
-            &mut self.horizons[self.active_horizon],
-            &self.faults,
-            &self.tracker_cfg,
-            max_radius,
-            false,
-        );
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let hname = self.horizons[self.active_horizon].name.clone();
-        let filled = after.saturating_sub(before);
-        self.has_unsaved_changes = true;
-        self.dirty_interp = true;
-        self.dirty_section_2d = true;
-        self.section_2d_dirty_axes = [true, true, true];
-        self.invalidate_all_tab_2d_caches();
-        self.mark_frame_dirty();
-        self.record_compute_duration("Make Surface", ms);
-        self.push_toast(
-            ToastLevel::Success,
-            format!("Make Surface '{hname}': sealed {filled} holes -> {after} traces in {ms:.0} ms"),
-        );
     }
 
-    /// Run OpendTect/Petrel-grade fault-aware horizon gridding asynchronously on a background
-    /// worker with live `0–100%` footer progress bar and cooperative Cancel support.
-    pub fn run_grid_horizon_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_horizon >= self.horizons.len() {
+    /// Run OpendTect/Petrel-grade fault-aware horizon gridding asynchronously through
+    /// `seis.interp.grid_horizon` on the unified [`seis_runtime::JobManager`].
+    pub fn run_grid_horizon_async(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hor) = self.horizons.get(self.active_horizon) else {
             self.push_toast(ToastLevel::Warning, "No active horizon to grid");
             return;
-        }
-        let hi = self.active_horizon;
-        let mut hor = self.horizons[hi].clone();
+        };
         if hor.pick_count() == 0 {
             self.push_toast(ToastLevel::Warning, "Active horizon has no picks to grid");
             return;
         }
-        let cfg = seis_interp::HorizonGridConfig {
-            algorithm: self.grid_algo,
-            scope: self.grid_scope,
-            max_hole_size: Some(self.grid_max_hole_size),
-            max_search_radius: self.grid_search_radius,
-            tension: 0.25,
-            idw_power: 2.0,
-            respect_faults: self.grid_respect_faults,
-            max_fault_tear: self.tracker_cfg.max_fault_tear_samples,
-            despike_before: true,
-            smooth_passes: 0,
-            snap_to_seismic: false,
-            snap_event: self.tracker_cfg.event,
+        let hname = hor.name.clone();
+        let algo_str = match self.grid_algo {
+            seis_interp::GridAlgorithm::DipGuidedTrend => "dip_guided_trend",
+            seis_interp::GridAlgorithm::MinimumCurvature => "minimum_curvature",
+            seis_interp::GridAlgorithm::DelaunayTin => "delaunay_tin",
+            seis_interp::GridAlgorithm::InverseDistance => "idw",
         };
-        let survey = self.volume.survey().clone();
-        let faults = self.faults.clone();
-        let poly_mask = if self.interp_grid_use_polygon_mask {
-            self.polygons.get(self.active_polygon).cloned()
-        } else {
-            None
+        let scope_str = match self.grid_scope {
+            seis_interp::GridScope::OnlyHoles => "only_holes",
+            seis_interp::GridScope::ConvexHull => "convex_hull",
+            seis_interp::GridScope::BoundingBox => "bounding_box",
+            seis_interp::GridScope::FullSurvey => "full_survey",
+            seis_interp::GridScope::InsidePolygon => "inside_polygon",
         };
-        let label = format!("Gridding '{}' ({})", hor.name, cfg.algorithm.label());
-        let (job_id, cancel) = self.begin_bg_job(label, window, cx);
-        let progress = self.active_job_progress(job_id);
-        let (tx, rx) = async_channel::bounded::<
-            Result<(Horizon3D, seis_interp::HorizonGridReport), String>,
-        >(1);
-        let cancel_bg = cancel.clone();
-        std::thread::spawn(move || {
-            let res = seis_interp::grid_horizon(
-                &mut hor,
-                &survey,
-                &faults,
-                poly_mask.as_ref(),
-                None,
-                &cfg,
-                Some(cancel_bg.as_ref()),
-                progress.as_deref(),
+        let snap_ev_str = match self.tracker_cfg.event {
+            seis_interp::TrackEvent::Peak => "peak",
+            seis_interp::TrackEvent::Trough => "trough",
+            seis_interp::TrackEvent::ZeroCrossingPosNeg => "zero_crossing_pos_neg",
+            seis_interp::TrackEvent::ZeroCrossingNegPos => "zero_crossing_neg_pos",
+        };
+        let params = seis_ops::ParamMap::new()
+            .with("horizon_name", seis_ops::ParamValue::String(hname.clone()))
+            .with("algorithm", seis_ops::ParamValue::Enum(algo_str.into()))
+            .with("scope", seis_ops::ParamValue::Enum(scope_str.into()))
+            .with(
+                "max_hole_size",
+                seis_ops::ParamValue::Int(self.grid_max_hole_size as i64),
             )
-            .map(|rep| (hor, rep));
-            let _ = tx.send_blocking(res);
-        });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.finish_bg_job(job_id);
-                    if cancel.load(Ordering::Relaxed) {
-                        cx.notify();
-                        return;
-                    }
-                    match res {
-                        Ok((new_h, rep)) => {
-                            this.push_undo_checkpoint(
-                                format!("Grid '{}' ({})", rep.horizon_name, rep.algorithm),
-                                None,
-                            );
-                            if hi < this.horizons.len() {
-                                this.horizons[hi] = new_h;
-                            }
-                            this.has_unsaved_changes = true;
-                            this.record_compute_duration("Grid Horizon", rep.elapsed_ms);
-                            this.map_attr_cache_key = None;
-                            this.dirty_interp = true;
-                            this.dirty_section_2d = true;
-                            this.section_2d_dirty_axes = [true, true, true];
-                            this.invalidate_all_tab_2d_caches();
-                            this.mark_frame_dirty();
-                            this.push_toast(
-                                ToastLevel::Success,
-                                format!(
-                                    "Gridded '{}' ({}): +{} cells -> {:.1}% cov ({} fault barriers, {:.0} ms)",
-                                    rep.horizon_name,
-                                    rep.algorithm,
-                                    rep.cells_filled,
-                                    rep.coverage_after_pct,
-                                    rep.active_fault_barriers,
-                                    rep.elapsed_ms
-                                ),
-                            );
-                        }
-                        Err(e) => {
-                            this.push_toast(ToastLevel::Error, format!("Horizon gridding failed: {e}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            }
-        });
-        self.set_bg_job_task(job_id, task);
+            .with(
+                "max_search_radius",
+                seis_ops::ParamValue::Float(self.grid_search_radius),
+            )
+            .with("tension", seis_ops::ParamValue::Float(0.25))
+            .with("idw_power", seis_ops::ParamValue::Float(2.0))
+            .with(
+                "respect_faults",
+                seis_ops::ParamValue::Bool(self.grid_respect_faults),
+            )
+            .with(
+                "max_fault_tear",
+                seis_ops::ParamValue::Float(self.tracker_cfg.max_fault_tear_samples),
+            )
+            .with("despike_before", seis_ops::ParamValue::Bool(true))
+            .with("smooth_passes", seis_ops::ParamValue::Int(0))
+            .with(
+                "follow_seismic_trend",
+                seis_ops::ParamValue::Bool(
+                    self.grid_follow_seismic_trend
+                        || self.grid_algo == seis_interp::GridAlgorithm::DipGuidedTrend,
+                ),
+            )
+            .with(
+                "snap_to_seismic",
+                seis_ops::ParamValue::Bool(self.grid_snap_to_seismic),
+            )
+            .with("min_reflector_corr", seis_ops::ParamValue::Float(0.58))
+            .with("snap_event", seis_ops::ParamValue::Enum(snap_ev_str.into()));
+        let mut req = seis_runtime::OperatorRequest::new("seis.interp.grid_horizon")
+            .with_params(params)
+            .with_backend_policy(self.op_backend_policy);
+        if self.interp_grid_use_polygon_mask
+            && let Some(poly) = self.polygons.get(self.active_polygon)
+        {
+            req = req.with_input(
+                "polygon",
+                seis_runtime::InputBinding::Polygon {
+                    name: poly.name.clone(),
+                },
+            );
+        }
+        let label = format!("Gridding '{}' ({})", hname, self.grid_algo.label());
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(label),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("Horizon gridding failed: {err}"));
+        }
     }
 
-    /// Compute 3D fault-horizon cutoffs across all visible faults for the active horizon and
-    /// materialize closed Fault Heave Polygons into `self.polygons`.
-    pub fn compute_fault_cutoffs_for_active_horizon(&mut self) {
-        let Some(hor) = self.horizons.get(self.active_horizon).cloned() else {
+    /// Compute 3D fault-horizon cutoffs across all visible faults for the active horizon via
+    /// `seis.interp.fault_cutoffs` on the unified [`seis_runtime::JobManager`].
+    pub fn compute_fault_cutoffs_for_active_horizon(&mut self, cx: &mut Context<Self>) {
+        let Some(hor) = self.horizons.get(self.active_horizon) else {
             self.push_toast(ToastLevel::Warning, "No active horizon selected");
             return;
         };
-        let survey = self.volume.survey().clone();
-        let mut added = 0usize;
-        let mut summary_parts = Vec::new();
-        for flt in &self.faults {
-            if !flt.visible {
-                continue;
-            }
-            if let Some(c) = seis_interp::intersect_fault_with_horizon(flt, &hor, &survey) {
-                summary_parts.push(format!(
-                    "{} ({}, throw {:.0} {})",
-                    c.fault_name,
-                    c.fault_style,
-                    c.mean_throw_z,
-                    survey.z_domain.unit_label()
-                ));
-                if let Some(poly) = c.to_polygon_3d(flt.color) {
-                    let pname = poly.name.clone();
-                    if let Some(slot) = self
-                        .polygons
-                        .iter_mut()
-                        .find(|p| p.name.eq_ignore_ascii_case(&pname))
-                    {
-                        *slot = poly;
-                    } else {
-                        self.polygons.push(poly);
-                    }
-                    added += 1;
-                }
-            }
-        }
-        if added > 0 {
-            self.has_unsaved_changes = true;
-            self.normalize_all_window_vis();
-            self.dirty_interp = true;
-            self.dirty_section_2d = true;
-            self.section_2d_dirty_axes = [true, true, true];
-            self.mark_frame_dirty();
-            self.push_toast(
-                ToastLevel::Success,
-                format!("Extracted {added} fault cutoff(s): {}", summary_parts.join(" · ")),
-            );
-        } else {
-            self.push_toast(
-                ToastLevel::Info,
-                format!("No visible 3D fault planes intersect '{}'", hor.name),
-            );
+        let hname = hor.name.clone();
+        let params = seis_ops::ParamMap::new()
+            .with("horizon_name", seis_ops::ParamValue::String(hname.clone()))
+            .with("save_polygons", seis_ops::ParamValue::Bool(true));
+        let req = seis_runtime::OperatorRequest::new("seis.interp.fault_cutoffs")
+            .with_params(params)
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(format!("Fault Cutoffs '{hname}'")),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("Fault cutoffs failed: {err}"));
         }
     }
 
     /// Global **Dip-Guided Surface Solver** on the active horizon: auto-computes GST dip cubes if needed
     /// and solves the weighted dip-integration PDE from seeds + faults -> 100% hole-free smooth surface!
-    pub fn solve_active_horizon_dip_surface(&mut self) {
+    pub fn solve_active_horizon_dip_surface(&mut self, cx: &mut Context<Self>) {
         if self.active_horizon >= self.horizons.len() {
             return;
         }
@@ -2811,7 +2841,7 @@ impl SeisWorkstation {
                 )
             })
         else {
-            self.make_active_horizon_surface();
+            self.make_active_horizon_surface(cx);
             return;
         };
         let t0 = Instant::now();
@@ -3354,32 +3384,60 @@ impl SeisWorkstation {
 
     pub fn load_mojo_backend_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Mojo Shared Library", &["so", "dylib", "dll"])
+            .add_filter("Mojo / Native Plugin Shared Library", &["so", "dylib", "dll"])
             .pick_file()
         {
-            match MojoBackend::load(&path) {
-                Ok(backend) => {
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("libseis_mojo.so")
-                        .to_string();
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("libseis_mojo.so")
+                .to_string();
+            let v3_mount = self.mount_plugin_into_catalog(&path);
+            match v3_mount {
+                Ok((abi, count)) if abi >= seis_ops::SEIS_PLUGIN_ABI_V3 => {
+                    self.op_backend_policy = seis_ops::BackendPolicy::PreferMojo;
+                    self.refresh_all_slices();
                     self.mojo_build_log = format!(
-                        "Loaded {} ({} custom kernels)",
-                        path.display(),
-                        backend.custom_kernels().len()
+                        "Mounted Plugin ABI v{abi} ({fname}) -> {}\n{count} operators registered in OperatorRegistry.",
+                        path.display()
                     );
-                    self.apply_loaded_mojo_backend(backend, fname);
+                    self.status_msg = format!("Mounted Plugin ABI v{abi}: {fname} ({count} ops)");
+                    self.push_toast(
+                        ToastLevel::Success,
+                        format!("Mounted Plugin ABI v{abi} ({count} ops)"),
+                    );
                 }
-                Err(e) => {
-                    self.mojo_build_log = format!("Load failed:\n{e}");
-                    self.status_msg = format!("Mojo load failed: {e}");
-                }
+                _ => match MojoBackend::load(&path) {
+                    Ok(backend) => {
+                        self.mojo_build_log = format!(
+                            "Loaded {} ({} custom kernels)",
+                            path.display(),
+                            backend.custom_kernels().len()
+                        );
+                        self.apply_loaded_mojo_backend(backend, fname);
+                    }
+                    Err(e) => match v3_mount {
+                        Ok((abi, count)) => {
+                            self.op_backend_policy = seis_ops::BackendPolicy::PreferMojo;
+                            self.refresh_all_slices();
+                            self.mojo_build_log = format!(
+                                "Mounted Plugin ABI v{abi} ({fname}) -> {count} operators registered."
+                            );
+                            self.status_msg =
+                                format!("Mounted Plugin ABI v{abi}: {fname} ({count} ops)");
+                        }
+                        Err(_) => {
+                            self.mojo_build_log = format!("Load failed:\n{e}");
+                            self.status_msg = format!("Mojo load failed: {e}");
+                        }
+                    },
+                },
             }
         }
     }
 
     pub fn reset_rust_backend(&mut self) {
+        self.op_backend_policy = seis_ops::BackendPolicy::Force(seis_ops::BackendKind::RustCpu);
         self.engine.set_backend(Box::new(RustCpuBackend));
         self.custom_kernel_params.clear();
         self.selected_custom_kernel = 0;
@@ -3398,7 +3456,8 @@ impl SeisWorkstation {
     }
 
     /// Toggle hardware-accelerated `wgpu` WGSL Compute Shaders (Vulkan / DX12 / Metal) vs Rayon CPU
-    /// for real-time RMS Energy, Hilbert Envelope, 3D Similarity/Coherence, and GSD attributes.
+    /// for real-time RMS Energy, Hilbert Envelope, 3D Similarity/Coherence, and GSD attributes,
+    /// registering the GPU kernels into `self.op_catalog.ops` for both live slicing and background jobs.
     pub fn toggle_gpu_compute_backend(&mut self) {
         if self.engine.backend_name().starts_with("wgpu GPU Compute") {
             self.reset_rust_backend();
@@ -3411,7 +3470,10 @@ impl SeisWorkstation {
         match WgpuComputeBackend::try_new() {
             Ok(gpu) => {
                 let label = gpu.name().to_string();
-                self.engine.set_backend(Box::new(gpu));
+                let gpu_arc = Arc::new(gpu);
+                seis_attrib::register_wgpu_attribute_kernels(&self.op_catalog.ops, gpu_arc.clone());
+                self.op_backend_policy = seis_ops::BackendPolicy::PreferGpu;
+                self.engine.set_backend_arc(gpu_arc);
                 self.last_benchmark = None;
                 self.refresh_all_slices();
                 self.status_msg = format!("Switched compute backend -> {label}");
@@ -3518,8 +3580,29 @@ impl SeisWorkstation {
         self.dirty_extra_slices = true;
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
-        self.has_unsaved_changes = false;
-        self.current_project_path = None;
+        self.polygons.clear();
+        self.active_polygon = 0;
+        self.geobodies.clear();
+        self.hypotheses.clear();
+        self.interp_grid = InterpGridRegion::full_survey(&survey);
+        self.show_interp_grid_box = false;
+        self.has_loaded_volume = true;
+        if self.project.is_scratch() {
+            self.has_unsaved_changes = false;
+            self.current_project_path = None;
+        } else {
+            self.has_unsaved_changes = true;
+            self.current_project_path = Some(self.project.root().to_path_buf());
+        }
+        for (i, h) in self.horizons.iter_mut().enumerate() {
+            h.visible = i == 0;
+        }
+        for f in &mut self.faults {
+            f.visible = true;
+        }
+        self.show_inline = true;
+        self.show_crossline = true;
+        self.show_bbox = true;
         self.log_tie_cache.clear();
         self.log_synth_cache.clear();
         self.trace_fft_cache = None;
@@ -3528,6 +3611,21 @@ impl SeisWorkstation {
         self.invalidate_all_tab_2d_caches();
         self.tab_caches.clear();
         self.normalize_all_window_vis();
+        for tab in &mut self.viz_tabs {
+            if tab.kind == VizWindowKind::Scene3D {
+                tab.vis.show_inline = true;
+                tab.vis.show_crossline = true;
+                if let Some(first_h) = tab.vis.horizons.first_mut() {
+                    *first_h = true;
+                }
+                for fv in &mut tab.vis.faults {
+                    *fv = true;
+                }
+            }
+        }
+        self.apply_tab_to_runtime(self.active_viz_tab);
+        self.camera.reset_isometric();
+        self.sync_camera_to_active_3d_tab();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
         self.overlay_enabled = false;
@@ -3711,127 +3809,44 @@ impl SeisWorkstation {
         }
     }
 
-    /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence volumes asynchronously off the UI thread.
+    /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence/Chaos volumes asynchronously
+    /// through `seis.attrib.gst_dip_set` on the unified [`seis_runtime::JobManager`].
     #[allow(dead_code)]
     pub fn compute_and_register_dip_volumes_async(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw_entry = self.volumes.primary_raw().clone();
-        let store = raw_entry.store.clone();
-        let survey = store.survey().clone();
-        let (job_id, cancel) = self.begin_bg_job("Computing 3D GST Dip volumes", window, cx);
-        let (tx, rx) = async_channel::bounded::<(seis_attrib::DipVolumeSet, f32)>(1);
-        let cancel_bg = cancel.clone();
-        let survey_bg = survey.clone();
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let brick = store.read_brick(TrcKeyZSampling::full(&survey_bg));
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-            let dip_set = compute_structure_tensor_dip(&brick, &DipConfig::default());
-            let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            let _ = tx.send_blocking((dip_set, ms));
-        });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok((dip_set, ms)) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.finish_bg_job(job_id);
-                    if cancel.load(Ordering::Relaxed) {
-                        cx.notify();
-                        return;
-                    }
-                    let _il_id = this.volumes.upsert(
-                        "Dip Inline (GST)",
-                        VolumeRole::DipInline,
-                        "RAM GST",
-                        "3D Structure Tensor dz/dil",
-                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_il)),
-                    );
-                    let _xl_id = this.volumes.upsert(
-                        "Dip Crossline (GST)",
-                        VolumeRole::DipCrossline,
-                        "RAM GST",
-                        "3D Structure Tensor dz/dxl",
-                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_xl)),
-                    );
-                    let mag_id = this.volumes.upsert(
-                        "Dip Magnitude (GST)",
-                        VolumeRole::DipMagnitude,
-                        "RAM GST",
-                        "3D Structure Tensor |dip|",
-                        Arc::new(InMemoryVolume::new(survey.clone(), dip_set.dip_magnitude)),
-                    );
-                    let _coh_id = this.volumes.upsert(
-                        "Structure Coherence (GST)",
-                        VolumeRole::StructureCoherence,
-                        "RAM GST",
-                        "3D Structure Tensor planarity",
-                        Arc::new(InMemoryVolume::new(survey, dip_set.coherence)),
-                    );
-                    this.select_volume(mag_id);
-                    this.push_toast(
-                        ToastLevel::Success,
-                        format!("Computed 4 GST Dip/Coherence volumes in {ms:.0} ms"),
-                    );
-                    cx.notify();
-                });
-            }
-        });
-        self.set_bg_job_task(job_id, task);
+        let raw_id = self.volumes.primary_raw().meta.id.0;
+        let req = seis_runtime::OperatorRequest::new("seis.attrib.gst_dip_set")
+            .with_input("seismic", seis_runtime::InputBinding::Volume { id: raw_id })
+            .activate(true)
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some("Computing 3D GST Dip volumes".into()),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("GST Dip failed: {err}"));
+        }
     }
 
-    /// Run SeisTect's Autonomous Geological Discovery Scan asynchronously off the UI thread.
-    pub fn run_discovery_scan_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_entry = self.volumes.primary_raw().clone();
-        let store = raw_entry.store.clone();
-        let survey = store.survey().clone();
-        let horizons = self.horizons.clone();
-        let wells = self.wells.clone();
-        let (job_id, cancel) = self.begin_bg_job("Running Autonomous Discovery Scan", window, cx);
-        let (tx, rx) = async_channel::bounded::<(seis_interp::DiscoveryScanResult, f32)>(1);
-        let cancel_bg = cancel.clone();
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let brick = store.read_brick(TrcKeyZSampling::full(&survey));
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-            let scan = run_autonomous_discovery_scan(&brick, &survey, &horizons, &wells);
-            let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            let _ = tx.send_blocking((scan, ms));
-        });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok((scan, ms)) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.finish_bg_job(job_id);
-                    if cancel.load(Ordering::Relaxed) {
-                        cx.notify();
-                        return;
-                    }
-                    let nh = scan.hypotheses.len();
-                    let ng = scan.geobodies.len();
-                    this.hypotheses = scan.hypotheses;
-                    this.geobodies = scan.geobodies;
-                    this.has_unsaved_changes = true;
-                    this.normalize_all_window_vis();
-                    this.dirty_interp = true;
-                    this.dirty_frame = true;
-                    this.tree_open_hypotheses = true;
-                    this.tree_open_geobodies = true;
-                    this.push_toast(
-                        ToastLevel::Success,
-                        format!(
-                            "Discovery Scan ({ms:.0} ms): {nh} hypotheses · {ng} 3D geobodies"
-                        ),
-                    );
-                    cx.notify();
-                });
-            }
-        });
-        self.set_bg_job_task(job_id, task);
+    /// Run SeisTect's Autonomous Geological Discovery Scan asynchronously through
+    /// `seis.detect.discovery_scan` on the unified [`seis_runtime::JobManager`].
+    pub fn run_discovery_scan_async(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let req = seis_runtime::OperatorRequest::new("seis.detect.discovery_scan")
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some("Running Autonomous Discovery Scan".into()),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("Discovery Scan failed: {err}"));
+        }
     }
 
     /// Compute 3D Gradient Structure Tensor Dip/Azimuth/Coherence volumes from the primary raw cube
@@ -4254,6 +4269,7 @@ impl SeisWorkstation {
 
         let mut vol_params = self.vol_render.clone();
         vol_params.survey_half = self.volume.survey().scene_half_extents(self.z_exaggeration);
+        let (_, contour_spacing_world_y, contour_origin_world_y) = self.effective_contour_params();
         let params = RenderFrameParams {
             camera: self.camera.clone(),
             show_inline: self.show_inline,
@@ -4269,6 +4285,8 @@ impl SeisWorkstation {
             volume: vol_params,
             show_horizon_contours: self.show_horizon_contours,
             contour_opacity: self.contour_opacity,
+            contour_spacing_world_y,
+            contour_origin_world_y,
             background: [0.04, 0.05, 0.07],
         };
         self.worker.render_rgba_sync(
@@ -4462,42 +4480,14 @@ impl SeisWorkstation {
         }
     }
 
-    /// One-click autonomous "Interpret Full Survey" background pipeline (Spectrum QC -> GST Dip &
-    /// Coherence -> 3D Faults -> Salt Diapirs -> Gas DHIs -> Horizon Closures -> Geological Synthesis).
+    /// One-click autonomous "Interpret Full Survey" background pipeline routed through
+    /// `seis.detect.full_survey_pipeline` on the unified [`seis_runtime::JobManager`].
     pub fn run_full_survey_interpretation_async(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw_store = self.volumes.primary_raw().store.clone();
-        let survey = raw_store.survey().clone();
-        let existing_coh = self
-            .volumes
-            .entries()
-            .iter()
-            .find(|e| e.meta.role == VolumeRole::StructureCoherence)
-            .map(|e| e.store.clone());
-        let existing_dip = self
-            .volumes
-            .entries()
-            .iter()
-            .find(|e| e.meta.role == VolumeRole::DipMagnitude)
-            .map(|e| e.store.clone());
-        let vis_hors: Vec<Horizon3D> = self
-            .horizons
-            .iter()
-            .filter(|h| h.visible && h.pick_count() >= 25)
-            .cloned()
-            .collect();
-        let start_st_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-        let start_gb_id = self.geobodies.len();
-
-        let (job_id, cancel) = self.begin_bg_job(
-            "Interpret Full Survey (Faults, Salt, Gas, Closures)",
-            window,
-            cx,
-        );
-        let progress = self.active_job_progress(job_id);
+        let survey = self.volumes.primary_raw().store.survey().clone();
         self.set_agent_canvas_activity(
             "interpret_full_survey",
             "Auto-interpreting faults, salt, gas DHIs & closures…",
@@ -4512,281 +4502,47 @@ impl SeisWorkstation {
             )),
             true,
         );
-
-        struct FullSurveyResult {
-            new_dip: Option<seis_attrib::DipVolumeSet>,
-            faults: Vec<(FaultSurface, GeologicalStructure)>,
-            salts: Vec<(Geobody3D, GeologicalStructure)>,
-            gas: Vec<(Geobody3D, GeologicalStructure)>,
-            closures: Vec<(Polygon3D, GeologicalStructure)>,
-            dominant_hz: f32,
-            band_hz: (f32, f32),
-            elapsed_ms: f32,
+        let req = seis_runtime::OperatorRequest::new("seis.detect.full_survey_pipeline")
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some("Interpret Full Survey (Faults, Salt, Gas, Closures)".into()),
+            cx,
+        ) {
+            self.agent_activity = None;
+            self.push_toast(
+                ToastLevel::Error,
+                format!("Full-survey interpretation failed: {err}"),
+            );
         }
-
-        let (tx, rx) = async_channel::bounded::<FullSurveyResult>(1);
-        let s_bg = survey.clone();
-        let cancel_bg = cancel.clone();
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let set_pct = |p: u32| {
-                if let Some(ref pr) = progress {
-                    pr.store(p, Ordering::Relaxed);
-                }
-            };
-            set_pct(8);
-            let raw_brick = raw_store.read_brick(TrcKeyZSampling::full(&s_bg));
-            let spec = seis_attrib::compute_amplitude_spectrum(&raw_brick, s_bg.z.step);
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-
-            set_pct(22);
-            let (coh_brick, dip_brick, new_dip) = if let (Some(cs), Some(ds)) = (existing_coh, existing_dip) {
-                (
-                    cs.read_brick(TrcKeyZSampling::full(&s_bg)),
-                    ds.read_brick(TrcKeyZSampling::full(&s_bg)),
-                    None,
-                )
-            } else {
-                let dip = compute_structure_tensor_dip(&raw_brick, &DipConfig::default());
-                let c = dip.coherence.clone();
-                let d = dip.dip_magnitude.clone();
-                (c, d, Some(dip))
-            };
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-
-            set_pct(48);
-            let faults = extract_fault_surfaces(
-                &coh_brick,
-                &s_bg,
-                &FaultExtractParams {
-                    max_faults: 5,
-                    start_structure_id: start_st_id,
-                    ..Default::default()
-                },
-            );
-            let mut next_st = start_st_id + faults.len();
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-
-            set_pct(66);
-            let salts = detect_salt_diapirs(
-                &raw_brick,
-                Some(&coh_brick),
-                Some(&dip_brick),
-                &s_bg,
-                36,
-                3,
-                start_gb_id,
-                next_st,
-            );
-            let next_gb = start_gb_id + salts.len();
-            next_st += salts.len();
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-
-            set_pct(82);
-            let gas = detect_gas_dhi_anomalies(
-                &raw_brick,
-                None,
-                None,
-                &s_bg,
-                2.2,
-                18,
-                4,
-                next_gb,
-                next_st,
-            );
-            next_st += gas.len();
-
-            set_pct(92);
-            let mut closures = Vec::new();
-            for hor in &vis_hors {
-                let found = detect_horizon_closures(hor, &s_bg, 1.2, 10, 3, next_st);
-                next_st += found.len();
-                closures.extend(found);
-            }
-            set_pct(100);
-            let _ = tx.send_blocking(FullSurveyResult {
-                new_dip,
-                faults,
-                salts,
-                gas,
-                closures,
-                dominant_hz: spec.dominant_freq_hz,
-                band_hz: (spec.bandwidth_low_hz, spec.bandwidth_high_hz),
-                elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
-            });
-        });
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.finish_bg_job(job_id);
-                    if cancel.load(Ordering::Relaxed) {
-                        this.agent_activity = None;
-                        this.dirty_interp = true;
-                        this.mark_frame_dirty();
-                        this.push_toast(ToastLevel::Warning, "Full-survey interpretation cancelled");
-                        cx.notify();
-                        return;
-                    }
-                    this.push_undo_checkpoint("Interpret Full Survey (Auto Pipeline)", None);
-                    let survey_c = this.volume.survey().clone();
-                    if let Some(dip) = res.new_dip {
-                        this.register_or_spill_volume(
-                            "Dip Inline (GST)",
-                            VolumeRole::DipInline,
-                            "RAM GST",
-                            "Auto Pipeline",
-                            InMemoryVolume::new(survey_c.clone(), dip.dip_il),
-                        );
-                        this.register_or_spill_volume(
-                            "Dip Crossline (GST)",
-                            VolumeRole::DipCrossline,
-                            "RAM GST",
-                            "Auto Pipeline",
-                            InMemoryVolume::new(survey_c.clone(), dip.dip_xl),
-                        );
-                        this.register_or_spill_volume(
-                            "Dip Magnitude (GST)",
-                            VolumeRole::DipMagnitude,
-                            "RAM GST",
-                            "Auto Pipeline",
-                            InMemoryVolume::new(survey_c.clone(), dip.dip_magnitude),
-                        );
-                        this.register_or_spill_volume(
-                            "Structure Coherence (GST)",
-                            VolumeRole::StructureCoherence,
-                            "RAM GST",
-                            "Auto Pipeline",
-                            InMemoryVolume::new(survey_c.clone(), dip.coherence),
-                        );
-                    }
-                    let nf = res.faults.len();
-                    let ns = res.salts.len();
-                    let ng = res.gas.len();
-                    let nc = res.closures.len();
-                    for (f, st) in res.faults {
-                        this.faults.push(f);
-                        this.structures.push(st);
-                    }
-                    for (gb, st) in res.salts {
-                        this.geobodies.push(gb);
-                        this.structures.push(st);
-                    }
-                    for (gb, st) in res.gas {
-                        this.geobodies.push(gb);
-                        this.structures.push(st);
-                    }
-                    for (poly, st) in res.closures {
-                        this.polygons.push(poly);
-                        this.structures.push(st);
-                    }
-                    this.synthesis.summary = format!(
-                        "Full-survey interpretation of '{}' ({:.1} Hz dominant, {:.0}–{:.0} Hz usable) mapped {nf} fault surface(s), {ns} salt diapir(s), {ng} gas DHI(s), and {nc} horizon closure(s).",
-                        survey_c.name, res.dominant_hz, res.band_hz.0, res.band_hz.1
-                    );
-                    this.synthesis.structural_style = if ns > 0 && nf > 0 {
-                        format!("Salt-influenced faulted basin ({ns} diapiric core(s) + {nf} fault plane(s) + {nc} closure(s)).")
-                    } else if nf > 0 {
-                        format!("Fault-block regime ({nf} extracted fault plane(s) + {nc} closure(s)).")
-                    } else {
-                        "Layered / gently folded stratigraphic basin.".into()
-                    };
-                    this.synthesis.fluid_and_dhi_notes = if ng > 0 {
-                        format!("{ng} bright-spot / DHI candidate(s) mapped with polarity & frequency-shadow QC.")
-                    } else {
-                        "No strong >2.2σ bright-spot DHIs detected.".into()
-                    };
-                    this.synthesis.updated_by = "SeisTect Auto Pipeline".into();
-
-                    this.normalize_all_window_vis();
-                    if let Some(tab) = this.active_viz_window_mut() {
-                        for v in &mut tab.vis.geobodies {
-                            *v = true;
-                        }
-                        for v in &mut tab.vis.faults {
-                            *v = true;
-                        }
-                        for v in &mut tab.vis.polygons {
-                            *v = true;
-                        }
-                    }
-                    this.has_unsaved_changes = true;
-                    this.dirty_interp = true;
-                    this.dirty_section_2d = true;
-                    this.set_agent_canvas_activity(
-                        "interpret_full_survey",
-                        format!("Mapped {nf} faults · {ns} salt · {ng} gas · {nc} closures"),
-                        None,
-                        None,
-                        false,
-                    );
-                    this.mark_frame_dirty();
-                    this.push_toast(
-                        ToastLevel::Success,
-                        format!(
-                            "Full survey complete ({:.1}s): {nf} faults, {ns} salt, {ng} gas DHIs, {nc} closures",
-                            res.elapsed_ms / 1000.0
-                        ),
-                    );
-                    cx.notify();
-                });
-            }
-        });
-        self.set_bg_job_task(job_id, task);
     }
 
-    /// Run structural closure & spill-point detection on all visible horizons immediately.
-    pub fn run_horizon_closures_now(&mut self) {
-        let survey = self.volume.survey().clone();
-        let targets: Vec<Horizon3D> = self
+    /// Run structural closure & spill-point detection on all visible horizons via
+    /// `seis.detect.horizon_closures` on the unified [`seis_runtime::JobManager`].
+    pub fn run_horizon_closures_now(&mut self, cx: &mut Context<Self>) {
+        let has_target = self
             .horizons
             .iter()
-            .filter(|h| h.visible && h.pick_count() >= 25)
-            .cloned()
-            .collect();
-        if targets.is_empty() {
+            .any(|h| h.visible && h.pick_count() >= 25);
+        if !has_target {
             self.push_toast(
                 ToastLevel::Warning,
                 "No visible interpreted horizon available for closure detection",
             );
             return;
         }
-        self.push_undo_checkpoint("Detect Horizon Closures", None);
-        let mut total = 0usize;
-        for hor in &targets {
-            let next_id = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-            let found = detect_horizon_closures(hor, &survey, 1.2, 10, 4, next_id);
-            total += found.len();
-            for (poly, st) in found {
-                self.polygons.push(poly);
-                self.structures.push(st);
-            }
-        }
-        if total > 0 {
-            self.normalize_all_window_vis();
-            if let Some(tab) = self.active_viz_window_mut() {
-                for v in &mut tab.vis.polygons {
-                    *v = true;
-                }
-            }
-            self.has_unsaved_changes = true;
-            self.dirty_interp = true;
-            self.dirty_section_2d = true;
-            self.mark_frame_dirty();
-            self.push_toast(
-                ToastLevel::Success,
-                format!("Detected {total} structural closure(s) with spill contours"),
-            );
-        } else {
-            self.push_toast(ToastLevel::Info, "No closures exceeding relief threshold found");
+        let req = seis_runtime::OperatorRequest::new("seis.detect.horizon_closures")
+            .with_backend_policy(self.op_backend_policy);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some("Detect Horizon Closures".into()),
+            cx,
+        ) {
+            self.push_toast(ToastLevel::Error, format!("Closure detection failed: {err}"));
         }
     }
 }
@@ -4795,6 +4551,24 @@ impl Drop for SeisWorkstation {
     fn drop(&mut self) {
         self.prepare_for_shutdown();
     }
+}
+
+pub fn make_placeholder_volume() -> Box<dyn VolumeStore> {
+    let survey = SurvInfo {
+        name: "Empty Project".to_string(),
+        inline: seis_core::RangeStep::new(1, 2, 1),
+        crossline: seis_core::RangeStep::new(1, 2, 1),
+        z: seis_core::ZRange::new(0.0, 4.0, 2),
+        z_domain: seis_core::ZDomain::TimeMs,
+        origin_xy: [0.0, 0.0],
+        inline_bin_size: 25.0,
+        crossline_bin_size: 25.0,
+        azimuth_deg: 0.0,
+    };
+    Box::new(InMemoryVolume::new(
+        survey,
+        seis_core::VolumeBrick::zeros(2, 2, 2),
+    ))
 }
 
 pub fn default_random_waypoints(survey: &SurvInfo) -> Vec<[f32; 2]> {

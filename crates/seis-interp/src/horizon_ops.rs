@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use seis_core::{SliceAxis, SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
@@ -683,6 +685,680 @@ pub fn build_wheeler_section(
     }
 }
 
+/// A single continuous iso-elevation contour polyline extracted on a 2D horizon grid.
+#[derive(Debug, Clone)]
+pub struct ContourPolyline {
+    /// Physical Z value of this contour line (in survey units: `ms`, `m`, or `ft`).
+    pub level_phys: f32,
+    /// `true` for major index contours (every 5th minor interval).
+    pub is_major: bool,
+    /// Ordered continuous polyline vertices in `[il_f, xl_f]` survey grid indices.
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Cartographic elevation annotation placed along an extracted [`ContourPolyline`].
+///
+/// Positioned on the straightest, lowest-curvature interior segments (never on corners, edges,
+/// or fault tears) with guaranteed per-level coverage and spatial decluttering for both 3D
+/// perspective projection and 2D horizon structure maps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContourLabel {
+    /// Anchor position in survey grid coordinates `[il_f, xl_f, z_idx_f]`.
+    pub grid_pos: [f32; 3],
+    /// Unit tangent vector along the contour in `[d_il, d_xl]` survey grid space.
+    pub tangent_grid: [f32; 2],
+    /// Exact physical elevation value (in `survey.z_domain` units: `ms`, `m`, or `ft`).
+    pub level_phys: f32,
+    /// Compact numeric elevation string (e.g. `"1450"` or `"1450.5"`).
+    pub text: String,
+    /// Full elevation string including physical unit (e.g. `"1450 m"` or `"2100 ms"`).
+    pub text_with_unit: String,
+    /// `true` when anchored on a major index contour (every `major_every` minor interval).
+    pub is_major: bool,
+    /// Total arc length of the parent contour polyline in survey trace units.
+    pub arc_length: f32,
+    /// Index into [`HorizonContourSet::polylines`].
+    pub polyline_index: usize,
+}
+
+/// Complete set of fault-tear-respecting elevation contours and annotations extracted from a [`Horizon3D`].
+#[derive(Debug, Clone, Default)]
+pub struct HorizonContourSet {
+    pub interval_phys: f32,
+    pub major_every: usize,
+    pub unit: String,
+    pub polylines: Vec<ContourPolyline>,
+    /// Non-overlapping cartographic contour annotations covering major and minor contour levels.
+    pub labels: Vec<ContourLabel>,
+}
+
+/// Recommend a clean cartographic contour interval (in survey physical Z units: `ms`, `m`, or `ft`)
+/// that yields roughly 14–22 minor contours (3–4 major index contours) across `z_span_phys`.
+pub fn recommend_contour_interval(z_span_phys: f32) -> f32 {
+    let span = z_span_phys.abs();
+    if !span.is_finite() || span <= 1e-4 {
+        return 10.0;
+    }
+    let raw = (span / 18.0).max(0.05);
+    let mag = 10.0f32.powf(raw.log10().floor());
+    let norm = raw / mag;
+    let nice = if norm <= 1.35 {
+        1.0
+    } else if norm <= 2.25 {
+        2.0
+    } else if norm <= 3.6 {
+        2.5
+    } else if norm <= 7.0 {
+        5.0
+    } else {
+        10.0
+    };
+    (nice * mag).max(0.1)
+}
+
+/// Extract the horizon's physical Z elevation (TWT ms or Depth m/ft) as a 2D structure map.
+pub fn extract_horizon_structure_map(horizon: &Horizon3D, survey: &SurvInfo) -> HorizonAttributeMap {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            if let Some(zf) = horizon.get(il, xl) {
+                vals[il * n_xl + xl] = survey.z.start + zf * survey.z.step;
+            }
+        }
+    }
+    HorizonAttributeMap::from_grid(
+        format!("{} · Structure ({})", horizon.name, survey.z_domain.axis_label()),
+        survey.z_domain.unit_label(),
+        n_il,
+        n_xl,
+        vals,
+        false,
+    )
+}
+
+/// Extract fault-tear-respecting Marching-Squares elevation contours for a [`Horizon3D`].
+///
+/// Automatically subsamples ultra-large grids (`> 256` per side) for instant `< 3 ms` interactive
+/// extraction while preserving sub-cell linear accuracy and snapping levels to round physical
+/// TWT/Depth multiples (`k * interval_phys`).
+pub fn extract_horizon_contours(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    interval_phys: Option<f32>,
+    max_fault_tear_samples: f32,
+) -> HorizonContourSet {
+    let unit = survey.z_domain.unit_label().to_string();
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    if n_il < 2 || n_xl < 2 {
+        return HorizonContourSet {
+            interval_phys: interval_phys.unwrap_or(10.0),
+            major_every: 5,
+            unit,
+            polylines: Vec::new(),
+            labels: Vec::new(),
+        };
+    }
+
+    let (z_lo_idx, z_hi_idx) = match horizon.z_bounds() {
+        Some(b) if b.1 > b.0 + 1e-4 => b,
+        _ => {
+            return HorizonContourSet {
+                interval_phys: interval_phys.unwrap_or(10.0),
+                major_every: 5,
+                unit,
+                polylines: Vec::new(),
+                labels: Vec::new(),
+            };
+        }
+    };
+
+    let z_lo_phys = survey.z.start + z_lo_idx * survey.z.step;
+    let z_hi_phys = survey.z.start + z_hi_idx * survey.z.step;
+    let span_phys = (z_hi_phys - z_lo_phys).max(1e-4);
+
+    let mut dz_phys = interval_phys
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| recommend_contour_interval(span_phys));
+    // Guard against ultra-dense intervals on massive relief
+    while span_phys / dz_phys > 52.0 {
+        dz_phys *= 2.0;
+    }
+
+    let step = (n_il.max(n_xl) / 220).max(1);
+    let g_il = (n_il - 1) / step + 1;
+    let g_xl = (n_xl - 1) / step + 1;
+    let mut grid = vec![f32::NAN; g_il * g_xl];
+    for gi in 0..g_il {
+        let il = (gi * step).min(n_il - 1);
+        for gx in 0..g_xl {
+            let xl = (gx * step).min(n_xl - 1);
+            if let Some(zf) = horizon.get(il, xl) {
+                grid[gi * g_xl + gx] = survey.z.start + zf * survey.z.step;
+            }
+        }
+    }
+
+    // 1 fault-tear-aware gentle smoothing pass eliminates tiny single-trace contour jitter
+    let max_tear_phys = (max_fault_tear_samples.max(1.0) * survey.z.step) * (step as f32).sqrt();
+    let smoothed = smooth_contour_grid_tear_safe(&grid, g_il, g_xl, max_tear_phys);
+
+    let k_start = (z_lo_phys / dz_phys).ceil() as i32;
+    let k_end = (z_hi_phys / dz_phys).floor() as i32;
+    let mut polylines = Vec::new();
+    let major_every = 5usize;
+
+    for k in k_start..=k_end {
+        let level = k as f32 * dz_phys;
+        let is_major = k.rem_euclid(major_every as i32) == 0;
+        let segs = marching_squares_segments(
+            &smoothed,
+            g_il,
+            g_xl,
+            step as f32,
+            (n_il - 1) as f32,
+            (n_xl - 1) as f32,
+            level,
+            max_tear_phys,
+        );
+        if segs.is_empty() {
+            continue;
+        }
+        for pts in chain_contour_segments_fast(&segs) {
+            if pts.len() >= 2 {
+                polylines.push(ContourPolyline {
+                    level_phys: level,
+                    is_major,
+                    points: pts,
+                });
+            }
+        }
+    }
+
+    let labels = build_contour_labels(&polylines, survey, n_il, n_xl, &unit);
+
+    HorizonContourSet {
+        interval_phys: dz_phys,
+        major_every,
+        unit,
+        polylines,
+        labels,
+    }
+}
+
+fn format_contour_level(level_phys: f32) -> String {
+    if (level_phys - level_phys.round()).abs() < 0.05 {
+        format!("{:.0}", level_phys.round())
+    } else {
+        format!("{:.1}", level_phys)
+    }
+}
+
+/// Place clean, non-overlapping cartographic contour labels on straight interior segments across
+/// EVERY major and minor contour level (with repeated labels along long contours).
+fn build_contour_labels(
+    polylines: &[ContourPolyline],
+    survey: &SurvInfo,
+    n_il: usize,
+    n_xl: usize,
+    unit: &str,
+) -> Vec<ContourLabel> {
+    if polylines.is_empty() || n_il < 2 || n_xl < 2 {
+        return Vec::new();
+    }
+    let n_il_m1 = (n_il - 1).max(1) as f32;
+    let n_xl_m1 = (n_xl - 1).max(1) as f32;
+    let z_step = survey.z.step.max(1e-5);
+    let max_z_f = survey.n_z().saturating_sub(1) as f32;
+
+    // Precompute arc-length geometry for every polyline
+    struct PolyInfo {
+        idx: usize,
+        arc_grid: f32,
+        arc_norm: f32,
+        cum_norm: Vec<f32>,
+        is_closed: bool,
+    }
+    let mut infos: Vec<PolyInfo> = Vec::with_capacity(polylines.len());
+    for (idx, pl) in polylines.iter().enumerate() {
+        if pl.points.len() < 2 {
+            continue;
+        }
+        let mut cum_norm = Vec::with_capacity(pl.points.len());
+        cum_norm.push(0.0f32);
+        let mut arc_grid = 0.0f32;
+        let mut arc_norm = 0.0f32;
+        for w in pl.points.windows(2) {
+            let di = w[1][0] - w[0][0];
+            let dx = w[1][1] - w[0][1];
+            arc_grid += di.hypot(dx);
+            arc_norm += (di / n_il_m1).hypot(dx / n_xl_m1);
+            cum_norm.push(arc_norm);
+        }
+        let first = pl.points[0];
+        let last = *pl.points.last().unwrap();
+        let is_closed = ((last[0] - first[0]) / n_il_m1).hypot((last[1] - first[1]) / n_xl_m1) < 0.02;
+        infos.push(PolyInfo {
+            idx,
+            arc_grid,
+            arc_norm,
+            cum_norm,
+            is_closed,
+        });
+    }
+
+    // Group polylines by rounded physical level so Pass 1/2 guarantee EVERY contour level gets a
+    // label on its longest smooth branch before repeating labels on already-annotated levels!
+    let mut placed_norm: Vec<(f32, f32, bool)> = Vec::new(); // (u_il, u_xl, is_major)
+    let mut labels: Vec<ContourLabel> = Vec::new();
+
+    // Helper: pick the straightest interior vertex in `[s_lo..=s_hi]` clear of existing labels
+    let pick_best_anchor = |info: &PolyInfo,
+                            s_lo: f32,
+                            s_hi: f32,
+                            min_dist_norm: f32,
+                            placed: &[(f32, f32, bool)]|
+     -> Option<([f32; 2], [f32; 2])> {
+        let pts = &polylines[info.idx].points;
+        let n = pts.len();
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_res: Option<([f32; 2], [f32; 2])> = None;
+
+        for k in 0..n {
+            let s = info.cum_norm[k];
+            if s < s_lo || s > s_hi {
+                continue;
+            }
+            let p = pts[k];
+            let u = p[0] / n_il_m1;
+            let v = p[1] / n_xl_m1;
+            let edge_margin = u.min(1.0 - u).min(v).min(1.0 - v);
+            if edge_margin < 0.025 {
+                continue;
+            }
+            if placed
+                .iter()
+                .any(|&(pu, pv, _)| (u - pu).hypot(v - pv) < min_dist_norm)
+            {
+                continue;
+            }
+            // Local tangent & straightness (cos of turning angle over ±2 vertex span)
+            let k_prev = k.saturating_sub(2);
+            let k_next = (k + 2).min(n - 1);
+            let tan_v = [pts[k_next][0] - pts[k_prev][0], pts[k_next][1] - pts[k_prev][1]];
+            let tlen = tan_v[0].hypot(tan_v[1]).max(1e-5);
+            let tangent = [tan_v[0] / tlen, tan_v[1] / tlen];
+
+            let straightness = if k > 0 && k + 1 < n {
+                let a = [p[0] - pts[k - 1][0], p[1] - pts[k - 1][1]];
+                let b = [pts[k + 1][0] - p[0], pts[k + 1][1] - p[1]];
+                let la = a[0].hypot(a[1]).max(1e-5);
+                let lb = b[0].hypot(b[1]).max(1e-5);
+                ((a[0] * b[0] + a[1] * b[1]) / (la * lb)).clamp(-1.0, 1.0)
+            } else {
+                0.25
+            };
+            // Prefer center of target arc bucket + straight segments + interior margin
+            let s_mid = 0.5 * (s_lo + s_hi);
+            let s_half = (0.5 * (s_hi - s_lo)).max(1e-4);
+            let center_bias = 1.0 - ((s - s_mid).abs() / s_half).min(1.0);
+            let sc = 0.55 * straightness + 0.30 * center_bias + 0.15 * (edge_margin * 5.0).min(1.0);
+            if sc > best_score {
+                best_score = sc;
+                best_res = Some((p, tangent));
+            }
+        }
+        best_res
+    };
+
+    let try_annotate_poly = |info: &PolyInfo,
+                                 repeat_step: f32,
+                                 max_repeats: usize,
+                                 min_dist: f32,
+                                 placed: &mut Vec<(f32, f32, bool)>,
+                                 out: &mut Vec<ContourLabel>|
+     -> usize {
+        let pl = &polylines[info.idx];
+        let min_arc = if pl.is_major { 0.045 } else { 0.055 };
+        if info.arc_norm < min_arc {
+            return 0;
+        }
+        let n_slots = ((info.arc_norm / repeat_step).floor() as usize)
+            .clamp(1, max_repeats);
+        let pad_frac = if info.is_closed { 0.03 } else { 0.10 };
+        let s_start = info.arc_norm * pad_frac;
+        let s_end = info.arc_norm * (1.0 - pad_frac);
+        if s_end <= s_start {
+            return 0;
+        }
+        let slot_w = (s_end - s_start) / n_slots as f32;
+        let z_idx = ((pl.level_phys - survey.z.start) / z_step).clamp(0.0, max_z_f);
+        let num_text = format_contour_level(pl.level_phys);
+        let full_text = if unit.is_empty() {
+            num_text.clone()
+        } else {
+            format!("{num_text} {unit}")
+        };
+        let mut added = 0usize;
+        for slot in 0..n_slots {
+            let lo = s_start + slot as f32 * slot_w;
+            let hi = lo + slot_w;
+            if let Some((pt, tangent)) = pick_best_anchor(info, lo, hi, min_dist, placed) {
+                placed.push((pt[0] / n_il_m1, pt[1] / n_xl_m1, pl.is_major));
+                out.push(ContourLabel {
+                    grid_pos: [pt[0], pt[1], z_idx],
+                    tangent_grid: tangent,
+                    level_phys: pl.level_phys,
+                    text: num_text.clone(),
+                    text_with_unit: full_text.clone(),
+                    is_major: pl.is_major,
+                    arc_length: info.arc_grid,
+                    polyline_index: info.idx,
+                });
+                added += 1;
+            }
+        }
+        added
+    };
+
+    // Pass 1: Major index contours first (longest first -> guaranteed clean primary hierarchy)
+    let mut major_order: Vec<usize> = (0..infos.len())
+        .filter(|&i| polylines[infos[i].idx].is_major)
+        .collect();
+    major_order.sort_by(|&a, &b| infos[b].arc_norm.total_cmp(&infos[a].arc_norm));
+    for ii in major_order {
+        try_annotate_poly(&infos[ii], 0.42, 4, 0.095, &mut placed_norm, &mut labels);
+    }
+
+    // Pass 2A: One guaranteed label on the longest polyline of EVERY distinct minor contour level
+    let mut best_minor_per_level: HashMap<i32, usize> = HashMap::new();
+    for (ii, info) in infos.iter().enumerate() {
+        let pl = &polylines[info.idx];
+        if pl.is_major {
+            continue;
+        }
+        let lkey = (pl.level_phys * 100.0).round() as i32;
+        best_minor_per_level
+            .entry(lkey)
+            .and_modify(|cur| {
+                if info.arc_norm > infos[*cur].arc_norm {
+                    *cur = ii;
+                }
+            })
+            .or_insert(ii);
+    }
+    let mut level_reps: Vec<usize> = best_minor_per_level.into_values().collect();
+    level_reps.sort_by(|&a, &b| infos[b].arc_norm.total_cmp(&infos[a].arc_norm));
+    let mut annotated_polys = std::collections::HashSet::<usize>::new();
+    for ii in level_reps {
+        if try_annotate_poly(&infos[ii], 0.58, 3, 0.055, &mut placed_norm, &mut labels) > 0 {
+            annotated_polys.insert(ii);
+        }
+    }
+
+    // Pass 2B: Remaining long secondary minor branches (e.g. separate fault blocks at same level!)
+    let mut rest_minor: Vec<usize> = (0..infos.len())
+        .filter(|&i| !polylines[infos[i].idx].is_major && !annotated_polys.contains(&i))
+        .collect();
+    rest_minor.sort_by(|&a, &b| infos[b].arc_norm.total_cmp(&infos[a].arc_norm));
+    for ii in rest_minor {
+        if labels.len() >= 180 {
+            break;
+        }
+        try_annotate_poly(&infos[ii], 0.65, 2, 0.068, &mut placed_norm, &mut labels);
+    }
+
+    labels
+}
+
+/// Extract continuous Marching-Squares intersection polylines where `horizon(il, xl) == target_z_idx`
+/// (used on 2D Z-Slice / Map views for crisp horizon intersection curves instead of scattered dots).
+pub fn extract_horizon_level_contours(
+    horizon: &Horizon3D,
+    target_z_idx: f32,
+    max_fault_tear_samples: f32,
+) -> Vec<Vec<[f32; 2]>> {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    if n_il < 2 || n_xl < 2 {
+        return Vec::new();
+    }
+    let step = (n_il.max(n_xl) / 220).max(1);
+    let g_il = (n_il - 1) / step + 1;
+    let g_xl = (n_xl - 1) / step + 1;
+    let mut grid = vec![f32::NAN; g_il * g_xl];
+    for gi in 0..g_il {
+        let il = (gi * step).min(n_il - 1);
+        for gx in 0..g_xl {
+            let xl = (gx * step).min(n_xl - 1);
+            if let Some(zf) = horizon.get(il, xl) {
+                grid[gi * g_xl + gx] = zf;
+            }
+        }
+    }
+    let max_tear = max_fault_tear_samples.max(1.0) * (step as f32).sqrt();
+    let segs = marching_squares_segments(
+        &grid,
+        g_il,
+        g_xl,
+        step as f32,
+        (n_il - 1) as f32,
+        (n_xl - 1) as f32,
+        target_z_idx,
+        max_tear,
+    );
+    chain_contour_segments_fast(&segs)
+}
+
+fn smooth_contour_grid_tear_safe(
+    raw: &[f32],
+    g_il: usize,
+    g_xl: usize,
+    max_tear: f32,
+) -> Vec<f32> {
+    let mut out = vec![f32::NAN; raw.len()];
+    let tear_lim = max_tear * 0.75;
+    for i in 0..g_il {
+        for j in 0..g_xl {
+            let c = raw[i * g_xl + j];
+            if !c.is_finite() {
+                continue;
+            }
+            let mut sum = c * 4.0;
+            let mut wsum = 4.0f32;
+            let i0 = i.saturating_sub(1);
+            let i1 = (i + 1).min(g_il - 1);
+            let j0 = j.saturating_sub(1);
+            let j1 = (j + 1).min(g_xl - 1);
+            for ni in i0..=i1 {
+                for nj in j0..=j1 {
+                    if ni == i && nj == j {
+                        continue;
+                    }
+                    let v = raw[ni * g_xl + nj];
+                    if v.is_finite() && (v - c).abs() <= tear_lim {
+                        let w = if ni == i || nj == j { 2.0 } else { 1.0 };
+                        sum += v * w;
+                        wsum += w;
+                    }
+                }
+            }
+            out[i * g_xl + j] = sum / wsum;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn marching_squares_segments(
+    grid: &[f32],
+    g_il: usize,
+    g_xl: usize,
+    step_f: f32,
+    max_il_f: f32,
+    max_xl_f: f32,
+    level: f32,
+    max_tear: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let mut segs = Vec::new();
+    let interp = |va: f32, vb: f32| -> f32 {
+        let d = vb - va;
+        if d.abs() < 1e-6 {
+            0.5
+        } else {
+            ((level - va) / d).clamp(0.0, 1.0)
+        }
+    };
+
+    for i in 0..(g_il - 1) {
+        let il0 = (i as f32 * step_f).min(max_il_f);
+        let il1 = ((i + 1) as f32 * step_f).min(max_il_f);
+        for j in 0..(g_xl - 1) {
+            let v00 = grid[i * g_xl + j];
+            let v10 = grid[(i + 1) * g_xl + j];
+            let v11 = grid[(i + 1) * g_xl + j + 1];
+            let v01 = grid[i * g_xl + j + 1];
+            if !(v00.is_finite() && v10.is_finite() && v11.is_finite() && v01.is_finite()) {
+                continue;
+            }
+            let vmin = v00.min(v10).min(v11).min(v01);
+            let vmax = v00.max(v10).max(v11).max(v01);
+            if level < vmin || level > vmax || (vmax - vmin) > max_tear {
+                continue;
+            }
+
+            let mut mask = 0u8;
+            if v00 >= level {
+                mask |= 1;
+            }
+            if v10 >= level {
+                mask |= 2;
+            }
+            if v11 >= level {
+                mask |= 4;
+            }
+            if v01 >= level {
+                mask |= 8;
+            }
+            if mask == 0 || mask == 15 {
+                continue;
+            }
+
+            let xl0 = (j as f32 * step_f).min(max_xl_f);
+            let xl1 = ((j + 1) as f32 * step_f).min(max_xl_f);
+
+            // Edge indices:
+            // 0: v00 -> v10 (left: xl0)
+            // 1: v10 -> v11 (bottom: il1)
+            // 2: v01 -> v11 (right: xl1)
+            // 3: v00 -> v01 (top: il0)
+            let edge_pt = |e: u8| -> [f32; 2] {
+                match e {
+                    0 => [il0 + (il1 - il0) * interp(v00, v10), xl0],
+                    1 => [il1, xl0 + (xl1 - xl0) * interp(v10, v11)],
+                    2 => [il0 + (il1 - il0) * interp(v01, v11), xl1],
+                    _ => [il0, xl0 + (xl1 - xl0) * interp(v00, v01)],
+                }
+            };
+
+            let emit = |ea: u8, eb: u8, out: &mut Vec<([f32; 2], [f32; 2])>| {
+                let pa = edge_pt(ea);
+                let pb = edge_pt(eb);
+                if (pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) > 1e-8 {
+                    out.push((pa, pb));
+                }
+            };
+
+            match mask {
+                1 | 14 => emit(0, 3, &mut segs),
+                2 | 13 => emit(0, 1, &mut segs),
+                3 | 12 => emit(1, 3, &mut segs),
+                4 | 11 => emit(1, 2, &mut segs),
+                5 => {
+                    let center = 0.25 * (v00 + v10 + v11 + v01);
+                    if center >= level {
+                        emit(0, 1, &mut segs);
+                        emit(2, 3, &mut segs);
+                    } else {
+                        emit(0, 3, &mut segs);
+                        emit(1, 2, &mut segs);
+                    }
+                }
+                6 | 9 => emit(0, 2, &mut segs),
+                7 | 8 => emit(2, 3, &mut segs),
+                10 => {
+                    let center = 0.25 * (v00 + v10 + v11 + v01);
+                    if center >= level {
+                        emit(0, 3, &mut segs);
+                        emit(1, 2, &mut segs);
+                    } else {
+                        emit(0, 1, &mut segs);
+                        emit(2, 3, &mut segs);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    segs
+}
+
+/// O(N) hash-bucketed segment chainer turning Marching-Squares edge segments into smooth polylines.
+fn chain_contour_segments_fast(segs: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    const Q: f32 = 256.0;
+    let key_of = |p: [f32; 2]| -> (i32, i32) { ((p[0] * Q).round() as i32, (p[1] * Q).round() as i32) };
+
+    let mut buckets: HashMap<(i32, i32), Vec<(usize, u8)>> = HashMap::with_capacity(segs.len() * 2);
+    for (i, &(a, b)) in segs.iter().enumerate() {
+        buckets.entry(key_of(a)).or_default().push((i, 0));
+        buckets.entry(key_of(b)).or_default().push((i, 1));
+    }
+
+    let mut used = vec![false; segs.len()];
+    let mut chains: Vec<Vec<[f32; 2]>> = Vec::new();
+
+    for start_i in 0..segs.len() {
+        if used[start_i] {
+            continue;
+        }
+        used[start_i] = true;
+        let (a, b) = segs[start_i];
+        let mut chain = vec![a, b];
+
+        for _dir in 0..2 {
+            loop {
+                let tail = *chain.last().unwrap();
+                let k = key_of(tail);
+                let mut next_match: Option<(usize, [f32; 2])> = None;
+                if let Some(list) = buckets.get(&k) {
+                    for &(seg_idx, end_idx) in list {
+                        if used[seg_idx] {
+                            continue;
+                        }
+                        let other = if end_idx == 0 { segs[seg_idx].1 } else { segs[seg_idx].0 };
+                        next_match = Some((seg_idx, other));
+                        break;
+                    }
+                }
+                if let Some((si, next_pt)) = next_match {
+                    used[si] = true;
+                    chain.push(next_pt);
+                } else {
+                    break;
+                }
+            }
+            chain.reverse();
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +1438,45 @@ mod tests {
         assert_eq!(wheeler.width, 8);
         assert_eq!(wheeler.n_geo_time, 32);
         assert!(wheeler.hiatus_fraction < 0.5);
+
+        let struct_map = extract_horizon_structure_map(&h1, &survey);
+        assert_eq!(struct_map.valid_count, 64);
+        assert!(struct_map.min >= 1031.0 && struct_map.max <= 1047.0);
+
+        let cset = extract_horizon_contours(&h1, &survey, Some(4.0), 5.0);
+        assert!(!cset.polylines.is_empty(), "expected extracted elevation contour polylines");
+        assert!(cset.polylines.iter().all(|pl| pl.points.len() >= 2));
+        assert!(
+            !cset.labels.is_empty(),
+            "expected cartographic contour annotations on extracted contour levels"
+        );
+        // Every extracted level with sufficient length should receive an annotation with unit
+        let distinct_levels: std::collections::HashSet<i32> = cset
+            .polylines
+            .iter()
+            .map(|pl| (pl.level_phys * 10.0).round() as i32)
+            .collect();
+        let labeled_levels: std::collections::HashSet<i32> = cset
+            .labels
+            .iter()
+            .map(|lb| (lb.level_phys * 10.0).round() as i32)
+            .collect();
+        assert!(
+            labeled_levels.len() >= distinct_levels.len().saturating_sub(1),
+            "expected nearly all contour levels annotated: labeled={labeled_levels:?} vs levels={distinct_levels:?}"
+        );
+        for lb in &cset.labels {
+            assert!(lb.text_with_unit.ends_with(" m"), "expected physical unit: {}", lb.text_with_unit);
+            let z_from_idx = survey.z.start + lb.grid_pos[2] * survey.z.step;
+            assert!(
+                (z_from_idx - lb.level_phys).abs() < 0.05,
+                "label grid_pos[2] must match exact contour elevation"
+            );
+            let tlen = lb.tangent_grid[0].hypot(lb.tangent_grid[1]);
+            assert!((tlen - 1.0).abs() < 1e-3, "tangent must be unit length");
+        }
+
+        let z_level = extract_horizon_level_contours(&h1, 10.0, 5.0);
+        assert!(!z_level.is_empty(), "expected horizon Z-slice intersection contour");
     }
 }

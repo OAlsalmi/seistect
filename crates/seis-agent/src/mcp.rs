@@ -156,14 +156,22 @@ impl McpServer {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false }
                 },
                 "serverInfo": {
                     "name": "seistect-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": crate::chat::SEISTECT_GEOSCIENCE_PLAYBOOK
             })),
             "ping" => Ok(json!({})),
+            "prompts/list" => Ok(json!({ "prompts": Self::prompt_definitions() })),
+            "prompts/get" => {
+                let pname = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                Self::get_prompt(pname, params.get("arguments"))
+                    .ok_or_else(|| (-32602, format!("Unknown prompt '{pname}'")))
+            }
             "tools/list" => {
                 let mut tools = Self::tool_definitions();
                 if self.embedded {
@@ -177,6 +185,11 @@ impl McpServer {
                     {
                         "uri": "seistect://workspace/summary",
                         "name": "SeisTect Active Workspace Summary",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "seistect://workspace/story",
+                        "name": "SeisTect Interactive Geological Story & Synthesis",
                         "mimeType": "application/json"
                     },
                     {
@@ -194,6 +207,26 @@ impl McpServer {
             "resources/read" => {
                 let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
                 let cmd = match uri {
+                    "seistect://workspace/story" => AgentCommand::ManageStory {
+                        action: "get".into(),
+                        title: None,
+                        executive_summary: None,
+                        data_quality_caveats: None,
+                        chapter_id: None,
+                        chapter_heading: None,
+                        chapter_category: None,
+                        chapter_narrative: None,
+                        beat_id: None,
+                        beat_title: None,
+                        beat_claim: None,
+                        beat_confidence: None,
+                        beat_oracle_verified: None,
+                        beat_focus_grid: None,
+                        beat_slice_axis: None,
+                        beat_linked_structures: None,
+                        beat_probe_path: None,
+                        beat_alternatives: None,
+                    },
                     "seistect://workspace/provenance" => AgentCommand::GetProvenanceLog,
                     "seistect://workspace/ui_state" => AgentCommand::GetLiveUiState,
                     _ => AgentCommand::ListWorkspace,
@@ -595,7 +628,9 @@ impl McpServer {
                 polygon_name: args.get("polygon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 despike_before: args.get("despike_before").and_then(|v| v.as_bool()),
                 smooth_passes: args.get("smooth_passes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                follow_seismic_trend: args.get("follow_seismic_trend").and_then(|v| v.as_bool()),
                 snap_to_seismic: args.get("snap_to_seismic").and_then(|v| v.as_bool()),
+                min_reflector_corr: args.get("min_reflector_corr").and_then(|v| v.as_f64()).map(|v| v as f32),
                 event: args.get("event").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 create_copy: args.get("create_copy").and_then(|v| v.as_bool()),
             },
@@ -739,6 +774,15 @@ impl McpServer {
                 horizon_name: args.get("horizon_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 open_wheeler: args.get("open_wheeler").and_then(|v| v.as_bool()),
             },
+            "seistect_transform_rgt_domain" => AgentCommand::TransformRgtDomain {
+                direction: args.get("direction").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                object_types: args.get("object_types").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                object_names: args.get("object_names").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                volume_name: args.get("volume_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                rgt_volume_name: args.get("rgt_volume_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                rgt_units: args.get("rgt_units").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                create_copy: args.get("create_copy").and_then(|v| v.as_bool()),
+            },
             "seistect_export_artifact" => AgentCommand::ExportArtifact {
                 kind: args["kind"].as_str().unwrap_or("segy").to_string(),
                 output_path: args["output_path"]
@@ -850,6 +894,17 @@ impl McpServer {
                         .get("evidence_metric")
                         .and_then(|v| v.as_f64())
                         .map(|v| v as f32),
+                    evidence_artifact_path: args
+                        .get("evidence_artifact_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    evidence_passed: args.get("evidence_passed").and_then(|v| v.as_bool()),
+                    evidence_source: args
+                        .get("evidence_source")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
                     structural_style: args
                         .get("structural_style")
                         .and_then(|v| v.as_str())
@@ -862,6 +917,85 @@ impl McpServer {
                     recommended_next_steps: parse_str_vec("recommended_next_steps"),
                 }
             }
+            "seistect_manage_story" => {
+                let parse_pt = |key: &str| -> Option<[usize; 3]> {
+                    let arr = args.get(key)?.as_array()?;
+                    if arr.len() < 3 {
+                        return None;
+                    }
+                    Some([
+                        arr[0].as_u64()? as usize,
+                        arr[1].as_u64()? as usize,
+                        arr[2].as_u64()? as usize,
+                    ])
+                };
+                let parse_str_vec = |key: &str| -> Option<Vec<String>> {
+                    Some(
+                        args.get(key)?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect(),
+                    )
+                };
+                AgentCommand::ManageStory {
+                    action: args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("get")
+                        .to_string(),
+                    title: args.get("title").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    executive_summary: args
+                        .get("executive_summary")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    data_quality_caveats: parse_str_vec("data_quality_caveats"),
+                    chapter_id: args
+                        .get("chapter_id")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    chapter_heading: args
+                        .get("chapter_heading")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    chapter_category: args
+                        .get("chapter_category")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    chapter_narrative: args
+                        .get("chapter_narrative")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    beat_id: args.get("beat_id").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    beat_title: args
+                        .get("beat_title")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    beat_claim: args
+                        .get("beat_claim")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    beat_confidence: args
+                        .get("beat_confidence")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    beat_oracle_verified: args
+                        .get("beat_oracle_verified")
+                        .and_then(|v| v.as_bool()),
+                    beat_focus_grid: parse_pt("beat_focus_grid"),
+                    beat_slice_axis: args
+                        .get("beat_slice_axis")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    beat_linked_structures: parse_str_vec("beat_linked_structures"),
+                    beat_probe_path: args
+                        .get("beat_probe_path")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    beat_alternatives: parse_str_vec("beat_alternatives"),
+                }
+            }
+            "seistect_verify_framework" => AgentCommand::VerifyFramework,
             "seistect_highlight_structures" => AgentCommand::HighlightStructures {
                 structure_ids: args.get("structure_ids").and_then(|v| {
                     v.as_array().map(|arr| {
@@ -1652,12 +1786,12 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_grid_horizon",
-                "description": "OpendTect/Petrel-grade fault-aware horizon gridding & surface interpolation. Supports Minimum Curvature (tensioned biharmonic ∇⁴z=0 preserving dome curvature), Delaunay Triangulation (TIN with max-edge cutoff and zero overshoot), and Fault-Aware Inverse Distance Weighting (line-of-sight blocked across continuous 3D fault planes). Controls gridding scope (only_holes with max_hole_size to keep salt bodies/fault heaves open, convex_hull, bounding_box, full_survey, or polygon), despikes cycle-skips before gridding, enforces continuous 3D fault-plane barriers, and returns coverage + quantitative fault-horizon cutoffs + Horizon Oracle QC.",
+                "description": "OpendTect/Petrel-grade fault-aware horizon gridding & continuous-reflector interpolation. Supports Dip-Guided Seismic-Trend Residual Minimum Curvature (dip_guided_trend: solves a Background SteeringCube dip-trend surface Z_trend, grids pick residuals via fault-blocked ∇⁴r=0, and locks onto continuous reflectors via wavelet-gated sub-sample wavefront refinement), Minimum Curvature, Delaunay TIN, and Fault-Aware IDW. Respects continuous 3D fault planes, hole-size bounds, and returns reflector-lock correlation + fault cutoffs + Horizon Oracle QC.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "horizon_name": { "type": "string", "description": "Existing horizon name to grid/interpolate" },
-                        "algorithm": { "type": "string", "enum": ["minimum_curvature", "delaunay_tin", "idw"], "description": "Gridding algorithm (default: minimum_curvature)" },
+                        "algorithm": { "type": "string", "enum": ["dip_guided_trend", "minimum_curvature", "delaunay_tin", "idw"], "description": "Gridding algorithm (default: dip_guided_trend)" },
                         "scope": { "type": "string", "enum": ["only_holes", "convex_hull", "bounding_box", "full_survey", "polygon"], "description": "Spatial extent controlling where empty bins may be filled (default: only_holes)" },
                         "max_hole_size": { "type": "integer", "description": "For scope='only_holes': keep interior holes larger than this cell count open (e.g. salt diapirs or wide fault heaves; default 2500)" },
                         "max_search_radius": { "type": "number", "description": "Max TIN edge length / IDW search radius / biharmonic reach in trace bins (default 48)" },
@@ -1668,7 +1802,9 @@ impl McpServer {
                         "polygon_name": { "type": "string", "description": "Optional closed Polygon3D name to mask gridding footprint" },
                         "despike_before": { "type": "boolean", "description": "Run fault-safe 3x3 MAD cycle-skip despiker before gridding (default true)" },
                         "smooth_passes": { "type": "integer", "description": "Optional fault-preserving post-smoothing passes (default 0)" },
-                        "snap_to_seismic": { "type": "boolean", "description": "Snap newly interpolated cells to nearest seismic event within ±2 samples (default false)" },
+                        "follow_seismic_trend": { "type": "boolean", "description": "Follow 3D SteeringCube seismic dip trend via residual gridding (default true)" },
+                        "snap_to_seismic": { "type": "boolean", "description": "Wavelet-locked continuous-reflector sub-sample refinement on gridded cells (default true for dip_guided_trend)" },
+                        "min_reflector_corr": { "type": "number", "description": "Minimum zero-mean Pearson correlation required to lock onto a continuous reflector (default 0.58)" },
                         "event": { "type": "string", "enum": ["peak", "trough", "zero_pos", "zero_neg"] },
                         "create_copy": { "type": "boolean", "description": "Create '<name> (Gridded)' copy instead of modifying in place (default false)" }
                     },
@@ -1710,6 +1846,22 @@ impl McpServer {
                     "properties": {
                         "horizon_name": { "type": "string" },
                         "open_wheeler": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_transform_rgt_domain",
+                "description": "Return interpretation objects (Horizons, Faults, watertight 3D Geobodies, Polygons, PointSets, Structures) and/or a flattened volume back to Original structural space — or warp Original-space objects forward into Flattened (Wheeler) space — using the workspace's RGT / shift volume.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "direction": { "type": "string", "enum": ["flattened_to_original", "original_to_flattened"], "description": "Default: flattened_to_original" },
+                        "object_types": { "type": "string", "description": "Default 'all', or comma-separated subset of 'horizons,faults,geobodies,polygons,point_sets,structures', or 'none' if only unflattening a volume" },
+                        "object_names": { "type": "string", "description": "Optional comma-separated object names to warp (omit for all matching objects)" },
+                        "volume_name": { "type": "string", "description": "Optional flattened-domain volume name to unflatten back to original space" },
+                        "rgt_volume_name": { "type": "string", "description": "Optional RGT volume name (defaults to workspace RelativeGeologicTime volume)" },
+                        "rgt_units": { "type": "string", "enum": ["auto", "sample_index", "physical_z"] },
+                        "create_copy": { "type": "boolean", "description": "Keep originals and create '<name> (Original)' / '<name> (Flattened)' copies (default false)" }
                     }
                 }
             }),
@@ -1785,6 +1937,9 @@ impl McpServer {
                         "related_structures": { "type": "array", "items": { "type": "string" } },
                         "evidence_summary": { "type": "string" },
                         "evidence_metric": { "type": "number" },
+                        "evidence_artifact_path": { "type": "string", "description": "Optional visual probe or viewport capture PNG path proving this finding" },
+                        "evidence_passed": { "type": "boolean", "description": "Explicit pass/fail result from an oracle or visual QC check" },
+                        "evidence_source": { "type": "string", "enum": ["oracle", "visual_probe", "detector", "agent", "manual"] },
                         "structural_style": { "type": "string" },
                         "fluid_and_dhi_notes": { "type": "string" },
                         "uncertainties": { "type": "array", "items": { "type": "string" } },
@@ -1964,7 +2119,116 @@ impl McpServer {
                     "required": ["operator_id"]
                 }
             }),
+            json!({
+                "name": "seistect_manage_story",
+                "description": "Read or author the interactive multi-chapter GeologicalStory (chapters, navigable StoryBeats linked to real workspace structures, focus slices, probe PNGs, oracle badges, and alternative/falsification hypotheses).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["get", "set_story", "upsert_chapter", "upsert_beat", "clear"] },
+                        "title": { "type": "string" },
+                        "executive_summary": { "type": "string" },
+                        "data_quality_caveats": { "type": "array", "items": { "type": "string" } },
+                        "chapter_id": { "type": "string" },
+                        "chapter_heading": { "type": "string" },
+                        "chapter_category": { "type": "string", "enum": ["data_audit", "structure", "stratigraphy", "traps_fluids", "uncertainties"] },
+                        "chapter_narrative": { "type": "string" },
+                        "beat_id": { "type": "string" },
+                        "beat_title": { "type": "string" },
+                        "beat_claim": { "type": "string" },
+                        "beat_confidence": { "type": "number" },
+                        "beat_oracle_verified": { "type": "boolean" },
+                        "beat_focus_grid": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                        "beat_slice_axis": { "type": "string", "enum": ["inline", "crossline", "zslice"] },
+                        "beat_linked_structures": { "type": "array", "items": { "type": "string" } },
+                        "beat_probe_path": { "type": "string" },
+                        "beat_alternatives": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_verify_framework",
+                "description": "Run the global Structural & Stratigraphic Framework Consistency Oracle across all faults (bedding cross-cut angle, 3D sheet planarity, cross-fault waveform break, multi-horizon throw consistency), all horizons (waveform consistency, illegal crossings, terminations), and cross-fault block waveform correlations.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
         ]
+    }
+
+    /// Reusable expert geoscience MCP prompt templates exposed via `prompts/list`.
+    pub fn prompt_definitions() -> Vec<Value> {
+        vec![
+            json!({
+                "name": "full_seismic_interpretation",
+                "description": "End-to-end disciplined seismic interpretation: signal audit -> bedding-separated faults -> unconformity-first continuous horizons with classified terminations -> falsification-gated closures/DHIs -> visual probe critique -> interactive 5-chapter GeologicalStory.",
+                "arguments": [
+                    { "name": "target_goal", "description": "Optional exploration/structural focus (e.g. 'structural traps & fault seal' or 'stratigraphic pinchouts')", "required": false }
+                ]
+            }),
+            json!({
+                "name": "qc_and_falsify_interpretation",
+                "description": "Adversarial QC audit of existing faults, horizons, closures, and DHI claims: checks bedding cross-cut separation, illegal horizon crossings, unclassified gaps, cross-fault ties, and renders annotated visual probes to verify or archive weak claims.",
+                "arguments": []
+            }),
+            json!({
+                "name": "author_geological_story",
+                "description": "Synthesize all oracle-verified workspace structures into a chronological 5-chapter GeologicalStory with navigable Story Beats, visual probe citations, and explicit alternative hypotheses.",
+                "arguments": []
+            }),
+        ]
+    }
+
+    /// Render a named MCP prompt template for `prompts/get`.
+    pub fn get_prompt(name: &str, args: Option<&Value>) -> Option<Value> {
+        let goal = args
+            .and_then(|a| a.get("target_goal"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("full structural and stratigraphic evaluation");
+        let (desc, text) = match name {
+            "full_seismic_interpretation" => (
+                "Disciplined end-to-end seismic interpretation and geological story synthesis",
+                format!(
+                    "Perform a rigorous, evidence-gated full seismic interpretation focused on: {goal}.\n\n\
+                     Follow these stages strictly without skipping verification:\n\
+                     1. Call `seistect_list_workspace` and `seistect_run_spectrum_qc` to audit survey dimensions, Z domain (flag TimeMs velocity caveats!), dominant Hz, and λ/4 tuning thickness.\n\
+                     2. Run `seistect_interpret_full_survey` to generate the oracle-gated foundation (bedding-separated 3D faults, unconformities, continuous horizons with classified terminations, cutoffs, fault-aware closures, falsification-gated salt/DHI candidates, and baseline story).\n\
+                     3. Run `seistect_verify_framework` and render at least 2–3 annotated section/slice probes (`seistect_render_visual_probe` on key inline, crossline, and Z-slice intersections).\n\
+                     4. Critically inspect the probes and oracle diagnostics:\n\
+                        - Archive/delete any fault that looks parallel to bedding or noise.\n\
+                        - Verify every horizon stays continuous across conformable intervals and stops ONLY at real faults, unconformities, pinchouts, or survey edges.\n\
+                        - Challenge any Salt Diapir or Gas DHI claim against alternative lithologies (coal, chalk, carbonate, tuning).\n\
+                        - Promote ONLY verified structures to `Confirmed` via `seistect_manage_structures` with grounded `evidence_artifact_path` and `evidence_passed: true`.\n\
+                     5. Refine the chronological 5-chapter `GeologicalStory` via `seistect_manage_story` with navigable Story Beats pointing to exact `[il, xl, z]` locations, spotlight the most important finding with `seistect_highlight_structures`, and report a concise geological summary."
+                ),
+            ),
+            "qc_and_falsify_interpretation" => (
+                "Adversarial structural and stratigraphic QC audit",
+                "Audit the active SeisTect interpretation adversarially:\n\
+                 1. Run `seistect_verify_framework` and `seistect_list_workspace`.\n\
+                 2. Inspect annotated visual probes (`seistect_render_visual_probe`) across every major fault and horizon intersection.\n\
+                 3. Flag and fix: (a) surfaces marked as faults or faults tracked as horizons, (b) horizons crossing unconformities or leaking across faults, (c) unconfirmed salt/DHI claims lacking structural conformance or polarity support.\n\
+                 4. Archive weak/contradicted structures via `seistect_manage_structures` and update Chapter 5 (Uncertainties) of the `GeologicalStory` via `seistect_manage_story`.".into(),
+            ),
+            "author_geological_story" => (
+                "Author evidence-grounded 5-chapter GeologicalStory with navigable Story Beats",
+                "Synthesize the verified SeisTect workspace into a cohesive, chronological 5-chapter `GeologicalStory` via `seistect_manage_story`:\n\
+                 - Chapter 1 (`ch_data_audit`): Data quality, dominant Hz, tuning thickness, and Time/Depth velocity caveats.\n\
+                 - Chapter 2 (`ch_structure`): Fault families, strike/dip, throw kinematics, and tectonic style.\n\
+                 - Chapter 3 (`ch_stratigraphy`): Unconformities, hiatuses, continuous horizons, and classified terminations (fault cutoffs, truncations, onlaps, pinchouts).\n\
+                 - Chapter 4 (`ch_traps_fluids`): Fault-bounded / 4-way closures, seal risks, and falsification-checked fluid vs lithologic anomalies.\n\
+                 - Chapter 5 (`ch_uncertainties`): Oracle audit score, alternative hypotheses, and recommended next technical steps.\n\
+                 Attach real `[il, xl, z]` `beat_focus_grid`, `beat_linked_structures`, `beat_probe_path`, and `beat_alternatives` to every key beat.".into(),
+            ),
+            _ => return None,
+        };
+        Some(json!({
+            "description": desc,
+            "messages": [{
+                "role": "user",
+                "content": { "type": "text", "text": text }
+            }]
+        }))
     }
 }
 
@@ -2422,6 +2686,25 @@ mod tests {
         assert!(r_list.contains("seis.attrib.gst_dip_set"));
         assert!(r_list.contains("seis.surface.fault_smooth"));
         assert!(r_list.contains("seis.interp.grid_horizon"));
+        assert!(r_list.contains("seis.attrib.eigen_coherence_c3"));
+        assert!(r_list.contains("seis.ml.seismic_facies"));
+        assert!(r_list.contains("seis.rgt.multi_horizon_rgt"));
+        let list_rpc: Value = serde_json::from_str(&r_list).expect("valid jsonrpc");
+        let list_text = list_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp text payload");
+        let list_payload: Value = serde_json::from_str(list_text).expect("valid operators json");
+        let ops_arr = list_payload["operators"].as_array().expect("operators array");
+        assert!(ops_arr.len() >= 66, "expected >=66 MCP operators, got {}", ops_arr.len());
+        assert!(
+            ops_arr.iter().all(|o| {
+                o["doc"]["formula"].as_str().is_some_and(|s| !s.is_empty())
+                    && o["doc"]["references"]
+                        .as_array()
+                        .is_some_and(|r| !r.is_empty())
+            }),
+            "every MCP operator must expose non-empty doc.formula and doc.references"
+        );
 
         // 2. Run a 3D attribute operator via universal seistect_run_operator
         let run_rms = json!({
@@ -2459,5 +2742,332 @@ mod tests {
         let r_smooth = mcp.handle_line(&run_smooth.to_string()).unwrap();
         assert!(r_smooth.contains("\"isError\":false"), "run_operator smooth failed: {r_smooth}");
         assert!(r_smooth.contains("Reservoir Top (MPE)"), "missing horizon in report: {r_smooth}");
+    }
+
+    #[test]
+    fn phase3_annotated_probes_evidence_gate_story_and_report_parity() {
+        let kernel = WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 24,
+            n_z: 48,
+            ..Default::default()
+        });
+        let mut mcp = McpServer::new(kernel);
+        let tmp = std::env::temp_dir().join(format!("seistect_p3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let call = |mcp: &mut McpServer, id: u64, name: &str, args: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            let resp = mcp.handle_line(&req.to_string()).expect("mcp response");
+            let rpc: Value = serde_json::from_str(&resp).expect("valid rpc");
+            assert_eq!(rpc["result"]["isError"].as_bool(), Some(false), "tool {name} errored: {resp}");
+            let txt = rpc["result"]["content"][0]["text"].as_str().expect("text");
+            serde_json::from_str(txt).expect("valid json payload")
+        };
+
+        // 1. Run oracle-gated full survey interpretation -> produces horizons + GeologicalStory
+        let full = call(&mut mcp, 1, "seistect_interpret_full_survey", json!({}));
+        assert!(full["horizon_count"].as_u64().unwrap_or(0) >= 1, "full: {full}");
+        assert!(full["synthesis"]["story"]["chapters"].as_array().is_some_and(|c| c.len() >= 5));
+
+        // 2. Render annotated visual probe PNG (includes faults, horizons, labels & axes)
+        let probe_path = tmp.join("annotated_il.png");
+        let probe = call(
+            &mut mcp,
+            2,
+            "seistect_render_visual_probe",
+            json!({
+                "kind": "inline",
+                "index": 12,
+                "output_path": probe_path.to_string_lossy()
+            }),
+        );
+        assert!(probe_path.exists(), "probe PNG missing");
+        assert!(probe["width_px"].as_u64().unwrap_or(0) >= 320);
+
+        // 3. Anti-hallucination Evidence Gate: trying to confirm an unverified structure with
+        //    a non-existent geometry ref MUST be blocked (kept Proposed) with warnings!
+        let blocked = call(
+            &mut mcp,
+            3,
+            "seistect_manage_structures",
+            json!({
+                "action": "create",
+                "name": "Speculative Salt Claim",
+                "kind": "Salt Diapir",
+                "status": "confirmed",
+                "fault_name": "NonExistentFault_999",
+                "summary": "Unverified claim"
+            }),
+        );
+        assert_eq!(blocked["evidence_gate_blocked"].as_bool(), Some(true), "blocked: {blocked}");
+        assert_eq!(blocked["structure"]["status"].as_str(), Some("Proposed"));
+        assert!(!blocked["verification_warnings"].as_array().unwrap().is_empty());
+
+        // 4. Attaching grounded visual probe + passing oracle check allows promotion to Confirmed!
+        let confirmed = call(
+            &mut mcp,
+            4,
+            "seistect_manage_structures",
+            json!({
+                "action": "update",
+                "name": "Speculative Salt Claim",
+                "status": "confirmed",
+                "evidence_summary": "Verified visually on annotated inline probe",
+                "evidence_artifact_path": probe_path.to_string_lossy(),
+                "evidence_passed": true,
+                "evidence_source": "visual_probe"
+            }),
+        );
+        assert_eq!(confirmed["evidence_gate_blocked"].as_bool(), Some(false));
+        assert_eq!(confirmed["structure"]["status"].as_str(), Some("Confirmed"));
+
+        // 5. Verify Framework Oracle tool + ManageStory tool
+        let fw = call(&mut mcp, 5, "seistect_verify_framework", json!({}));
+        assert!(fw["framework_score"].is_number(), "fw: {fw}");
+
+        let story_upd = call(
+            &mut mcp,
+            6,
+            "seistect_manage_story",
+            json!({
+                "action": "upsert_beat",
+                "chapter_id": "ch_stratigraphy",
+                "beat_id": "beat_agent_qc",
+                "beat_title": "Agent Visual QC Check",
+                "beat_claim": "Continuous conformable reflectors confirmed on IL 12 probe.",
+                "beat_confidence": 0.90,
+                "beat_oracle_verified": true,
+                "beat_focus_grid": [12, 12, 24],
+                "beat_slice_axis": "inline",
+                "beat_probe_path": probe_path.to_string_lossy(),
+                "beat_alternatives": ["Check crossline ties for subtle sub-seismic faults."]
+            }),
+        );
+        assert!(story_upd["story"]["chapters"].as_array().unwrap().len() >= 5);
+
+        // 6. Export headless report -> must auto-render 3 annotated PNGs & write full parity MD + HTML!
+        let rep_dir = tmp.join("report");
+        let rep = call(
+            &mut mcp,
+            7,
+            "seistect_export_report",
+            json!({ "output_dir": rep_dir.to_string_lossy(), "title": "Phase 3 Story Report" }),
+        );
+        assert_eq!(rep["image_count"].as_u64(), Some(3), "rep: {rep}");
+        let md_txt = std::fs::read_to_string(rep["markdown_path"].as_str().unwrap()).unwrap();
+        let html_txt = std::fs::read_to_string(rep["html_path"].as_str().unwrap()).unwrap();
+        assert!(md_txt.contains("Geological Story"));
+        assert!(md_txt.contains("Agent Visual QC Check"));
+        assert!(md_txt.contains("Confirmed Structures"));
+        assert!(html_txt.contains("Geological Story"));
+        assert!(html_txt.contains("Agent Visual QC Check"));
+        assert!(html_txt.contains("Subsurface Inventory"));
+        assert!(html_txt.contains("Key Uncertainties"));
+        assert!(html_txt.contains("data:image/png;base64,"));
+
+        // 7. Phase 4 MCP protocol check: initialize.instructions, prompts/list, prompts/get, story resource
+        let init_s = mcp
+            .handle_line(r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}"#)
+            .unwrap();
+        let init_v: Value = serde_json::from_str(&init_s).unwrap();
+        assert!(
+            init_v["result"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("Evidence Gate")),
+            "initialize must advertise geophysical playbook instructions"
+        );
+        let plist_s = mcp
+            .handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"prompts/list","params":{}}"#)
+            .unwrap();
+        let plist_v: Value = serde_json::from_str(&plist_s).unwrap();
+        assert_eq!(plist_v["result"]["prompts"].as_array().unwrap().len(), 3);
+        let pget_s = mcp
+            .handle_line(r#"{"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"full_seismic_interpretation","arguments":{"target_goal":"stratigraphic pinchouts"}}}"#)
+            .unwrap();
+        assert!(pget_s.contains("stratigraphic pinchouts"));
+        let rstory_s = mcp
+            .handle_line(r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"seistect://workspace/story"}}"#)
+            .unwrap();
+        assert!(rstory_s.contains("Agent Visual QC Check"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "reads real local F3 (49 MB) and Poseidon (6.1 GB) seismic volumes"]
+    fn phase5_real_f3_and_poseidon_end_to_end_validation() {
+        use seis_io::{BrickedVolume, SegyHeaderMapping, VolumeStore, import_segy_to_bricked};
+        use std::path::{Path, PathBuf};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let scratch = PathBuf::from(
+            "/home/oaa/.gemini/antigravity-cli/brain/996aa9f6-4e86-4efd-bf3a-8c9438cf47a1/scratch/phase5",
+        );
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let run_case = |label: &str, store: Arc<dyn VolumeStore>, out_dir: &Path| {
+            let survey = store.survey().clone();
+            println!(
+                "\n================ PHASE 5 VALIDATION: {label} ({}x{}x{}, domain={:?}) ================",
+                survey.n_il(),
+                survey.n_xl(),
+                survey.n_z(),
+                survey.z_domain
+            );
+            let kernel = WorkspaceKernel::from_blank_volume(label, ".sbrk mmap", store);
+            let mut mcp = McpServer::new(kernel);
+
+            let call = |mcp: &mut McpServer, id: u64, name: &str, args: Value| -> Value {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                });
+                let resp = mcp.handle_line(&req.to_string()).expect("mcp response");
+                let rpc: Value = serde_json::from_str(&resp).expect("valid rpc");
+                assert_eq!(
+                    rpc["result"]["isError"].as_bool(),
+                    Some(false),
+                    "{label} tool {name} errored: {resp}"
+                );
+                let txt = rpc["result"]["content"][0]["text"].as_str().expect("text");
+                serde_json::from_str(txt).expect("valid json")
+            };
+
+            let t0 = std::time::Instant::now();
+            let full = call(&mut mcp, 1, "seistect_interpret_full_survey", json!({}));
+            println!(
+                "[{label}] Full survey finished in {:.2}s | strides={:?} | dom_hz={:.1} | faults={} (rejected={}) | horizons={} (unconf={}) | cutoffs={} | closures={} | salt={} | gas_dhi={} | healed_dropouts={}",
+                t0.elapsed().as_secs_f64(),
+                full["recon_strides"],
+                full["dominant_hz"].as_f64().unwrap_or(0.0),
+                full["fault_count"],
+                full["rejected_fault_candidates"],
+                full["horizon_count"],
+                full["unconformity_count"],
+                full["cutoff_count"],
+                full["closure_count"],
+                full["salt_count"],
+                full["gas_dhi_count"],
+                full["healed_dropout_cells"]
+            );
+            println!("[{label}] Terminations: {}", full["terminations"]);
+            println!("[{label}] Framework Oracle: {}", full["framework_oracle"]);
+            println!("[{label}] Synthesis: {}", full["synthesis"]["summary"]);
+            println!("[{label}] Structural Style: {}", full["synthesis"]["structural_style"]);
+            println!("[{label}] Fluids/DHI: {}", full["synthesis"]["fluid_and_dhi_notes"]);
+
+            // Verify standalone Framework Oracle + print per-fault & per-horizon reports
+            let fw = call(&mut mcp, 2, "seistect_verify_framework", json!({}));
+            println!(
+                "[{label}] Standalone Framework Oracle: score={:.2}, passed={}, faults={}/{}, horizons={}/{}",
+                fw["framework_score"].as_f64().unwrap_or(0.0),
+                fw["passed"],
+                fw["faults_passed"],
+                fw["faults_total"],
+                fw["horizons_passed"],
+                fw["horizons_total"]
+            );
+            if let Some(fr) = fw["fault_reports"].as_array() {
+                for r in fr {
+                    println!(
+                        "  Fault '{}': dip={:.1}°, strike={:.0}°, cross_bed={:.1}° (min_side={:.1}°), planarity={:.2}, across_r={:.2} vs along_r={:.2}, est_throw={:.1}, passed={}",
+                        r["fault_name"].as_str().unwrap_or("?"),
+                        r["fault_dip_deg"].as_f64().unwrap_or(0.0),
+                        r["fault_strike_deg"].as_f64().unwrap_or(0.0),
+                        r["bedding_cross_angle_deg"].as_f64().unwrap_or(0.0),
+                        r["min_side_bedding_angle_deg"].as_f64().unwrap_or(0.0),
+                        r["thickness_to_width_ratio"].as_f64().unwrap_or(0.0),
+                        r["across_fault_corr"].as_f64().unwrap_or(0.0),
+                        r["along_block_corr"].as_f64().unwrap_or(0.0),
+                        r["estimated_throw_samples"].as_f64().unwrap_or(0.0),
+                        r["passed"]
+                    );
+                }
+            }
+            if let Some(hr) = fw["horizon_reports"].as_array() {
+                for r in hr {
+                    println!(
+                        "  Horizon '{}' [{}]: cov={:.1}%, mean_r={:.2}, p95_dz={:.1}, crossings={}, passed={}, terms={}",
+                        r["horizon_name"].as_str().unwrap_or("?"),
+                        r["surface_kind"].as_str().unwrap_or("?"),
+                        r["coverage_pct"].as_f64().unwrap_or(0.0),
+                        r["mean_neighbor_corr"].as_f64().unwrap_or(0.0),
+                        r["p95_step_dz_samples"].as_f64().unwrap_or(0.0),
+                        r["stratigraphic_crossings"].as_array().map(|a| a.len()).unwrap_or(0),
+                        r["passed"],
+                        r["termination_summary"]
+                    );
+                }
+            }
+
+            // Export report with 3 auto-rendered annotated visual probes!
+            let rep = call(
+                &mut mcp,
+                3,
+                "seistect_export_report",
+                json!({
+                    "output_dir": out_dir.to_string_lossy(),
+                    "title": format!("Phase 5 Real-Volume Validation — {label}")
+                }),
+            );
+            println!(
+                "[{label}] Report exported: {} ({} probe PNGs)",
+                rep["html_path"].as_str().unwrap_or("?"),
+                rep["image_count"]
+            );
+
+            assert!(
+                full["horizon_count"].as_u64().unwrap_or(0) >= 2,
+                "{label}: expected >= 2 auto-interpreted horizons"
+            );
+            assert_eq!(rep["image_count"].as_u64(), Some(3));
+        };
+
+        // 1. Real Netherlands Offshore F3 Block (49 MB .sbrk)
+        let f3_path = root.join("data/f3/f3_netherlands_3d.sbrk");
+        assert!(f3_path.exists(), "F3 volume missing at {}", f3_path.display());
+        let f3_vol = Arc::new(BrickedVolume::open(&f3_path).expect("open F3 .sbrk"));
+        run_case("F3 Netherlands 3D", f3_vol, &scratch.join("f3_report"));
+
+        // 2. Real 6.1 GB Poseidon 3D (stream-import to cached .sbrk once, then run out-of-core recon!)
+        let pos_segy = root.join("segy_data/poseidon_3d/poseidon_full_stack_agc_1024x1024.segy");
+        if pos_segy.exists() {
+            let pos_sbrk = scratch.join("poseidon_cached.sbrk");
+            if !pos_sbrk.exists() {
+                println!("Streaming 6.1 GB Poseidon SEG-Y -> {} ...", pos_sbrk.display());
+                let t_imp = std::time::Instant::now();
+                let res = import_segy_to_bricked(
+                    &pos_segy,
+                    &pos_sbrk,
+                    SegyHeaderMapping::default(),
+                    64,
+                )
+                .expect("import Poseidon SEG-Y");
+                let ps = res.volume.survey();
+                println!(
+                    "Poseidon SEG-Y imported in {:.1}s ({}x{}x{})",
+                    t_imp.elapsed().as_secs_f64(),
+                    ps.n_il(),
+                    ps.n_xl(),
+                    ps.n_z()
+                );
+            }
+            let pos_vol = Arc::new(BrickedVolume::open(&pos_sbrk).expect("open Poseidon .sbrk"));
+            run_case("Poseidon 3D (6.1 GB)", pos_vol, &scratch.join("poseidon_report"));
+        }
     }
 }

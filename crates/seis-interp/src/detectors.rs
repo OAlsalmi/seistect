@@ -48,6 +48,520 @@ impl Default for FaultExtractParams {
     }
 }
 
+/// Multi-attribute inputs for oriented, bedding-separated 3D fault extraction.
+#[derive(Clone, Copy)]
+pub struct OrientedFaultInputs<'a> {
+    /// Raw or edge-preserving conditioned seismic amplitude volume (required for cross-fault break verification).
+    pub seismic: &'a VolumeBrick,
+    /// Optional Hale (2013) FaultLikelihood cube (`0..1`, higher = stronger fault).
+    pub fault_likelihood: Option<&'a VolumeBrick>,
+    /// Optional Hale FaultStrike cube (degrees `0..180`).
+    pub fault_strike_deg: Option<&'a VolumeBrick>,
+    /// Optional Hale FaultDip cube (degrees `0..90`).
+    pub fault_dip_deg: Option<&'a VolumeBrick>,
+    /// Optional Coherence / EigenCoherence C3 cube (`0..1`, lower = discontinuity).
+    pub coherence: Option<&'a VolumeBrick>,
+    /// Optional GST inline dip (`samples / inline`) for bedding cross-cut verification.
+    pub dip_il: Option<&'a VolumeBrick>,
+    /// Optional GST crossline dip (`samples / crossline`) for bedding cross-cut verification.
+    pub dip_xl: Option<&'a VolumeBrick>,
+    /// Minimum apparent fault dip in degrees (default `28.0`; lower for low-angle thrust belts).
+    pub min_dip_deg: f32,
+    /// Minimum cross-cutting angle against local host bedding in degrees (default `24.0`).
+    pub min_bedding_cross_angle_deg: f32,
+}
+
+impl<'a> OrientedFaultInputs<'a> {
+    pub fn new(seismic: &'a VolumeBrick) -> Self {
+        Self {
+            seismic,
+            fault_likelihood: None,
+            fault_strike_deg: None,
+            fault_dip_deg: None,
+            coherence: None,
+            dip_il: None,
+            dip_xl: None,
+            min_dip_deg: 28.0,
+            min_bedding_cross_angle_deg: 24.0,
+        }
+    }
+}
+
+/// Output of [`extract_fault_surfaces_oriented`] including verified faults and rejection audit trail.
+#[derive(Debug, Clone, Default)]
+pub struct OrientedFaultExtractResult {
+    pub accepted: Vec<(FaultSurface, GeologicalStructure, crate::oracles::FaultOracleReport)>,
+    pub rejected_diagnostics: Vec<String>,
+}
+
+/// Angular difference between two undirected strike azimuths modulo 180°.
+#[inline]
+fn strike_diff_deg(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(180.0);
+    d.min(180.0 - d)
+}
+
+/// Oriented, bedding-separated 3D fault extraction powered by `FaultLikelihood` + `FaultStrike`/`Dip`
+/// + `Coherence` + `verify_fault_oracle`.
+///
+/// Key geological safeguards over coherence-only extraction:
+/// 1. 3D oriented non-maximum suppression perpendicular to local fault normal (kills flat blobs & beds),
+/// 2. Orientation-aware connected components (keeps conjugate/intersecting faults separate),
+/// 3. Hard [`verify_fault_oracle`] gate rejecting dipping reflectors, angular unconformities,
+///    and volumetric salt/noise blobs that lack bedding cross-cut or reflector break.
+pub fn extract_fault_surfaces_oriented(
+    inputs: &OrientedFaultInputs<'_>,
+    survey: &SurvInfo,
+    params: &FaultExtractParams,
+) -> OrientedFaultExtractResult {
+    let seis = inputs.seismic;
+    let (n_il, n_xl, n_z) = (seis.layout.n_il, seis.layout.n_xl, seis.layout.n_z);
+    let total = n_il * n_xl * n_z;
+    if total == 0 {
+        return OrientedFaultExtractResult::default();
+    }
+
+    let idx3 = |i: usize, x: usize, z: usize| -> usize { (i * n_xl + x) * n_z + z };
+
+    // 1. Build composite fault score volume (higher = stronger fault likelihood in [0, 1])
+    let mut raw_score = vec![0.0f32; total];
+    let has_fl = inputs.fault_likelihood.is_some();
+    let has_coh = inputs.coherence.is_some();
+    let mut sum = 0.0f64;
+    let mut sq = 0.0f64;
+    let mut cnt = 0usize;
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                let id = idx3(il, xl, z);
+                let s = match (inputs.fault_likelihood, inputs.coherence) {
+                    (Some(fl), Some(coh)) => {
+                        let fv = fl.get(il, xl, z).clamp(0.0, 1.0);
+                        let cv = (1.0 - coh.get(il, xl, z)).clamp(0.0, 1.0);
+                        // FaultLikelihood dominates; low coherence reinforces real breaks
+                        0.72 * fv + 0.28 * fv.sqrt() * cv
+                    }
+                    (Some(fl), None) => fl.get(il, xl, z).clamp(0.0, 1.0),
+                    (None, Some(coh)) => (1.0 - coh.get(il, xl, z)).clamp(0.0, 1.0),
+                    (None, None) => return OrientedFaultExtractResult::default(),
+                };
+                if s.is_finite() {
+                    raw_score[id] = s;
+                    sum += s as f64;
+                    sq += (s as f64) * (s as f64);
+                    cnt += 1;
+                }
+            }
+        }
+    }
+    if cnt == 0 {
+        return OrientedFaultExtractResult::default();
+    }
+    let mean = (sum / cnt as f64) as f32;
+    let std = ((sq / cnt as f64) - (mean as f64).powi(2)).max(1e-12).sqrt() as f32;
+    let min_abs_floor = if has_fl { 0.22 } else { 0.30 };
+    let thresh = params
+        .threshold
+        .unwrap_or_else(|| (mean + params.sigma * std).max(min_abs_floor));
+
+    // Skip top/bottom edge padding (2 samples) and mark candidates above threshold
+    let mut mask = vec![false; total];
+    for il in 1..n_il.saturating_sub(1) {
+        for xl in 1..n_xl.saturating_sub(1) {
+            for z in 2..n_z.saturating_sub(2) {
+                let id = idx3(il, xl, z);
+                if raw_score[id] >= thresh {
+                    mask[id] = true;
+                }
+            }
+        }
+    }
+
+    // 2. True 3D Oriented Non-Maximum Suppression + volumetric-blob rejection
+    let has_orient = inputs.fault_strike_deg.is_some() && inputs.fault_dip_deg.is_some();
+    let mut thinned = vec![false; total];
+    for il in 1..n_il.saturating_sub(1) {
+        for xl in 1..n_xl.saturating_sub(1) {
+            for z in 2..n_z.saturating_sub(2) {
+                let id = idx3(il, xl, z);
+                if !mask[id] {
+                    continue;
+                }
+                let sc = raw_score[id];
+
+                // Reject volumetric chaotic blobs (salt interiors, gas chimneys, dead zones) where
+                // > 65% of the 3x3x3 neighborhood is uniformly above threshold.
+                let mut filled_nb = 0usize;
+                for di in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        for dz in -1isize..=1 {
+                            if di == 0 && dx == 0 && dz == 0 {
+                                continue;
+                            }
+                            if mask[idx3(
+                                (il as isize + di) as usize,
+                                (xl as isize + dx) as usize,
+                                (z as isize + dz) as usize,
+                            )] {
+                                filled_nb += 1;
+                            }
+                        }
+                    }
+                }
+                if filled_nb >= 18 {
+                    continue;
+                }
+
+                let keep = if let (Some(st_b), Some(dp_b)) =
+                    (inputs.fault_strike_deg, inputs.fault_dip_deg)
+                {
+                    let strike_rad = st_b.get(il, xl, z).to_radians();
+                    let dip_deg = dp_b.get(il, xl, z);
+                    if dip_deg < inputs.min_dip_deg * 0.8 {
+                        false
+                    } else {
+                        // Horizontal normal perpendicular to fault strike
+                        let ni = -strike_rad.sin();
+                        let nx = strike_rad.cos();
+                        let step_i = ni.round() as isize;
+                        let step_x = nx.round() as isize;
+                        if step_i == 0 && step_x == 0 {
+                            false
+                        } else {
+                            let s_p = raw_score[idx3(
+                                (il as isize + step_i).clamp(0, n_il as isize - 1) as usize,
+                                (xl as isize + step_x).clamp(0, n_xl as isize - 1) as usize,
+                                z,
+                            )];
+                            let s_m = raw_score[idx3(
+                                (il as isize - step_i).clamp(0, n_il as isize - 1) as usize,
+                                (xl as isize - step_x).clamp(0, n_xl as isize - 1) as usize,
+                                z,
+                            )];
+                            sc >= s_p && sc > s_m * 0.995
+                        }
+                    }
+                } else {
+                    let s_il_m = raw_score[idx3(il - 1, xl, z)];
+                    let s_il_p = raw_score[idx3(il + 1, xl, z)];
+                    let s_xl_m = raw_score[idx3(il, xl - 1, z)];
+                    let s_xl_p = raw_score[idx3(il, xl + 1, z)];
+                    let s_z_m = raw_score[idx3(il, xl, z - 1)];
+                    let s_z_p = raw_score[idx3(il, xl, z + 1)];
+                    // Reject strictly horizontal thin layers (unconformities/beds where score peaks
+                    // ONLY vertically while flat horizontally!)
+                    let vertical_only_sheet = sc > s_z_m * 1.05
+                        && sc > s_z_p * 1.05
+                        && (sc - s_il_m).abs() < std * 0.15
+                        && (sc - s_il_p).abs() < std * 0.15
+                        && (sc - s_xl_m).abs() < std * 0.15
+                        && (sc - s_xl_p).abs() < std * 0.15;
+                    if vertical_only_sheet {
+                        false
+                    } else {
+                        let ridge_il = sc >= s_il_m && sc > s_il_p * 0.995;
+                        let ridge_xl = sc >= s_xl_m && sc > s_xl_p * 0.995;
+                        ridge_il || ridge_xl
+                    }
+                };
+
+                if keep {
+                    thinned[id] = true;
+                }
+            }
+        }
+    }
+
+    // 3. Orientation-aware 26-connected components (keeps conjugate/intersecting faults separate!)
+    let mut visited = vec![false; total];
+    let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+    struct OrientedCluster {
+        voxels: Vec<[usize; 3]>,
+        bmin: [usize; 3],
+        bmax: [usize; 3],
+        mean_score: f32,
+    }
+    let mut clusters: Vec<OrientedCluster> = Vec::new();
+    let min_vox = params.min_voxels.max(10);
+    let min_z = params.min_z_span.max(4);
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                let id = idx3(il, xl, z);
+                if !thinned[id] || visited[id] {
+                    continue;
+                }
+                visited[id] = true;
+                queue.clear();
+                queue.push_back((il, xl, z));
+                let mut voxels = Vec::new();
+                let mut bmin = [il, xl, z];
+                let mut bmax = [il, xl, z];
+                let mut sc_sum = 0.0f64;
+
+                while let Some((ci, cx, cz)) = queue.pop_front() {
+                    voxels.push([ci, cx, cz]);
+                    bmin[0] = bmin[0].min(ci);
+                    bmin[1] = bmin[1].min(cx);
+                    bmin[2] = bmin[2].min(cz);
+                    bmax[0] = bmax[0].max(ci);
+                    bmax[1] = bmax[1].max(cx);
+                    bmax[2] = bmax[2].max(cz);
+                    sc_sum += raw_score[idx3(ci, cx, cz)] as f64;
+
+                    let cur_st = inputs.fault_strike_deg.map(|b| b.get(ci, cx, cz));
+                    let cur_dp = inputs.fault_dip_deg.map(|b| b.get(ci, cx, cz));
+
+                    let i0 = ci.saturating_sub(1);
+                    let i1 = (ci + 1).min(n_il - 1);
+                    let x0 = cx.saturating_sub(1);
+                    let x1 = (cx + 1).min(n_xl - 1);
+                    let z0 = cz.saturating_sub(1);
+                    let z1 = (cz + 1).min(n_z - 1);
+                    for ni in i0..=i1 {
+                        for nx in x0..=x1 {
+                            for nz in z0..=z1 {
+                                let nid = idx3(ni, nx, nz);
+                                if !thinned[nid] || visited[nid] {
+                                    continue;
+                                }
+                                if has_orient {
+                                    if let (Some(s0), Some(d0)) = (cur_st, cur_dp) {
+                                        let s1 = inputs.fault_strike_deg.unwrap().get(ni, nx, nz);
+                                        let d1 = inputs.fault_dip_deg.unwrap().get(ni, nx, nz);
+                                        if strike_diff_deg(s0, s1) > 25.0 || (d0 - d1).abs() > 20.0
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                visited[nid] = true;
+                                queue.push_back((ni, nx, nz));
+                            }
+                        }
+                    }
+                }
+
+                let z_span = bmax[2].saturating_sub(bmin[2]) + 1;
+                let h_span = (bmax[0] - bmin[0] + 1).max(bmax[1] - bmin[1] + 1);
+                if voxels.len() >= min_vox && z_span >= min_z && h_span >= 3 {
+                    clusters.push(OrientedCluster {
+                        mean_score: (sc_sum / voxels.len() as f64) as f32,
+                        voxels,
+                        bmin,
+                        bmax,
+                    });
+                }
+            }
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        let sa = (a.voxels.len() as f32) * (a.bmax[2] - a.bmin[2] + 1) as f32 * a.mean_score;
+        let sb = (b.voxels.len() as f32) * (b.bmax[2] - b.bmin[2] + 1) as f32 * b.mean_score;
+        sb.total_cmp(&sa)
+    });
+
+    let fault_palette: [[f32; 4]; 6] = [
+        [0.96, 0.25, 0.37, 0.90],
+        [0.98, 0.45, 0.16, 0.90],
+        [0.92, 0.28, 0.60, 0.90],
+        [0.95, 0.62, 0.14, 0.90],
+        [0.85, 0.27, 0.94, 0.90],
+        [0.98, 0.36, 0.36, 0.90],
+    ];
+    let unit = survey.z_domain.unit_label();
+    let max_out = params.max_faults.max(1);
+    let mut out = OrientedFaultExtractResult::default();
+    let source_label = if has_fl && has_coh {
+        "FaultLikelihood + Coherence"
+    } else if has_fl {
+        "FaultLikelihood"
+    } else {
+        params.volume_label.as_str()
+    };
+
+    for cl in clusters {
+        if out.accepted.len() >= max_out {
+            break;
+        }
+        let n_pts = cl.voxels.len() as f64;
+        let c_il = cl.voxels.iter().map(|v| v[0] as f64).sum::<f64>() / n_pts;
+        let c_xl = cl.voxels.iter().map(|v| v[1] as f64).sum::<f64>() / n_pts;
+        let c_z = cl.voxels.iter().map(|v| v[2] as f64).sum::<f64>() / n_pts;
+
+        // Dominant strike axis along horizontal projection (preserves curved/listric sticks per strike bin)
+        let mut s_ii = 0.0f64;
+        let mut s_xx = 0.0f64;
+        let mut s_ix = 0.0f64;
+        for v in &cl.voxels {
+            let di = v[0] as f64 - c_il;
+            let dx = v[1] as f64 - c_xl;
+            s_ii += di * di;
+            s_xx += dx * dx;
+            s_ix += di * dx;
+        }
+        let theta = 0.5 * (2.0 * s_ix).atan2(s_ii - s_xx);
+        let strike_il = theta.cos();
+        let strike_xl = theta.sin();
+
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        for v in &cl.voxels {
+            let u = (v[0] as f64 - c_il) * strike_il + (v[1] as f64 - c_xl) * strike_xl;
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+        }
+        let u_span = (u_max - u_min).max(1.0);
+        let n_sticks = ((u_span / 4.0).round() as usize).clamp(3, 10);
+        let z_span_f = (cl.bmax[2] - cl.bmin[2]).max(1) as f64;
+        let n_z_bins = ((z_span_f / 5.0).round() as usize).clamp(3, 9);
+
+        let mut sticks: Vec<FaultStick> = Vec::new();
+        for sk in 0..n_sticks {
+            let u0 = u_min + (sk as f64 / n_sticks as f64) * u_span;
+            let u1 = u_min + ((sk + 1) as f64 / n_sticks as f64) * u_span;
+            let mut bin_sum = vec![[0.0f64; 3]; n_z_bins];
+            let mut bin_w = vec![0.0f64; n_z_bins];
+
+            for v in &cl.voxels {
+                let u = (v[0] as f64 - c_il) * strike_il + (v[1] as f64 - c_xl) * strike_xl;
+                let in_bin = if sk + 1 == n_sticks {
+                    u >= u0 - 0.5 && u <= u1 + 0.5
+                } else {
+                    u >= u0 - 0.25 && u < u1 + 0.25
+                };
+                if !in_bin {
+                    continue;
+                }
+                let zf = (v[2] as f64 - cl.bmin[2] as f64) / z_span_f;
+                let zb = ((zf * n_z_bins as f64).floor() as usize).min(n_z_bins - 1);
+                let w = raw_score[idx3(v[0], v[1], v[2])].max(1e-3) as f64;
+                bin_sum[zb][0] += v[0] as f64 * w;
+                bin_sum[zb][1] += v[1] as f64 * w;
+                bin_sum[zb][2] += v[2] as f64 * w;
+                bin_w[zb] += w;
+            }
+
+            let mut pts = Vec::new();
+            for zb in 0..n_z_bins {
+                if bin_w[zb] > 0.0 {
+                    pts.push([
+                        (bin_sum[zb][0] / bin_w[zb]) as f32,
+                        (bin_sum[zb][1] / bin_w[zb]) as f32,
+                        (bin_sum[zb][2] / bin_w[zb]) as f32,
+                    ]);
+                }
+            }
+            if pts.len() >= 2 {
+                sticks.push(FaultStick { points: pts });
+            }
+        }
+        if sticks.len() < 2 {
+            continue;
+        }
+
+        let fi = out.accepted.len();
+        let color = fault_palette[fi % fault_palette.len()];
+        let name = format!("Fault {}", fi + 1);
+        let fault = FaultSurface {
+            name: name.clone(),
+            color,
+            visible: true,
+            sticks,
+        };
+
+        // Mandatory Fault-vs-Bedding Oracle Gate!
+        let oracle = crate::oracles::verify_fault_oracle(
+            &fault,
+            seis,
+            inputs.dip_il,
+            inputs.dip_xl,
+            survey,
+            &[],
+            inputs.min_dip_deg,
+            inputs.min_bedding_cross_angle_deg,
+        );
+        if !oracle.passed {
+            out.rejected_diagnostics.push(format!(
+                "Rejected candidate ({} vox, Z [{}-{}]): {}",
+                cl.voxels.len(),
+                cl.bmin[2],
+                cl.bmax[2],
+                oracle.rejection_reasons.join(" | ")
+            ));
+            continue;
+        }
+
+        let z0_phys = survey.z.value_at(cl.bmin[2]);
+        let z1_phys = survey.z.value_at(cl.bmax[2]);
+        let conf = (0.35 + 0.55 * oracle.quality_score + (cl.mean_score * 0.12)).clamp(0.45, 0.96);
+
+        let st_id = params.start_structure_id + out.accepted.len();
+        let mut st = GeologicalStructure::new(
+            st_id,
+            name.clone(),
+            "Fault",
+            [c_il.round() as usize, c_xl.round() as usize, c_z.round() as usize],
+        );
+        st.color = color;
+        st.status = StructureStatus::Proposed;
+        st.confidence = conf;
+        st.roi_min = cl.bmin;
+        st.roi_max = cl.bmax;
+        st.summary = format!(
+            "Verified fault plane ({} sticks, {} ridge voxels) spanning Z [{z0_phys:.0}–{z1_phys:.0} {unit}], strike ~{:.0}°, dip ~{:.0}°, bedding cross-cut {:.0}°.",
+            fault.sticks.len(),
+            cl.voxels.len(),
+            oracle.fault_strike_deg,
+            oracle.fault_dip_deg,
+            oracle.bedding_cross_angle_deg
+        );
+        st.conclusion = format!(
+            "Cross-cutting fault sheet (planarity {:.2}, est throw ~{:.1} samples, cross-fault r={:.2} vs along-block r={:.2}); evaluate horizon cutoffs for exact throw kinematics.",
+            oracle.thickness_to_width_ratio,
+            oracle.estimated_throw_samples,
+            oracle.across_fault_corr,
+            oracle.along_block_corr
+        );
+        st.members = vec![
+            GeometryRef::Fault(name),
+            GeometryRef::RoiBox {
+                min: cl.bmin,
+                max: cl.bmax,
+            },
+        ];
+        st.evidence = vec![
+            EvidenceItem::oracle(
+                "Fault Oracle",
+                format!(
+                    "Passed bedding-separation gate: cross-cut {:.0}° (min side {:.0}°), planarity {:.2}",
+                    oracle.bedding_cross_angle_deg,
+                    oracle.min_side_bedding_angle_deg,
+                    oracle.thickness_to_width_ratio
+                ),
+                Some(oracle.quality_score),
+                oracle.passed,
+            ),
+            EvidenceItem::oracle(
+                "Reflector Break",
+                format!(
+                    "Dip-compensated across-fault r={:.2} vs along-block r={:.2} (est throw {:.1} samp)",
+                    oracle.across_fault_corr, oracle.along_block_corr, oracle.estimated_throw_samples
+                ),
+                Some(oracle.estimated_throw_samples),
+                oracle.passed,
+            ),
+        ];
+        st.provenance = format!("extract_fault_surfaces_oriented({source_label})");
+        out.accepted.push((fault, st, oracle));
+    }
+
+    out
+}
+
 /// Automatically extract smooth, editable 3D [`FaultSurface`] meshes and linked [`GeologicalStructure`]s
 /// from a 3D discontinuity / coherence volume via horizontal ridge thinning, connected-component
 /// separation, 2D strike PCA, and ordered vertical stick fitting.
@@ -127,9 +641,33 @@ pub fn extract_fault_surfaces(
                 let s_xl_m = if xl > 0 { score[idx3(il, xl - 1, z)] } else { 0.0 };
                 let s_xl_p = if xl + 1 < n_xl { score[idx3(il, xl + 1, z)] } else { 0.0 };
 
-                // Keep if it's a local maximum along either IL or XL cross-section (1-2 voxel wide ridge)
-                let ridge_il = sc >= s_il_m * 0.96 && sc >= s_il_p * 0.96;
-                let ridge_xl = sc >= s_xl_m * 0.96 && sc >= s_xl_p * 0.96;
+                // Reject volumetric flat blobs (salt interiors/noisy blocks) where >65% of 26 neighbors are filled
+                if il > 0 && il + 1 < n_il && xl > 0 && xl + 1 < n_xl && z > 0 && z + 1 < n_z {
+                    let mut filled_nb = 0usize;
+                    for di in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            for dz in -1isize..=1 {
+                                if di == 0 && dx == 0 && dz == 0 {
+                                    continue;
+                                }
+                                if mask[idx3(
+                                    (il as isize + di) as usize,
+                                    (xl as isize + dx) as usize,
+                                    (z as isize + dz) as usize,
+                                )] {
+                                    filled_nb += 1;
+                                }
+                            }
+                        }
+                    }
+                    if filled_nb >= 18 {
+                        continue;
+                    }
+                }
+
+                // Keep if it's a strict local maximum along either IL or XL cross-section (1-2 voxel wide ridge)
+                let ridge_il = sc >= s_il_m && sc > s_il_p * 0.995;
+                let ridge_xl = sc >= s_xl_m && sc > s_xl_p * 0.995;
                 if ridge_il || ridge_xl {
                     thinned[id] = true;
                 }
@@ -374,18 +912,16 @@ pub fn extract_fault_surfaces(
             },
         ];
         st.evidence = vec![
-            EvidenceItem {
-                kind: "Discontinuity Ridge".into(),
-                summary: format!("{} thinned voxels on '{}'", cl.voxels.len(), params.volume_label),
-                metric_value: Some(cl.voxels.len() as f32),
-                artifact_path: None,
-            },
-            EvidenceItem {
-                kind: "Fault Geometry".into(),
-                summary: format!("Strike {strike_az_deg:.0}° · Apparent dip {apparent_dip_deg:.0}°"),
-                metric_value: Some(apparent_dip_deg),
-                artifact_path: None,
-            },
+            EvidenceItem::detector(
+                "Discontinuity Ridge",
+                format!("{} thinned voxels on '{}'", cl.voxels.len(), params.volume_label),
+                Some(cl.voxels.len() as f32),
+            ),
+            EvidenceItem::detector(
+                "Fault Geometry",
+                format!("Strike {strike_az_deg:.0}° · Apparent dip {apparent_dip_deg:.0}°"),
+                Some(apparent_dip_deg),
+            ),
         ];
         st.provenance = format!("extract_fault_surfaces({})", params.volume_label);
         results.push((fault, st));
@@ -430,10 +966,36 @@ pub fn detect_horizon_closures(
     max_closures: usize,
     start_structure_id: usize,
 ) -> Vec<(Polygon3D, GeologicalStructure)> {
+    detect_horizon_closures_with_faults(
+        horizon,
+        &[],
+        survey,
+        min_relief_samples,
+        min_cells,
+        max_closures,
+        start_structure_id,
+    )
+}
+
+/// Fault-aware structural closure detector: consults actual 3D [`FaultSurface`] meshes and
+/// classified [`TerminationKind::FaultCutoff`] edges (instead of mislabeling random `NaN`
+/// tracking dropouts as faults) and traces non-self-intersecting concave boundary polygons.
+pub fn detect_horizon_closures_with_faults(
+    horizon: &Horizon3D,
+    faults: &[FaultSurface],
+    survey: &SurvInfo,
+    min_relief_samples: f32,
+    min_cells: usize,
+    max_closures: usize,
+    start_structure_id: usize,
+) -> Vec<(Polygon3D, GeologicalStructure)> {
     let (n_il, n_xl) = (horizon.n_il, horizon.n_xl);
     if n_il < 5 || n_xl < 5 {
         return Vec::new();
     }
+
+    let dyn_faults = crate::fault::DynamicFaultBarrier3D::from_faults(n_il, n_xl, faults);
+    let has_term_grid = horizon.termination_grid.len() == n_il * n_xl;
 
     // Gentle 1-pass fault-preserving smooth so 1-sample seismic noise doesn't create micro-peaks
     let mut z_smooth = horizon.z_grid.clone();
@@ -446,8 +1008,18 @@ pub fn detect_horizon_closures(
             let mut sum = zc * 4.0;
             let mut w = 4.0f32;
             for (di, dx, wt) in [(-1isize, 0isize, 2.0), (1, 0, 2.0), (0, -1, 2.0), (0, 1, 2.0)] {
-                let zn = horizon.z_grid[((il as isize + di) as usize) * n_xl + (xl as isize + dx) as usize];
-                if zn.is_finite() && (zn - zc).abs() <= 4.0 {
+                let ni = (il as isize + di) as usize;
+                let nx = (xl as isize + dx) as usize;
+                let zn = horizon.z_grid[ni * n_xl + nx];
+                if zn.is_finite()
+                    && (zn - zc).abs() <= 4.0
+                    && dyn_faults
+                        .segment_crosses_fault_3d(
+                            [il as f32, xl as f32, zc],
+                            [ni as f32, nx as f32, zn],
+                        )
+                        .is_none()
+                {
                     sum += zn * wt;
                     w += wt;
                 }
@@ -502,15 +1074,19 @@ pub fn detect_horizon_closures(
         spill_grid: [usize; 3],
         cells: Vec<(usize, usize)>,
         fault_bounded: bool,
+        bounding_faults: Vec<String>,
+        touches_unclassified_gap: bool,
         grv_m3: f64,
+        time_vol_ms_km2: f64,
         area_km2: f64,
     }
     let mut candidates: Vec<ClosureCandidate> = Vec::new();
     let cell_area_m2 = (survey.inline_bin_size as f64) * (survey.crossline_bin_size as f64);
+    let is_time = survey.z_domain == ZDomain::TimeMs;
     let dz_m = match survey.z_domain {
         ZDomain::DepthMeters => survey.z.step as f64,
         ZDomain::DepthFeet => survey.z.step as f64 * 0.3048,
-        ZDomain::TimeMs => survey.z.step as f64,
+        ZDomain::TimeMs => survey.z.step as f64, // nominal 2000 m/s
     };
 
     for (pid, &(crest_z, cil, cxl)) in peaks.iter().enumerate() {
@@ -530,7 +1106,16 @@ pub fn detect_horizon_closures(
         let mut spill_z = crest_z;
         let mut spill_grid = [cil, cxl, crest_z.round() as usize];
         let mut fault_bounded = false;
+        let mut bounding_faults: Vec<String> = Vec::new();
+        let mut touches_unclassified_gap = false;
         let mut spilled = false;
+
+        let mut record_fault = |fname: &str| {
+            fault_bounded = true;
+            if !bounding_faults.iter().any(|s| s == fname) {
+                bounding_faults.push(fname.to_string());
+            }
+        };
 
         while let Some(cur) = heap.pop() {
             // Check boundary / spill condition BEFORE admitting `cur` as enclosed!
@@ -554,14 +1139,58 @@ pub fn detect_horizon_closures(
                 let nx = (cur.xl as isize + dx) as usize;
                 let nidx = ni * n_xl + nx;
                 let zn = z_smooth[nidx];
+
+                // Explicit 3D fault crossing check between cur and neighbor
+                if let Some(fi) = dyn_faults.segment_crosses_fault_3d(
+                    [cur.il as f32, cur.xl as f32, cur.z],
+                    [ni as f32, nx as f32, if zn.is_finite() { zn } else { cur.z }],
+                ) {
+                    record_fault(dyn_faults.fault_name(fi));
+                    continue;
+                }
+
                 if !zn.is_finite() {
-                    fault_bounded = true;
+                    // Distinguish genuine FaultCutoff from non-fault gaps (dropouts/pinchouts/unconformities)!
+                    if let Some((fi, _)) =
+                        dyn_faults.nearest_fault_at(ni as f32, nx as f32, cur.z, 1.8)
+                    {
+                        record_fault(dyn_faults.fault_name(fi));
+                    } else if has_term_grid
+                        && horizon.termination_grid[nidx]
+                            == crate::horizon::TerminationKind::FaultCutoff
+                    {
+                        let rid = horizon.termination_ref_ids.get(nidx).copied().unwrap_or(0);
+                        let label = if rid > 0 {
+                            horizon
+                                .termination_labels
+                                .get((rid - 1) as usize)
+                                .map(String::as_str)
+                                .unwrap_or("Mapped Fault")
+                        } else {
+                            "Mapped Fault"
+                        };
+                        record_fault(label);
+                    } else {
+                        // Unclassified or non-fault gap (dropout / truncation / salt cutout):
+                        // do NOT mislabel as fault-bounded!
+                        touches_unclassified_gap = true;
+                    }
                     continue;
                 }
+
+                // Sharp structural throw scarp > 5.0 samples only counts as fault if faults list
+                // is empty (implicit scarp) or a nearby fault exists.
                 if (zn - cur.z).abs() > 5.0 {
-                    fault_bounded = true;
+                    if let Some((fi, _)) =
+                        dyn_faults.nearest_fault_at(ni as f32, nx as f32, cur.z, 2.2)
+                    {
+                        record_fault(dyn_faults.fault_name(fi));
+                    } else if faults.is_empty() {
+                        record_fault("Unmapped Throw Scarp");
+                    }
                     continue;
                 }
+
                 if !local_vis.contains(&nidx) {
                     if zn < cur.z - 0.05 {
                         // Water pouring over `cur` flows downhill into a distinct shallower basin!
@@ -601,10 +1230,12 @@ pub fn detect_horizon_closures(
         }
 
         let mut grv_m3 = 0.0f64;
+        let mut time_vol_ms_km2 = 0.0f64;
         for &(il, xl) in &enclosed {
             owner[il * n_xl + xl] = pid as u32;
-            let col_h = ((spill_z - z_smooth[il * n_xl + xl]).max(0.0) as f64) * dz_m;
-            grv_m3 += col_h * cell_area_m2;
+            let col_samp = (spill_z - z_smooth[il * n_xl + xl]).max(0.0) as f64;
+            grv_m3 += col_samp * dz_m * cell_area_m2;
+            time_vol_ms_km2 += (col_samp * survey.z.step as f64) * (cell_area_m2 / 1e6);
         }
         let area_km2 = (enclosed.len() as f64 * cell_area_m2) / 1e6;
         candidates.push(ClosureCandidate {
@@ -614,7 +1245,10 @@ pub fn detect_horizon_closures(
             spill_grid,
             cells: enclosed,
             fault_bounded,
+            bounding_faults,
+            touches_unclassified_gap,
             grv_m3,
+            time_vol_ms_km2,
             area_km2,
         });
     }
@@ -653,11 +1287,35 @@ pub fn detect_horizon_closures(
         let spill_phys = survey.z.start + cand.spill_z * survey.z.step;
         let trap_type = if cand.fault_bounded {
             "Fault-Bounded Closure"
+        } else if cand.touches_unclassified_gap {
+            "Gap-Adjacent Structural High (Verify Seal)"
         } else {
             "4-Way Dip Closure"
         };
-        let conf = (0.58 + ((cand.spill_z - cand.crest_z) / 8.0).min(0.25) + (cand.area_km2 as f32 / 4.0).min(0.12))
-            .clamp(0.50, 0.95);
+        let conf = (0.55
+            + ((cand.spill_z - cand.crest_z) / 8.0).min(0.25)
+            + (cand.area_km2 as f32 / 4.0).min(0.12)
+            - if cand.touches_unclassified_gap && !cand.fault_bounded {
+                0.15
+            } else {
+                0.0
+            })
+        .clamp(0.40, 0.95);
+
+        let vol_str = if is_time {
+            format!(
+                "{:.2} ms·km² (~{:.2}M m³ @ nominal 2000 m/s TWT)",
+                cand.time_vol_ms_km2,
+                cand.grv_m3 / 1e6
+            )
+        } else {
+            format!("GRV {:.2}M m³", cand.grv_m3 / 1e6)
+        };
+        let fault_note = if cand.bounding_faults.is_empty() {
+            String::new()
+        } else {
+            format!(" bounded by [{}]", cand.bounding_faults.join(", "))
+        };
 
         let st_id = start_structure_id + results.len();
         let mut st = GeologicalStructure::new(st_id, poly_name.clone(), "Closure", cand.crest);
@@ -667,15 +1325,23 @@ pub fn detect_horizon_closures(
         st.roi_min = bmin;
         st.roi_max = bmax;
         st.summary = format!(
-            "{trap_type} on '{}': crest {crest_phys:.0} {unit} -> spill {spill_phys:.0} {unit} (relief {relief_phys:.1} {unit}), area {:.2} km², GRV {:.2}M m³.",
-            horizon.name,
-            cand.area_km2,
-            cand.grv_m3 / 1e6
+            "{trap_type}{fault_note} on '{}': crest {crest_phys:.0} {unit} -> spill {spill_phys:.0} {unit} (relief {relief_phys:.1} {unit}), area {:.2} km², {vol_str}.",
+            horizon.name, cand.area_km2
         );
-        st.conclusion = format!(
-            "Viable {trap_type} with {relief_phys:.1} {unit} vertical closure relief; inspect amplitude/DHI conformance to the {spill_phys:.0} {unit} spill contour."
-        );
-        st.members = vec![
+        st.conclusion = if cand.fault_bounded {
+            format!(
+                "3-way / fault-bounded trap{fault_note} with {relief_phys:.1} {unit} relief; check cross-fault juxtaposition & fault seal before confirming."
+            )
+        } else if cand.touches_unclassified_gap {
+            format!(
+                "Structural high abutting an unpicked non-fault horizon gap ({relief_phys:.1} {unit} relief); verify whether gap is stratigraphic pinchout, truncation, or dropout."
+            )
+        } else {
+            format!(
+                "Independent 4-way dip closure with {relief_phys:.1} {unit} vertical relief; inspect amplitude/DHI conformance to the {spill_phys:.0} {unit} spill contour."
+            )
+        };
+        let mut members = vec![
             GeometryRef::Polygon(poly_name),
             GeometryRef::Horizon(horizon.name.clone()),
             GeometryRef::RoiBox {
@@ -683,71 +1349,149 @@ pub fn detect_horizon_closures(
                 max: bmax,
             },
         ];
+        for fnm in &cand.bounding_faults {
+            if faults.iter().any(|f| &f.name == fnm) {
+                members.push(GeometryRef::Fault(fnm.clone()));
+            }
+        }
+        st.members = members;
+        st.related_structures = cand.bounding_faults;
         st.evidence = vec![
-            EvidenceItem {
-                kind: "Vertical Relief".into(),
-                summary: format!("{relief_phys:.1} {unit} ({crest_phys:.0} -> {spill_phys:.0} {unit})"),
-                metric_value: Some(relief_phys),
-                artifact_path: None,
-            },
-            EvidenceItem {
-                kind: "Trap Area & GRV".into(),
-                summary: format!("{:.2} km² · {:.2}M m³", cand.area_km2, cand.grv_m3 / 1e6),
-                metric_value: Some(cand.area_km2 as f32),
-                artifact_path: None,
-            },
+            EvidenceItem::detector(
+                "Vertical Relief",
+                format!("{relief_phys:.1} {unit} ({crest_phys:.0} -> {spill_phys:.0} {unit})"),
+                Some(relief_phys),
+            ),
+            EvidenceItem::detector(
+                "Trap Area & Volume",
+                format!("{:.2} km² · {vol_str}", cand.area_km2),
+                Some(cand.area_km2 as f32),
+            ),
         ];
-        st.provenance = format!("detect_horizon_closures({})", horizon.name);
+        st.provenance = format!("detect_horizon_closures_with_faults({})", horizon.name);
         results.push((poly, st));
     }
 
     results
 }
 
-/// Trace and simplify the outer boundary of a 2D cell region into an ordered polygon loop.
+/// Trace the exact non-self-intersecting outer boundary loop of a 2D cell region (including
+/// concave, crescent, and L-shaped fault-bounded traps) via directed grid-edge walking +
+/// collinear simplification.
 fn trace_cell_region_outline(cells: &[(usize, usize)], n_il: usize, n_xl: usize) -> Vec<(usize, usize)> {
     let set: HashSet<(usize, usize)> = cells.iter().copied().collect();
     if set.is_empty() {
         return Vec::new();
     }
-    // Collect boundary cells (those having at least one 4-neighbor outside `set`)
-    let mut boundary: Vec<(usize, usize)> = cells
-        .iter()
-        .copied()
-        .filter(|&(i, x)| {
-            i == 0
-                || x == 0
-                || i + 1 >= n_il
-                || x + 1 >= n_xl
-                || !set.contains(&(i - 1, x))
-                || !set.contains(&(i + 1, x))
-                || !set.contains(&(i, x - 1))
-                || !set.contains(&(i, x + 1))
-        })
-        .collect();
-    if boundary.len() < 3 {
-        return boundary;
+    // Build directed half-edges around the outer perimeter of unit squares [i, i+1] x [x, x+1]
+    // keeping cell interior on the LEFT (CCW orientation).
+    let mut adj: std::collections::HashMap<(usize, usize), Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for &(i, x) in &set {
+        // Bottom edge (i, x) -> (i+1, x) if (i, x-1) is outside
+        if x == 0 || !set.contains(&(i, x - 1)) {
+            adj.entry((i, x)).or_default().push((i + 1, x));
+        }
+        // Right edge (i+1, x) -> (i+1, x+1) if (i+1, x) is outside
+        if i + 1 >= n_il || !set.contains(&(i + 1, x)) {
+            adj.entry((i + 1, x)).or_default().push((i + 1, x + 1));
+        }
+        // Top edge (i+1, x+1) -> (i, x+1) if (i, x+1) is outside
+        if x + 1 >= n_xl || !set.contains(&(i, x + 1)) {
+            adj.entry((i + 1, x + 1)).or_default().push((i, x + 1));
+        }
+        // Left edge (i, x+1) -> (i, x) if (i-1, x) is outside
+        if i == 0 || !set.contains(&(i - 1, x)) {
+            adj.entry((i, x + 1)).or_default().push((i, x));
+        }
     }
 
-    // Order boundary points cleanly by polar angle around centroid & downsample to <= 28 clean vertices
-    let ci = boundary.iter().map(|p| p.0 as f64).sum::<f64>() / boundary.len() as f64;
-    let cx = boundary.iter().map(|p| p.1 as f64).sum::<f64>() / boundary.len() as f64;
-    boundary.sort_by(|a, b| {
-        let aa = (a.1 as f64 - cx).atan2(a.0 as f64 - ci);
-        let ba = (b.1 as f64 - cx).atan2(b.0 as f64 - ci);
-        aa.total_cmp(&ba)
-    });
-    if boundary.len() > 28 {
-        let stride = (boundary.len() as f64 / 24.0).max(1.0);
-        let mut simplified = Vec::with_capacity(28);
+    // Walk all closed boundary loops and pick the longest (outer perimeter, skipping interior holes)
+    let mut best_loop: Vec<(usize, usize)> = Vec::new();
+    let mut used: HashSet<((usize, usize), (usize, usize))> = HashSet::new();
+    let starts: Vec<(usize, usize)> = adj.keys().copied().collect();
+    for s in starts {
+        let nexts = adj.get(&s).cloned().unwrap_or_default();
+        for first_next in nexts {
+            if used.contains(&(s, first_next)) {
+                continue;
+            }
+            let mut cur_loop = vec![s];
+            let mut prev = s;
+            let mut cur = first_next;
+            used.insert((prev, cur));
+            let mut guard = 0usize;
+            while cur != s && guard < set.len() * 4 + 8 {
+                guard += 1;
+                cur_loop.push(cur);
+                let Some(cands) = adj.get(&cur) else {
+                    break;
+                };
+                // Right-most turn preference at pinch vertices avoids figure-8 crossings
+                let d_in = (cur.0 as isize - prev.0 as isize, cur.1 as isize - prev.1 as isize);
+                let mut chosen: Option<(usize, usize)> = None;
+                let mut best_turn = i32::MIN;
+                for &nxt in cands {
+                    if used.contains(&(cur, nxt)) {
+                        continue;
+                    }
+                    let d_out = (nxt.0 as isize - cur.0 as isize, nxt.1 as isize - cur.1 as isize);
+                    let cross = d_in.0 * d_out.1 - d_in.1 * d_out.0;
+                    let dot = d_in.0 * d_out.0 + d_in.1 * d_out.1;
+                    // Prefer turning right (cross < 0) > straight (dot > 0) > left (cross > 0)
+                    let rank = if cross < 0 {
+                        3
+                    } else if dot > 0 {
+                        2
+                    } else {
+                        1
+                    };
+                    if rank > best_turn {
+                        best_turn = rank;
+                        chosen = Some(nxt);
+                    }
+                }
+                let Some(nxt) = chosen else {
+                    break;
+                };
+                used.insert((cur, nxt));
+                prev = cur;
+                cur = nxt;
+            }
+            if cur == s && cur_loop.len() > best_loop.len() {
+                best_loop = cur_loop;
+            }
+        }
+    }
+
+    if best_loop.len() < 3 {
+        return Vec::new();
+    }
+
+    // Remove redundant collinear grid vertices & clamp to valid cell indices
+    let m = best_loop.len();
+    let mut corners = Vec::with_capacity(m);
+    for k in 0..m {
+        let p0 = best_loop[(k + m - 1) % m];
+        let p1 = best_loop[k];
+        let p2 = best_loop[(k + 1) % m];
+        let d1 = (p1.0 as isize - p0.0 as isize, p1.1 as isize - p0.1 as isize);
+        let d2 = (p2.0 as isize - p1.0 as isize, p2.1 as isize - p1.1 as isize);
+        if d1 != d2 {
+            corners.push((p1.0.min(n_il - 1), p1.1.min(n_xl - 1)));
+        }
+    }
+    if corners.len() > 36 {
+        let stride = (corners.len() as f64 / 32.0).max(1.0);
+        let mut simplified = Vec::with_capacity(36);
         let mut pos = 0.0;
-        while (pos as usize) < boundary.len() {
-            simplified.push(boundary[pos as usize]);
+        while (pos as usize) < corners.len() {
+            simplified.push(corners[pos as usize]);
             pos += stride;
         }
-        boundary = simplified;
+        corners = simplified;
     }
-    boundary
+    corners
 }
 
 /// Multi-attribute seismic-only **Salt Diapir** detector combining:
@@ -777,28 +1521,80 @@ pub fn detect_salt_diapirs(
     }
     let idx3 = |i: usize, x: usize, z: usize| -> usize { (i * n_xl + x) * n_z + z };
 
-    // Global RMS amplitude of raw seismic
+    // Global live RMS amplitude of raw seismic (excludes dead-zero water column & top/bottom mutes!)
     let mut ss = 0.0f64;
+    let mut live_cnt = 0usize;
     for &v in &raw_seismic.data {
-        ss += (v as f64) * (v as f64);
+        if v.is_finite() && v.abs() > 1e-6 {
+            ss += (v as f64) * (v as f64);
+            live_cnt += 1;
+        }
     }
-    let rms = (ss / total as f64).sqrt().max(1e-5) as f32;
+    if live_cnt == 0 {
+        return Vec::new();
+    }
+    let rms = (ss / live_cnt as f64).sqrt().max(1e-5) as f32;
 
-    // Build salt likelihood score in [0, 1]
+    // Local vertical RMS envelope (±2 samples) so reflection zero-crossings are NEVER mistaken for
+    // seismic transparency! Also detect dead/muted water-column & bottom-mute voxels.
+    let mut local_env = vec![0.0f32; total];
+    let mut raw_mute = vec![false; total];
+    let mute_floor = 0.03 * rms;
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                let z0 = z.saturating_sub(2);
+                let z1 = (z + 2).min(n_z - 1);
+                let mut sq = 0.0f32;
+                let mut c = 0.0f32;
+                for nz in z0..=z1 {
+                    let v = raw_seismic.data[idx3(il, xl, nz)];
+                    sq += v * v;
+                    c += 1.0;
+                }
+                let env = (sq / c.max(1.0)).sqrt();
+                let id = idx3(il, xl, z);
+                local_env[id] = env;
+                if env < mute_floor {
+                    raw_mute[id] = true;
+                }
+            }
+        }
+    }
+    // Vertically dilate dead/mute mask (±4 samples) so water-bottom & bottom-mute transition ramps
+    // can NEVER masquerade as transparent salt diapirs!
+    let mut near_mute = raw_mute.clone();
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                if raw_mute[idx3(il, xl, z)] {
+                    let z0 = z.saturating_sub(4);
+                    let z1 = (z + 4).min(n_z - 1);
+                    for nz in z0..=z1 {
+                        near_mute[idx3(il, xl, nz)] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build salt likelihood score in [0, 1] (zeroed on dead/mute zones)
     let mut score = vec![0.0f32; total];
     let has_coh = coherence.is_some_and(|c| c.data.len() == total);
     for il in 0..n_il {
         for xl in 0..n_xl {
             for z in 0..n_z {
                 let id = idx3(il, xl, z);
-                let amp_norm = (raw_seismic.data[id].abs() / (rms * 1.6)).clamp(0.0, 1.5);
+                if near_mute[id] {
+                    continue;
+                }
+                let amp_norm = (local_env[id] / (rms * 1.15)).clamp(0.0, 1.5);
                 let transp = (1.0 - amp_norm).clamp(0.0, 1.0);
                 let disorder = if let Some(coh) = coherence
                     && has_coh
                 {
                     (1.0 - coh.data[id].clamp(0.0, 1.0)).clamp(0.0, 1.0)
                 } else {
-                    // Estimate local lateral trace dissimilarity directly from raw seismic
                     let c_val = raw_seismic.data[id];
                     let mut diff = 0.0f32;
                     let mut nb = 0.0f32;
@@ -821,39 +1617,78 @@ pub fn detect_salt_diapirs(
         }
     }
 
-    // Smooth vertically (±3 samples) + laterally (±1) so tall chaotic diapir cores stand out cleanly
-    let mut smooth = vec![0.0f32; total];
+    // True 3D smoothing (±2 vertical, ±1 lateral) so coherent layered reflectors & noise speckles dissolve
+    let mut vert_sm = vec![0.0f32; total];
     for il in 0..n_il {
         for xl in 0..n_xl {
             for z in 0..n_z {
-                let z0 = z.saturating_sub(3);
-                let z1 = (z + 3).min(n_z - 1);
+                let z0 = z.saturating_sub(2);
+                let z1 = (z + 2).min(n_z - 1);
                 let mut s = 0.0f32;
                 let mut c = 0.0f32;
                 for nz in z0..=z1 {
                     s += score[idx3(il, xl, nz)];
                     c += 1.0;
                 }
+                vert_sm[idx3(il, xl, z)] = s / c;
+            }
+        }
+    }
+    let mut smooth = vec![0.0f32; total];
+    for il in 0..n_il {
+        let i0 = il.saturating_sub(1);
+        let i1 = (il + 1).min(n_il - 1);
+        for xl in 0..n_xl {
+            let x0 = xl.saturating_sub(1);
+            let x1 = (xl + 1).min(n_xl - 1);
+            for z in 0..n_z {
+                let mut s = 0.0f32;
+                let mut c = 0.0f32;
+                for qi in i0..=i1 {
+                    for qx in x0..=x1 {
+                        s += vert_sm[idx3(qi, qx, z)];
+                        c += 1.0;
+                    }
+                }
                 smooth[idx3(il, xl, z)] = s / c;
             }
         }
     }
 
-    let mean = smooth.iter().map(|&v| v as f64).sum::<f64>() as f32 / total as f32;
-    let var = smooth
-        .iter()
-        .map(|&v| ((v - mean) as f64).powi(2))
-        .sum::<f64>()
-        / total as f64;
-    let std = var.max(1e-10).sqrt() as f32;
-    let thresh = (mean + 1.15 * std).clamp(0.52, 0.88);
+    let mut live_sum = 0.0f64;
+    let mut live_n = 0usize;
+    for i in 0..total {
+        if !near_mute[i] {
+            live_sum += smooth[i] as f64;
+            live_n += 1;
+        }
+    }
+    if live_n == 0 {
+        return Vec::new();
+    }
+    let mean = (live_sum / live_n as f64) as f32;
+    let mut live_var = 0.0f64;
+    for i in 0..total {
+        if !near_mute[i] {
+            live_var += ((smooth[i] - mean) as f64).powi(2);
+        }
+    }
+    let std = (live_var / live_n as f64).max(1e-10).sqrt() as f32;
+    // Absolute geophysical floor (>= 0.66) prevents fabricating salt in salt-free clastic basins!
+    let thresh = (mean + 1.45 * std).clamp(0.66, 0.90);
 
-    // Background dip magnitude for flanking pull-up comparison
+    // Background dip magnitude over live voxels for flanking pull-up comparison
     let has_dip = dip_mag.is_some_and(|d| d.data.len() == total);
     let bg_dip = if let Some(dm) = dip_mag
         && has_dip
     {
-        (dm.data.iter().map(|&v| v.abs() as f64).sum::<f64>() / total as f64).max(1e-4) as f32
+        let mut ds = 0.0f64;
+        for i in 0..total {
+            if !near_mute[i] {
+                ds += dm.data[i].abs() as f64;
+            }
+        }
+        (ds / live_n as f64).max(1e-4) as f32
     } else {
         1.0
     };
@@ -867,15 +1702,16 @@ pub fn detect_salt_diapirs(
         ZDomain::TimeMs => survey.z.step as f64,
     };
     let voxel_vol_m3 = (survey.inline_bin_size as f64) * (survey.crossline_bin_size as f64) * dz_m;
-    let mut raw_bodies: Vec<(Geobody3D, f32)> = Vec::new();
-    let min_vox = min_voxels.max(24);
+    let mut raw_bodies: Vec<(Geobody3D, f32, f32, f32)> = Vec::new(); // (body, flank_ratio, mean_coh, rms_ratio)
+    let min_vox = min_voxels.max(25);
+    let min_z_span = if n_z <= 32 { 6 } else { 10 };
     let salt_col = default_color_for_structure_kind("Salt Diapir");
 
     for il in 0..n_il {
         for xl in 0..n_xl {
             for z in 0..n_z {
                 let id = idx3(il, xl, z);
-                if visited[id] || smooth[id] < thresh {
+                if visited[id] || near_mute[id] || smooth[id] < thresh {
                     continue;
                 }
                 visited[id] = true;
@@ -888,10 +1724,13 @@ pub fn detect_salt_diapirs(
                 let mut sum_x = 0.0f64;
                 let mut sum_z = 0.0f64;
                 let mut sum_sc = 0.0f64;
+                let mut sum_coh = 0.0f64;
+                let mut sum_env = 0.0f64;
                 let mut peak = 0.0f32;
 
                 while let Some((ci, cx, cz)) = queue.pop_front() {
-                    let v = smooth[idx3(ci, cx, cz)];
+                    let cid = idx3(ci, cx, cz);
+                    let v = smooth[cid];
                     voxels.push([ci as u32, cx as u32, cz as u32]);
                     bmin[0] = bmin[0].min(ci);
                     bmin[1] = bmin[1].min(cx);
@@ -903,6 +1742,12 @@ pub fn detect_salt_diapirs(
                     sum_x += cx as f64;
                     sum_z += cz as f64;
                     sum_sc += v as f64;
+                    if let Some(coh) = coherence
+                        && has_coh
+                    {
+                        sum_coh += coh.data[cid].clamp(0.0, 1.0) as f64;
+                    }
+                    sum_env += local_env[cid] as f64;
                     peak = peak.max(v);
 
                     for (di, dx, dz) in [
@@ -924,7 +1769,7 @@ pub fn detect_salt_diapirs(
                             && nz < n_z as isize
                         {
                             let nid = idx3(ni as usize, nx as usize, nz as usize);
-                            if !visited[nid] && smooth[nid] >= thresh {
+                            if !visited[nid] && !near_mute[nid] && smooth[nid] >= thresh {
                                 visited[nid] = true;
                                 queue.push_back((ni as usize, nx as usize, nz as usize));
                             }
@@ -933,53 +1778,136 @@ pub fn detect_salt_diapirs(
                 }
 
                 let z_span = bmax[2] - bmin[2] + 1;
-                if voxels.len() >= min_vox && z_span >= 5 {
-                    let cnt = voxels.len() as f64;
-                    // Measure flanking dip pull-up ratio in exterior 2-voxel halo
-                    let mut halo_dip = 0.0f64;
-                    let mut halo_cnt = 0usize;
-                    if let Some(dm) = dip_mag
-                        && has_dip
-                    {
-                        let hi0 = bmin[0].saturating_sub(2);
-                        let hi1 = (bmax[0] + 2).min(n_il - 1);
-                        let hx0 = bmin[1].saturating_sub(2);
-                        let hx1 = (bmax[1] + 2).min(n_xl - 1);
-                        for hi in hi0..=hi1 {
-                            for hx in hx0..=hx1 {
-                                if hi >= bmin[0] && hi <= bmax[0] && hx >= bmin[1] && hx <= bmax[1] {
-                                    continue;
-                                }
-                                for hz in bmin[2]..=bmax[2] {
-                                    halo_dip += dm.data[idx3(hi, hx, hz)].abs() as f64;
-                                    halo_cnt += 1;
-                                }
+                let h_span = (bmax[0] - bmin[0] + 1).max(bmax[1] - bmin[1] + 1);
+                if voxels.len() < min_vox || z_span < min_z_span {
+                    continue;
+                }
+                // Reject ultra-thin tabular sheets (e.g. a single noisy layer or unconformity) as salt diapirs
+                if (z_span as f32) < (h_span as f32) * 0.25 && z_span < 12 {
+                    continue;
+                }
+
+                let cnt = voxels.len() as f64;
+                let mean_coh = if has_coh {
+                    (sum_coh / cnt) as f32
+                } else {
+                    1.0 - (sum_sc / cnt) as f32
+                };
+                let rms_ratio = ((sum_env / cnt) as f32) / rms.max(1e-5);
+
+                // Hard physical transparency & chaotic-core gate:
+                // Reject dead-zero mute fringes (`rms_ratio < 0.045`), ordinary coherent reflectors,
+                // or high-amplitude noisy zones!
+                if has_coh && mean_coh > 0.42 {
+                    continue;
+                }
+                if rms_ratio < 0.045 || rms_ratio > 0.62 {
+                    continue;
+                }
+
+                // Measure flanking dip pull-up ratio AND host-rock coherence in exterior shell halo
+                // (1-2 cells outside body). Real salt diapirs intrude structured, coherent host strata;
+                // deep chaotic basement / noisy mute fringes sit inside low-coherence noise!
+                let mut halo_dip = 0.0f64;
+                let mut halo_dip_cnt = 0usize;
+                let mut halo_coh = 0.0f64;
+                let mut halo_coh_cnt = 0usize;
+                let mut mute_touch = 0usize;
+                let mut halo_total = 0usize;
+                let mut footprint_cols = HashSet::<(usize, usize)>::new();
+                let body_set: HashSet<(usize, usize, usize)> = voxels
+                    .iter()
+                    .map(|v| {
+                        footprint_cols.insert((v[0] as usize, v[1] as usize));
+                        (v[0] as usize, v[1] as usize, v[2] as usize)
+                    })
+                    .collect();
+                let lateral_frac = footprint_cols.len() as f32 / (n_il * n_xl).max(1) as f32;
+                // Reject huge horizontal boundary slabs (water column / top-mute / deep basement layers)
+                if lateral_frac > 0.40 && (bmin[2] <= 2 || bmax[2] + 3 >= n_z) {
+                    continue;
+                }
+                for &(vi, vx, vz) in &body_set {
+                    for &(di, dx) in &[
+                        (-2isize, 0isize),
+                        (2, 0),
+                        (0, -2),
+                        (0, 2),
+                        (-1, 0),
+                        (1, 0),
+                        (0, -1),
+                        (0, 1),
+                    ] {
+                        let hi = vi as isize + di;
+                        let hx = vx as isize + dx;
+                        if hi < 0 || hx < 0 || hi >= n_il as isize || hx >= n_xl as isize {
+                            continue;
+                        }
+                        let (hiu, hxu) = (hi as usize, hx as usize);
+                        if !body_set.contains(&(hiu, hxu, vz)) {
+                            let hid = idx3(hiu, hxu, vz);
+                            halo_total += 1;
+                            if raw_mute[hid] {
+                                mute_touch += 1;
+                                continue;
+                            }
+                            if let Some(dm) = dip_mag
+                                && has_dip
+                            {
+                                halo_dip += dm.data[hid].abs() as f64;
+                                halo_dip_cnt += 1;
+                            }
+                            if let Some(coh) = coherence
+                                && has_coh
+                            {
+                                halo_coh += coh.data[hid].clamp(0.0, 1.0) as f64;
+                                halo_coh_cnt += 1;
                             }
                         }
                     }
-                    let flank_ratio = if halo_cnt > 0 {
-                        ((halo_dip / halo_cnt as f64) as f32) / bg_dip
-                    } else {
-                        1.0
-                    };
-
-                    let body = Geobody3D {
-                        id: 0,
-                        name: String::new(),
-                        color: salt_col,
-                        visible: true,
-                        gross_rock_volume_m3: cnt * voxel_vol_m3,
-                        centroid_grid: [(sum_i / cnt) as f32, (sum_x / cnt) as f32, (sum_z / cnt) as f32],
-                        bbox_min: bmin,
-                        bbox_max: bmax,
-                        peak_value: peak,
-                        mean_value: (sum_sc / cnt) as f32,
-                        snr: ((sum_sc / cnt) as f32 - mean) / std.max(1e-4),
-                        voxels,
-                        provenance: "detect_salt_diapirs".into(),
-                    };
-                    raw_bodies.push((body, flank_ratio));
                 }
+                // Reject mute-adjacent fringes (> 15% of halo touches dead zero mute)
+                if halo_total > 0 && (mute_touch as f32 / halo_total as f32) > 0.15 {
+                    continue;
+                }
+                // Reject chaotic blobs embedded in incoherent deep noise (host strata must be structured!)
+                if has_coh && halo_coh_cnt > 0 && (halo_coh / halo_coh_cnt as f64) < 0.42 {
+                    continue;
+                }
+                let flank_ratio = if halo_dip_cnt > 0 {
+                    ((halo_dip / halo_dip_cnt as f64) as f32) / bg_dip
+                } else {
+                    1.0
+                };
+
+                // Mandatory structural confirmation when dip is available: require upturned flanks
+                // (`flank_ratio >= 1.18`) UNLESS core is an unmistakable chaotic transparent column
+                // (`mean_coh < 0.24 && rms_ratio < 0.32`) with coherent host strata (`halo_coh >= 0.45`).
+                let extreme_transparent_core = mean_coh < 0.24 && rms_ratio < 0.32 && rms_ratio >= 0.05;
+                if has_dip && flank_ratio < 1.18 && !extreme_transparent_core {
+                    continue;
+                }
+                // Even without dip_mag, reject weak non-transparent blobs
+                if !has_dip && !extreme_transparent_core && (mean_coh > 0.30 || rms_ratio > 0.45) {
+                    continue;
+                }
+
+                let body = Geobody3D {
+                    id: 0,
+                    name: String::new(),
+                    color: salt_col,
+                    visible: true,
+                    gross_rock_volume_m3: cnt * voxel_vol_m3,
+                    centroid_grid: [(sum_i / cnt) as f32, (sum_x / cnt) as f32, (sum_z / cnt) as f32],
+                    bbox_min: bmin,
+                    bbox_max: bmax,
+                    peak_value: peak,
+                    mean_value: (sum_sc / cnt) as f32,
+                    snr: ((sum_sc / cnt) as f32 - mean) / std.max(1e-4),
+                    voxels,
+                    provenance: "detect_salt_diapirs".into(),
+                };
+                raw_bodies.push((body, flank_ratio, mean_coh, rms_ratio));
             }
         }
     }
@@ -989,7 +1917,7 @@ pub fn detect_salt_diapirs(
 
     let unit = survey.z_domain.unit_label();
     let mut results = Vec::new();
-    for (idx, (mut body, flank_ratio)) in raw_bodies.into_iter().enumerate() {
+    for (idx, (mut body, flank_ratio, mean_coh, rms_ratio)) in raw_bodies.into_iter().enumerate() {
         let gb_id = start_geobody_id + idx;
         let st_id = start_structure_id + idx;
         let name = format!("Salt Diapir {}", idx + 1);
@@ -998,7 +1926,10 @@ pub fn detect_salt_diapirs(
 
         let z0_phys = survey.z.value_at(body.bbox_min[2]);
         let z1_phys = survey.z.value_at(body.bbox_max[2]);
-        let conf = (0.48 + (body.mean_value - 0.5).clamp(0.0, 0.4) * 0.7 + ((flank_ratio - 1.0).clamp(0.0, 1.0) * 0.18))
+        let conf = (0.48
+            + (body.mean_value - 0.55).clamp(0.0, 0.35) * 0.75
+            + ((flank_ratio - 1.0).clamp(0.0, 1.0) * 0.20)
+            + ((0.35 - rms_ratio).clamp(0.0, 0.35) * 0.35))
             .clamp(0.45, 0.94);
 
         let mut st = GeologicalStructure::new(
@@ -1018,16 +1949,16 @@ pub fn detect_salt_diapirs(
         st.roi_min = body.bbox_min;
         st.roi_max = body.bbox_max;
         st.summary = format!(
-            "Chaotic/transparent diapiric core ({} voxels, GRV {:.2}M m³) spanning Z [{z0_phys:.0}–{z1_phys:.0} {unit}], salt score {:.2}, flanking dip ratio {:.2}x.",
+            "Chaotic/transparent diapiric core ({} voxels) spanning Z [{z0_phys:.0}–{z1_phys:.0} {unit}]: internal coherence {:.2}, amplitude {:.0}% RMS, flanking dip ratio {:.2}x.",
             body.voxels.len(),
-            body.gross_rock_volume_m3 / 1e6,
-            body.mean_value,
+            mean_coh,
+            rms_ratio * 100.0,
             flank_ratio
         );
-        st.conclusion = if flank_ratio > 1.15 {
-            format!("Confirmed-style diapiric salt intrusion with {:.2}x flanking dip pull-up — evaluate flank pinch-outs and crestal gas traps.", flank_ratio)
+        st.conclusion = if flank_ratio >= 1.20 {
+            format!("Diapiric salt/mobile-core candidate with {:.2}x upturned flanking dips & transparent chaotic interior — evaluate flank truncations and crestal traps.", flank_ratio)
         } else {
-            "Chaotic low-coherence body consistent with diapiric salt or mobile shale; verify flanking reflector truncation in 2D sections.".into()
+            "Strongly transparent, chaotic columnar core consistent with salt diapir or mobile shale — verify top-salt reflection & flanking truncation in 2D sections.".into()
         };
         st.members = vec![
             GeometryRef::Geobody(body.name.clone()),
@@ -1037,18 +1968,22 @@ pub fn detect_salt_diapirs(
             },
         ];
         st.evidence = vec![
-            EvidenceItem {
-                kind: "Chaotic Core Score".into(),
-                summary: format!("Mean salt likelihood {:.2} ({} voxels)", body.mean_value, body.voxels.len()),
-                metric_value: Some(body.mean_value),
-                artifact_path: None,
-            },
-            EvidenceItem {
-                kind: "Flanking Dip Pull-Up".into(),
-                summary: format!("Exterior halo dip ratio {:.2}x background", flank_ratio),
-                metric_value: Some(flank_ratio),
-                artifact_path: None,
-            },
+            EvidenceItem::detector(
+                "Chaotic Transparent Core",
+                format!(
+                    "Coherence {:.2} · RMS ratio {:.2}x · Score {:.2} ({} voxels)",
+                    mean_coh,
+                    rms_ratio,
+                    body.mean_value,
+                    body.voxels.len()
+                ),
+                Some(body.mean_value),
+            ),
+            EvidenceItem::detector(
+                "Flanking Dip Pull-Up",
+                format!("3D shell halo dip ratio {:.2}x background", flank_ratio),
+                Some(flank_ratio),
+            ),
         ];
         st.provenance = "detect_salt_diapirs".into();
         results.push((body, st));
@@ -1056,16 +1991,58 @@ pub fn detect_salt_diapirs(
     results
 }
 
+/// Optional structural context for falsification-gated DHI detection (checks flat-spot
+/// cross-cutting against host bedding dip and conformance to interpreted closures).
+#[derive(Clone, Copy, Default)]
+pub struct DhiDetectContext<'a> {
+    pub dip_il: Option<&'a VolumeBrick>,
+    pub dip_xl: Option<&'a VolumeBrick>,
+    pub closures: &'a [Polygon3D],
+    /// When `true`, emit hard positive-polarity localized anomalies honestly tagged as
+    /// `"Lithologic Amplitude Anomaly"` instead of discarding them.
+    pub include_hard_lithology: bool,
+}
+
 /// Multi-DHI seismic-only **Gas Show / Bright Spot** detector combining:
-/// 1. High amplitude / envelope SNR,
-/// 2. Soft-kick / negative polarity reversal fraction,
+/// 1. Localized high amplitude / envelope SNR (rejecting survey-wide stratigraphic markers & shallow mutes),
+/// 2. Soft-kick / negative polarity reversal gate (rejecting hard coal/carbonate/seafloor peaks),
 /// 3. Low-frequency shadow beneath the anomaly, and
-/// 4. Basal flat-spot horizontality.
+/// 4. True cross-cutting basal flat-spot test (horizontal base vs dipping host strata).
 #[allow(clippy::too_many_arguments)]
 pub fn detect_gas_dhi_anomalies(
     raw_seismic: &VolumeBrick,
     envelope: Option<&VolumeBrick>,
     inst_freq: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    sigma_threshold: f32,
+    min_voxels: usize,
+    max_bodies: usize,
+    start_geobody_id: usize,
+    start_structure_id: usize,
+) -> Vec<(Geobody3D, GeologicalStructure)> {
+    detect_gas_dhi_anomalies_gated(
+        raw_seismic,
+        envelope,
+        inst_freq,
+        &DhiDetectContext::default(),
+        survey,
+        sigma_threshold,
+        min_voxels,
+        max_bodies,
+        start_geobody_id,
+        start_structure_id,
+    )
+}
+
+/// Falsification-gated DHI detector that checks polarity, lateral localization (rejecting
+/// survey-wide coals/carbonates/seafloor), cross-cutting flat-spot geometry against local host
+/// bedding dip, and structural closure conformance.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_gas_dhi_anomalies_gated(
+    raw_seismic: &VolumeBrick,
+    envelope: Option<&VolumeBrick>,
+    inst_freq: Option<&VolumeBrick>,
+    ctx: &DhiDetectContext<'_>,
     survey: &SurvInfo,
     sigma_threshold: f32,
     min_voxels: usize,
@@ -1096,14 +2073,53 @@ pub fn detect_gas_dhi_anomalies(
         raw_seismic.data.iter().map(|v| v.abs()).collect()
     };
 
-    let mean = (mag.iter().map(|&v| v as f64).sum::<f64>() / total as f64) as f32;
-    let var = mag
-        .iter()
-        .map(|&v| ((v - mean) as f64).powi(2))
-        .sum::<f64>()
-        / total as f64;
-    let std = var.max(1e-10).sqrt() as f32;
-    let thresh = mean + sigma_threshold.max(1.2) * std;
+    // Compute statistics ONLY over live non-mute samples (prevents water-column / bottom-mute zeros
+    // from dragging mean/std down and causing false SNR=5x bright spots on AGC volumes!).
+    let mut sum_m = 0.0f64;
+    let mut live_cnt = 0usize;
+    let mut z_sum = vec![0.0f64; n_z];
+    let mut z_cnt = vec![0usize; n_z];
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                let v = mag[idx3(il, xl, z)];
+                if v.is_finite() && v > 1e-6 {
+                    sum_m += v as f64;
+                    live_cnt += 1;
+                    z_sum[z] += v as f64;
+                    z_cnt[z] += 1;
+                }
+            }
+        }
+    }
+    if live_cnt == 0 {
+        return Vec::new();
+    }
+    let mean = (sum_m / live_cnt as f64) as f32;
+    let mut var_s = 0.0f64;
+    for &v in &mag {
+        if v.is_finite() && v > 1e-6 {
+            var_s += ((v - mean) as f64).powi(2);
+        }
+    }
+    let std = (var_s / live_cnt as f64).max(1e-10).sqrt() as f32;
+    let thresh = mean + sigma_threshold.max(1.8) * std;
+
+    // Smoothed per-Z-level background magnitude so non-AGC depth gain doesn't flag normal deep beds!
+    let mut z_bg = vec![mean; n_z];
+    for z in 0..n_z {
+        let z0 = z.saturating_sub(3);
+        let z1 = (z + 3).min(n_z - 1);
+        let mut s = 0.0f64;
+        let mut c = 0usize;
+        for kz in z0..=z1 {
+            s += z_sum[kz];
+            c += z_cnt[kz];
+        }
+        if c > 0 {
+            z_bg[z] = (s / c as f64).max(mean as f64 * 0.35) as f32;
+        }
+    }
 
     let mut visited = vec![false; total];
     let mut queue = VecDeque::new();
@@ -1114,20 +2130,26 @@ pub fn detect_gas_dhi_anomalies(
     };
     let voxel_vol_m3 = (survey.inline_bin_size as f64) * (survey.crossline_bin_size as f64) * dz_m;
     let gas_col = default_color_for_structure_kind("Gas Show");
+    let lith_col = [0.78, 0.72, 0.42, 0.85];
     let min_vox = min_voxels.max(10);
+    let min_z_guard = if n_z > 24 { 3 } else { 1 };
 
     struct GasCandidate {
         body: Geobody3D,
+        is_hard_lithology: bool,
         neg_frac: f32,
         freq_drop_ratio: f32,
         flatness: f32,
+        host_dip_samples: f32,
+        cross_cutting_flat_spot: bool,
+        closure_overlap_frac: f32,
         dhi_score: f32,
     }
     let mut cands: Vec<GasCandidate> = Vec::new();
 
     for il in 0..n_il {
         for xl in 0..n_xl {
-            for z in 0..n_z {
+            for z in min_z_guard..n_z.saturating_sub(1) {
                 let id = idx3(il, xl, z);
                 if visited[id] || mag[id] < thresh {
                     continue;
@@ -1144,12 +2166,16 @@ pub fn detect_gas_dhi_anomalies(
                 let mut sum_m = 0.0f64;
                 let mut peak = 0.0f32;
                 let mut neg_cnt = 0usize;
+                let mut pos_cnt = 0usize;
 
                 while let Some((ci, cx, cz)) = queue.pop_front() {
                     let cid = idx3(ci, cx, cz);
                     let m = mag[cid];
-                    if raw_seismic.data[cid] < -thresh * 0.5 {
+                    let rv = raw_seismic.data[cid];
+                    if rv < -thresh * 0.45 {
                         neg_cnt += 1;
+                    } else if rv > thresh * 0.45 {
+                        pos_cnt += 1;
                     }
                     voxels.push([ci as u32, cx as u32, cz as u32]);
                     bmin[0] = bmin[0].min(ci);
@@ -1179,7 +2205,7 @@ pub fn detect_gas_dhi_anomalies(
                             && ni < n_il as isize
                             && nx >= 0
                             && nx < n_xl as isize
-                            && nz >= 0
+                            && nz >= min_z_guard as isize
                             && nz < n_z as isize
                         {
                             let nid = idx3(ni as usize, nx as usize, nz as usize);
@@ -1194,8 +2220,31 @@ pub fn detect_gas_dhi_anomalies(
                 if voxels.len() < min_vox {
                     continue;
                 }
+
+                // Compute lateral footprint coverage: reject survey-wide continuous stratigraphic
+                // reflectors (seafloor, chalk, regional coal seam) covering > 55% of survey!
+                let mut col_max_z = std::collections::HashMap::<(u32, u32), u32>::new();
+                for &[vi, vx, vz] in &voxels {
+                    col_max_z
+                        .entry((vi, vx))
+                        .and_modify(|cur| *cur = (*cur).max(vz))
+                        .or_insert(vz);
+                }
+                let footprint_frac = col_max_z.len() as f32 / (n_il * n_xl).max(1) as f32;
+                if footprint_frac > 0.55 {
+                    continue;
+                }
+
                 let cnt = voxels.len() as f64;
-                let neg_frac = neg_cnt as f32 / voxels.len() as f32;
+                let signed_tot = (neg_cnt + pos_cnt).max(1) as f32;
+                let neg_frac = neg_cnt as f32 / signed_tot;
+
+                // Soft-kick polarity dominance gate: hard positive or balanced mixed-polarity reflections
+                // (coal/carbonate/basalt/normal stratigraphic tuning) MUST NOT be labeled as Gas DHI!
+                let is_hard_lithology = neg_frac < 0.55;
+                if is_hard_lithology && !ctx.include_hard_lithology {
+                    continue;
+                }
 
                 // Evaluate low-frequency shadow below vs above body footprint
                 let mut f_above = 0.0f64;
@@ -1207,41 +2256,39 @@ pub fn detect_gas_dhi_anomalies(
                 let z_below0 = (bmax[2] + 1).min(n_z - 1);
                 let z_below1 = (bmax[2] + 8).min(n_z - 1);
 
-                for ti in bmin[0]..=bmax[0] {
-                    for tx in bmin[1]..=bmax[1] {
-                        if let Some(ifr) = inst_freq
-                            && has_freq
-                        {
-                            for tz in z_above0..=z_above1 {
-                                f_above += ifr.data[idx3(ti, tx, tz)].abs() as f64;
-                                c_above += 1;
+                for &(ti_u, tx_u) in col_max_z.keys() {
+                    let (ti, tx) = (ti_u as usize, tx_u as usize);
+                    if let Some(ifr) = inst_freq
+                        && has_freq
+                    {
+                        for tz in z_above0..=z_above1 {
+                            f_above += ifr.data[idx3(ti, tx, tz)].abs() as f64;
+                            c_above += 1;
+                        }
+                        for tz in z_below0..=z_below1 {
+                            f_below += ifr.data[idx3(ti, tx, tz)].abs() as f64;
+                            c_below += 1;
+                        }
+                    } else {
+                        let mut zc_a = 0usize;
+                        for tz in z_above0..z_above1 {
+                            if raw_seismic.data[idx3(ti, tx, tz)] * raw_seismic.data[idx3(ti, tx, tz + 1)] < 0.0 {
+                                zc_a += 1;
                             }
-                            for tz in z_below0..=z_below1 {
-                                f_below += ifr.data[idx3(ti, tx, tz)].abs() as f64;
-                                c_below += 1;
+                        }
+                        if z_above1 > z_above0 {
+                            f_above += zc_a as f64 / (z_above1 - z_above0) as f64;
+                            c_above += 1;
+                        }
+                        let mut zc_b = 0usize;
+                        for tz in z_below0..z_below1 {
+                            if raw_seismic.data[idx3(ti, tx, tz)] * raw_seismic.data[idx3(ti, tx, tz + 1)] < 0.0 {
+                                zc_b += 1;
                             }
-                        } else {
-                            // Proxy local dominant frequency via zero-crossing rate along Z
-                            let mut zc_a = 0usize;
-                            for tz in z_above0..z_above1 {
-                                if raw_seismic.data[idx3(ti, tx, tz)] * raw_seismic.data[idx3(ti, tx, tz + 1)] < 0.0 {
-                                    zc_a += 1;
-                                }
-                            }
-                            if z_above1 > z_above0 {
-                                f_above += zc_a as f64 / (z_above1 - z_above0) as f64;
-                                c_above += 1;
-                            }
-                            let mut zc_b = 0usize;
-                            for tz in z_below0..z_below1 {
-                                if raw_seismic.data[idx3(ti, tx, tz)] * raw_seismic.data[idx3(ti, tx, tz + 1)] < 0.0 {
-                                    zc_b += 1;
-                                }
-                            }
-                            if z_below1 > z_below0 {
-                                f_below += zc_b as f64 / (z_below1 - z_below0) as f64;
-                                c_below += 1;
-                            }
+                        }
+                        if z_below1 > z_below0 {
+                            f_below += zc_b as f64 / (z_below1 - z_below0) as f64;
+                            c_below += 1;
                         }
                     }
                 }
@@ -1249,35 +2296,81 @@ pub fn detect_gas_dhi_anomalies(
                 let mean_fb = if c_below > 0 { f_below / c_below as f64 } else { mean_fa };
                 let freq_drop_ratio = (1.0 - (mean_fb / mean_fa)).clamp(-0.5, 1.0) as f32;
 
-                // Evaluate basal flat-spot horizontality (low Z-variance of bottom-most voxels per column)
-                let mut base_zs: Vec<f32> = Vec::new();
-                let mut col_max_z = std::collections::HashMap::<(u32, u32), u32>::new();
-                for &[vi, vx, vz] in &voxels {
-                    col_max_z
-                        .entry((vi, vx))
-                        .and_modify(|cur| *cur = (*cur).max(vz))
-                        .or_insert(vz);
-                }
-                for &bz in col_max_z.values() {
-                    base_zs.push(bz as f32);
-                }
+                // Evaluate basal flat-spot horizontality AND compare against host bedding dip!
+                // A flat bed inside flat strata is NOT a flat-spot GWC; a true flat spot MUST
+                // cross-cut dipping host strata!
+                let base_zs: Vec<f32> = col_max_z.values().map(|&bz| bz as f32).collect();
                 let b_mean = base_zs.iter().sum::<f32>() / base_zs.len().max(1) as f32;
                 let b_std = (base_zs.iter().map(|z| (z - b_mean).powi(2)).sum::<f32>()
                     / base_zs.len().max(1) as f32)
                     .sqrt();
                 let flatness = (1.0 / (1.0 + b_std * 0.85)).clamp(0.0, 1.0);
 
-                let snr = (sum_m as f32 / cnt as f32) / mean.max(1e-5);
-                let dhi_score = (0.40 * ((snr - 1.5) / 4.0).clamp(0.0, 1.0)
+                let host_dip_samples = if let (Some(dil), Some(dxl)) = (ctx.dip_il, ctx.dip_xl) {
+                    let mut d_sum = 0.0f64;
+                    let mut d_cnt = 0usize;
+                    let hi0 = bmin[0].saturating_sub(3);
+                    let hi1 = (bmax[0] + 3).min(n_il - 1);
+                    let hx0 = bmin[1].saturating_sub(3);
+                    let hx1 = (bmax[1] + 3).min(n_xl - 1);
+                    let zc_i = ((bmin[2] + bmax[2]) / 2).min(n_z - 1);
+                    for hi in hi0..=hi1 {
+                        for hx in hx0..=hx1 {
+                            if col_max_z.contains_key(&(hi as u32, hx as u32)) {
+                                continue;
+                            }
+                            let pi = dil.get(hi, hx, zc_i);
+                            let px = dxl.get(hi, hx, zc_i);
+                            if pi.is_finite() && px.is_finite() {
+                                d_sum += pi.hypot(px) as f64;
+                                d_cnt += 1;
+                            }
+                        }
+                    }
+                    if d_cnt > 0 { (d_sum / d_cnt as f64) as f32 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                let cross_cutting_flat_spot = flatness >= 0.72 && host_dip_samples >= 0.18;
+
+                // Structural closure conformance check
+                let closure_overlap_frac = if !ctx.closures.is_empty() && !col_max_z.is_empty() {
+                    let inside = col_max_z
+                        .keys()
+                        .filter(|&&(ci, cx)| {
+                            ctx.closures
+                                .iter()
+                                .any(|p| p.contains_il_xl(ci as f32, cx as f32))
+                        })
+                        .count();
+                    inside as f32 / col_max_z.len() as f32
+                } else {
+                    0.0
+                };
+
+                let body_mean = sum_m as f32 / cnt as f32;
+                let snr = body_mean / mean.max(1e-5);
+                // Compare against its own depth-level lateral background (eliminates non-AGC depth gain!)
+                let mut z_bg_sum = 0.0f64;
+                for &[_, _, vz] in &voxels {
+                    z_bg_sum += z_bg[(vz as usize).min(n_z - 1)] as f64;
+                }
+                let local_z_bg = (z_bg_sum / cnt).max(1e-5) as f32;
+                let z_local_snr = body_mean / local_z_bg;
+                if snr < 2.2 || z_local_snr < 2.15 {
+                    continue;
+                }
+                let dhi_score = (0.35 * ((snr - 1.8) / 4.0).clamp(0.0, 1.0)
                     + 0.25 * neg_frac.clamp(0.0, 1.0)
-                    + 0.20 * freq_drop_ratio.max(0.0)
-                    + 0.15 * flatness)
-                    .clamp(0.35, 0.96);
+                    + 0.15 * freq_drop_ratio.max(0.0)
+                    + 0.15 * if cross_cutting_flat_spot { 1.0 } else { 0.0 }
+                    + 0.10 * closure_overlap_frac)
+                    .clamp(0.32, 0.95);
 
                 let body = Geobody3D {
                     id: 0,
                     name: String::new(),
-                    color: gas_col,
+                    color: if is_hard_lithology { lith_col } else { gas_col },
                     visible: true,
                     gross_rock_volume_m3: cnt * voxel_vol_m3,
                     centroid_grid: [(sum_i / cnt) as f32, (sum_x / cnt) as f32, (sum_z / cnt) as f32],
@@ -1287,13 +2380,17 @@ pub fn detect_gas_dhi_anomalies(
                     mean_value: (sum_m / cnt) as f32,
                     snr,
                     voxels,
-                    provenance: "detect_gas_dhi_anomalies".into(),
+                    provenance: "detect_gas_dhi_anomalies_gated".into(),
                 };
                 cands.push(GasCandidate {
                     body,
+                    is_hard_lithology,
                     neg_frac,
                     freq_drop_ratio,
                     flatness,
+                    host_dip_samples,
+                    cross_cutting_flat_spot,
+                    closure_overlap_frac,
                     dhi_score,
                 });
             }
@@ -1301,8 +2398,8 @@ pub fn detect_gas_dhi_anomalies(
     }
 
     cands.sort_by(|a, b| {
-        let sa = a.dhi_score * (a.body.voxels.len() as f32).sqrt();
-        let sb = b.dhi_score * (b.body.voxels.len() as f32).sqrt();
+        let sa = a.dhi_score * (a.body.voxels.len() as f32).sqrt() * if a.is_hard_lithology { 0.4 } else { 1.0 };
+        let sb = b.dhi_score * (b.body.voxels.len() as f32).sqrt() * if b.is_hard_lithology { 0.4 } else { 1.0 };
         sb.total_cmp(&sa)
     });
     cands.truncate(max_bodies.max(1));
@@ -1312,7 +2409,15 @@ pub fn detect_gas_dhi_anomalies(
     for (idx, mut c) in cands.into_iter().enumerate() {
         let gb_id = start_geobody_id + idx;
         let st_id = start_structure_id + idx;
-        let name = format!("Gas DHI {}", idx + 1);
+        let (name, kind, col) = if c.is_hard_lithology {
+            (
+                format!("Hard Amplitude Anomaly {}", idx + 1),
+                "Amplitude Anomaly",
+                lith_col,
+            )
+        } else {
+            (format!("Gas DHI {}", idx + 1), "Gas Show", gas_col)
+        };
         c.body.id = gb_id;
         c.body.name = format!("{name} Body");
 
@@ -1321,32 +2426,44 @@ pub fn detect_gas_dhi_anomalies(
         let mut st = GeologicalStructure::new(
             st_id,
             name.clone(),
-            "Gas Show",
+            kind,
             [
                 c.body.centroid_grid[0].round() as usize,
                 c.body.centroid_grid[1].round() as usize,
                 c.body.centroid_grid[2].round() as usize,
             ],
         );
-        st.color = gas_col;
+        st.color = col;
         st.status = StructureStatus::Proposed;
         st.confidence = c.dhi_score;
         st.roi_min = c.body.bbox_min;
         st.roi_max = c.body.bbox_max;
         st.summary = format!(
-            "High-amplitude DHI bright spot (SNR {:.1}x, {} voxels) at Z [{z0_phys:.0}–{z1_phys:.0} {unit}]: neg-polarity {:.0}%, freq-shadow {:+.0}%, basal flatness {:.0}%.",
+            "{} (SNR {:.1}x, {} voxels) at Z [{z0_phys:.0}–{z1_phys:.0} {unit}]: soft-kick {:.0}%, freq-shadow {:+.0}%, cross-cutting flat spot: {}, closure overlap {:.0}%.",
+            if c.is_hard_lithology {
+                "Localized hard-polarity amplitude anomaly (non-DHI)"
+            } else {
+                "Localized soft-kick amplitude anomaly"
+            },
             c.body.snr,
             c.body.voxels.len(),
             c.neg_frac * 100.0,
             c.freq_drop_ratio * 100.0,
-            c.flatness * 100.0
+            if c.cross_cutting_flat_spot { "YES" } else { "no" },
+            c.closure_overlap_frac * 100.0
         );
-        st.conclusion = if c.neg_frac >= 0.35 && c.freq_drop_ratio > 0.08 {
-            "Strong multi-indicator gas DHI (bright soft-kick + low-frequency attenuation shadow below); check structural closure conformance.".into()
-        } else if c.flatness >= 0.65 {
-            "Bright horizontal anomaly with flat-spot geometry — strong candidate hydrocarbon/water contact; verify AVO polarity.".into()
+        st.conclusion = if c.is_hard_lithology {
+            "Hard positive-polarity amplitude anomaly — consistent with lithologic contrast (carbonate, coal, cemented sand, or igneous sill) rather than soft gas sand.".into()
+        } else if c.cross_cutting_flat_spot {
+            "Soft-kick bright spot with horizontal base cross-cutting dipping host strata — high-priority candidate hydrocarbon/water contact; verify AVO and closure fit.".into()
+        } else if c.neg_frac >= 0.35 && c.freq_drop_ratio > 0.08 && c.closure_overlap_frac >= 0.40 {
+            "Multi-indicator gas DHI candidate (soft polarity + low-frequency shadow + structural closure conformance); verify against coal/tuning alternatives.".into()
         } else {
-            "Amplitude bright spot anomaly — distinguish gas charge from coal/carbonate tuning via spectral decomposition.".into()
+            format!(
+                "Localized soft-kick bright spot (basal flatness {:.0}%, host dip {:.2} samp/trc — NOT confirmed cross-cutting flat spot); distinguish gas charge from low-impedance shale/coal tuning.",
+                c.flatness * 100.0,
+                c.host_dip_samples
+            )
         };
         st.members = vec![
             GeometryRef::Geobody(c.body.name.clone()),
@@ -1356,25 +2473,24 @@ pub fn detect_gas_dhi_anomalies(
             },
         ];
         st.evidence = vec![
-            EvidenceItem {
-                kind: "Bright Spot SNR".into(),
-                summary: format!("{:.2}x background ({} voxels)", c.body.snr, c.body.voxels.len()),
-                metric_value: Some(c.body.snr),
-                artifact_path: None,
-            },
-            EvidenceItem {
-                kind: "DHI Indicators".into(),
-                summary: format!(
-                    "Soft-kick {:.0}% · Low-freq shadow {:+.0}% · Flatness {:.0}%",
+            EvidenceItem::detector(
+                "Bright Spot SNR",
+                format!("{:.2}x background ({} voxels)", c.body.snr, c.body.voxels.len()),
+                Some(c.body.snr),
+            ),
+            EvidenceItem::detector(
+                "DHI Falsification Gate",
+                format!(
+                    "Soft-kick {:.0}% · Low-freq shadow {:+.0}% · Cross-cutting flat spot: {} · Closure conformance {:.0}%",
                     c.neg_frac * 100.0,
                     c.freq_drop_ratio * 100.0,
-                    c.flatness * 100.0
+                    if c.cross_cutting_flat_spot { "yes" } else { "no" },
+                    c.closure_overlap_frac * 100.0
                 ),
-                metric_value: Some(c.dhi_score),
-                artifact_path: None,
-            },
+                Some(c.dhi_score),
+            ),
         ];
-        st.provenance = "detect_gas_dhi_anomalies".into();
+        st.provenance = "detect_gas_dhi_anomalies_gated".into();
         results.push((c.body, st));
     }
 
@@ -1496,5 +2612,88 @@ mod tests {
         let gas = detect_gas_dhi_anomalies(&raw, None, None, &survey, 2.0, 12, 3, 10, 10);
         assert!(!gas.is_empty(), "expected gas DHI bright spot detection");
         assert_eq!(gas[0].1.kind, "Gas Show");
+    }
+
+    #[test]
+    fn falsification_gates_reject_salt_free_clastics_and_flat_hard_coal_bed() {
+        let survey = test_survey(28, 28, 48);
+        let mut raw = VolumeBrick::zeros(28, 28, 48);
+        let mut coh = VolumeBrick::zeros(28, 28, 48);
+        let mut dip_mag = VolumeBrick::zeros(28, 28, 48);
+        coh.data.fill(0.86);
+        dip_mag.data.fill(0.05);
+
+        // Salt-free layered clastic volume + strong positive hard flat coal/carbonate bed at z = 22
+        // spanning the whole survey, plus a localized hard positive lens at IL 10..15, XL 10..15, Z 32..34.
+        for il in 0..28 {
+            for xl in 0..28 {
+                for z in 0..48 {
+                    let mut v = (z as f32 * 0.7).sin() * 0.45;
+                    if z == 22 || z == 23 {
+                        v += 3.8; // strong hard positive regional coal/carbonate marker!
+                    }
+                    if (10..=15).contains(&il) && (10..=15).contains(&xl) && (32..=34).contains(&z) {
+                        v += 3.6; // localized hard positive carbonate/igneous lens (NOT soft gas!)
+                    }
+                    raw.set(il, xl, z, v);
+                    // Mild realistic coherence variation (still salt-free!)
+                    coh.set(il, xl, z, 0.72 + 0.18 * ((il * 7 + xl * 5 + z * 3) % 10) as f32 / 10.0);
+                }
+            }
+        }
+
+        let salts = detect_salt_diapirs(&raw, Some(&coh), Some(&dip_mag), &survey, 25, 3, 1, 1);
+        assert_eq!(
+            salts.len(),
+            0,
+            "salt-free clastic volume MUST NOT emit fabricated salt diapirs: {:?}",
+            salts.iter().map(|(_, s)| &s.summary).collect::<Vec<_>>()
+        );
+
+        let gas = detect_gas_dhi_anomalies(&raw, None, None, &survey, 2.0, 12, 4, 10, 10);
+        assert_eq!(
+            gas.len(),
+            0,
+            "regional flat hard coal bed & localized hard positive lens MUST NOT be mislabeled as Gas DHI: {:?}",
+            gas.iter().map(|(_, s)| &s.summary).collect::<Vec<_>>()
+        );
+
+        // When `include_hard_lithology = true`, localized hard anomaly is honestly tagged as Amplitude Anomaly, NOT Gas Show
+        let mut ctx = DhiDetectContext::default();
+        ctx.include_hard_lithology = true;
+        let lith = detect_gas_dhi_anomalies_gated(&raw, None, None, &ctx, &survey, 2.0, 12, 4, 10, 10);
+        assert!(
+            lith.iter().all(|(_, s)| s.kind != "Gas Show"),
+            "hard positive lithology must never be typed as Gas Show"
+        );
+    }
+
+    #[test]
+    fn closure_detector_separates_nan_dropout_from_real_fault_and_traces_concave_outline() {
+        let survey = test_survey(28, 28, 40);
+        let mut h = Horizon3D::new("TopSand", 28, 28, [0.2, 0.9, 0.5, 1.0]);
+        for il in 0..28 {
+            for xl in 0..28 {
+                let di = il as f32 - 14.0;
+                let dx = xl as f32 - 14.0;
+                let r2 = di * di + dx * dx;
+                h.set(il, xl, 22.0 - 9.0 * (-r2 / 42.0).exp());
+            }
+        }
+        // Punch a non-fault NaN dropout right next to the crest (NO faults supplied!)
+        h.set(14, 17, f32::NAN);
+        h.set(15, 17, f32::NAN);
+        let res = detect_horizon_closures_with_faults(&h, &[], &survey, 1.5, 10, 2, 1);
+        assert_eq!(res.len(), 1);
+        assert!(
+            !res[0].1.summary.contains("Fault-Bounded"),
+            "random non-fault NaN dropout must NOT be mislabeled as Fault-Bounded Closure: {}",
+            res[0].1.summary
+        );
+        assert!(
+            res[0].1.summary.contains("ms·km²"),
+            "TimeMs closure must report honest time-volume units: {}",
+            res[0].1.summary
+        );
     }
 }

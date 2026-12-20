@@ -54,10 +54,11 @@ impl DisplaySupport {
     }
 }
 
-/// Display mode for a horizontal `Map2D` window (Z-Slice, Spectral RGB, Horizon Attribute, Isopach, or Stratal).
+/// Display mode for a horizontal `Map2D` window (Z-Slice, Horizon Structure, Spectral RGB, Horizon Attribute, Isopach, or Stratal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Map2DMode {
     ZSlice,
+    HorizonStructure,
     SpectralRgb,
     HorizonProbeRgb,
     HorizonRms,
@@ -70,6 +71,7 @@ impl Map2DMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::ZSlice => "Z-Slice",
+            Self::HorizonStructure => "Structure",
             Self::SpectralRgb => "GSD RGB",
             Self::HorizonProbeRgb => "Probe RGB",
             Self::HorizonRms => "Hor RMS",

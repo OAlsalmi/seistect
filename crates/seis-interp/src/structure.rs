@@ -292,6 +292,80 @@ impl GeologicalStructure {
     }
 }
 
+/// Single navigable evidence beat inside a [`StoryChapter`].
+///
+/// Clicking a beat in SeisTect jumps the 3D/2D canvas to `focus_grid` / `slice_axis`, spotlights
+/// `linked_structure_names`, and displays quantitative oracle evidence + alternative hypotheses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryBeat {
+    pub id: String,
+    pub title: String,
+    pub claim: String,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub oracle_verified: bool,
+    #[serde(default)]
+    pub focus_grid: [usize; 3],
+    #[serde(default)]
+    pub slice_axis: Option<String>,
+    #[serde(default)]
+    pub linked_structure_names: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<EvidenceItem>,
+    #[serde(default)]
+    pub probe_image_path: Option<String>,
+    #[serde(default)]
+    pub alternative_hypotheses: Vec<String>,
+}
+
+/// Logical chapter inside a [`GeologicalStory`] (e.g. Data Audit, Structural Framework,
+/// Chronostratigraphy, Traps & Fluids, Uncertainties).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryChapter {
+    pub id: String,
+    pub heading: String,
+    /// e.g. `"data_audit"`, `"structure"`, `"stratigraphy"`, `"traps_fluids"`, `"uncertainties"`.
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub narrative: String,
+    #[serde(default)]
+    pub beats: Vec<StoryBeat>,
+}
+
+/// First-class, evidence-grounded, interactive geological narrative for a seismic survey.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeologicalStory {
+    pub title: String,
+    #[serde(default)]
+    pub executive_summary: String,
+    #[serde(default)]
+    pub data_quality_caveats: Vec<String>,
+    #[serde(default)]
+    pub chapters: Vec<StoryChapter>,
+    #[serde(default)]
+    pub framework_oracle_score: Option<f32>,
+    #[serde(default)]
+    pub framework_oracle_passed: Option<bool>,
+    #[serde(default)]
+    pub updated_by: String,
+}
+
+impl GeologicalStory {
+    pub fn total_beats(&self) -> usize {
+        self.chapters.iter().map(|c| c.beats.len()).sum()
+    }
+
+    pub fn verified_beats(&self) -> usize {
+        self.chapters
+            .iter()
+            .flat_map(|c| c.beats.iter())
+            .filter(|b| b.oracle_verified)
+            .count()
+    }
+}
+
 /// Workspace-level seismic synthesis connecting interpreted structures into a geological conclusion.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeologicalSynthesis {
@@ -307,6 +381,9 @@ pub struct GeologicalSynthesis {
     pub recommended_next_steps: Vec<String>,
     #[serde(default)]
     pub updated_by: String,
+    /// Structured, multi-chapter, evidence-linked geological story with navigable Story Beats.
+    #[serde(default)]
+    pub story: Option<GeologicalStory>,
 }
 
 /// Visual rendering emphasis for a geometry object under active canvas spotlighting.
@@ -828,9 +905,9 @@ pub fn seismic_structure_scan(
                     max: body.bbox_max,
                 },
             ],
-            evidence: vec![EvidenceItem {
-                kind: format!("Seismic ({})", params.volume_label),
-                summary: format!(
+            evidence: vec![EvidenceItem::detector(
+                format!("Seismic ({})", params.volume_label),
+                format!(
                     "{} vox · GRV {:.2}M m³ · Contrast {:.2}σ · Mean {:.3} · Peak {:.3}",
                     body.voxels.len(),
                     body.gross_rock_volume_m3 / 1e6,
@@ -838,9 +915,8 @@ pub fn seismic_structure_scan(
                     body.mean_value,
                     body.peak_value
                 ),
-                metric_value: Some(body.snr),
-                artifact_path: None,
-            }],
+                Some(body.snr),
+            )],
             related_structures: Vec::new(),
             provenance: prov.clone(),
         };

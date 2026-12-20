@@ -36,6 +36,7 @@ pub struct BackendBenchmark {
 struct OpSliceCacheKey {
     volume_gen: u64,
     registry_ver: u64,
+    backend: seis_ops::BackendKind,
     op_id: String,
     params_hash: u64,
     axis: SliceAxis,
@@ -106,6 +107,11 @@ impl AttributeEngine {
         self.invalidate();
     }
 
+    pub fn set_backend_arc(&mut self, backend: Arc<dyn ComputeBackend>) {
+        self.backend = backend;
+        self.invalidate();
+    }
+
     /// Call whenever the active seismic volume is replaced.
     pub fn invalidate(&mut self) {
         self.volume_gen = self.volume_gen.wrapping_add(1);
@@ -142,6 +148,7 @@ impl AttributeEngine {
         let key = OpSliceCacheKey {
             volume_gen: self.volume_gen,
             registry_ver: registry.version(),
+            backend: kernel.backend_kind(),
             op_id: kernel.descriptor().id.0.clone(),
             params_hash: resolved.canonical_hash(),
             axis,

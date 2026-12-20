@@ -242,12 +242,11 @@ pub fn try_load_f3_dataset_from(workspace_root: Option<&Path>) -> Option<LoadedF
         "Separates overlying prograding Eridanos clinoforms from lower Miocene polygonal-faulted shales."
             .to_string();
     st_mmu.attach_member(GeometryRef::Horizon(hor_mmu.name.clone()));
-    st_mmu.evidence.push(EvidenceItem {
-        kind: "Horizon".into(),
-        summary: format!("{mmu_picks} MPE-tracked traces"),
-        metric_value: Some(mmu_picks as f32),
-        artifact_path: None,
-    });
+    st_mmu.evidence.push(EvidenceItem::detector(
+        "Horizon",
+        format!("{mmu_picks} MPE-tracked traces"),
+        Some(mmu_picks as f32),
+    ));
 
     let mut st_chalk = GeologicalStructure::new(
         2,
@@ -327,6 +326,7 @@ pub fn try_load_f3_dataset_from(workspace_root: Option<&Path>) -> Option<LoadedF
             "Run Sweetness & Spectral RGB to delineate Gas Shows and channelized clinoform sands.".into(),
         ],
         updated_by: "SeisTect Starter F3 Synthesis".to_string(),
+        story: None,
     };
 
     let header_text = format!(

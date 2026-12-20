@@ -102,6 +102,185 @@ impl FaultGridMesh {
         }
         segs
     }
+
+    /// Intersect this continuous 3D fault mesh with a vertical Inline plane `il_target`, returning
+    /// 2D line segments `([xl0, z0], [xl1, z1])`.
+    pub fn slice_at_inline(&self, il_target: f32) -> Vec<([f32; 2], [f32; 2])> {
+        let mut segs = Vec::new();
+        for tri in self.triangles() {
+            if let Some((a, b)) = intersect_triangle_plane_axis(&tri, 0, il_target) {
+                segs.push(([a[1], a[2]], [b[1], b[2]]));
+            }
+        }
+        segs
+    }
+
+    /// Intersect this continuous 3D fault mesh with a vertical Crossline plane `xl_target`, returning
+    /// 2D line segments `([il0, z0], [il1, z1])`.
+    pub fn slice_at_crossline(&self, xl_target: f32) -> Vec<([f32; 2], [f32; 2])> {
+        let mut segs = Vec::new();
+        for tri in self.triangles() {
+            if let Some((a, b)) = intersect_triangle_plane_axis(&tri, 1, xl_target) {
+                segs.push(([a[0], a[2]], [b[0], b[2]]));
+            }
+        }
+        segs
+    }
+
+    /// Intersect this continuous 3D fault mesh with any orthogonal slice plane (`Inline`, `Crossline`,
+    /// or `ZSlice`), returning exact 3D grid-space segments `([il0, xl0, z0], [il1, xl1, z1])`.
+    pub fn slice_at_plane_3d(
+        &self,
+        axis: seis_core::SliceAxis,
+        target: f32,
+    ) -> Vec<([f32; 3], [f32; 3])> {
+        let axis_idx = match axis {
+            seis_core::SliceAxis::Inline => 0,
+            seis_core::SliceAxis::Crossline => 1,
+            seis_core::SliceAxis::ZSlice => 2,
+        };
+        let mut segs = Vec::new();
+        for tri in self.triangles() {
+            if let Some(seg) = intersect_triangle_plane_axis(&tri, axis_idx, target) {
+                segs.push(seg);
+            }
+        }
+        segs
+    }
+}
+
+/// Chain unordered 2D line segments (e.g. triangle-plane slice segments) into continuous polylines
+/// so 2D paths and 3D tubes render smoothly without breaks or miter artifacts.
+pub fn chain_2d_segments(segs: &[([f32; 2], [f32; 2])], eps: f32) -> Vec<Vec<[f32; 2]>> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let eps2 = eps.max(1e-5) * eps.max(1e-5);
+    let mut used = vec![false; segs.len()];
+    let mut chains: Vec<Vec<[f32; 2]>> = Vec::new();
+
+    for i in 0..segs.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (a, b) = segs[i];
+        let mut chain = vec![a, b];
+
+        // Extend forward from chain tail
+        loop {
+            let tail = *chain.last().unwrap();
+            let mut found: Option<(usize, [f32; 2])> = None;
+            let mut best_d2 = eps2;
+            for (j, &(p, q)) in segs.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                let dp = (p[0] - tail[0]).powi(2) + (p[1] - tail[1]).powi(2);
+                if dp <= best_d2 {
+                    best_d2 = dp;
+                    found = Some((j, q));
+                }
+                let dq = (q[0] - tail[0]).powi(2) + (q[1] - tail[1]).powi(2);
+                if dq <= best_d2 {
+                    best_d2 = dq;
+                    found = Some((j, p));
+                }
+            }
+            if let Some((j, next_pt)) = found {
+                used[j] = true;
+                chain.push(next_pt);
+            } else {
+                break;
+            }
+        }
+
+        // Extend backward from chain head
+        chain.reverse();
+        loop {
+            let tail = *chain.last().unwrap();
+            let mut found: Option<(usize, [f32; 2])> = None;
+            let mut best_d2 = eps2;
+            for (j, &(p, q)) in segs.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                let dp = (p[0] - tail[0]).powi(2) + (p[1] - tail[1]).powi(2);
+                if dp <= best_d2 {
+                    best_d2 = dp;
+                    found = Some((j, q));
+                }
+                let dq = (q[0] - tail[0]).powi(2) + (q[1] - tail[1]).powi(2);
+                if dq <= best_d2 {
+                    best_d2 = dq;
+                    found = Some((j, p));
+                }
+            }
+            if let Some((j, next_pt)) = found {
+                used[j] = true;
+                chain.push(next_pt);
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        chains.push(chain);
+    }
+    chains
+}
+
+/// Chain unordered 3D grid segments into continuous 3D polylines.
+pub fn chain_3d_segments(segs: &[([f32; 3], [f32; 3])], eps: f32) -> Vec<Vec<[f32; 3]>> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let eps2 = eps.max(1e-5) * eps.max(1e-5);
+    let mut used = vec![false; segs.len()];
+    let mut chains: Vec<Vec<[f32; 3]>> = Vec::new();
+    let dist2 = |u: [f32; 3], v: [f32; 3]| -> f32 {
+        (u[0] - v[0]).powi(2) + (u[1] - v[1]).powi(2) + (u[2] - v[2]).powi(2)
+    };
+
+    for i in 0..segs.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (a, b) = segs[i];
+        let mut chain = vec![a, b];
+
+        for _pass in 0..2 {
+            loop {
+                let tail = *chain.last().unwrap();
+                let mut found: Option<(usize, [f32; 3])> = None;
+                let mut best_d2 = eps2;
+                for (j, &(p, q)) in segs.iter().enumerate() {
+                    if used[j] {
+                        continue;
+                    }
+                    let dp = dist2(p, tail);
+                    if dp <= best_d2 {
+                        best_d2 = dp;
+                        found = Some((j, q));
+                    }
+                    let dq = dist2(q, tail);
+                    if dq <= best_d2 {
+                        best_d2 = dq;
+                        found = Some((j, p));
+                    }
+                }
+                if let Some((j, next_pt)) = found {
+                    used[j] = true;
+                    chain.push(next_pt);
+                } else {
+                    break;
+                }
+            }
+            chain.reverse();
+        }
+        chains.push(chain);
+    }
+    chains
 }
 
 /// Quantitative 3D Fault-Plane × Horizon intersection & heave/throw summary.
@@ -428,6 +607,306 @@ impl FaultBarrierField {
         }
         false
     }
+
+    /// Returns `true` if segment `a -> b` crosses a continuous 2D fault segment OR passes through
+    /// any rasterized barrier wall cell (including tear cliffs and endpoint `b`).
+    /// Used by 13-point biharmonic gridding and line-of-sight interpolation so stencils cannot
+    /// leap across 1-cell-wide fault walls.
+    pub fn segment_blocked(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        if self.segment_crosses_fault(a, b) {
+            return true;
+        }
+        let di = b[0] - a[0];
+        let dx = b[1] - a[1];
+        let steps = (di.abs().max(dx.abs()) * 2.0).ceil().max(1.0) as usize;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let il = (a[0] + di * t).round();
+            let xl = (a[1] + dx * t).round();
+            if il >= 0.0 && xl >= 0.0 && self.is_wall(il as usize, xl as usize) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 3D triangle belonging to an interpreted [`FaultSurface`] in grid space `(il, xl, z)`.
+#[derive(Debug, Clone, Copy)]
+struct FaultTri3D {
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    z_min: f32,
+    z_max: f32,
+    fault_idx: usize,
+}
+
+/// Dynamic 3D spatial-grid fault barrier that tests horizon tracking steps `(il0, xl0, z0) ->
+/// (il1, xl1, z1)` against exact 3D lofted [`FaultGridMesh`] triangles at the live tracked Z.
+///
+/// Unlike static 2D barriers sliced at a single seed elevation, dipping faults shift laterally
+/// with Z; this structure blocks crossings accurately at every depth and identifies the exact
+/// fault index that terminated a horizon pick (`TerminationKind::FaultCutoff`).
+#[derive(Debug, Clone)]
+pub struct DynamicFaultBarrier3D {
+    pub n_il: usize,
+    pub n_xl: usize,
+    pub fault_names: Vec<String>,
+    tris: Vec<FaultTri3D>,
+    /// Per-cell triangle index lists (`n_il * n_xl`) for $O(1)$ local queries.
+    cell_tris: Vec<Vec<u32>>,
+}
+
+impl DynamicFaultBarrier3D {
+    pub fn from_faults(n_il: usize, n_xl: usize, faults: &[FaultSurface]) -> Self {
+        let mut tris: Vec<FaultTri3D> = Vec::new();
+        let mut cell_tris: Vec<Vec<u32>> = vec![Vec::new(); n_il.saturating_mul(n_xl)];
+        let fault_names: Vec<String> = faults.iter().map(|f| f.name.clone()).collect();
+        if n_il == 0 || n_xl == 0 || faults.is_empty() {
+            return Self {
+                n_il,
+                n_xl,
+                fault_names,
+                tris,
+                cell_tris,
+            };
+        }
+
+        let mut push_tri = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], fault_idx: usize| {
+            let z_min = p0[2].min(p1[2]).min(p2[2]);
+            let z_max = p0[2].max(p1[2]).max(p2[2]);
+            let il_min = (p0[0].min(p1[0]).min(p2[0]).floor() as isize - 1).clamp(0, n_il as isize - 1) as usize;
+            let il_max = (p0[0].max(p1[0]).max(p2[0]).ceil() as isize + 1).clamp(0, n_il as isize - 1) as usize;
+            let xl_min = (p0[1].min(p1[1]).min(p2[1]).floor() as isize - 1).clamp(0, n_xl as isize - 1) as usize;
+            let xl_max = (p0[1].max(p1[1]).max(p2[1]).ceil() as isize + 1).clamp(0, n_xl as isize - 1) as usize;
+            let tid = tris.len() as u32;
+            tris.push(FaultTri3D {
+                p0,
+                p1,
+                p2,
+                z_min,
+                z_max,
+                fault_idx,
+            });
+            for il in il_min..=il_max {
+                for xl in xl_min..=xl_max {
+                    cell_tris[il * n_xl + xl].push(tid);
+                }
+            }
+        };
+
+        for (fi, flt) in faults.iter().enumerate() {
+            if !flt.visible {
+                continue;
+            }
+            if let Some(mesh) = flt.build_grid_mesh(6, 20) {
+                if mesh.cols >= 2 {
+                    for tri in mesh.triangles() {
+                        push_tri(tri[0], tri[1], tri[2], fi);
+                    }
+                } else {
+                    // Single-stick fault: extrude a thin 0.5-cell ribbon perpendicular to stick XY
+                    // so 3D ray intersection reliably detects crossings along the picked stick.
+                    for stick in &flt.sticks {
+                        for w in stick.points.windows(2) {
+                            let d_il = w[1][0] - w[0][0];
+                            let d_xl = w[1][1] - w[0][1];
+                            let len = d_il.hypot(d_xl);
+                            let (off_i, off_x) = if len > 1e-3 {
+                                (-d_xl / len * 0.45, d_il / len * 0.45)
+                            } else {
+                                (0.45, 0.0)
+                            };
+                            let a0 = [w[0][0] - off_i, w[0][1] - off_x, w[0][2]];
+                            let a1 = [w[0][0] + off_i, w[0][1] + off_x, w[0][2]];
+                            let b0 = [w[1][0] - off_i, w[1][1] - off_x, w[1][2]];
+                            let b1 = [w[1][0] + off_i, w[1][1] + off_x, w[1][2]];
+                            push_tri(a0, a1, b1, fi);
+                            push_tri(a0, b1, b0, fi);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            n_il,
+            n_xl,
+            fault_names,
+            tris,
+            cell_tris,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tris.is_empty()
+    }
+
+    #[inline]
+    pub fn fault_name(&self, fault_idx: usize) -> &str {
+        self.fault_names
+            .get(fault_idx)
+            .map(String::as_str)
+            .unwrap_or("Fault")
+    }
+
+    /// Test whether a 3D tracking step `a -> b` crosses or lands inside a 3D fault surface.
+    /// Returns `Some(fault_idx)` for the first intersected fault.
+    pub fn segment_crosses_fault_3d(&self, a: [f32; 3], b: [f32; 3]) -> Option<usize> {
+        if self.tris.is_empty() {
+            return None;
+        }
+        let z_lo = a[2].min(b[2]) - 0.75;
+        let z_hi = a[2].max(b[2]) + 0.75;
+        let z_mid = 0.5 * (a[2] + b[2]);
+        let il_a = (a[0].round() as isize).clamp(0, self.n_il as isize - 1) as usize;
+        let xl_a = (a[1].round() as isize).clamp(0, self.n_xl as isize - 1) as usize;
+        let il_b = (b[0].round() as isize).clamp(0, self.n_il as isize - 1) as usize;
+        let xl_b = (b[1].round() as isize).clamp(0, self.n_xl as isize - 1) as usize;
+
+        let cells = [
+            il_a * self.n_xl + xl_a,
+            il_b * self.n_xl + xl_b,
+        ];
+        for (ci, &cell) in cells.iter().enumerate() {
+            if ci == 1 && cell == cells[0] {
+                continue;
+            }
+            for &tid in &self.cell_tris[cell] {
+                let tri = &self.tris[tid as usize];
+                if tri.z_max < z_lo || tri.z_min > z_hi {
+                    continue;
+                }
+                // 1. Exact 3D Möller–Trumbore segment-triangle intersection
+                if segment_intersects_triangle_3d(a, b, tri.p0, tri.p1, tri.p2) {
+                    return Some(tri.fault_idx);
+                }
+                // 2. Horizontal slice intersection at z_mid / b[2] to catch near-grazing steps
+                for &z_eval in &[z_mid, b[2]] {
+                    if let Some((p, q)) = intersect_triangle_plane_z(&[tri.p0, tri.p1, tri.p2], z_eval) {
+                        if segments_intersect_2d([a[0], a[1]], [b[0], b[1]], p, q) {
+                            return Some(tri.fault_idx);
+                        }
+                        if point_to_segment_dist_2d([b[0], b[1]], p, q) <= 0.35 {
+                            return Some(tri.fault_idx);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Find the nearest 3D fault surface within `max_dist_cells` horizontally at `(il, xl, z)`.
+    pub fn nearest_fault_at(
+        &self,
+        il: f32,
+        xl: f32,
+        z: f32,
+        max_dist_cells: f32,
+    ) -> Option<(usize, f32)> {
+        if self.tris.is_empty() {
+            return None;
+        }
+        let rad = max_dist_cells.ceil().max(1.0) as isize;
+        let ci = il.round() as isize;
+        let cx = xl.round() as isize;
+        let mut best: Option<(usize, f32)> = None;
+        for di in -rad..=rad {
+            let qi = ci + di;
+            if qi < 0 || qi >= self.n_il as isize {
+                continue;
+            }
+            for dx in -rad..=rad {
+                let qx = cx + dx;
+                if qx < 0 || qx >= self.n_xl as isize {
+                    continue;
+                }
+                for &tid in &self.cell_tris[qi as usize * self.n_xl + qx as usize] {
+                    let tri = &self.tris[tid as usize];
+                    if z < tri.z_min - 1.5 || z > tri.z_max + 1.5 {
+                        continue;
+                    }
+                    let z_clamped = z.clamp(tri.z_min, tri.z_max);
+                    if let Some((p, q)) =
+                        intersect_triangle_plane_z(&[tri.p0, tri.p1, tri.p2], z_clamped)
+                    {
+                        let d = point_to_segment_dist_2d([il, xl], p, q);
+                        if d <= max_dist_cells && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((tri.fault_idx, d));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+#[inline]
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Exact Möller–Trumbore 3D line-segment vs triangle intersection (`t in [0, 1]`).
+fn segment_intersects_triangle_3d(
+    a: [f32; 3],
+    b: [f32; 3],
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+) -> bool {
+    let dir = sub3(b, a);
+    let e1 = sub3(v1, v0);
+    let e2 = sub3(v2, v0);
+    let pvec = cross3(dir, e2);
+    let det = dot3(e1, pvec);
+    if det.abs() < 1e-7 {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = sub3(a, v0);
+    let u = dot3(tvec, pvec) * inv_det;
+    if !(-1e-4..=1.0 + 1e-4).contains(&u) {
+        return false;
+    }
+    let qvec = cross3(tvec, e1);
+    let v = dot3(dir, qvec) * inv_det;
+    if v < -1e-4 || u + v > 1.0 + 1e-4 {
+        return false;
+    }
+    let t = dot3(e2, qvec) * inv_det;
+    (-1e-4..=1.0 + 1e-4).contains(&t)
+}
+
+#[inline]
+fn point_to_segment_dist_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-8 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / len2).clamp(0.0, 1.0);
+    let proj_x = a[0] + t * vx;
+    let proj_y = a[1] + t * vy;
+    (p[0] - proj_x).hypot(p[1] - proj_y)
 }
 
 /// Rasterize continuous 3D triangulated `FaultSurface` meshes (plus optional sharp horizon tear
@@ -561,6 +1040,8 @@ pub fn build_continuous_fault_barriers(
                 }
                 let mut min_nb = f32::INFINITY;
                 let mut max_nb = f32::NEG_INFINITY;
+                let mut adj_steps = [0.0f32; 40];
+                let mut step_cnt = 0usize;
                 for di in -2isize..=2 {
                     let ni = il as isize + di;
                     if ni < 0 || ni >= n_il as isize {
@@ -571,15 +1052,44 @@ pub fn build_continuous_fault_barriers(
                         if nx < 0 || nx >= n_xl as isize {
                             continue;
                         }
-                        let v = z_grid[ni as usize * n_xl + nx as usize];
+                        let niu = ni as usize;
+                        let nxu = nx as usize;
+                        let v = z_grid[niu * n_xl + nxu];
                         if v.is_finite() {
                             min_nb = min_nb.min(v);
                             max_nb = max_nb.max(v);
+                            // Measure smooth local bed slope from adjacent picked pairs so steep
+                            // continuous dipping beds are NOT misclassified as fault tear cliffs.
+                            if niu + 1 < n_il && di < 2 && step_cnt < adj_steps.len() {
+                                let v_next = z_grid[(niu + 1) * n_xl + nxu];
+                                if v_next.is_finite() {
+                                    adj_steps[step_cnt] = (v_next - v).abs();
+                                    step_cnt += 1;
+                                }
+                            }
+                            if nxu + 1 < n_xl && dx < 2 && step_cnt < adj_steps.len() {
+                                let v_next = z_grid[niu * n_xl + (nxu + 1)];
+                                if v_next.is_finite() {
+                                    adj_steps[step_cnt] = (v_next - v).abs();
+                                    step_cnt += 1;
+                                }
+                            }
                         }
                     }
                 }
-                if max_nb - min_nb > tear_lim {
-                    wall[idx] = true;
+                if min_nb.is_finite() && max_nb.is_finite() {
+                    let med_step = if step_cnt > 0 {
+                        adj_steps[..step_cnt].sort_by(|a, b| a.total_cmp(b));
+                        adj_steps[step_cnt / 2]
+                    } else {
+                        0.0
+                    };
+                    // Subtract expected smooth elevation change across a 4-cell window at local dip.
+                    let expected_smooth_span = 4.0 * med_step;
+                    let excess_jump = (max_nb - min_nb) - expected_smooth_span;
+                    if excess_jump > tear_lim {
+                        wall[idx] = true;
+                    }
                 }
             }
         }
@@ -893,23 +1403,35 @@ fn local_horizon_z_near(
     None
 }
 
-fn intersect_triangle_plane_z(tri: &[[f32; 3]; 3], z: f32) -> Option<([f32; 2], [f32; 2])> {
-    let mut hits = [[0.0f32; 2]; 3];
+fn intersect_triangle_plane_axis(
+    tri: &[[f32; 3]; 3],
+    axis: usize,
+    val: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut hits = [[0.0f32; 3]; 3];
     let mut cnt = 0usize;
     for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
         let a = tri[i];
         let b = tri[j];
-        let da = a[2] - z;
-        let db = b[2] - z;
+        let da = a[axis] - val;
+        let db = b[axis] - val;
         if (da <= 0.0 && db >= 0.0) || (da >= 0.0 && db <= 0.0) {
             let denom = (db - da).abs();
             if denom < 1e-6 {
                 continue;
             }
             let t = (da.abs() / denom).clamp(0.0, 1.0);
-            let pt = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-            let dup = (0..cnt)
-                .any(|k| (hits[k][0] - pt[0]).hypot(hits[k][1] - pt[1]) < 1e-4);
+            let pt = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+            let dup = (0..cnt).any(|k| {
+                let dx = hits[k][0] - pt[0];
+                let dy = hits[k][1] - pt[1];
+                let dz = hits[k][2] - pt[2];
+                dx * dx + dy * dy + dz * dz < 1e-8
+            });
             if !dup && cnt < 3 {
                 hits[cnt] = pt;
                 cnt += 1;
@@ -921,6 +1443,11 @@ fn intersect_triangle_plane_z(tri: &[[f32; 3]; 3], z: f32) -> Option<([f32; 2], 
     } else {
         None
     }
+}
+
+fn intersect_triangle_plane_z(tri: &[[f32; 3]; 3], z: f32) -> Option<([f32; 2], [f32; 2])> {
+    let (a, b) = intersect_triangle_plane_axis(tri, 2, z)?;
+    Some(([a[0], a[1]], [b[0], b[1]]))
 }
 
 /// 2D closed segment intersection test (proper or touching).

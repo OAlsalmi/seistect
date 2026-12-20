@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use seis_core::{ColormapPreset, SurvInfo};
 use seis_interp::{
-    FaultSurface, Geobody3D, GeologicalHypothesis, Horizon3D, Polygon3D, WellBore,
+    FaultSurface, Geobody3D, GeologicalHypothesis, GeologicalStructure, GeologicalSynthesis,
+    Horizon3D, HorizonOracleReport, PointSet3D, Polygon3D, RgtOracleReport, WellBore,
+    WellTieReport,
 };
 use seis_io::{VolumeEntry, VolumeId, VolumeRegistry, VolumeRole, VolumeStore};
 use seis_ops::{OperatorId, SafetyTier, StreamedVolumeOutput};
@@ -19,8 +21,10 @@ pub struct WorkspaceReadView {
     pub horizons: Vec<Horizon3D>,
     pub faults: Vec<FaultSurface>,
     pub polygons: Vec<Polygon3D>,
+    pub point_sets: Vec<PointSet3D>,
     pub wells: Vec<WellBore>,
     pub geobodies: Vec<Geobody3D>,
+    pub structures: Vec<GeologicalStructure>,
     pub active_horizon: usize,
     pub active_fault: usize,
 }
@@ -46,11 +50,31 @@ impl WorkspaceReadView {
             horizons,
             faults,
             polygons,
+            point_sets: Vec::new(),
             wells,
             geobodies,
+            structures: Vec::new(),
             active_horizon,
             active_fault,
         }
+    }
+
+    pub fn with_structures(mut self, structures: Vec<GeologicalStructure>) -> Self {
+        self.structures = structures;
+        self
+    }
+
+    pub fn with_point_sets(mut self, point_sets: Vec<PointSet3D>) -> Self {
+        self.point_sets = point_sets;
+        self
+    }
+
+    pub fn next_structure_id(&self) -> usize {
+        self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn next_geobody_id(&self) -> usize {
+        self.geobodies.iter().map(|g| g.id).max().unwrap_or(0) + 1
     }
 
     pub fn volume_by_id(&self, id: VolumeId) -> Option<&VolumeEntry> {
@@ -152,6 +176,10 @@ pub struct UiCommitHints {
     pub toast_message: Option<String>,
     /// Optional canvas HUD completion badge text.
     pub canvas_summary: Option<String>,
+    /// Optional: open/focus a Wheeler Chronostratigraphic tab after commit.
+    pub open_wheeler_tab: bool,
+    /// Optional: make newly upserted faults/geobodies/polygons visible in the active tab.
+    pub reveal_new_interp_objects: bool,
 }
 
 /// Atomic commit bundle returned by every Tier-1 or Tier-2 [`crate::Operator`] execution.
@@ -167,9 +195,15 @@ pub struct WorkspaceDelta {
     pub upsert_horizons: Vec<Horizon3D>,
     pub upsert_faults: Vec<FaultSurface>,
     pub upsert_polygons: Vec<Polygon3D>,
+    pub upsert_point_sets: Vec<PointSet3D>,
     pub replace_geobodies: Option<Vec<Geobody3D>>,
     pub upsert_geobodies: Vec<Geobody3D>,
     pub replace_hypotheses: Option<Vec<GeologicalHypothesis>>,
+    pub upsert_structures: Vec<GeologicalStructure>,
+    pub update_synthesis: Option<GeologicalSynthesis>,
+    pub horizon_oracle: Option<HorizonOracleReport>,
+    pub well_tie_oracle: Option<WellTieReport>,
+    pub rgt_oracle: Option<RgtOracleReport>,
     pub ui_hints: UiCommitHints,
     pub report_json: serde_json::Value,
     pub provenance_summary: String,
@@ -190,9 +224,15 @@ impl WorkspaceDelta {
             upsert_horizons: Vec::new(),
             upsert_faults: Vec::new(),
             upsert_polygons: Vec::new(),
+            upsert_point_sets: Vec::new(),
             replace_geobodies: None,
             upsert_geobodies: Vec::new(),
             replace_hypotheses: None,
+            upsert_structures: Vec::new(),
+            update_synthesis: None,
+            horizon_oracle: None,
+            well_tie_oracle: None,
+            rgt_oracle: None,
             ui_hints: UiCommitHints::default(),
             report_json: serde_json::json!({ "ok": true }),
             provenance_summary: String::new(),
@@ -216,6 +256,10 @@ impl WorkspaceDelta {
         !self.upsert_polygons.is_empty()
     }
 
+    pub fn has_point_set_changes(&self) -> bool {
+        !self.upsert_point_sets.is_empty()
+    }
+
     pub fn has_geobody_changes(&self) -> bool {
         self.replace_geobodies.is_some() || !self.upsert_geobodies.is_empty()
     }
@@ -224,13 +268,19 @@ impl WorkspaceDelta {
         self.replace_hypotheses.is_some()
     }
 
+    pub fn has_structure_changes(&self) -> bool {
+        !self.upsert_structures.is_empty() || self.update_synthesis.is_some()
+    }
+
     pub fn has_any_domain_mutation(&self) -> bool {
         self.has_volume_changes()
             || self.has_horizon_changes()
             || self.has_fault_changes()
             || self.has_polygon_changes()
+            || self.has_point_set_changes()
             || self.has_geobody_changes()
             || self.has_hypothesis_changes()
+            || self.has_structure_changes()
     }
 
     pub fn needs_undo_snapshot(&self) -> bool {
@@ -240,7 +290,9 @@ impl WorkspaceDelta {
         ) && (self.has_horizon_changes()
             || self.has_fault_changes()
             || self.has_polygon_changes()
+            || self.has_point_set_changes()
             || self.has_geobody_changes()
-            || self.has_hypothesis_changes())
+            || self.has_hypothesis_changes()
+            || self.has_structure_changes())
     }
 }
