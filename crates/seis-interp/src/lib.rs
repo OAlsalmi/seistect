@@ -63,9 +63,10 @@ pub use oracles::{
     verify_slice_parameter_stability, verify_stratigraphic_framework_oracle,
 };
 pub use mesh::{
-    InterpLineVertex, InterpMeshVertex, InterpSceneGeometry, MeshBuildOptions,
+    InterpLineVertex, InterpMeshCache, InterpMeshVertex, InterpSceneGeometry, MeshBuildOptions,
     build_interp_geometry, build_interp_geometry_full, build_interp_geometry_highlighted,
-    build_interp_geometry_studio, build_interp_geometry_with_geobodies, grid_to_scene,
+    build_interp_geometry_studio, build_interp_geometry_with_geobodies,
+    build_slice_intersections_geometry, grid_to_scene,
 };
 pub use pointset::{PickPoint3D, PointSet3D, generate_synthetic_pointsets};
 pub use polygon::{

@@ -42,6 +42,7 @@ pub enum Icon {
     Pin,
     Polygon,
     GridBox,
+    Search,
 }
 
 /// Render a vector icon at `size_px` in the given `0xRRGGBB` color.
@@ -547,6 +548,19 @@ pub fn icon(kind: Icon, size_px: f32, color: u32) -> AnyElement {
                             );
                             stroke_poly(&[(0.50, 0.14), (0.50, 0.86)], false, window);
                             stroke_poly(&[(0.14, 0.50), (0.86, 0.50)], false, window);
+                        }
+                        Icon::Search => {
+                            // Magnifying glass lens + diagonal handle
+                            let mut ring = [(0.0f32, 0.0f32); 12];
+                            let cx = 0.43f32;
+                            let cy = 0.43f32;
+                            let r = 0.27f32;
+                            for (i, slot) in ring.iter_mut().enumerate() {
+                                let a = (i as f32) * std::f32::consts::TAU / 12.0;
+                                *slot = (cx + r * a.cos(), cy + r * a.sin());
+                            }
+                            stroke_poly(&ring, true, window);
+                            stroke_poly(&[(0.63, 0.63), (0.86, 0.86)], false, window);
                         }
                     }
                 },

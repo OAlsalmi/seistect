@@ -19,6 +19,45 @@ use crate::theme::{
 };
 use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
+/// Configure `CONDA_PREFIX` and `MODULAR_HOME` on `cmd` when `mojo_bin` lives inside a
+/// Pixi/Conda environment (`<env>/bin/mojo` with `<env>/share/max`). Without `MODULAR_HOME`,
+/// Mojo 1.1+ cannot locate `std.mojoc` or CompilerRT when launched outside an activated shell.
+pub fn configure_mojo_env(cmd: &mut Command, mojo_bin: &Path) {
+    if let Some(bin_dir) = mojo_bin.parent()
+        && let Some(env_root) = bin_dir.parent()
+    {
+        let share_max = env_root.join("share/max");
+        if share_max.is_dir() {
+            cmd.env("CONDA_PREFIX", env_root);
+            cmd.env("MODULAR_HOME", share_max);
+        }
+    }
+}
+
+/// Locate a prebuilt Pure-Mojo Plugin ABI v3 shared library (`mojo/libseis_mojo_v3.so`)
+/// for automatic zero-click mounting at workstation startup.
+pub fn detect_prebuilt_mojo_v3_plugin() -> Option<PathBuf> {
+    if let Ok(env_so) = std::env::var("SEISTECT_MOJO_PLUGIN") {
+        let p = PathBuf::from(env_so.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let asset = resolve_mojo_asset("mojo/libseis_mojo_v3.so");
+    if asset.is_file() {
+        return Some(asset);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("libseis_mojo_v3.so");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
 /// Locate the `mojo` CLI on PATH, in standard Modular / Pixi / Magic directories,
 /// or in the sibling `../flattener/.pixi/envs/default/bin/mojo` workspace environment.
 pub fn detect_mojo_cli() -> Option<PathBuf> {
@@ -30,6 +69,9 @@ pub fn detect_mojo_cli() -> Option<PathBuf> {
         return Some(PathBuf::from("mojo"));
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_cli) = std::env::var("MOJO_CLI") {
+        candidates.push(PathBuf::from(env_cli));
+    }
     if let Ok(cwd) = std::env::current_dir()
         && let Some(parent) = cwd.parent()
     {
@@ -43,13 +85,12 @@ pub fn detect_mojo_cli() -> Option<PathBuf> {
         candidates.push(PathBuf::from(format!("{home}/.local/bin/mojo")));
     }
     for p in candidates {
-        if p.exists()
-            && Command::new(&p)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        {
-            return Some(p);
+        if p.exists() {
+            let mut cmd = Command::new(&p);
+            configure_mojo_env(&mut cmd, &p);
+            if cmd.arg("--version").output().is_ok_and(|o| o.status.success()) {
+                return Some(p);
+            }
         }
     }
     None
@@ -273,14 +314,25 @@ impl SeisWorkstation {
         let out_bg = out_so.clone();
         std::thread::spawn(move || {
             let mut cmd = Command::new(&mojo_bin);
+            configure_mojo_env(&mut cmd, &mojo_bin);
             cmd.args(["build", "--emit", "shared-lib"]);
             if let Some(inc_dir) = src_bg.parent().filter(|p| !p.as_os_str().is_empty()) {
                 cmd.arg("-I").arg(inc_dir);
             }
             cmd.arg(&src_bg).arg("-o").arg(&out_bg);
-            let res = match cmd.output()
-            {
-                Ok(out) if out.status.success() => Ok(out_bg),
+            let res = match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    // Persist default plugin build into `mojo/libseis_mojo_v3.so` for future auto-mount
+                    if src_bg
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n == "seis_kernels_v3.mojo")
+                        && let Some(dir) = src_bg.parent()
+                    {
+                        let _ = std::fs::copy(&out_bg, dir.join("libseis_mojo_v3.so"));
+                    }
+                    Ok(out_bg)
+                }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     let stdout = String::from_utf8_lossy(&out.stdout);

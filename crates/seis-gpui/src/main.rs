@@ -128,6 +128,7 @@ impl Render for SeisWorkstation {
             || self.dirty_zslice
             || self.dirty_extra_slices
             || self.dirty_interp
+            || self.dirty_slice_interp
             || self.dirty_geom
         {
             self.mark_frame_dirty();
@@ -147,8 +148,8 @@ impl Render for SeisWorkstation {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus_handle);
-                    if this.tree_search_focused {
-                        this.tree_search_focused = false;
+                    if this.is_tree_search_focused() {
+                        this.clear_tree_search_focus();
                         cx.notify();
                     }
                 }),
@@ -201,8 +202,8 @@ impl Render for SeisWorkstation {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 window.focus(&this.focus_handle);
-                                if this.tree_search_focused {
-                                    this.tree_search_focused = false;
+                                if this.is_tree_search_focused() {
+                                    this.clear_tree_search_focus();
                                     cx.notify();
                                 }
                             }),
@@ -276,8 +277,8 @@ impl Render for SeisWorkstation {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 window.focus(&this.focus_handle);
-                                if this.tree_search_focused {
-                                    this.tree_search_focused = false;
+                                if this.is_tree_search_focused() {
+                                    this.clear_tree_search_focus();
                                     cx.notify();
                                 }
                             }),
@@ -704,8 +705,12 @@ impl Render for SeisWorkstation {
                     }
                     "r" => {
                         this.camera.reset_isometric();
-                        this.sync_camera_to_active_3d_tab();
+                        this.sync_camera_to_3d_tabs();
                         this.mark_frame_dirty();
+                        cx.notify();
+                    }
+                    "f" => {
+                        this.toggle_flattened_view();
                         cx.notify();
                     }
                     "m" => {
@@ -776,8 +781,8 @@ impl Render for SeisWorkstation {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             window.focus(&this.focus_handle);
-                            if this.tree_search_focused {
-                                this.tree_search_focused = false;
+                            if this.is_tree_search_focused() {
+                                this.clear_tree_search_focus();
                                 cx.notify();
                             }
                         }),

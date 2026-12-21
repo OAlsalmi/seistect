@@ -42,23 +42,37 @@ pub struct DipVolumeSet {
     pub chaos: VolumeBrick,
 }
 
-/// Separable 3D box filter smoothing (2 passes approximate a Gaussian cleanly and run in O(N)).
-pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize) -> VolumeBrick {
-    let n_il = src.layout.n_il;
-    let n_xl = src.layout.n_xl;
-    let n_z = src.layout.n_z;
+/// Lightweight 3-cube slope & planarity output from 3D Gradient Structure Tensor analysis
+/// (used by memory-bounded flattening pipelines that do not need azimuth/chaos).
+#[derive(Debug, Clone)]
+pub struct SlopeVolumeSet {
+    pub dip_il: VolumeBrick,
+    pub dip_xl: VolumeBrick,
+    pub planarity: VolumeBrick,
+}
 
-    // Pass 1: Z smoothing per trace (parallel over IL*XL traces)
-    let mut tmp_z = VolumeBrick::zeros(n_il, n_xl, n_z);
+/// In-place separable 3D box smooth reusing a single caller-supplied scratch brick (`tmp`).
+/// Cuts transient smoothing RAM from 4× bricks down to 1× brick!
+pub(crate) fn smooth_brick_separable_inplace(
+    buf: &mut VolumeBrick,
+    tmp: &mut VolumeBrick,
+    r_xy: usize,
+    r_z: usize,
+) {
+    let n_il = buf.layout.n_il;
+    let n_xl = buf.layout.n_xl;
+    let n_z = buf.layout.n_z;
+    let stride_il = n_xl * n_z;
+
+    // Pass 1: Z smoothing (buf -> tmp)
     if r_z == 0 || n_z <= 1 {
-        tmp_z.data.copy_from_slice(&src.data);
+        tmp.data.copy_from_slice(&buf.data);
     } else {
-        tmp_z
-            .data
+        tmp.data
             .par_chunks_mut(n_z)
             .enumerate()
             .for_each(|(trace_idx, dst)| {
-                let s = &src.data[trace_idx * n_z..(trace_idx + 1) * n_z];
+                let s = &buf.data[trace_idx * n_z..(trace_idx + 1) * n_z];
                 let mut acc = 0.0f32;
                 let mut cnt = 0usize;
                 let init_hi = r_z.min(n_z - 1);
@@ -82,23 +96,22 @@ pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize)
     }
 
     if r_xy == 0 || (n_il <= 1 && n_xl <= 1) {
-        return tmp_z;
+        std::mem::swap(&mut buf.data, &mut tmp.data);
+        return;
     }
 
-    // Pass 2: XL smoothing per inline
-    let mut tmp_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
-    let stride_il = n_xl * n_z;
-    tmp_xl
-        .data
+    // Pass 2: XL smoothing (tmp -> buf)
+    buf.data
         .par_chunks_mut(stride_il)
         .enumerate()
         .for_each(|(il, dst_il)| {
-            let src_il = &tmp_z.data[il * stride_il..(il + 1) * stride_il];
+            let src_il = &tmp.data[il * stride_il..(il + 1) * stride_il];
             for xl in 0..n_xl {
                 let lo = xl.saturating_sub(r_xy);
                 let hi = (xl + r_xy).min(n_xl - 1);
                 let inv = 1.0 / ((hi - lo + 1) as f32);
                 let dst = &mut dst_il[xl * n_z..(xl + 1) * n_z];
+                dst.fill(0.0);
                 for x in lo..=hi {
                     let s = &src_il[x * n_z..(x + 1) * n_z];
                     for z in 0..n_z {
@@ -111,17 +124,17 @@ pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize)
             }
         });
 
-    // Pass 3: IL smoothing
-    let mut out = VolumeBrick::zeros(n_il, n_xl, n_z);
-    out.data
+    // Pass 3: IL smoothing (buf -> tmp, then swap back into buf)
+    tmp.data
         .par_chunks_mut(stride_il)
         .enumerate()
         .for_each(|(il, dst_il)| {
             let lo = il.saturating_sub(r_xy);
             let hi = (il + r_xy).min(n_il - 1);
             let inv = 1.0 / ((hi - lo + 1) as f32);
+            dst_il.fill(0.0);
             for i in lo..=hi {
-                let s = &tmp_xl.data[i * stride_il..(i + 1) * stride_il];
+                let s = &buf.data[i * stride_il..(i + 1) * stride_il];
                 for (d, &sv) in dst_il.iter_mut().zip(s.iter()) {
                     *d += sv;
                 }
@@ -130,6 +143,14 @@ pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize)
                 *v *= inv;
             }
         });
+    std::mem::swap(&mut buf.data, &mut tmp.data);
+}
+
+/// Separable 3D box filter smoothing (2 passes approximate a Gaussian cleanly and run in O(N)).
+pub(crate) fn smooth_brick_separable(src: &VolumeBrick, r_xy: usize, r_z: usize) -> VolumeBrick {
+    let mut out = src.clone();
+    let mut tmp = VolumeBrick::zeros(src.layout.n_il, src.layout.n_xl, src.layout.n_z);
+    smooth_brick_separable_inplace(&mut out, &mut tmp, r_xy, r_z);
     out
 }
 
@@ -228,15 +249,24 @@ fn principal_eigen_3x3(
     ([vx as f32, vy as f32, vz as f32], l1, l2, l3)
 }
 
-/// Compute 3D reflector dip (`dip_il`, `dip_xl`, `dip_magnitude`), `azimuth_deg`, and
-/// structure-tensor `coherence` across a 3D seismic cube using the Gradient Structure Tensor.
-pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> DipVolumeSet {
+/// Compute smoothed 6-component structure tensor `(s_ii, s_xx, s_zz, s_ix, s_iz, s_xz)` in-place
+/// with zero duplicate slab buffers (peak = 7 bricks total instead of 17 bricks!).
+fn compute_smoothed_tensor_components(
+    brick: &VolumeBrick,
+    cfg: &DipConfig,
+) -> (
+    VolumeBrick,
+    VolumeBrick,
+    VolumeBrick,
+    VolumeBrick,
+    VolumeBrick,
+    VolumeBrick,
+) {
     let n_il = brick.layout.n_il;
     let n_xl = brick.layout.n_xl;
     let n_z = brick.layout.n_z;
     let stride_il = n_xl * n_z;
 
-    // 1. Compute 3D central-difference gradients (gi, gx, gz) and outer-product components.
     let mut j_ii = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut j_xx = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut j_zz = VolumeBrick::zeros(n_il, n_xl, n_z);
@@ -244,21 +274,19 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
     let mut j_iz = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut j_xz = VolumeBrick::zeros(n_il, n_xl, n_z);
 
-    let total = brick.layout.len();
-    // Compute per-inline slabs in parallel
-    let slabs: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_il)
-        .into_par_iter()
-        .map(|il| {
+    // 1. Write gradient outer-products directly into j_* per inline slab (zero duplicate `slabs` Vec!).
+    j_ii.data
+        .par_chunks_mut(stride_il)
+        .zip(j_xx.data.par_chunks_mut(stride_il))
+        .zip(j_zz.data.par_chunks_mut(stride_il))
+        .zip(j_ix.data.par_chunks_mut(stride_il))
+        .zip(j_iz.data.par_chunks_mut(stride_il))
+        .zip(j_xz.data.par_chunks_mut(stride_il))
+        .enumerate()
+        .for_each(|(il, (((((sii, sxx), szz), six), siz), sxz))| {
             let im = il.saturating_sub(1);
             let ip = (il + 1).min(n_il - 1);
             let di_scale = if ip > im { 1.0 / (ip - im) as f32 } else { 0.0 };
-
-            let mut sii = vec![0.0f32; stride_il];
-            let mut sxx = vec![0.0f32; stride_il];
-            let mut szz = vec![0.0f32; stride_il];
-            let mut six = vec![0.0f32; stride_il];
-            let mut siz = vec![0.0f32; stride_il];
-            let mut sxz = vec![0.0f32; stride_il];
 
             for xl in 0..n_xl {
                 let xm = xl.saturating_sub(1);
@@ -290,53 +318,83 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
                     sxz[idx] = gx * gz;
                 }
             }
-            (sii, sxx, szz, six, siz, sxz)
-        })
-        .collect();
+        });
 
-    for (il, (sii, sxx, szz, six, siz, sxz)) in slabs.into_iter().enumerate() {
-        let off = il * stride_il;
-        j_ii.data[off..off + stride_il].copy_from_slice(&sii);
-        j_xx.data[off..off + stride_il].copy_from_slice(&sxx);
-        j_zz.data[off..off + stride_il].copy_from_slice(&szz);
-        j_ix.data[off..off + stride_il].copy_from_slice(&six);
-        j_iz.data[off..off + stride_il].copy_from_slice(&siz);
-        j_xz.data[off..off + stride_il].copy_from_slice(&sxz);
+    // 2. Smooth each component in-place using ONE shared scratch brick (2 passes -> Gaussian-like).
+    let mut tmp = VolumeBrick::zeros(n_il, n_xl, n_z);
+    for _ in 0..2 {
+        smooth_brick_separable_inplace(&mut j_ii, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
+        smooth_brick_separable_inplace(&mut j_xx, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
+        smooth_brick_separable_inplace(&mut j_zz, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
+        smooth_brick_separable_inplace(&mut j_ix, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
+        smooth_brick_separable_inplace(&mut j_iz, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
+        smooth_brick_separable_inplace(&mut j_xz, &mut tmp, cfg.smooth_xy, cfg.smooth_z);
     }
+    drop(tmp);
 
-    // 2. Smooth tensor components (two box passes -> smooth Gaussian-like window).
-    let s_ii = smooth_brick_separable(
-        &smooth_brick_separable(&j_ii, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
-    let s_xx = smooth_brick_separable(
-        &smooth_brick_separable(&j_xx, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
-    let s_zz = smooth_brick_separable(
-        &smooth_brick_separable(&j_zz, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
-    let s_ix = smooth_brick_separable(
-        &smooth_brick_separable(&j_ix, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
-    let s_iz = smooth_brick_separable(
-        &smooth_brick_separable(&j_iz, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
-    let s_xz = smooth_brick_separable(
-        &smooth_brick_separable(&j_xz, cfg.smooth_xy, cfg.smooth_z),
-        cfg.smooth_xy,
-        cfg.smooth_z,
-    );
+    (j_ii, j_xx, j_zz, j_ix, j_iz, j_xz)
+}
 
-    // 3. Eigendecompose every voxel in parallel.
+/// Compute memory-minimal 3D local slopes (`dip_il`, `dip_xl`) and `planarity` on a brick.
+pub fn compute_structure_tensor_slopes_brick(
+    brick: &VolumeBrick,
+    cfg: &DipConfig,
+) -> SlopeVolumeSet {
+    let n_il = brick.layout.n_il;
+    let n_xl = brick.layout.n_xl;
+    let n_z = brick.layout.n_z;
+    let (s_ii, s_xx, s_zz, s_ix, s_iz, s_xz) = compute_smoothed_tensor_components(brick, cfg);
+
+    let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let mut planarity = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let max_dip = cfg.max_dip.max(0.1);
+
+    dip_il
+        .data
+        .par_iter_mut()
+        .zip(dip_xl.data.par_iter_mut())
+        .zip(planarity.data.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((o_il, o_xl), o_pl))| {
+            let ([vi, vx, vz], l1, l2, _l3) = principal_eigen_3x3(
+                s_ii.data[i],
+                s_xx.data[i],
+                s_zz.data[i],
+                s_ix.data[i],
+                s_iz.data[i],
+                s_xz.data[i],
+            );
+            let denom = if vz.abs() < 1e-4 {
+                if vz >= 0.0 { 1e-4 } else { -1e-4 }
+            } else {
+                vz
+            };
+            *o_il = (-vi / denom).clamp(-max_dip, max_dip);
+            *o_xl = (-vx / denom).clamp(-max_dip, max_dip);
+            *o_pl = ((l1 - l2) / (l1 + l2 + 1e-12)).clamp(0.0, 1.0);
+        });
+
+    SlopeVolumeSet {
+        dip_il,
+        dip_xl,
+        planarity,
+    }
+}
+
+/// Compute 3D reflector dip (`dip_il`, `dip_xl`, `dip_magnitude`), `azimuth_deg`, and
+/// structure-tensor `coherence` across a 3D seismic cube using the Gradient Structure Tensor.
+///
+/// Writes directly into output buffers in-place (eliminating the previous 13×–25× duplicate
+/// slab/tuple allocations).
+pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> DipVolumeSet {
+    let n_il = brick.layout.n_il;
+    let n_xl = brick.layout.n_xl;
+    let n_z = brick.layout.n_z;
+
+    let (s_ii, s_xx, s_zz, s_ix, s_iz, s_xz) = compute_smoothed_tensor_components(brick, cfg);
+
+    // Eigendecompose every voxel directly into output buffers in parallel (zero `results` Vec!).
     let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
     let mut dip_magnitude = VolumeBrick::zeros(n_il, n_xl, n_z);
@@ -345,9 +403,16 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
     let mut chaos = VolumeBrick::zeros(n_il, n_xl, n_z);
 
     let max_dip = cfg.max_dip.max(0.1);
-    let results: Vec<(f32, f32, f32, f32, f32, f32)> = (0..total)
-        .into_par_iter()
-        .map(|i| {
+    dip_il
+        .data
+        .par_iter_mut()
+        .zip(dip_xl.data.par_iter_mut())
+        .zip(dip_magnitude.data.par_iter_mut())
+        .zip(azimuth_deg.data.par_iter_mut())
+        .zip(coherence.data.par_iter_mut())
+        .zip(chaos.data.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (((((o_il, o_xl), o_mag), o_azi), o_coh), o_ch))| {
             let ([vi, vx, vz], l1, l2, l3) = principal_eigen_3x3(
                 s_ii.data[i],
                 s_xx.data[i],
@@ -361,25 +426,15 @@ pub fn compute_structure_tensor_dip(brick: &VolumeBrick, cfg: &DipConfig) -> Dip
             } else {
                 vz
             };
-            // Reflector surface satisfies vi*di + vx*dx + vz*dz = 0 -> dz/di = -vi/vz
             let dil = (-vi / denom).clamp(-max_dip, max_dip);
             let dxl = (-vx / denom).clamp(-max_dip, max_dip);
-            let mag = (dil * dil + dxl * dxl).sqrt();
-            let azi = dxl.atan2(dil).to_degrees();
-            let coh = ((l1 - l2) / (l1 + l2 + 1e-12)).clamp(0.0, 1.0);
-            let ch = (1.0 - (l1 - l2) / (l1 + l3 + 1e-12)).clamp(0.0, 1.0);
-            (dil, dxl, mag, azi, coh, ch)
-        })
-        .collect();
-
-    for (i, (dil, dxl, mag, azi, coh, ch)) in results.into_iter().enumerate() {
-        dip_il.data[i] = dil;
-        dip_xl.data[i] = dxl;
-        dip_magnitude.data[i] = mag;
-        azimuth_deg.data[i] = azi;
-        coherence.data[i] = coh;
-        chaos.data[i] = ch;
-    }
+            *o_il = dil;
+            *o_xl = dxl;
+            *o_mag = (dil * dil + dxl * dxl).sqrt();
+            *o_azi = dxl.atan2(dil).to_degrees();
+            *o_coh = ((l1 - l2) / (l1 + l2 + 1e-12)).clamp(0.0, 1.0);
+            *o_ch = (1.0 - (l1 - l2) / (l1 + l3 + 1e-12)).clamp(0.0, 1.0);
+        });
 
     DipVolumeSet {
         dip_il,

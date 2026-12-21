@@ -347,6 +347,35 @@ impl SeisWorkstation {
             self.last_rgt_oracle = Some(rep);
         }
 
+        // Track the newest Flattened + RGT methodology pair and update flattener completion log!
+        let mut new_flat_id = None;
+        let mut new_rgt_id = None;
+        for (_, id, role, _, _, _) in &inserted_vols {
+            match *role {
+                seis_io::VolumeRole::Flattened => new_flat_id = Some(*id),
+                seis_io::VolumeRole::RelativeGeologicTime => new_rgt_id = Some(*id),
+                _ => {}
+            }
+        }
+        if let Some(fid) = new_flat_id {
+            self.active_flattened_volume_id = Some(fid);
+        }
+        if let Some(rid) = new_rgt_id {
+            self.active_rgt_volume_id = Some(rid);
+            self.wheeler_cache_key = None;
+            for cache in self.tab_caches.values_mut() {
+                cache.wheeler_cache_key = None;
+            }
+        }
+        if matches!(
+            delta.operator_id.as_str(),
+            "seis.rgt.multi_horizon_rgt"
+                | "seis.rgt.build_horizon_rgt"
+                | "seis.rgt.unflatten_volume"
+        ) {
+            self.flattener_log = delta.provenance_summary.clone();
+        }
+
         // Apply UI focus / selection hints cleanly.
         let mut activated_vol = false;
         if !inserted_vols.is_empty() {

@@ -302,4 +302,70 @@ mod tests {
             "expected crisp visible 3D contour lines across sloped horizon, got only {strong_diff_px} modulated pixels"
         );
     }
+
+    #[test]
+    fn headless_3d_dynamic_slice_interp_uploads_reuses_and_clears_independently() {
+        let Ok(mut renderer) = crate::HeadlessSeismicRenderer::new() else {
+            return;
+        };
+        let n = [0.0, 1.0, 0.0];
+        let static_verts = [
+            crate::MeshVertex { pos: [-0.4, 0.0, -0.4], normal: n, color: [0.85, 0.72, 0.2, 1.0] },
+            crate::MeshVertex { pos: [ 0.4, 0.0, -0.4], normal: n, color: [0.85, 0.72, 0.2, 1.0] },
+            crate::MeshVertex { pos: [ 0.4, 0.0,  0.4], normal: n, color: [0.85, 0.72, 0.2, 1.0] },
+            crate::MeshVertex { pos: [-0.4, 0.0,  0.4], normal: n, color: [0.85, 0.72, 0.2, 1.0] },
+        ];
+        renderer.upload_interp_geometry(&static_verts, &[0, 1, 2, 0, 2, 3], &[]);
+
+        let mut cam = crate::OrbitCamera::default();
+        cam.view_top_down();
+        cam.distance = 1.6;
+        let params = crate::RenderFrameParams {
+            camera: cam,
+            show_inline: false,
+            show_crossline: false,
+            show_zslice: false,
+            show_bbox: false,
+            smooth_interp: true,
+            highlighted_slice: None,
+            highlighted_extra_slice: None,
+            primary_mapper: seis_core::ColorMapper::default(),
+            overlay_mapper: seis_core::ColorMapper::default(),
+            overlay_enabled: false,
+            volume: crate::VolumeRenderParams::default(),
+            show_horizon_contours: false,
+            contour_opacity: 0.0,
+            contour_spacing_world_y: 0.04,
+            contour_origin_world_y: 0.0,
+            background: [0.04, 0.05, 0.08],
+        };
+
+        let (_, _, base_bgra, _) = renderer.render_bgra(128, 128, &params);
+
+        let dyn_verts_a = [
+            crate::MeshVertex { pos: [-0.25, 0.02, -0.25], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [ 0.05, 0.02, -0.25], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [ 0.05, 0.02,  0.05], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [-0.25, 0.02,  0.05], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+        ];
+        renderer.upload_slice_interp_geometry(&dyn_verts_a, &[0, 1, 2, 0, 2, 3], &[]);
+        let (_, _, with_dyn_a, _) = renderer.render_bgra(128, 128, &params);
+        assert_ne!(base_bgra, with_dyn_a, "dynamic slice-interp mesh must visibly render");
+
+        // Re-upload same-sized dynamic buffer in-place at a shifted position
+        let dyn_verts_b = [
+            crate::MeshVertex { pos: [0.05, 0.02, 0.05], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [0.35, 0.02, 0.05], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [0.35, 0.02, 0.35], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+            crate::MeshVertex { pos: [0.05, 0.02, 0.35], normal: n, color: [0.1, 0.95, 1.0, 1.0] },
+        ];
+        renderer.upload_slice_interp_geometry(&dyn_verts_b, &[0, 1, 2, 0, 2, 3], &[]);
+        let (_, _, with_dyn_b, _) = renderer.render_bgra(128, 128, &params);
+        assert_ne!(with_dyn_a, with_dyn_b, "reused dynamic slice-interp buffer must update pixels");
+
+        // Clearing dynamic slice-interp restores exact static-only image
+        renderer.upload_slice_interp_geometry(&[], &[], &[]);
+        let (_, _, cleared_bgra, _) = renderer.render_bgra(128, 128, &params);
+        assert_eq!(base_bgra, cleared_bgra, "clearing dynamic slice-interp must preserve static mesh");
+    }
 }

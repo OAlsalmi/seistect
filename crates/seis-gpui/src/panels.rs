@@ -27,6 +27,8 @@ impl SeisWorkstation {
     /// All modules (`Home`, `Seismic Interpretation`, `Attributes`, `Flattening & RGT`,
     /// `Wells & Logs`, `Mojo & Kernels`, `Agent & Discovery`) live on the Top Ribbon.
     pub fn render_input_tree_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let any_open = self.any_tree_group_open();
+        let solo_mode = self.tree_accordion_solo;
         div()
             .w(px(self.sidebar_width))
             .flex_shrink_0()
@@ -39,57 +41,125 @@ impl SeisWorkstation {
             .child(
                 div()
                     .h(px(30.))
-                    .px(px(10.))
+                    .px(px(8.))
                     .bg(c(BG_HEADER))
                     .border_b_1()
                     .border_color(c(BORDER_SUBTLE))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(5.))
+                            .overflow_hidden()
                             .child(icon(Icon::Tree, 12.5, ACCENT_ZSLICE))
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child("LAYERS & STRUCTURES"),
+                                    .child("PROJECT TREE"),
                             ),
                     )
                     .child(
                         div()
-                            .id("input-tree-hide")
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(c(BG_HOVER)))
-                            .cursor_pointer()
-                            .text_size(px(10.))
-                            .text_color(c(TEXT_MUTED))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sidebar_open = false;
-                                    this.mark_frame_dirty();
-                                    cx.notify();
-                                }),
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("input-tree-toggle-all-acc")
+                                    .px(px(5.))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_all_tree_groups_open(!any_open);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if any_open { "Collapse" } else { "Expand" }),
                             )
-                            .child("✕"),
+                            .child(
+                                div()
+                                    .id("input-tree-solo-acc")
+                                    .px(px(4.5))
+                                    .py(px(1.5))
+                                    .rounded(px(4.))
+                                    .bg(if solo_mode {
+                                        c(ACCENT_BLUE)
+                                    } else {
+                                        c(BG_CONTROL)
+                                    })
+                                    .hover(move |s| {
+                                        if solo_mode {
+                                            s.bg(c(ACCENT_BLUE))
+                                        } else {
+                                            s.bg(c(BG_HOVER))
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if solo_mode {
+                                        rgb(0xffffff)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.tree_accordion_solo = !this.tree_accordion_solo;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Solo"),
+                            )
+                            .child(
+                                div()
+                                    .id("input-tree-hide")
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sidebar_open = false;
+                                            this.mark_frame_dirty();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
                     ),
             )
+            .child(self.render_tree_pinned_controls(cx))
             .child(
                 div()
                     .id("sidebar-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .p(px(10.))
+                    .p(px(8.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(6.))
                     .child(self.render_tab_object_tree(cx)),
             )
             .into_any_element()
@@ -677,7 +747,7 @@ impl SeisWorkstation {
                     if let Some(h) = self.horizons.get(hi) {
                         let hname = h.name.clone();
                         let hname_ask = h.name.clone();
-                        let picks = h.pick_count();
+                        let picks = self.horizon_cached_stats(hi).0;
                         let cmode_lbl = h.effective_color_mode().label();
                         let h_card = card("SELECTED HORIZON")
                             .child(
@@ -1763,7 +1833,7 @@ impl SeisWorkstation {
     fn render_tab_interpret(&self, cx: &mut Context<Self>) -> AnyElement {
         let hor = self.horizons.get(self.active_horizon);
         let hor_vis = hor.is_some_and(|h| h.visible);
-        let hor_picks = hor.map(|h| h.pick_count()).unwrap_or(0);
+        let hor_picks = self.horizon_cached_stats(self.active_horizon).0;
         let hor_name = hor
             .map(|h| h.name.clone())
             .unwrap_or_else(|| "Horizon-1".into());

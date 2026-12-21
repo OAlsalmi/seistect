@@ -7,7 +7,6 @@ use gpui::{
 };
 use seis_core::TrcKeyZSampling;
 use seis_interp::extract_geobodies;
-use seis_io::VolumeRole;
 
 use crate::icons::{Icon, icon};
 use crate::state::SeisWorkstation;
@@ -761,19 +760,18 @@ impl SeisWorkstation {
                 launched += 1;
             }
         }
-        if self
-            .volumes
-            .get_by_role(VolumeRole::RelativeGeologicTime)
-            .is_some()
-        {
+        if let Some(rgt_e) = self.active_rgt_entry() {
+            let rgt_id = rgt_e.meta.id.0;
+            let rgt_name = rgt_e.meta.name.clone();
             let req = seis_runtime::OperatorRequest::new("seis.qc.verify_rgt")
+                .with_input("rgt", seis_runtime::InputBinding::Volume { id: rgt_id })
                 .with_backend_policy(self.op_backend_policy);
             if self
                 .submit_operator_job(
                     req,
                     seis_runtime::JobOrigin::UserUi,
                     None,
-                    Some("RGT Oracle QC".into()),
+                    Some(format!("RGT Oracle QC ({rgt_name})")),
                     cx,
                 )
                 .is_ok()

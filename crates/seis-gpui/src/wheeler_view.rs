@@ -8,7 +8,6 @@ use gpui::{
 };
 use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis};
-use seis_io::VolumeRole;
 
 use crate::icons::{Icon, icon};
 use crate::state::{RibbonTab, SeisWorkstation};
@@ -99,10 +98,7 @@ impl SeisWorkstation {
         let survey = self.volume.survey().clone();
         let slice_idx = self.slice_index(axis);
 
-        let rgt_entry = self
-            .volumes
-            .get_by_role(VolumeRole::RelativeGeologicTime)
-            .cloned();
+        let rgt_entry = self.active_rgt_entry().cloned();
         let has_rgt = rgt_entry.is_some();
 
         let cmap_tag = match self.wheeler_cmap {
@@ -157,12 +153,19 @@ impl SeisWorkstation {
                         }
                     }
                     let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
-                    let span_lbl = format!(
-                        "RGT {:.0}..{:.0} {}",
+                    let rgt_lbl = seis_io::flattening_set_short_label(&rgt_e.meta.name);
+                    let rgt_phys = seis_interp::detect_rgt_is_physical(
                         rmin,
                         rmax,
-                        survey.z_domain.unit_label()
+                        &survey,
+                        seis_interp::RgtUnitsMode::Auto,
                     );
+                    let unit_lbl = if rgt_phys {
+                        survey.z_domain.unit_label()
+                    } else {
+                        "idx"
+                    };
+                    let span_lbl = format!("{rgt_lbl} · RGT {:.0}..{:.0} {unit_lbl}", rmin, rmax);
                     let values_tuple = (w, n_gt, vals, rmin, rmax);
                     let cache = self.tab_cache_mut(tab_id_u64);
                     cache.wheeler_image = Some(ri.clone());

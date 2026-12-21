@@ -16,7 +16,9 @@ pub use project::{
 };
 pub use random_line::{RandomLineSection, extract_random_line};
 pub use registry::{
-    SharedVolume, VolumeBacking, VolumeEntry, VolumeId, VolumeMeta, VolumeRegistry, VolumeRole,
+    FlatteningSet, SharedVolume, VolumeBacking, VolumeEntry, VolumeId, VolumeMeta, VolumeRegistry,
+    VolumeRole, collect_flattening_sets, find_paired_flattened_in, find_paired_rgt_in,
+    flattening_set_short_label, rgt_pair_key,
 };
 pub use segy::{
     SegyBinaryHeader, SegyBrickedImportResult, SegyError, SegyHeaderMapping, SegyImportResult,

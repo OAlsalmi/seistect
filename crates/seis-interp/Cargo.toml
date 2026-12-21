@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 glam.workspace = true
+rayon.workspace = true
 seis-core.workspace = true
 seis-io.workspace = true
 seis-ops.workspace = true

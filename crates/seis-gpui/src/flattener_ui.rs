@@ -1,18 +1,12 @@
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::Duration;
+use std::path::PathBuf;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_core::{SurvInfo, VolumeBrick};
-use seis_interp::Horizon3D;
-use seis_io::InMemoryVolume;
+use seis_interp::{Horizon3D, RgtTransformMapper, RgtUnitsMode, TransformDirection};
+use seis_io::{InMemoryVolume, VolumeEntry, VolumeId, VolumeRole};
 use serde::{Deserialize, Serialize};
 
 use crate::icons::{Icon, icon};
@@ -26,22 +20,29 @@ use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenMethod {
+    /// Hale (2010) / Wu & Hale (2015) global dip-integrated PCG RGT solver (Pure Mojo ABI v3).
     HaleSlope,
+    /// Wu et al. (2022) multi-pass iterative global RGT solver (Pure Mojo ABI v3).
     Wu2022Iterative,
+    /// Regular single-horizon out-of-core surface flattening (`seis.rgt.build_horizon_rgt`).
+    HorizonSurface,
 }
 
 impl FlattenMethod {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::HaleSlope => "hale",
-            Self::Wu2022Iterative => "wu2022",
+            Self::HaleSlope => "hale_wu2015",
+            Self::Wu2022Iterative => "wu2022_iterative",
+            Self::HorizonSurface => "horizon_surface",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::HaleSlope => "Hale (Slope · Fast)",
-            Self::Wu2022Iterative => "Wu 2022 (Slope + DTW)",
+            Self::HaleSlope => "Wu & Hale (PCG)",
+            Self::Wu2022Iterative => "Wu 2022 (Iter)",
+            Self::HorizonSurface => "Surface (1-Hor)",
         }
     }
 }
@@ -54,19 +55,28 @@ pub enum FlattenBackend {
 }
 
 impl FlattenBackend {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mojo => "mojo",
-            Self::Gpu => "gpu",
-            Self::Numpy => "numpy",
+            Self::Gpu => "auto",
+            Self::Numpy => "rust",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mojo => "Mojo CPU",
-            Self::Gpu => "GPU (HIP)",
-            Self::Numpy => "NumPy",
+            Self::Mojo => "Pure Mojo ABI v3",
+            Self::Gpu => "Auto Fastest",
+            Self::Numpy => "Rust Streaming",
+        }
+    }
+
+    pub fn to_policy(self) -> seis_ops::BackendPolicy {
+        match self {
+            Self::Mojo => seis_ops::BackendPolicy::PreferMojo,
+            Self::Gpu => seis_ops::BackendPolicy::AutoFastest,
+            Self::Numpy => seis_ops::BackendPolicy::Force(seis_ops::BackendKind::RustCpu),
         }
     }
 }
@@ -78,6 +88,14 @@ pub enum FlattenDisplayMode {
     Rgt,
 }
 
+fn default_solver_ram_mb() -> usize {
+    1024
+}
+
+fn default_cg_iters() -> usize {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlattenerParams {
     pub method: FlattenMethod,
@@ -87,6 +105,10 @@ pub struct FlattenerParams {
     pub wu_niter: usize,
     pub lam: f32,
     pub use_active_horizon_barrier: bool,
+    #[serde(default = "default_solver_ram_mb")]
+    pub max_solver_ram_mb: usize,
+    #[serde(default = "default_cg_iters")]
+    pub cg_iters: usize,
 }
 
 impl Default for FlattenerParams {
@@ -97,8 +119,10 @@ impl Default for FlattenerParams {
             sigma1: 6.0,
             sigma2: 6.0,
             wu_niter: 2,
-            lam: 0.01,
+            lam: 0.85,
             use_active_horizon_barrier: false,
+            max_solver_ram_mb: default_solver_ram_mb(),
+            cg_iters: default_cg_iters(),
         }
     }
 }
@@ -125,413 +149,395 @@ pub struct FlattenerArtifacts {
     pub metrics: FlattenerMetrics,
 }
 
-#[derive(Serialize)]
-struct BridgeConfig {
-    n_il: usize,
-    n_xl: usize,
-    n_z: usize,
-    input_f32: String,
-    output_dir: String,
-    flattener_src: String,
-    method: String,
-    backend: String,
-    sigma1: f32,
-    sigma2: f32,
-    niter: usize,
-    lam: f32,
-    barrier_horizon_f32: Option<String>,
-}
-
-/// Locate the user's `flattener` project Python executable (Pixi env with Mojo + NumPy + SciPy).
+/// Kept for backward-compatible workspace initialization; the native Pure-Mojo ABI v3 pipeline
+/// runs directly in-process with zero Python dependency.
 pub fn detect_flattener_python() -> Option<(PathBuf, PathBuf)> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(env_dir) = std::env::var("FLATTENER_DIR") {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(parent) = cwd.parent()
-    {
-        dirs.push(parent.join("flattener"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(format!("{home}/Projects/flattener")));
-    }
-    for dir in dirs {
-        let py = dir.join(".pixi/envs/default/bin/python");
-        let src = dir.join("src");
-        if py.exists() && src.join("flattener").exists() {
-            return Some((py, src));
-        }
-    }
     None
 }
 
-fn locate_bridge_script() -> PathBuf {
-    let direct = PathBuf::from("scripts/run_flattener.py");
-    if direct.exists() {
-        return direct;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            let cand = ancestor.join("scripts/run_flattener.py");
-            if cand.exists() {
-                return cand;
-            }
-        }
-    }
-    direct
-}
-
-fn read_f32_brick(path: &Path, n_il: usize, n_xl: usize, n_z: usize) -> Result<VolumeBrick, String> {
-    let expected = n_il * n_xl * n_z * 4;
-    let mut raw = Vec::with_capacity(expected);
-    File::open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if raw.len() != expected {
-        return Err(format!(
-            "unexpected size for {}: got {} bytes, expected {}",
-            path.display(),
-            raw.len(),
-            expected
-        ));
-    }
-    let mut vals = Vec::with_capacity(n_il * n_xl * n_z);
-    for chunk in raw.chunks_exact(4) {
-        vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Ok(VolumeBrick::from_vec(n_il, n_xl, n_z, vals))
-}
-
-fn write_f32_slice(path: &Path, data: &[f32]) -> Result<(), String> {
-    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut bytes = Vec::with_capacity(data.len() * 4);
-    for &v in data {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    f.write_all(&bytes)
-        .map_err(|e| format!("write {}: {e}", path.display()))
-}
-
 impl SeisWorkstation {
-    /// Launch 3D Flattening & RGT — preferring a mounted native Mojo/C Plugin ABI v3 flattener
-    /// (`mojo.rgt.native_flatten` / `seis.rgt.hale_flatten`, zero Python overhead, zero temp `.f32`
-    /// files, live cancel & progress) and falling back cleanly to the Python/Pixi bridge otherwise.
-    pub fn run_3d_flattening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Native ABI v3 zero-copy plugin path (runs through multi-lane JobManager!).
-        for native_id in ["seis.rgt.hale_flatten", "mojo.rgt.native_flatten"] {
-            if self
-                .op_catalog
-                .resolve_operator(native_id, self.op_backend_policy)
-                .is_ok()
-            {
-                let mut p = seis_ops::ParamMap::new();
-                p.insert(
-                    "sigma",
-                    seis_ops::ParamValue::Float(self.flattener_params.sigma1),
-                );
-                p.insert(
-                    "use_active_horizon_barrier",
-                    seis_ops::ParamValue::Bool(self.flattener_params.use_active_horizon_barrier),
-                );
-                let req = seis_runtime::OperatorRequest::new(native_id)
-                    .with_params(p)
-                    .activate(true)
-                    .with_backend_policy(self.op_backend_policy);
-                match self.submit_operator_job(
-                    req,
-                    seis_runtime::JobOrigin::UserUi,
-                    None,
-                    Some("3D Flattening (Native ABI v3)".into()),
-                    cx,
-                ) {
-                    Ok(_) => {
-                        self.flattener_log = format!(
-                            "Dispatched native Plugin ABI v3 flattener '{native_id}' via JobManager (zero temp files)."
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        self.flattener_log = format!("Native ABI v3 flattener error: {err}");
-                        self.push_toast(crate::state::ToastLevel::Error, format!("{err}"));
-                        return;
-                    }
-                }
-            }
-        }
-
-        if self.flattener_running {
-            return;
-        }
-        let Some((py_bin, flattener_src)) =
-            self.flattener_env.clone().or_else(detect_flattener_python)
-        else {
-            self.flattener_log = "Flattener environment not found.\nExpected ~/Projects/flattener/.pixi/envs/default/bin/python (or set FLATTENER_DIR).".into();
-            self.status_msg = "Flattener Python/Mojo env not found".into();
-            return;
-        };
-        let bridge_script = locate_bridge_script();
-        if !bridge_script.exists() {
-            self.flattener_log = format!("Missing bridge script: {}", bridge_script.display());
-            return;
-        }
-
-        // Always flatten the original un-flattened seismic volume if we're currently viewing RGT/Flattened!
-        let source_store = self.volumes.primary_raw().store.clone();
-        let survey = source_store.survey().clone();
-        let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
-
-        let barrier_grid = if self.flattener_params.use_active_horizon_barrier {
-            self.horizons.get(self.active_horizon).and_then(|h| {
-                if h.n_il == n_il && h.n_xl == n_xl && h.pick_count() > 0 {
-                    Some(h.z_grid.clone())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        let params = self.flattener_params.clone();
-        let job_label = format!("3D Flattening ({})", params.backend.label());
-        let (job_id, cancel) = self.begin_bg_job(job_label, window, cx);
-        let progress = self.active_job_progress(job_id);
-        self.flattener_running = true;
-        self.flattener_log = format!(
-            "Running {} ({}) on {}×{}×{} ({:.2}M voxels)...",
-            params.method.label(),
-            params.backend.label(),
-            n_il,
-            n_xl,
-            n_z,
-            (n_il * n_xl * n_z) as f32 / 1_000_000.0
-        );
-        self.status_msg = self.flattener_log.clone();
-
-        let (tx, rx) = async_channel::bounded::<Result<FlattenerArtifacts, String>>(1);
-        let cancel_bg = cancel.clone();
-        let cache_root = self.project.cache_dir();
-
-        thread::spawn(move || {
-            let set_pct = |v: u32| {
-                if let Some(ref p) = progress {
-                    p.store(v.min(100), Ordering::Relaxed);
-                }
-            };
-            set_pct(4);
-            let job_dir = cache_root.join(format!(
-                "flatten_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            let res: Result<FlattenerArtifacts, String> = (|| {
-                let input_brick = source_store.read_brick(survey.full_sampling());
-                if cancel_bg.load(Ordering::Relaxed) {
-                    return Err("Cancelled by user".into());
-                }
-                set_pct(14);
-                std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
-                let in_path = job_dir.join("input.f32");
-                let out_dir = job_dir.join("out");
-                write_f32_slice(&in_path, &input_brick.data)?;
-                set_pct(22);
-
-                let barrier_path = if let Some(grid) = barrier_grid {
-                    let bp = job_dir.join("barrier.f32");
-                    write_f32_slice(&bp, &grid)?;
-                    Some(bp.to_string_lossy().to_string())
-                } else {
-                    None
-                };
-
-                let cfg = BridgeConfig {
-                    n_il,
-                    n_xl,
-                    n_z,
-                    input_f32: in_path.to_string_lossy().to_string(),
-                    output_dir: out_dir.to_string_lossy().to_string(),
-                    flattener_src: flattener_src.to_string_lossy().to_string(),
-                    method: params.method.as_str().to_string(),
-                    backend: params.backend.as_str().to_string(),
-                    sigma1: params.sigma1,
-                    sigma2: params.sigma2,
-                    niter: params.wu_niter,
-                    lam: params.lam,
-                    barrier_horizon_f32: barrier_path,
-                };
-                let cfg_path = job_dir.join("config.json");
-                let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-                std::fs::write(&cfg_path, cfg_json).map_err(|e| e.to_string())?;
-
-                let mut py_cmd = Command::new(&py_bin);
-                py_cmd
-                    .arg(&bridge_script)
-                    .arg(&cfg_path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                seis_agent::process::apply_no_window(&mut py_cmd);
-                let mut child = py_cmd
-                    .spawn()
-                    .map_err(|e| format!("Failed to invoke flattener python: {e}"))?;
-
-                let solve_started = std::time::Instant::now();
-                let est_secs = ((n_il * n_xl * n_z) as f32 / 1_500_000.0).clamp(2.5, 90.0);
-                set_pct(25);
-                loop {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Cancelled by user".into());
-                    }
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) => {
-                            let elapsed = solve_started.elapsed().as_secs_f32();
-                            let frac = 1.0 - (-elapsed / est_secs).exp();
-                            set_pct(25 + (frac * 58.0) as u32);
-                            thread::sleep(Duration::from_millis(80));
-                        }
-                        Err(e) => return Err(format!("Failed waiting for flattener: {e}")),
-                    }
-                }
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("Failed reading flattener output: {e}"))?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    return Err(format!(
-                        "Flattener failed (exit {:?}):\n{}{}",
-                        output.status.code(),
-                        stderr.trim(),
-                        if stdout.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n{}", stdout.trim())
-                        }
-                    ));
-                }
-
-                set_pct(86);
-                let flattened_brick = read_f32_brick(&out_dir.join("flattened.f32"), n_il, n_xl, n_z)?;
-                set_pct(92);
-                let mut rgt_brick = read_f32_brick(&out_dir.join("rgt.f32"), n_il, n_xl, n_z)?;
-                // Convert RGT sample index into physical depth/time units for readable inspection
-                let z0 = survey.z.start;
-                let dz = survey.z.step;
-                for v in &mut rgt_brick.data {
-                    *v = z0 + (*v) * dz;
-                }
-                set_pct(96);
-                let x1_brick = read_f32_brick(&out_dir.join("x1.f32"), n_il, n_xl, n_z)?;
-                let m_txt = std::fs::read_to_string(out_dir.join("metrics.json"))
-                    .map_err(|e| e.to_string())?;
-                let metrics: FlattenerMetrics =
-                    serde_json::from_str(&m_txt).map_err(|e| e.to_string())?;
-                set_pct(100);
-
-                Ok(FlattenerArtifacts {
-                    survey,
-                    flattened_brick,
-                    rgt_brick,
-                    x1_brick,
-                    metrics,
-                })
-            })();
-
-            let _ = std::fs::remove_dir_all(&job_dir);
-            let _ = tx.send_blocking(res);
-        });
-
-        self.flattener_task = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Ok(result) = rx.recv().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.flattener_running = false;
-                    this.finish_bg_job(job_id);
-                    if cancel.load(Ordering::Relaxed) {
-                        this.flattener_log = "3D Flattening cancelled.".into();
-                        cx.notify();
-                        return;
-                    }
-                    match result {
-                        Ok(art) => {
-                            let m = art.metrics.clone();
-                            this.flattener_log = format!(
-                                "Done in {:.2}s ({}, backend={})\nCG iters: {} · passes: {} · stretch: {:.3} · p99 shift: {:.1} samp",
-                                m.elapsed_ms / 1000.0,
-                                m.method,
-                                m.backend,
-                                m.cg_iters,
-                                m.passes,
-                                m.mean_stretch,
-                                m.p99_shift_samples
-                            );
-                            this.flattener_artifacts = Some(art.clone());
-                            // Register Flattened & RGT volumes into the Multi-Volume Registry,
-                            // spilling to project `.sbrk` on disk automatically when above RAM budget!
-                            let flat_mem = InMemoryVolume::new(
-                                art.survey.clone(),
-                                art.flattened_brick.clone(),
-                            );
-                            let rgt_mem = InMemoryVolume::new(
-                                art.survey.clone(),
-                                art.rgt_brick.clone(),
-                            );
-                            this.register_or_spill_volume(
-                                "Flattened Seismic (Wheeler)",
-                                seis_io::VolumeRole::Flattened,
-                                format!("RAM ({})", art.metrics.backend),
-                                format!(
-                                    "Flattener {} ({:.2}s)",
-                                    art.metrics.method,
-                                    art.metrics.elapsed_ms / 1000.0
-                                ),
-                                flat_mem,
-                            );
-                            this.register_or_spill_volume(
-                                "Relative Geologic Time (RGT)",
-                                seis_io::VolumeRole::RelativeGeologicTime,
-                                format!("RAM ({})", art.metrics.backend),
-                                format!("Flattener {} u1", art.metrics.method),
-                                rgt_mem,
-                            );
-                            this.has_unsaved_changes = true;
-                            // Automatically switch into Flattened (Wheeler/Stratal) view so user immediately sees the flattened cube!
-                            this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
-                            this.push_toast(
-                                crate::state::ToastLevel::Success,
-                                format!(
-                                    "3D Flattening complete in {:.2}s ({})",
-                                    m.elapsed_ms / 1000.0,
-                                    m.backend
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            this.flattener_log = err.clone();
-                            this.push_toast(
-                                crate::state::ToastLevel::Error,
-                                "3D Flattening failed — see Flattening log",
-                            );
-                        }
-                    }
-                    cx.notify();
-                });
-            }
-        }));
+    /// Returns true when our Pure-Mojo ABI v3 Wu & Hale RGT solver (`mojo.rgt.wu_hale_solve`)
+    /// is mounted in `self.op_catalog.ops`.
+    pub fn is_mojo_flattener_mounted(&self) -> bool {
+        self.op_catalog
+            .ops
+            .resolve_global_plugin("mojo.rgt.wu_hale_solve", seis_ops::BackendPolicy::PreferMojo)
+            .is_ok()
     }
 
-    /// Instantly switch the active 3D/2D seismic cube between Original, Flattened (Wheeler), and RGT (u1),
-    /// keeping `self.volumes` registry and `self.volume` completely synchronized.
+    /// Launch 3D Flattening & RGT directly through the unified `JobManager` (ZERO Python,
+    /// ZERO temp `.f32` files, strictly RAM-budgeted `.sbrk` streaming, live progress & cancel):
+    /// - `FlattenMethod::HorizonSurface` -> `seis.rgt.build_horizon_rgt` (single-horizon surface)
+    /// - `FlattenMethod::HaleSlope` / `Wu2022Iterative` -> `seis.rgt.multi_horizon_rgt`
+    ///   (Pure-Mojo ABI v3 accelerated streaming Wu & Hale PCG + 8-tap sinc resampler)
+    pub fn run_3d_flattening(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.flattener_params.clone();
+        let policy = params.backend.to_policy();
+
+        if params.method == FlattenMethod::HorizonSurface {
+            let Some(hor) = self.horizons.get(self.active_horizon) else {
+                self.flattener_log =
+                    "Single-horizon surface flattening requires at least 1 interpreted horizon."
+                        .into();
+                self.push_toast(
+                    crate::state::ToastLevel::Warning,
+                    "Pick or select a reference horizon first",
+                );
+                return;
+            };
+            let h_name = hor.name.clone();
+            let req = seis_runtime::OperatorRequest::new("seis.rgt.build_horizon_rgt")
+                .with_params(
+                    seis_ops::ParamMap::new()
+                        .with("horizon_name", seis_ops::ParamValue::String(h_name.clone()))
+                        .with("open_wheeler", seis_ops::ParamValue::Bool(false)),
+                )
+                .activate(true)
+                .with_backend_policy(policy);
+            match self.submit_operator_job(
+                req,
+                seis_runtime::JobOrigin::UserUi,
+                None,
+                Some(format!("Surface Flattening ({h_name})")),
+                cx,
+            ) {
+                Ok(_) => {
+                    self.flattener_log = format!(
+                        "Dispatched out-of-core Single-Horizon Surface Flattening on '{h_name}' (.sbrk streaming)."
+                    );
+                    self.status_msg = self.flattener_log.clone();
+                }
+                Err(err) => {
+                    self.flattener_log = format!("Surface flattening error: {err}");
+                    self.push_toast(crate::state::ToastLevel::Error, format!("{err}"));
+                }
+            }
+            return;
+        }
+
+        // Wu & Hale (2015) PCG or Wu (2022) Iterative — Pure Mojo ABI v3 accelerated, strictly RAM-bounded!
+        let mut p = seis_ops::ParamMap::new();
+        p.insert(
+            "method",
+            seis_ops::ParamValue::Enum(params.method.as_str().to_string()),
+        );
+        p.insert("sigma1", seis_ops::ParamValue::Float(params.sigma1));
+        p.insert("sigma2", seis_ops::ParamValue::Float(params.sigma2));
+        p.insert(
+            "smooth_iterations",
+            seis_ops::ParamValue::Int(params.cg_iters.clamp(5, 300) as i64),
+        );
+        p.insert(
+            "wu_passes",
+            seis_ops::ParamValue::Int(params.wu_niter.clamp(1, 5) as i64),
+        );
+        p.insert(
+            "horizon_weight",
+            seis_ops::ParamValue::Float(params.lam.clamp(0.0, 2.0)),
+        );
+        p.insert(
+            "use_active_horizon_barrier",
+            seis_ops::ParamValue::Bool(params.use_active_horizon_barrier),
+        );
+        p.insert(
+            "max_solver_ram_mb",
+            seis_ops::ParamValue::Int(params.max_solver_ram_mb.clamp(128, 4096) as i64),
+        );
+        p.insert("open_wheeler", seis_ops::ParamValue::Bool(false));
+
+        let survey = self.volumes.primary_raw().store.survey().clone();
+        let (strides, g, est_bytes) = seis_runtime::compute_solver_grid_strides(
+            survey.n_il(),
+            survey.n_xl(),
+            survey.n_z(),
+            params.max_solver_ram_mb,
+        );
+        let mojo_active = self.is_mojo_flattener_mounted()
+            && params.backend != FlattenBackend::Numpy;
+        let engine_lbl = if mojo_active {
+            "Pure Mojo ABI v3"
+        } else {
+            "Rust Streaming"
+        };
+
+        let req = seis_runtime::OperatorRequest::new("seis.rgt.multi_horizon_rgt")
+            .with_params(p)
+            .activate(true)
+            .with_backend_policy(policy);
+        match self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(format!("{} ({engine_lbl})", params.method.label())),
+            cx,
+        ) {
+            Ok(_) => {
+                self.flattener_log = format!(
+                    "Running {} [{engine_lbl}] (zero Python)\nSurvey {}×{}×{} -> solver grid {}×{}×{} (stride {}×{}×{}, est {:.0} MB / {} MB cap)\nStreaming full-res Flattened + RGT directly to .sbrk...",
+                    params.method.label(),
+                    survey.n_il(),
+                    survey.n_xl(),
+                    survey.n_z(),
+                    g[0],
+                    g[1],
+                    g[2],
+                    strides[0],
+                    strides[1],
+                    strides[2],
+                    (est_bytes as f64) / (1024.0 * 1024.0),
+                    params.max_solver_ram_mb,
+                );
+                self.status_msg = format!("Running {} ({engine_lbl})...", params.method.label());
+            }
+            Err(err) => {
+                self.flattener_log = format!("Wu & Hale Flattening rejected: {err}");
+                self.push_toast(crate::state::ToastLevel::Error, format!("{err}"));
+            }
+        }
+    }
+
+    /// Currently active Flattened volume (honors the selected/newest flattening set such as
+    /// Wu & Hale vs Single-Horizon Surface, never stuck on the oldest volume in the registry).
+    pub fn active_flattened_entry(&self) -> Option<&VolumeEntry> {
+        if let Some(fid) = self.active_flattened_volume_id
+            && let Some(e) = self.volumes.get(fid)
+            && e.meta.role == VolumeRole::Flattened
+        {
+            return Some(e);
+        }
+        if let Some(rid) = self.active_rgt_volume_id
+            && let Some(e) = self.volumes.paired_flattened_for(rid)
+        {
+            return Some(e);
+        }
+        let active = self.volumes.active();
+        if active.meta.role == VolumeRole::Flattened {
+            return Some(active);
+        }
+        if active.meta.role == VolumeRole::RelativeGeologicTime
+            && let Some(e) = self.volumes.paired_flattened_for(active.meta.id)
+        {
+            return Some(e);
+        }
+        self.volumes.get_latest_by_role(VolumeRole::Flattened)
+    }
+
+    /// Currently active RGT volume paired with the active flattening methodology.
+    pub fn active_rgt_entry(&self) -> Option<&VolumeEntry> {
+        if let Some(rid) = self.active_rgt_volume_id
+            && let Some(e) = self.volumes.get(rid)
+            && e.meta.role == VolumeRole::RelativeGeologicTime
+        {
+            return Some(e);
+        }
+        if let Some(fid) = self.active_flattened_volume_id
+            && let Some(e) = self.volumes.paired_rgt_for(fid)
+        {
+            return Some(e);
+        }
+        let active = self.volumes.active();
+        if active.meta.role == VolumeRole::RelativeGeologicTime {
+            return Some(active);
+        }
+        if active.meta.role == VolumeRole::Flattened
+            && let Some(e) = self.volumes.paired_rgt_for(active.meta.id)
+        {
+            return Some(e);
+        }
+        self.volumes
+            .get_latest_by_role(VolumeRole::RelativeGeologicTime)
+    }
+
+    /// Concise badge label for the active flattening methodology set (e.g. `"Wu & Hale (Mojo)"`
+    /// or `"Surface · Top Reservoir"`).
+    pub fn active_flatten_set_short_label(&self) -> String {
+        if let Some(f) = self.active_flattened_entry() {
+            seis_io::flattening_set_short_label(&f.meta.name)
+        } else if let Some(r) = self.active_rgt_entry() {
+            seis_io::flattening_set_short_label(&r.meta.name)
+        } else {
+            "Flattening".into()
+        }
+    }
+
+    /// Select a specific Flattened/RGT methodology pair and optionally display its Flattened or RGT cube.
+    pub fn activate_flatten_set(
+        &mut self,
+        flat_id: Option<VolumeId>,
+        rgt_id: Option<VolumeId>,
+        mode: FlattenDisplayMode,
+    ) {
+        self.active_flattened_volume_id = flat_id;
+        self.active_rgt_volume_id = rgt_id;
+        self.wheeler_cache_key = None;
+        for cache in self.tab_caches.values_mut() {
+            cache.wheeler_cache_key = None;
+        }
+        self.map_attr_cache_key = None;
+        self.set_flatten_display_mode(mode);
+    }
+
+    /// Inverse-warp a flattened-domain volume (or derived flattened attribute) back into Original
+    /// structural Z space using its EXACT paired RGT cube (Wu & Hale ↔ Wu & Hale, Surface ↔ Surface).
+    pub fn unflatten_volume_via_paired_rgt(
+        &mut self,
+        target_vol_id: Option<VolumeId>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_entry = if let Some(vid) = target_vol_id {
+            self.volumes.get(vid).cloned()
+        } else {
+            let active = self.volumes.active();
+            if matches!(
+                active.meta.role,
+                VolumeRole::SeismicRaw | VolumeRole::RelativeGeologicTime
+            ) {
+                self.active_flattened_entry().cloned()
+            } else {
+                Some(active.clone())
+            }
+        };
+        let Some(vol) = target_entry else {
+            self.push_toast(
+                crate::state::ToastLevel::Warning,
+                "No flattened volume or flattened-domain attribute available to inverse-warp.",
+            );
+            return;
+        };
+        let paired_rgt = if vol.meta.role == VolumeRole::Flattened {
+            self.volumes
+                .paired_rgt_for(vol.meta.id)
+                .or_else(|| self.active_rgt_entry())
+                .cloned()
+        } else {
+            self.active_rgt_entry()
+                .or_else(|| self.volumes.paired_rgt_for(vol.meta.id))
+                .cloned()
+        };
+        let Some(rgt) = paired_rgt else {
+            self.push_toast(
+                crate::state::ToastLevel::Warning,
+                "No paired RGT volume found for inverse warp.",
+            );
+            return;
+        };
+        let req = seis_runtime::OperatorRequest::new("seis.rgt.unflatten_volume")
+            .with_input("volume", seis_runtime::InputBinding::Volume { id: vol.meta.id.0 })
+            .with_input("rgt", seis_runtime::InputBinding::Volume { id: rgt.meta.id.0 })
+            .activate(true)
+            .with_backend_policy(self.op_backend_policy);
+        let label = format!("Inverse-warping '{}' via '{}'", vol.meta.name, rgt.meta.name);
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(label),
+            cx,
+        ) {
+            self.push_toast(
+                crate::state::ToastLevel::Error,
+                format!("Unflatten volume failed: {err}"),
+            );
+        }
+    }
+
+    /// Warp all interpretation objects between Flattened and Original structural space using
+    /// the specified (or currently active paired) RGT volume.
+    pub fn transform_interps_via_active_rgt(
+        &mut self,
+        rgt_id: Option<VolumeId>,
+        to_original: bool,
+        switch_to_original_view: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rgt = rgt_id
+            .and_then(|id| self.volumes.get(id))
+            .or_else(|| self.active_rgt_entry())
+            .cloned();
+        let Some(rgt) = rgt else {
+            self.push_toast(
+                crate::state::ToastLevel::Warning,
+                "No RGT volume available for interpretation warp.",
+            );
+            return;
+        };
+        let dir_str = if to_original {
+            "flattened_to_original"
+        } else {
+            "original_to_flattened"
+        };
+        let req = seis_runtime::OperatorRequest::new("seis.rgt.transform_objects")
+            .with_input("rgt", seis_runtime::InputBinding::Volume { id: rgt.meta.id.0 })
+            .with_params(
+                seis_ops::ParamMap::new()
+                    .with("direction", seis_ops::ParamValue::Enum(dir_str.into()))
+                    .with("object_types", seis_ops::ParamValue::String("all".into()))
+                    .with("create_copy", seis_ops::ParamValue::Bool(false)),
+            )
+            .with_backend_policy(self.op_backend_policy);
+        let label = if to_original {
+            format!("Returning interps → Original ({})", rgt.meta.name)
+        } else {
+            format!("Warping interps → Flattened ({})", rgt.meta.name)
+        };
+        if let Err(err) = self.submit_operator_job(
+            req,
+            seis_runtime::JobOrigin::UserUi,
+            None,
+            Some(label),
+            cx,
+        ) {
+            self.push_toast(
+                crate::state::ToastLevel::Error,
+                format!("Warp interps failed: {err}"),
+            );
+        }
+        if to_original
+            && switch_to_original_view
+            && self.flatten_display_mode != FlattenDisplayMode::Original
+        {
+            self.set_flatten_display_mode(FlattenDisplayMode::Original);
+        }
+    }
+
+    /// 1-click toggle between Flattened and Unflattened (Original) views.
+    /// If no flattened/RGT volume exists yet, opens the Flattening & RGT panel directly.
+    pub fn toggle_flattened_view(&mut self) {
+        if self.active_flattened_entry().is_some() {
+            let next = if self.flatten_display_mode == FlattenDisplayMode::Flattened {
+                FlattenDisplayMode::Original
+            } else {
+                FlattenDisplayMode::Flattened
+            };
+            self.set_flatten_display_mode(next);
+        } else if self.active_rgt_entry().is_some() {
+            let next = if self.flatten_display_mode == FlattenDisplayMode::Rgt {
+                FlattenDisplayMode::Original
+            } else {
+                FlattenDisplayMode::Rgt
+            };
+            self.set_flatten_display_mode(next);
+        } else {
+            self.inspector_open = true;
+            self.inspector_view = crate::state::InspectorView::Advanced;
+            self.ribbon_tab = crate::state::RibbonTab::Flattening;
+            self.push_toast(
+                crate::state::ToastLevel::Info,
+                "No flattened cube yet — choose Wu & Hale or Surface in Flattening & RGT",
+            );
+        }
+    }
+
+    /// Instantly switch the active 3D/2D seismic cube between Original (unflattened standard volume),
+    /// Flattened (Wheeler), and RGT (u1), keeping `self.volumes` registry and `self.volume`
+    /// completely synchronized for ALL methodologies (Surface RGT, Wu & Hale Pure Mojo ABI v3,
+    /// and reloaded `.seistect` projects) without creating duplicate copies.
     pub fn set_flatten_display_mode(&mut self, mode: FlattenDisplayMode) {
         if mode == self.flatten_display_mode && mode == FlattenDisplayMode::Original {
-            return;
+            let raw_id = self.volumes.primary_raw().meta.id;
+            if self.volumes.active_id() == raw_id {
+                return;
+            }
         }
         match mode {
             FlattenDisplayMode::Original => {
@@ -539,13 +545,17 @@ impl SeisWorkstation {
                 self.flatten_original_backup = None;
                 self.select_volume(raw_id);
                 self.flatten_display_mode = FlattenDisplayMode::Original;
-                self.status_msg = "Viewing Original Structural Seismic Volume".into();
+                self.status_msg = "Viewing Original (Unflattened) Standard Seismic Volume".into();
             }
             FlattenDisplayMode::Flattened => {
-                if let Some(existing) = self.volumes.get_by_role(seis_io::VolumeRole::Flattened) {
+                if let Some(existing) = self.active_flattened_entry().cloned() {
                     let flat_id = existing.meta.id;
+                    let name = existing.meta.name.clone();
                     self.select_volume(flat_id);
                     self.flatten_display_mode = FlattenDisplayMode::Flattened;
+                    self.status_msg = format!(
+                        "Viewing {name} — click 'Original' in header or tree anytime to unflatten view"
+                    );
                 } else if let Some(art) = self.flattener_artifacts.clone() {
                     let flat_id = self.volumes.upsert(
                         "Flattened Seismic (Wheeler)",
@@ -559,21 +569,24 @@ impl SeisWorkstation {
                     );
                     self.select_volume(flat_id);
                     self.flatten_display_mode = FlattenDisplayMode::Flattened;
+                    self.status_msg =
+                        "Viewing Flattened Wheeler/Stratal Volume — scrub Z-slice for paleogeographic stratal slices!"
+                            .into();
                 } else {
                     return;
                 }
-                self.status_msg =
-                    "Viewing Flattened Wheeler/Stratal Volume — scrub Z-slice for paleogeographic stratal slices!"
-                        .into();
             }
             FlattenDisplayMode::Rgt => {
-                if let Some(existing) = self
-                    .volumes
-                    .get_by_role(seis_io::VolumeRole::RelativeGeologicTime)
-                {
+                if let Some(existing) = self.active_rgt_entry().cloned() {
                     let rgt_id = existing.meta.id;
+                    let rname = existing.meta.name.clone();
                     self.select_volume(rgt_id);
                     self.flatten_display_mode = FlattenDisplayMode::Rgt;
+                    let st = self.volume.stats();
+                    self.status_msg = format!(
+                        "Viewing {rname} — {:.1}..{:.1}",
+                        st.min, st.max
+                    );
                 } else if let Some(art) = self.flattener_artifacts.clone() {
                     let rgt_id = self.volumes.upsert(
                         "Relative Geologic Time (RGT u1)",
@@ -587,32 +600,30 @@ impl SeisWorkstation {
                     );
                     self.select_volume(rgt_id);
                     self.flatten_display_mode = FlattenDisplayMode::Rgt;
+                    let st = self.volume.stats();
+                    self.status_msg = format!(
+                        "Viewing 3D Relative Geologic Time (RGT) — {:.1}..{:.1}",
+                        st.min, st.max
+                    );
                 } else {
                     return;
                 }
-                let s = self.volume.survey();
-                self.status_msg = format!(
-                    "Viewing 3D Relative Geologic Time (RGT u1) — {:.0}..{:.0} {}",
-                    s.z.start,
-                    s.z.stop(),
-                    s.z_domain.unit_label()
-                );
             }
         }
     }
 
-    /// Extract one whole-survey 3D Horizon surface directly from the flattening `x1(u)` RGT mapping
+    /// Extract one whole-survey 3D Horizon surface directly from the active RGT volume
+    /// (Single-Horizon Surface RGT, Wu & Hale Mojo ABI v3 `.sbrk`, or legacy `flattener_artifacts`)
     /// at flattened slice index `u_idx` and switch back to Original view so you see it draped in 3D!
     pub fn extract_rgt_horizon_at(&mut self, u_idx: usize, switch_to_original: bool) {
-        let Some(art) = &self.flattener_artifacts else {
+        let Some(rgt_entry) = self.active_rgt_entry().cloned() else {
             return;
         };
-        let n_il = art.x1_brick.layout.n_il;
-        let n_xl = art.x1_brick.layout.n_xl;
-        let n_z = art.x1_brick.layout.n_z;
+        let survey = rgt_entry.store.survey().clone();
+        let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
         let u = u_idx.min(n_z.saturating_sub(1));
-        let z_val = art.survey.z.value_at(u);
-        let unit = art.survey.z_domain.unit_label();
+        let z_val = survey.z.value_at(u);
+        let unit = survey.z_domain.unit_label();
 
         let palette: [[f32; 4]; 6] = [
             [1.0, 0.78, 0.22, 0.94],
@@ -623,21 +634,41 @@ impl SeisWorkstation {
             [0.98, 0.56, 0.25, 0.92],
         ];
         let col = palette[self.horizons.len() % palette.len()];
-        let mut hor = Horizon3D::new(
-            format!("RGT Horizon ({z_val:.0}{unit})"),
-            n_il,
-            n_xl,
-            col,
-        );
+        let mut hor = Horizon3D::new(format!("RGT Horizon ({z_val:.0}{unit})"), n_il, n_xl, col);
         hor.color_by_depth = true;
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let z_f = art.x1_brick.get(il, xl, u);
-                if z_f.is_finite() && z_f >= 0.0 && z_f <= (n_z - 1) as f32 {
-                    hor.z_grid[il * n_xl + xl] = z_f;
+
+        if let Some(art) = &self.flattener_artifacts
+            && art.x1_brick.layout.n_il == n_il
+            && art.x1_brick.layout.n_xl == n_xl
+            && art.x1_brick.layout.n_z == n_z
+        {
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let z_f = art.x1_brick.get(il, xl, u);
+                    if z_f.is_finite() && z_f >= 0.0 && z_f <= (n_z - 1) as f32 {
+                        hor.z_grid[il * n_xl + xl] = z_f;
+                    }
+                }
+            }
+        } else {
+            // Stream out-of-core from `.sbrk` RGT via RgtTransformMapper (bounded RAM!)
+            let mut mapper =
+                RgtTransformMapper::new(rgt_entry.store.as_ref(), None, RgtUnitsMode::Auto);
+            let u_f = u as f32;
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    if let Some(z_f) = mapper.map_z(
+                        il as f32,
+                        xl as f32,
+                        u_f,
+                        TransformDirection::FlattenedToOriginal,
+                    ) {
+                        hor.z_grid[il * n_xl + xl] = z_f;
+                    }
                 }
             }
         }
+
         let picks = hor.pick_count();
         self.horizons.push(hor);
         self.active_horizon = self.horizons.len() - 1;
@@ -657,9 +688,12 @@ impl SeisWorkstation {
         );
     }
 
-    /// Extract 5 evenly spaced whole-survey 3D stratigraphic horizons directly from the RGT field.
+    /// Extract 5 evenly spaced whole-survey 3D stratigraphic horizons directly from the active RGT volume.
     pub fn extract_rgt_horizon_stack(&mut self) {
-        let Some(n_z) = self.flattener_artifacts.as_ref().map(|a| a.x1_brick.layout.n_z) else {
+        let Some(n_z) = self
+            .active_rgt_entry()
+            .map(|e| e.store.survey().n_z())
+        else {
             return;
         };
         for k in 1..=5 {
@@ -669,13 +703,27 @@ impl SeisWorkstation {
         if self.flatten_display_mode != FlattenDisplayMode::Original {
             self.set_flatten_display_mode(FlattenDisplayMode::Original);
         }
-        self.status_msg = "Extracted 5 whole-survey stratigraphic 3D horizons from RGT volume!".into();
+        self.status_msg =
+            "Extracted 5 whole-survey stratigraphic 3D horizons from RGT volume!".into();
     }
 
-    /// Render the **3D Seismic Flattening & RGT (Hale / Wu 2022 + Mojo)** studio UI.
+    /// Render the **3D Seismic Flattening & RGT (Pure Mojo ABI v3 + Surface RGT)** studio UI.
     pub fn render_flattener_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let env_ready = self.flattener_env.is_some();
-        let has_result = self.flattener_artifacts.is_some();
+        let mojo_ready = self.is_mojo_flattener_mounted();
+        let active_flat = self.active_flattened_entry();
+        let active_rgt = self.active_rgt_entry();
+        let has_flat = active_flat.is_some();
+        let has_rgt = active_rgt.is_some();
+        let has_result = self.flattener_artifacts.is_some() || has_flat || has_rgt;
+        let flatten_sets = self.volumes.flattening_sets();
+        let active_flat_id = active_flat.map(|e| e.meta.id);
+        let active_rgt_id = active_rgt.map(|e| e.meta.id);
+        let active_rgt_name = active_rgt
+            .map(|e| e.meta.name.clone())
+            .unwrap_or_default();
+        let active_set_lbl = self.active_flatten_set_short_label();
+        let is_surface_method = self.flattener_params.method == FlattenMethod::HorizonSurface;
+        let mojo_cli_ready = self.mojo_cli_path.is_some();
 
         let method_pill = |id: &'static str, m: FlattenMethod, cx: &mut Context<Self>| {
             let active = self.flattener_params.method == m;
@@ -683,7 +731,7 @@ impl SeisWorkstation {
                 .id(id)
                 .flex_1()
                 .py(px(5.))
-                .px(px(6.))
+                .px(px(4.))
                 .rounded(px(6.))
                 .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
                 .hover(move |s| {
@@ -696,7 +744,7 @@ impl SeisWorkstation {
                 .cursor_pointer()
                 .flex()
                 .justify_center()
-                .text_size(px(10.5))
+                .text_size(px(9.5))
                 .font_weight(if active {
                     gpui::FontWeight::MEDIUM
                 } else {
@@ -731,7 +779,7 @@ impl SeisWorkstation {
                 .cursor_pointer()
                 .flex()
                 .justify_center()
-                .text_size(px(10.5))
+                .text_size(px(9.5))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -748,25 +796,35 @@ impl SeisWorkstation {
                 .child(b.label())
         };
 
-        let mut cfg_card = card("3D SEISMIC FLATTENING & RGT")
+        let survey = self.volumes.primary_raw().store.survey();
+        let (plan_strides, plan_grid, plan_bytes) = seis_runtime::compute_solver_grid_strides(
+            survey.n_il(),
+            survey.n_xl(),
+            survey.n_z(),
+            self.flattener_params.max_solver_ram_mb,
+        );
+
+        let mut cfg_card = card("3D SEISMIC FLATTENING & RGT (ZERO PYTHON)")
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(if env_ready {
+                    .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(if mojo_ready {
                         ACCENT_WELL
                     } else {
-                        ACCENT_FAULT
+                        ACCENT_HORIZON
                     })))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(10.5))
                             .text_color(c(TEXT_SECONDARY))
-                            .child(if env_ready {
-                                "Projects/flattener (Mojo + Pixi ready)"
+                            .child(if mojo_ready {
+                                "Pure Mojo ABI v3 mounted (zero Python · .sbrk streaming)"
+                            } else if mojo_cli_ready {
+                                "Mojo ABI v3 not compiled yet (Rust streaming fallback active)"
                             } else {
-                                "flattener env not found in ~/Projects/flattener"
+                                "Rust out-of-core streaming ready (build mojo/seis_kernels_v3.mojo for Mojo)"
                             }),
                     ),
             )
@@ -775,73 +833,55 @@ impl SeisWorkstation {
                     .flex()
                     .gap(px(4.))
                     .child(method_pill("fl-m-hale", FlattenMethod::HaleSlope, cx))
-                    .child(method_pill("fl-m-wu", FlattenMethod::Wu2022Iterative, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .child(backend_pill("fl-b-mojo", FlattenBackend::Mojo, cx))
-                    .child(backend_pill("fl-b-gpu", FlattenBackend::Gpu, cx))
-                    .child(backend_pill("fl-b-np", FlattenBackend::Numpy, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(11.))
-                            .child(div().text_color(c(TEXT_SECONDARY)).child("Vertical Smooth σ₁"))
-                            .child(
-                                div()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child(format!("{:.1}", self.flattener_params.sigma1)),
-                            ),
-                    )
-                    .child(sleek_slider(
-                        "fl-s1",
-                        ((self.flattener_params.sigma1 - 1.0) / 13.0).clamp(0.0, 1.0),
-                        ACCENT_ZSLICE,
-                        cx.listener(|this, t: &f32, _, cx| {
-                            this.flattener_params.sigma1 = 1.0 + t.clamp(0.0, 1.0) * 13.0;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(11.))
-                            .child(div().text_color(c(TEXT_SECONDARY)).child("Lateral Smooth σ₂"))
-                            .child(
-                                div()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child(format!("{:.1}", self.flattener_params.sigma2)),
-                            ),
-                    )
-                    .child(sleek_slider(
-                        "fl-s2",
-                        ((self.flattener_params.sigma2 - 1.0) / 13.0).clamp(0.0, 1.0),
-                        ACCENT_CROSSLINE,
-                        cx.listener(|this, t: &f32, _, cx| {
-                            this.flattener_params.sigma2 = 1.0 + t.clamp(0.0, 1.0) * 13.0;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(method_pill("fl-m-wu", FlattenMethod::Wu2022Iterative, cx))
+                    .child(method_pill("fl-m-surf", FlattenMethod::HorizonSurface, cx)),
             );
 
-        if self.flattener_params.method == FlattenMethod::Wu2022Iterative {
+        if !mojo_ready && mojo_cli_ready {
+            cfg_card = cfg_card.child(icon_action_button(
+                "fl-build-mojo-v3",
+                Icon::Bolt,
+                ACCENT_WELL,
+                "Compile & Mount Pure Mojo ABI v3 Plugin",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.mojo_source_path =
+                        crate::mojo_studio::resolve_mojo_asset("mojo/seis_kernels_v3.mojo");
+                    this.compile_and_hot_reload_mojo(window, cx);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        if is_surface_method {
+            let active_h = self
+                .horizons
+                .get(self.active_horizon)
+                .map(|h| format!("{} ({} picks)", h.name, h.pick_count()))
+                .unwrap_or_else(|| "None — pick a horizon first".into());
+            cfg_card = cfg_card.child(
+                div()
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(c(0x0a0d12))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .text_size(px(10.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!(
+                        "Reference Horizon: {active_h}\nStreams single-horizon flattened + monotonic RGT directly to .sbrk with bounded ~3-slab RAM."
+                    )),
+            );
+        } else {
             cfg_card = cfg_card
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(backend_pill("fl-b-mojo", FlattenBackend::Mojo, cx))
+                        .child(backend_pill("fl-b-gpu", FlattenBackend::Gpu, cx))
+                        .child(backend_pill("fl-b-np", FlattenBackend::Numpy, cx)),
+                )
                 .child(
                     div()
                         .flex()
@@ -852,7 +892,139 @@ impl SeisWorkstation {
                                 .flex()
                                 .justify_between()
                                 .text_size(px(11.))
-                                .child(div().text_color(c(TEXT_SECONDARY)).child("Wu 2022 DTW Passes"))
+                                .child(div().text_color(c(TEXT_SECONDARY)).child("Vertical Smooth σ₁"))
+                                .child(
+                                    div()
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format!("{:.1}", self.flattener_params.sigma1)),
+                                ),
+                        )
+                        .child(sleek_slider(
+                            "fl-s1",
+                            ((self.flattener_params.sigma1 - 1.0) / 19.0).clamp(0.0, 1.0),
+                            ACCENT_ZSLICE,
+                            cx.listener(|this, t: &f32, _, cx| {
+                                this.flattener_params.sigma1 = 1.0 + t.clamp(0.0, 1.0) * 19.0;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .child(div().text_color(c(TEXT_SECONDARY)).child("Lateral Smooth σ₂"))
+                                .child(
+                                    div()
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format!("{:.1}", self.flattener_params.sigma2)),
+                                ),
+                        )
+                        .child(sleek_slider(
+                            "fl-s2",
+                            ((self.flattener_params.sigma2 - 1.0) / 19.0).clamp(0.0, 1.0),
+                            ACCENT_CROSSLINE,
+                            cx.listener(|this, t: &f32, _, cx| {
+                                this.flattener_params.sigma2 = 1.0 + t.clamp(0.0, 1.0) * 19.0;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .child(div().text_color(c(TEXT_SECONDARY)).child("Solver RAM Cap"))
+                                .child(div().text_color(c(TEXT_PRIMARY)).child(format!(
+                                    "{} MB ({}×{}×{}, est {:.0} MB)",
+                                    self.flattener_params.max_solver_ram_mb,
+                                    plan_grid[0],
+                                    plan_grid[1],
+                                    plan_grid[2],
+                                    (plan_bytes as f64) / (1024.0 * 1024.0)
+                                ))),
+                        )
+                        .child(sleek_slider(
+                            "fl-ram-cap",
+                            ((self.flattener_params.max_solver_ram_mb as f32 - 256.0) / 3840.0)
+                                .clamp(0.0, 1.0),
+                            ACCENT_WELL,
+                            cx.listener(|this, t: &f32, _, cx| {
+                                let mb = 256.0 + t.clamp(0.0, 1.0) * 3840.0;
+                                this.flattener_params.max_solver_ram_mb =
+                                    ((mb / 128.0).round() as usize * 128).clamp(256, 4096);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(format!(
+                                    "Adaptive solver stride: {}×{}×{} -> full-res {}×{}×{} .sbrk output",
+                                    plan_strides[0],
+                                    plan_strides[1],
+                                    plan_strides[2],
+                                    survey.n_il(),
+                                    survey.n_xl(),
+                                    survey.n_z()
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .child(div().text_color(c(TEXT_SECONDARY)).child("PCG Iterations"))
+                                .child(
+                                    div()
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format!("{}", self.flattener_params.cg_iters)),
+                                ),
+                        )
+                        .child(sleek_slider(
+                            "fl-cg-it",
+                            ((self.flattener_params.cg_iters as f32 - 10.0) / 190.0)
+                                .clamp(0.0, 1.0),
+                            ACCENT_INLINE,
+                            cx.listener(|this, t: &f32, _, cx| {
+                                this.flattener_params.cg_iters =
+                                    (10.0 + t.clamp(0.0, 1.0) * 190.0).round() as usize;
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+            if self.flattener_params.method == FlattenMethod::Wu2022Iterative {
+                cfg_card = cfg_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .child(div().text_color(c(TEXT_SECONDARY)).child("Wu 2022 Passes"))
                                 .child(
                                     div()
                                         .text_color(c(TEXT_PRIMARY))
@@ -869,7 +1041,10 @@ impl SeisWorkstation {
                                 cx.notify();
                             }),
                         )),
-                )
+                );
+            }
+
+            cfg_card = cfg_card
                 .child(
                     div()
                         .flex()
@@ -880,101 +1055,75 @@ impl SeisWorkstation {
                                 .flex()
                                 .justify_between()
                                 .text_size(px(11.))
-                                .child(div().text_color(c(TEXT_SECONDARY)).child("Correlation λ"))
+                                .child(
+                                    div()
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .child("Horizon Constraint Weight"),
+                                )
                                 .child(
                                     div()
                                         .text_color(c(TEXT_PRIMARY))
-                                        .child(format!("{:.3}", self.flattener_params.lam)),
+                                        .child(format!("{:.2}", self.flattener_params.lam)),
                                 ),
                         )
                         .child(sleek_slider(
                             "fl-lam",
-                            ((self.flattener_params.lam - 0.002) / 0.048).clamp(0.0, 1.0),
-                            ACCENT_INLINE,
+                            (self.flattener_params.lam / 2.0).clamp(0.0, 1.0),
+                            ACCENT_HORIZON,
                             cx.listener(|this, t: &f32, _, cx| {
-                                this.flattener_params.lam = 0.002 + t.clamp(0.0, 1.0) * 0.048;
+                                this.flattener_params.lam = t.clamp(0.0, 1.0) * 2.0;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("Unconformity Barrier (Active Hor)"),
+                        )
+                        .child(toggle_switch(
+                            "sw-fl-barrier",
+                            self.flattener_params.use_active_horizon_barrier,
+                            ACCENT_HORIZON,
+                            cx.listener(|this, _, _, cx| {
+                                this.flattener_params.use_active_horizon_barrier =
+                                    !this.flattener_params.use_active_horizon_barrier;
                                 cx.notify();
                             }),
                         )),
                 );
         }
 
-        cfg_card = cfg_card
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child("Unconformity Barrier (Active Hor)"),
-                    )
-                    .child(toggle_switch(
-                        "sw-fl-barrier",
-                        self.flattener_params.use_active_horizon_barrier,
-                        ACCENT_HORIZON,
-                        cx.listener(|this, _, _, cx| {
-                            this.flattener_params.use_active_horizon_barrier =
-                                !this.flattener_params.use_active_horizon_barrier;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child({
-                let mut run_row = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().child(icon_action_button(
-                        "btn-run-flatten",
-                        if self.flattener_running {
-                            Icon::Refresh
-                        } else {
-                            Icon::Play
-                        },
-                        0xffffff,
-                        if self.flattener_running {
-                            "Flattening 3D Volume...".to_string()
-                        } else {
-                            format!(
-                                "Run 3D Flattening ({})",
-                                self.flattener_params.backend.label()
-                            )
-                        },
-                        true,
-                        cx.listener(|this, _, window, cx| {
-                            this.run_3d_flattening(window, cx);
-                            cx.notify();
-                        }),
-                    )));
-                if self.flattener_running {
-                    run_row = run_row.child(
-                        div()
-                            .id("btn-cancel-flatten")
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .bg(c(0x7f1d1d))
-                            .hover(|s| s.bg(c(0x991b1b)))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cancel_active_bg_job();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Cancel"),
-                    );
-                }
-                run_row
-            });
+        cfg_card = cfg_card.child(icon_action_button(
+            "btn-run-flatten",
+            Icon::Play,
+            0xffffff,
+            if is_surface_method {
+                "Run Surface Flattening (.sbrk)".to_string()
+            } else {
+                format!(
+                    "Run {} ({})",
+                    self.flattener_params.method.label(),
+                    if mojo_ready && self.flattener_params.backend != FlattenBackend::Numpy {
+                        "Mojo"
+                    } else {
+                        "Rust"
+                    }
+                )
+            },
+            true,
+            cx.listener(|this, _, window, cx| {
+                this.run_3d_flattening(window, cx);
+                cx.notify();
+            }),
+        ));
 
         if !self.flattener_log.is_empty() {
             cfg_card = cfg_card.child(
@@ -995,6 +1144,7 @@ impl SeisWorkstation {
 
         let mut root = div().flex().flex_col().gap(px(10.)).child(cfg_card);
 
+        // Quick Original <-> Flattened <-> RGT switcher (works for ALL methodologies & reloaded projects!)
         if has_result {
             let mode_btn = |id: &'static str, m: FlattenDisplayMode, lbl: &'static str, ic: Icon| {
                 let active = self.flatten_display_mode == m;
@@ -1034,20 +1184,105 @@ impl SeisWorkstation {
                     .child(lbl)
             };
 
-            let results_card = card("WHEELER / RGT VIEW & HORIZONS")
+            let mut results_card = card("WHEELER / RGT VIEW & HORIZONS");
+            if !flatten_sets.is_empty() {
+                let mut set_bar = div().flex().flex_wrap().gap(px(4.));
+                for (si, set) in flatten_sets.iter().enumerate() {
+                    let is_sel = (set.flattened_id.is_some() && set.flattened_id == active_flat_id)
+                        || (set.rgt_id.is_some() && set.rgt_id == active_rgt_id);
+                    let fid = set.flattened_id;
+                    let rid = set.rgt_id;
+                    let target_mode = match self.flatten_display_mode {
+                        FlattenDisplayMode::Rgt if rid.is_some() => FlattenDisplayMode::Rgt,
+                        _ if fid.is_some() => FlattenDisplayMode::Flattened,
+                        _ => FlattenDisplayMode::Rgt,
+                    };
+                    set_bar = set_bar.child(
+                        div()
+                            .id(("fl-set-pill", si))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(if is_sel { c(ACCENT_WELL) } else { c(BG_CONTROL) })
+                            .hover(move |s| {
+                                if is_sel {
+                                    s.bg(c(ACCENT_WELL))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                c(ACCENT_WELL)
+                            } else {
+                                c(BORDER_SUBTLE)
+                            })
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .font_weight(if is_sel {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel {
+                                rgb(0x0b0e14)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.activate_flatten_set(fid, rid, target_mode);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(set.label.clone()),
+                    );
+                }
+                results_card = results_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .child(format!("Active Flattening Set · {active_set_lbl}")),
+                        )
+                        .child(set_bar),
+                );
+            }
+
+            results_card = results_card
                 .child(
                     div()
                         .flex()
                         .gap(px(4.))
-                        .child(mode_btn("fl-v-orig", FlattenDisplayMode::Original, "Original", Icon::Cube3D))
-                        .child(mode_btn("fl-v-flat", FlattenDisplayMode::Flattened, "Flattened", Icon::Layers))
-                        .child(mode_btn("fl-v-rgt", FlattenDisplayMode::Rgt, "RGT u1", Icon::Palette)),
+                        .child(mode_btn(
+                            "fl-v-orig",
+                            FlattenDisplayMode::Original,
+                            "Original",
+                            Icon::Cube3D,
+                        ))
+                        .child(mode_btn(
+                            "fl-v-flat",
+                            FlattenDisplayMode::Flattened,
+                            "Flattened",
+                            Icon::Layers,
+                        ))
+                        .child(mode_btn(
+                            "fl-v-rgt",
+                            FlattenDisplayMode::Rgt,
+                            "RGT u1",
+                            Icon::Palette,
+                        )),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(10.))
                         .text_color(c(TEXT_MUTED))
-                        .child("Tip: In Flattened view, scrub the Z-Slice to inspect paleogeographic stratal slices!"),
+                        .child("Original returns instantly to the standard unflattened cube (zero copy). Flattened & RGT always follow the active methodology set above."),
                 )
                 .child(icon_action_button(
                     "btn-open-wheeler-res",
@@ -1098,19 +1333,31 @@ impl SeisWorkstation {
             root = root.child(results_card);
         }
 
-        // Bidirectional Flattened ↔ Original Space Warp card (available whenever ANY RGT cube exists:
-        // Hale/Wu 2022 Flattener, Single-Horizon RGT, or Multi-Horizon Global RGT!)
-        if self
-            .volumes
-            .get_by_role(seis_io::VolumeRole::RelativeGeologicTime)
-            .is_some()
-        {
+        // Bidirectional Flattened <-> Original Space Warp card (bound explicitly to the active paired RGT!)
+        if has_rgt {
+            let active_role = self.volumes.active().meta.role;
+            let unflat_btn_label = if matches!(
+                active_role,
+                VolumeRole::SeismicRaw | VolumeRole::RelativeGeologicTime
+            ) {
+                "Inverse-Warp Flattened → Z"
+            } else if active_role == VolumeRole::Flattened {
+                "Inverse-Warp Cube → Original Z"
+            } else {
+                "Unflatten Active Attr → Z"
+            };
             let warp_card = card("FLATTENED ↔ ORIGINAL SPACE WARP")
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(10.))
+                        .text_color(c(ACCENT_WELL))
+                        .child(format!("Paired RGT: {active_rgt_name}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
                         .text_color(c(TEXT_MUTED))
-                        .child("Interpret horizons, faults, channels, or geobodies on Flattened stratal slices, then return them cleanly to Original structural Z (or warp any volume via RGT)."),
+                        .child("Interpret horizons, faults, channels, or geobodies on Flattened slices, then return them to Original structural Z — or inverse-warp a flattened-domain attribute/cube via its paired RGT."),
                 )
                 .child(icon_action_button(
                     "btn-unflatten-interps",
@@ -1119,32 +1366,7 @@ impl SeisWorkstation {
                     "Return All Interps → Original Space",
                     true,
                     cx.listener(|this, _, _, cx| {
-                        let req = seis_runtime::OperatorRequest::new("seis.rgt.transform_objects")
-                            .with_params(
-                                seis_ops::ParamMap::new()
-                                    .with(
-                                        "direction",
-                                        seis_ops::ParamValue::Enum("flattened_to_original".into()),
-                                    )
-                                    .with("object_types", seis_ops::ParamValue::String("all".into()))
-                                    .with("create_copy", seis_ops::ParamValue::Bool(false)),
-                            )
-                            .with_backend_policy(this.op_backend_policy);
-                        if let Err(err) = this.submit_operator_job(
-                            req,
-                            seis_runtime::JobOrigin::UserUi,
-                            None,
-                            Some("Returning interps → Original Space".into()),
-                            cx,
-                        ) {
-                            this.push_toast(
-                                crate::state::ToastLevel::Error,
-                                format!("Unflatten interps failed: {err}"),
-                            );
-                        }
-                        if this.flatten_display_mode == FlattenDisplayMode::Flattened {
-                            this.set_flatten_display_mode(FlattenDisplayMode::Original);
-                        }
+                        this.transform_interps_via_active_rgt(None, true, true, cx);
                         cx.notify();
                     }),
                 ))
@@ -1159,35 +1381,7 @@ impl SeisWorkstation {
                             "Warp Interps → Flattened",
                             false,
                             cx.listener(|this, _, _, cx| {
-                                let req =
-                                    seis_runtime::OperatorRequest::new("seis.rgt.transform_objects")
-                                        .with_params(
-                                            seis_ops::ParamMap::new()
-                                                .with(
-                                                    "direction",
-                                                    seis_ops::ParamValue::Enum(
-                                                        "original_to_flattened".into(),
-                                                    ),
-                                                )
-                                                .with(
-                                                    "object_types",
-                                                    seis_ops::ParamValue::String("all".into()),
-                                                )
-                                                .with("create_copy", seis_ops::ParamValue::Bool(false)),
-                                        )
-                                        .with_backend_policy(this.op_backend_policy);
-                                if let Err(err) = this.submit_operator_job(
-                                    req,
-                                    seis_runtime::JobOrigin::UserUi,
-                                    None,
-                                    Some("Warping interps → Flattened Space".into()),
-                                    cx,
-                                ) {
-                                    this.push_toast(
-                                        crate::state::ToastLevel::Error,
-                                        format!("Flatten interps failed: {err}"),
-                                    );
-                                }
+                                this.transform_interps_via_active_rgt(None, false, false, cx);
                                 cx.notify();
                             }),
                         ))
@@ -1195,25 +1389,10 @@ impl SeisWorkstation {
                             "btn-unflatten-vol",
                             Icon::Cube3D,
                             ACCENT_ZSLICE,
-                            "Unflatten Active Volume",
+                            unflat_btn_label,
                             false,
                             cx.listener(|this, _, _, cx| {
-                                let req =
-                                    seis_runtime::OperatorRequest::new("seis.rgt.unflatten_volume")
-                                        .activate(true)
-                                        .with_backend_policy(this.op_backend_policy);
-                                if let Err(err) = this.submit_operator_job(
-                                    req,
-                                    seis_runtime::JobOrigin::UserUi,
-                                    None,
-                                    Some("Unflattening active volume via RGT".into()),
-                                    cx,
-                                ) {
-                                    this.push_toast(
-                                        crate::state::ToastLevel::Error,
-                                        format!("Unflatten volume failed: {err}"),
-                                    );
-                                }
+                                this.unflatten_volume_via_paired_rgt(None, cx);
                                 cx.notify();
                             }),
                         )),
@@ -1221,8 +1400,7 @@ impl SeisWorkstation {
             root = root.child(warp_card);
         }
 
-        // Suppress unused rgba warning cleanly if not needed
-        let _ = rgba(0x00000000);
+        let _ = (ACCENT_FAULT, rgba(0x00000000));
         root.into_any_element()
     }
 }

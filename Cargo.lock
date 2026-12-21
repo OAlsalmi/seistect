@@ -5962,6 +5962,7 @@ name = "seis-interp"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "rayon",
  "seis-core",
  "seis-io",
  "seis-ops",

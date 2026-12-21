@@ -107,6 +107,116 @@ pub fn checkbox(
     box_div.into_any_element()
 }
 
+/// Tri-state checkbox status for group-level and project-wide View All / Unselect All controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+impl CheckState {
+    pub fn from_counts(checked: usize, total: usize) -> Self {
+        if total == 0 || checked == 0 {
+            Self::Unchecked
+        } else if checked >= total {
+            Self::Checked
+        } else {
+            Self::Partial
+        }
+    }
+}
+
+/// Workstation tri-state square checkbox (`✓` checked, `−` partially checked, empty unchecked).
+pub fn tri_checkbox(
+    id: impl Into<ElementId>,
+    state: CheckState,
+    accent: u32,
+    enabled: bool,
+    on_toggle: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let fill_col = if !enabled {
+        c(0x141923)
+    } else {
+        match state {
+            CheckState::Checked => c(accent),
+            CheckState::Partial => rgba((accent << 8) | 0x3a),
+            CheckState::Unchecked => c(0x0d1118),
+        }
+    };
+    let border_col = if !enabled {
+        c(0x232b38)
+    } else {
+        match state {
+            CheckState::Checked | CheckState::Partial => c(accent),
+            CheckState::Unchecked => c(0x475569),
+        }
+    };
+
+    let mut box_div = div()
+        .id(id.into())
+        .w(px(14.))
+        .h(px(14.))
+        .rounded(px(3.5))
+        .bg(fill_col)
+        .border_1()
+        .border_color(border_col)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if enabled {
+        box_div = box_div
+            .hover(move |s| s.border_color(c(accent)))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_toggle);
+    }
+
+    if enabled && state == CheckState::Checked {
+        box_div = box_div.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width).max(1.0);
+                    let h = f32::from(bounds.size.height).max(1.0);
+                    let mut pb = PathBuilder::stroke(px(1.8));
+                    pb.move_to(point(px(ox + w * 0.22), px(oy + h * 0.52)));
+                    pb.line_to(point(px(ox + w * 0.43), px(oy + h * 0.74)));
+                    pb.line_to(point(px(ox + w * 0.80), px(oy + h * 0.28)));
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, rgb(0x0b0e14));
+                    }
+                },
+            )
+            .size_full(),
+        );
+    } else if enabled && state == CheckState::Partial {
+        box_div = box_div.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width).max(1.0);
+                    let h = f32::from(bounds.size.height).max(1.0);
+                    let mut pb = PathBuilder::stroke(px(1.8));
+                    pb.move_to(point(px(ox + w * 0.24), px(oy + h * 0.50)));
+                    pb.line_to(point(px(ox + w * 0.76), px(oy + h * 0.50)));
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, rgb(accent));
+                    }
+                },
+            )
+            .size_full(),
+        );
+    }
+
+    box_div.into_any_element()
+}
+
 /// Exclusive-selection circular selector (`14×14 px`) for single-active objects in a window
 /// (e.g., active Inline/Crossline in a 2D Section window, or active Well in a Well Log window).
 pub fn radio_box(

@@ -306,6 +306,14 @@ pub struct SeismicRenderer {
     interp_line_vb: Option<wgpu::Buffer>,
     interp_line_count: u32,
 
+    // Dedicated lightweight GPU buffers for dynamic active-slice intersection curves/tubes
+    // so scrubbing slices updates in < 1 ms without touching static horizon/fault/geobody meshes!
+    slice_interp_mesh_vb: Option<wgpu::Buffer>,
+    slice_interp_mesh_ib: Option<wgpu::Buffer>,
+    slice_interp_mesh_index_count: u32,
+    slice_interp_line_vb: Option<wgpu::Buffer>,
+    slice_interp_line_count: u32,
+
     offscreen_format: wgpu::TextureFormat,
     offscreen_size: (u32, u32),
     offscreen_msaa_color: wgpu::Texture,
@@ -990,6 +998,11 @@ impl SeismicRenderer {
             interp_mesh_translucent_index_count: 0,
             interp_line_vb: None,
             interp_line_count: 0,
+            slice_interp_mesh_vb: None,
+            slice_interp_mesh_ib: None,
+            slice_interp_mesh_index_count: 0,
+            slice_interp_line_vb: None,
+            slice_interp_line_count: 0,
             offscreen_format,
             offscreen_size: (256, 256),
             offscreen_msaa_color,
@@ -1429,6 +1442,38 @@ impl SeismicRenderer {
             .map_or(0, |p| p.resident_count())
     }
 
+    /// Upload data into an existing GPU buffer in-place when its capacity fits cleanly,
+    /// avoiding repeated `device.create_buffer` churn during interactive edits & slice scrubbing.
+    fn write_or_grow_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: &mut Option<wgpu::Buffer>,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let needed = bytes.len() as u64;
+        let can_reuse = slot.as_ref().is_some_and(|b| {
+            let cap = b.size();
+            cap >= needed && cap <= needed.saturating_mul(4).max(65_536)
+        });
+        if !can_reuse {
+            let alloc_size = needed.next_power_of_two().max(needed).max(256);
+            *slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: alloc_size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buf) = slot.as_ref() {
+            queue.write_buffer(buf, 0, bytes);
+        }
+    }
+
     pub fn upload_interp_geometry(
         &mut self,
         device: &wgpu::Device,
@@ -1438,13 +1483,14 @@ impl SeismicRenderer {
         line_verts: &[LineVertex],
     ) {
         if !mesh_verts.is_empty() && !mesh_indices.is_empty() {
-            let vb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("interp_mesh_vb"),
-                size: std::mem::size_of_val(mesh_verts) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&vb, 0, bytemuck::cast_slice(mesh_verts));
+            Self::write_or_grow_buffer(
+                device,
+                queue,
+                &mut self.interp_mesh_vb,
+                "interp_mesh_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(mesh_verts),
+            );
 
             // Partition triangles into opaque (depth-writing) vs translucent (depth-read-only)
             // so translucent faults, polygons & dimmed layers never punch Z-buffer holes!
@@ -1470,56 +1516,96 @@ impl SeismicRenderer {
                 }
             }
 
-            self.interp_mesh_vb = Some(vb);
             if !opaque_idx.is_empty() {
-                let ib = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("interp_mesh_ib"),
-                    size: std::mem::size_of_val(opaque_idx.as_slice()) as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                queue.write_buffer(&ib, 0, bytemuck::cast_slice(&opaque_idx));
-                self.interp_mesh_ib = Some(ib);
+                Self::write_or_grow_buffer(
+                    device,
+                    queue,
+                    &mut self.interp_mesh_ib,
+                    "interp_mesh_ib",
+                    wgpu::BufferUsages::INDEX,
+                    bytemuck::cast_slice(&opaque_idx),
+                );
                 self.interp_mesh_index_count = opaque_idx.len() as u32;
             } else {
-                self.interp_mesh_ib = None;
                 self.interp_mesh_index_count = 0;
             }
             if !trans_idx.is_empty() {
-                let tib = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("interp_mesh_translucent_ib"),
-                    size: std::mem::size_of_val(trans_idx.as_slice()) as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                queue.write_buffer(&tib, 0, bytemuck::cast_slice(&trans_idx));
-                self.interp_mesh_translucent_ib = Some(tib);
+                Self::write_or_grow_buffer(
+                    device,
+                    queue,
+                    &mut self.interp_mesh_translucent_ib,
+                    "interp_mesh_translucent_ib",
+                    wgpu::BufferUsages::INDEX,
+                    bytemuck::cast_slice(&trans_idx),
+                );
                 self.interp_mesh_translucent_index_count = trans_idx.len() as u32;
             } else {
-                self.interp_mesh_translucent_ib = None;
                 self.interp_mesh_translucent_index_count = 0;
             }
         } else {
-            self.interp_mesh_vb = None;
-            self.interp_mesh_ib = None;
             self.interp_mesh_index_count = 0;
-            self.interp_mesh_translucent_ib = None;
             self.interp_mesh_translucent_index_count = 0;
         }
 
         if !line_verts.is_empty() {
-            let lb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("interp_line_vb"),
-                size: std::mem::size_of_val(line_verts) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&lb, 0, bytemuck::cast_slice(line_verts));
-            self.interp_line_vb = Some(lb);
+            Self::write_or_grow_buffer(
+                device,
+                queue,
+                &mut self.interp_line_vb,
+                "interp_line_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(line_verts),
+            );
             self.interp_line_count = line_verts.len() as u32;
         } else {
-            self.interp_line_vb = None;
             self.interp_line_count = 0;
+        }
+    }
+
+    /// Upload ONLY the dynamic active-slice intersection curves/tubes (a few KB, reusing buffers
+    /// in-place so scrubbing IL/XL/Z slices never touches static horizon/fault/geobody VRAM!).
+    pub fn upload_slice_interp_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh_verts: &[MeshVertex],
+        mesh_indices: &[u32],
+        line_verts: &[LineVertex],
+    ) {
+        if !mesh_verts.is_empty() && !mesh_indices.is_empty() {
+            Self::write_or_grow_buffer(
+                device,
+                queue,
+                &mut self.slice_interp_mesh_vb,
+                "slice_interp_mesh_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(mesh_verts),
+            );
+            Self::write_or_grow_buffer(
+                device,
+                queue,
+                &mut self.slice_interp_mesh_ib,
+                "slice_interp_mesh_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(mesh_indices),
+            );
+            self.slice_interp_mesh_index_count = mesh_indices.len() as u32;
+        } else {
+            self.slice_interp_mesh_index_count = 0;
+        }
+
+        if !line_verts.is_empty() {
+            Self::write_or_grow_buffer(
+                device,
+                queue,
+                &mut self.slice_interp_line_vb,
+                "slice_interp_line_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(line_verts),
+            );
+            self.slice_interp_line_count = line_verts.len() as u32;
+        } else {
+            self.slice_interp_line_count = 0;
         }
     }
 
@@ -1751,18 +1837,33 @@ impl SeismicRenderer {
             }
         }
 
-        // 2. Draw opaque lit 3D interpretation meshes (Horizons, Geobodies, Well Tubes, Markers).
-        if let (Some(vb), Some(ib)) = (&self.interp_mesh_vb, &self.interp_mesh_ib)
-            && self.interp_mesh_index_count > 0
-        {
+        // 2. Draw opaque lit 3D interpretation meshes (Horizons, Geobodies, Well Tubes, Markers + Slice Cut Tubes).
+        let has_static_opaque = self.interp_mesh_vb.is_some()
+            && self.interp_mesh_ib.is_some()
+            && self.interp_mesh_index_count > 0;
+        let has_slice_opaque = self.slice_interp_mesh_vb.is_some()
+            && self.slice_interp_mesh_ib.is_some()
+            && self.slice_interp_mesh_index_count > 0;
+        if has_static_opaque || has_slice_opaque {
             pass.set_pipeline(&self.mesh_pipeline);
             pass.set_bind_group(0, &self.global_bg, &[]);
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.interp_mesh_index_count, 0, 0..1);
+            if let (Some(vb), Some(ib)) = (&self.interp_mesh_vb, &self.interp_mesh_ib)
+                && self.interp_mesh_index_count > 0
+            {
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.interp_mesh_index_count, 0, 0..1);
+            }
+            if let (Some(vb), Some(ib)) = (&self.slice_interp_mesh_vb, &self.slice_interp_mesh_ib)
+                && self.slice_interp_mesh_index_count > 0
+            {
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.slice_interp_mesh_index_count, 0, 0..1);
+            }
         }
 
-        // 3. Draw survey bounding box, colored axes, and interpretation lines (fault sticks, polygons, brackets).
+        // 3. Draw survey bounding box, colored axes, and interpretation + slice-intersection lines.
         pass.set_pipeline(&self.line_pipeline);
         pass.set_bind_group(0, &self.global_bg, &[]);
         if params.show_bbox && self.bbox_vertex_count > 0 {
@@ -1774,6 +1875,12 @@ impl SeismicRenderer {
         {
             pass.set_vertex_buffer(0, lb.slice(..));
             pass.draw(0..self.interp_line_count, 0..1);
+        }
+        if let Some(slb) = &self.slice_interp_line_vb
+            && self.slice_interp_line_count > 0
+        {
+            pass.set_vertex_buffer(0, slb.slice(..));
+            pass.draw(0..self.slice_interp_line_count, 0..1);
         }
 
         // 4. Draw translucent lit 3D interpretation meshes (Fault Surfaces, Polygons, Dimmed Layers)

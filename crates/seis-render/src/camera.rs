@@ -441,4 +441,26 @@ mod tests {
         let dz = cam.project_slice_drag(SliceAxis::ZSlice, 0.0, 40.0, 1000.0, 800.0, &si, 1.0);
         assert!(dz > 0.0, "dragging mouse downward should increase Z depth fraction, got {dz}");
     }
+
+    #[test]
+    fn camera_presets_produce_distinct_view_matrices_and_consistent_triad_up() {
+        let mut cam = OrbitCamera::default();
+        let vp_iso = cam.view_proj(1.5);
+        cam.view_top_down();
+        let vp_top = cam.view_proj(1.5);
+        cam.view_inline();
+        let vp_il = cam.view_proj(1.5);
+        cam.view_crossline();
+        let vp_xl = cam.view_proj(1.5);
+
+        assert!(!(vp_iso - vp_top).abs_diff_eq(Mat4::ZERO, 1e-2));
+        assert!(!(vp_top - vp_il).abs_diff_eq(Mat4::ZERO, 1e-2));
+        assert!(!(vp_il - vp_xl).abs_diff_eq(Mat4::ZERO, 1e-2));
+
+        // In top-down view (azimuth = 0), North (-Z) must project upward (+Y in view space).
+        cam.view_top_down();
+        let view_rot = glam::Mat3::from_mat4(Mat4::look_at_rh(cam.eye(), cam.target, Vec3::Y));
+        let pn = view_rot * Vec3::new(0.0, 0.0, -1.0);
+        assert!(pn.y > 0.9, "North must point up in top-down view, got {pn:?}");
+    }
 }

@@ -786,11 +786,25 @@ pub struct PluginGlobalOp {
 }
 
 impl PluginGlobalOp {
-    /// Execute a global ABI v3 operator on full 3D volume bricks + optional 2D grid barriers.
+    /// Execute a global ABI v3 operator on 3D volume bricks + optional 2D grid barriers.
     pub fn execute_global(
         &self,
         input_bricks: &[&VolumeBrick],
         optional_grids: &[Grid2DView<'_>],
+        params: &ParamMap,
+        survey: &SurvInfo,
+        ctx: &ExecContext,
+    ) -> Result<Vec<VolumeBrick>, OpError> {
+        self.execute_global_with_masks(input_bricks, optional_grids, &[], params, survey, ctx)
+    }
+
+    /// Execute a global ABI v3 operator with optional 2D float grids (horizons/barriers) AND
+    /// optional 2D `Mask2DU8` fault barrier bitmaps, passing exact brick dimensions to `seis_op_prepare`.
+    pub fn execute_global_with_masks(
+        &self,
+        input_bricks: &[&VolumeBrick],
+        optional_grids: &[Grid2DView<'_>],
+        optional_masks: &[FaultMask2DView<'_>],
         params: &ParamMap,
         survey: &SurvInfo,
         ctx: &ExecContext,
@@ -813,7 +827,11 @@ impl PluginGlobalOp {
 
         let guard = if let Some(prep_fn) = self.plugin.prepare_fn {
             let mut handle: *mut c_void = std::ptr::null_mut();
-            let c_survey = CSurveyInfo::from(survey);
+            let mut c_survey = CSurveyInfo::from(survey);
+            // Pass the exact tensor brick dimensions so coarse-grid solvers allocate bounded workspaces!
+            c_survey.n_il = layout.n_il;
+            c_survey.n_xl = layout.n_xl;
+            c_survey.n_z = layout.n_z;
             let rc = unsafe {
                 prep_fn(
                     self.op_idx,
@@ -860,6 +878,15 @@ impl PluginGlobalOp {
                 ptr: g.data.as_ptr() as *const c_void,
                 shape: [g.n_il, g.n_xl, 1],
                 strides: [g.n_xl, 1, 1],
+                spacing,
+            });
+        }
+        for m in optional_masks {
+            c_inputs.push(CTensorView {
+                kind: CTensorKind::Mask2DU8,
+                ptr: m.blocked.as_ptr() as *const c_void,
+                shape: [m.n_il, m.n_xl, 1],
+                strides: [m.n_xl, 1, 1],
                 spacing,
             });
         }

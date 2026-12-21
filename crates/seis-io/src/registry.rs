@@ -522,6 +522,36 @@ impl VolumeRegistry {
         self.entries.iter().find(|e| e.meta.role == role)
     }
 
+    /// Return the most recently registered entry matching `role` (critical when multiple
+    /// flattening methodologies such as Single-Horizon Surface and Wu & Hale coexist).
+    pub fn get_latest_by_role(&self, role: VolumeRole) -> Option<&VolumeEntry> {
+        self.entries.iter().rev().find(|e| e.meta.role == role)
+    }
+
+    /// Return all registered volumes matching `role` in registration order.
+    pub fn volumes_by_role(&self, role: VolumeRole) -> Vec<&VolumeEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.meta.role == role)
+            .collect()
+    }
+
+    /// Find the RGT volume paired with `vol_id` (matching Wu & Hale ↔ Wu & Hale,
+    /// Surface(Hor) ↔ Surface(Hor), provenance, or adjacent ID; falls back to latest RGT).
+    pub fn paired_rgt_for(&self, vol_id: VolumeId) -> Option<&VolumeEntry> {
+        find_paired_rgt_in(&self.entries, vol_id)
+    }
+
+    /// Find the Flattened volume paired with `rgt_id` (falls back to latest Flattened volume).
+    pub fn paired_flattened_for(&self, rgt_id: VolumeId) -> Option<&VolumeEntry> {
+        find_paired_flattened_in(&self.entries, rgt_id)
+    }
+
+    /// Enumerate every distinct Flattened/RGT methodology pair currently registered.
+    pub fn flattening_sets(&self) -> Vec<FlatteningSet> {
+        collect_flattening_sets(&self.entries)
+    }
+
     pub fn get_by_name(&self, name: &str) -> Option<&VolumeEntry> {
         self.entries
             .iter()
@@ -555,6 +585,212 @@ impl VolumeRegistry {
         let s = entry.store.survey();
         Some(entry.store.read_brick(TrcKeyZSampling::full(s)))
     }
+}
+
+/// A linked Flattened + RGT methodology pair in a workspace (e.g. Surface RGT vs Wu & Hale RGT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatteningSet {
+    pub label: String,
+    pub flattened_id: Option<VolumeId>,
+    pub rgt_id: Option<VolumeId>,
+    pub is_wu_hale: bool,
+}
+
+/// Normalize a Flattened / RGT volume name into a deterministic pairing key so
+/// `"Flattened (Wu & Hale · Pure Mojo ABI v3)"` matches `"RGT (Wu & Hale · Pure Mojo ABI v3)"`
+/// and `"Flattened (Hor1)"` matches `"RGT (Hor1)"`.
+pub fn rgt_pair_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("flattened seismic")
+        .or_else(|| lower.strip_prefix("flattened"))
+        .or_else(|| lower.strip_prefix("relative geologic time"))
+        .or_else(|| lower.strip_prefix("rgt u1"))
+        .or_else(|| lower.strip_prefix("rgt"))
+        .or_else(|| lower.strip_prefix("unflattened"))
+        .unwrap_or(&lower)
+        .trim();
+    stripped
+        .trim_start_matches(['(', '[', ':', '-', ' '])
+        .trim_end_matches([')', ']', ' '])
+        .trim()
+        .to_string()
+}
+
+fn is_wu_hale_meta(meta: &VolumeMeta) -> bool {
+    let n = meta.name.to_ascii_lowercase();
+    let p = meta.provenance.to_ascii_lowercase();
+    n.contains("wu & hale")
+        || n.contains("wu2022")
+        || n.contains("wu 2022")
+        || n.contains("hale")
+        || p.contains("wu & hale")
+        || p.contains("wu2022")
+        || p.contains("hale")
+}
+
+/// Concise human-readable label for a Flattened or RGT volume set (e.g. `"Wu & Hale (Mojo)"`
+/// or `"Surface · Top Reservoir"`).
+pub fn flattening_set_short_label(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("wu & hale") || lower.contains("wu2022") || lower.contains("wu 2022") {
+        if lower.contains("mojo") {
+            "Wu & Hale (Mojo)".to_string()
+        } else if lower.contains("rust") {
+            "Wu & Hale (Rust)".to_string()
+        } else {
+            "Wu & Hale".to_string()
+        }
+    } else if lower.contains("wheeler") || lower.contains("rgt u1") {
+        "3D Flattener".to_string()
+    } else if let (Some(l), Some(r)) = (name.find('('), name.rfind(')'))
+        && r > l + 1
+    {
+        format!("Surface · {}", name[l + 1..r].trim())
+    } else {
+        let key = rgt_pair_key(name);
+        if key.is_empty() {
+            name.to_string()
+        } else {
+            format!("Surface · {key}")
+        }
+    }
+}
+
+/// Resolve the RGT volume paired with `vol_id` from a slice of registered volumes.
+pub fn find_paired_rgt_in(entries: &[VolumeEntry], vol_id: VolumeId) -> Option<&VolumeEntry> {
+    let vol = entries.iter().find(|e| e.meta.id == vol_id);
+    if let Some(v) = vol
+        && v.meta.role == VolumeRole::RelativeGeologicTime
+    {
+        return Some(v);
+    }
+    if let Some(v) = vol {
+        let key = rgt_pair_key(&v.meta.name);
+        if !key.is_empty()
+            && let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::RelativeGeologicTime
+                    && rgt_pair_key(&e.meta.name) == key
+            })
+        {
+            return Some(m);
+        }
+        if !v.meta.provenance.is_empty()
+            && let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::RelativeGeologicTime
+                    && e.meta.provenance == v.meta.provenance
+            })
+        {
+            return Some(m);
+        }
+        if v.meta.role == VolumeRole::Flattened {
+            let want_wh = is_wu_hale_meta(&v.meta);
+            if let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::RelativeGeologicTime
+                    && is_wu_hale_meta(&e.meta) == want_wh
+            }) {
+                return Some(m);
+            }
+            if let Some(m) = entries.iter().find(|e| {
+                e.meta.role == VolumeRole::RelativeGeologicTime
+                    && (e.meta.id.0 == v.meta.id.0 + 1
+                        || (v.meta.id.0 > 0 && e.meta.id.0 + 1 == v.meta.id.0))
+            }) {
+                return Some(m);
+            }
+        }
+    }
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.meta.role == VolumeRole::RelativeGeologicTime)
+}
+
+/// Resolve the Flattened volume paired with `rgt_id` from a slice of registered volumes.
+pub fn find_paired_flattened_in(entries: &[VolumeEntry], rgt_id: VolumeId) -> Option<&VolumeEntry> {
+    let vol = entries.iter().find(|e| e.meta.id == rgt_id);
+    if let Some(v) = vol
+        && v.meta.role == VolumeRole::Flattened
+    {
+        return Some(v);
+    }
+    if let Some(v) = vol {
+        let key = rgt_pair_key(&v.meta.name);
+        if !key.is_empty()
+            && let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::Flattened && rgt_pair_key(&e.meta.name) == key
+            })
+        {
+            return Some(m);
+        }
+        if !v.meta.provenance.is_empty()
+            && let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::Flattened && e.meta.provenance == v.meta.provenance
+            })
+        {
+            return Some(m);
+        }
+        if v.meta.role == VolumeRole::RelativeGeologicTime {
+            let want_wh = is_wu_hale_meta(&v.meta);
+            if let Some(m) = entries.iter().rev().find(|e| {
+                e.meta.role == VolumeRole::Flattened && is_wu_hale_meta(&e.meta) == want_wh
+            }) {
+                return Some(m);
+            }
+            if let Some(m) = entries.iter().find(|e| {
+                e.meta.role == VolumeRole::Flattened
+                    && (e.meta.id.0 + 1 == v.meta.id.0 || e.meta.id.0 == v.meta.id.0 + 1)
+            }) {
+                return Some(m);
+            }
+        }
+    }
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.meta.role == VolumeRole::Flattened)
+}
+
+/// Collect every distinct Flattened/RGT methodology pair currently present in `entries`.
+pub fn collect_flattening_sets(entries: &[VolumeEntry]) -> Vec<FlatteningSet> {
+    let mut sets = Vec::new();
+    let mut paired_rgts = Vec::new();
+    for e in entries {
+        if e.meta.role != VolumeRole::Flattened {
+            continue;
+        }
+        let rgt = find_paired_rgt_in(entries, e.meta.id).filter(|r| {
+            // Only attach an RGT to this set if it truly belongs to this flattened cube
+            let k_f = rgt_pair_key(&e.meta.name);
+            let k_r = rgt_pair_key(&r.meta.name);
+            (!k_f.is_empty() && k_f == k_r)
+                || (!e.meta.provenance.is_empty() && e.meta.provenance == r.meta.provenance)
+                || is_wu_hale_meta(&e.meta) == is_wu_hale_meta(&r.meta)
+                || r.meta.id.0 == e.meta.id.0 + 1
+                || (e.meta.id.0 > 0 && r.meta.id.0 + 1 == e.meta.id.0)
+        });
+        let rgt_id = rgt.map(|r| r.meta.id);
+        if let Some(rid) = rgt_id {
+            paired_rgts.push(rid);
+        }
+        sets.push(FlatteningSet {
+            label: flattening_set_short_label(&e.meta.name),
+            flattened_id: Some(e.meta.id),
+            rgt_id,
+            is_wu_hale: is_wu_hale_meta(&e.meta),
+        });
+    }
+    for e in entries {
+        if e.meta.role == VolumeRole::RelativeGeologicTime && !paired_rgts.contains(&e.meta.id) {
+            sets.push(FlatteningSet {
+                label: flattening_set_short_label(&e.meta.name),
+                flattened_id: None,
+                rgt_id: Some(e.meta.id),
+                is_wu_hale: is_wu_hale_meta(&e.meta),
+            });
+        }
+    }
+    sets
 }
 
 #[cfg(test)]
@@ -596,5 +832,83 @@ mod tests {
         assert!(reg.set_active(rgt_id));
         assert_eq!(reg.active().meta.role, VolumeRole::RelativeGeologicTime);
         assert_eq!(reg.primary_raw().meta.id, VolumeId(0));
+    }
+
+    #[test]
+    fn registry_pairs_multiple_flattening_sets_correctly() {
+        let vol = generate_synthetic_volume(&SyntheticConfig {
+            n_il: 8,
+            n_xl: 8,
+            n_z: 16,
+            ..Default::default()
+        });
+        let survey = vol.survey().clone();
+        let raw_arc: Arc<dyn VolumeStore> = Arc::new(vol);
+        let mut reg = VolumeRegistry::new(
+            "Poseidon Raw",
+            VolumeRole::SeismicRaw,
+            "MMAP",
+            "imported",
+            raw_arc,
+        );
+        let dummy = || {
+            Arc::new(InMemoryVolume::new(
+                survey.clone(),
+                VolumeBrick::zeros(8, 8, 16),
+            )) as Arc<dyn VolumeStore>
+        };
+
+        // 1. Register Surface flattening pair FIRST
+        let surf_flat = reg.register(
+            "Flattened (Top Reservoir)",
+            VolumeRole::Flattened,
+            "MMAP",
+            "Horizon-flattened on Top Reservoir",
+            dummy(),
+        );
+        let surf_rgt = reg.register(
+            "RGT (Top Reservoir)",
+            VolumeRole::RelativeGeologicTime,
+            "MMAP",
+            "Horizon-flattened on Top Reservoir",
+            dummy(),
+        );
+
+        // 2. Register Wu & Hale flattening pair SECOND
+        let wh_flat = reg.register(
+            "Flattened (Wu & Hale · Pure Mojo ABI v3)",
+            VolumeRole::Flattened,
+            "MMAP",
+            "Wu & Hale RGT [Pure Mojo ABI v3]",
+            dummy(),
+        );
+        let wh_rgt = reg.register(
+            "RGT (Wu & Hale · Pure Mojo ABI v3)",
+            VolumeRole::RelativeGeologicTime,
+            "MMAP",
+            "Wu & Hale RGT [Pure Mojo ABI v3]",
+            dummy(),
+        );
+
+        // Verify paired lookups never cross-contaminate methodologies!
+        assert_eq!(reg.paired_rgt_for(surf_flat).unwrap().meta.id, surf_rgt);
+        assert_eq!(reg.paired_flattened_for(surf_rgt).unwrap().meta.id, surf_flat);
+        assert_eq!(reg.paired_rgt_for(wh_flat).unwrap().meta.id, wh_rgt);
+        assert_eq!(reg.paired_flattened_for(wh_rgt).unwrap().meta.id, wh_flat);
+        assert_eq!(reg.get_latest_by_role(VolumeRole::Flattened).unwrap().meta.id, wh_flat);
+        assert_eq!(
+            reg.get_latest_by_role(VolumeRole::RelativeGeologicTime).unwrap().meta.id,
+            wh_rgt
+        );
+
+        let sets = reg.flattening_sets();
+        assert_eq!(sets.len(), 2);
+        assert!(!sets[0].is_wu_hale);
+        assert_eq!(sets[0].flattened_id, Some(surf_flat));
+        assert_eq!(sets[0].rgt_id, Some(surf_rgt));
+        assert!(sets[1].is_wu_hale);
+        assert_eq!(sets[1].flattened_id, Some(wh_flat));
+        assert_eq!(sets[1].rgt_id, Some(wh_rgt));
+        assert_eq!(sets[1].label, "Wu & Hale (Mojo)");
     }
 }

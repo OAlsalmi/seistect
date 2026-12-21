@@ -26,7 +26,10 @@ pub use advanced_trace::{
 pub use backend::{
     CBrickView, CBrickViewMut, ComputeBackend, CustomKernelInfo, CustomKernelParam, RustCpuBackend,
 };
-pub use dip::{DipConfig, DipVolumeSet, compute_structure_tensor_dip, dip_steered_median_filter};
+pub use dip::{
+    DipConfig, DipVolumeSet, SlopeVolumeSet, compute_structure_tensor_dip,
+    compute_structure_tensor_slopes_brick, dip_steered_median_filter,
+};
 pub use engine::{AttributeEngine, BackendBenchmark};
 pub use geometry::{
     CurvatureVolumeSet, GlcmTextureSet, compute_curvature_3d, compute_curvature_direct,

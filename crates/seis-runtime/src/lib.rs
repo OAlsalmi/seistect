@@ -25,7 +25,8 @@ pub use operator::{
 };
 pub use phase3_ops::{
     AntTrackingOperator, ColoredInversionOperator, DtwWellTieOperator, MultiAttribPcaOperator,
-    MultiHorizonRgtOperator, SeismicFaciesOperator, register_phase3_operators,
+    MultiHorizonRgtOperator, SeismicFaciesOperator, compute_solver_grid_strides,
+    register_phase3_operators,
 };
 pub use workspace::{DeltaVolumeOutput, UiCommitHints, WorkspaceDelta, WorkspaceReadView};
 
@@ -1004,7 +1005,7 @@ mod tests {
             ("seis.interp.dtw_well_tie", true),
             ("seis.ml.pca", true),
             ("seis.ml.seismic_facies", true),
-            ("seis.rgt.multi_horizon_rgt", false),
+            ("seis.rgt.multi_horizon_rgt", true),
         ] {
             let op = catalog
                 .resolve_operator(op_id, seis_ops::BackendPolicy::AutoFastest)
@@ -1241,5 +1242,480 @@ mod tests {
         let fw = run_op(OperatorRequest::new("seis.qc.framework_oracle"), ws2);
         assert_eq!(fw.report_json["passed"].as_bool(), Some(true));
         assert!(fw.report_json["framework_score"].as_f64().unwrap_or(0.0) >= 0.70);
+    }
+
+    #[test]
+    fn wu_hale_ram_budget_planner_and_sbrk_streaming_cancel_safety() {
+        // 1. Small/medium cube must stay 1:1 full resolution.
+        let (s_small, g_small, bytes_small) = compute_solver_grid_strides(128, 128, 256, 1024);
+        assert_eq!(s_small, [1, 1, 1]);
+        assert_eq!(g_small, [128, 128, 256]);
+        assert!(bytes_small <= 1024 * 1024 * 1024);
+
+        // 2. Giant 6.3 GB single-cube survey (1024 x 1024 x 1501) MUST fit strictly under 1024 MB cap!
+        let (s_big, g_big, bytes_big) = compute_solver_grid_strides(1024, 1024, 1501, 1024);
+        assert!(s_big[0] > 1 && s_big[1] > 1 && s_big[2] > 1);
+        assert!(
+            bytes_big <= 1024 * 1024 * 1024,
+            "solver RAM estimate {} exceeded 1024 MB budget (grid {:?}, strides {:?})",
+            bytes_big,
+            g_big,
+            s_big
+        );
+        assert!(g_big[0] >= 64 && g_big[1] >= 64 && g_big[2] >= 128);
+
+        // 3. Pre-cancelled MultiHorizonRgtOperator must abort cleanly and leave ZERO partial .sbrk files!
+        let catalog = build_default_catalog(None);
+        let vol: Arc<dyn VolumeStore> = Arc::new(generate_synthetic_volume(&SyntheticConfig {
+            n_il: 16,
+            n_xl: 16,
+            n_z: 24,
+            ..Default::default()
+        }));
+        let reg = VolumeRegistry::new("Synth", VolumeRole::SeismicRaw, "RAM", "test", vol);
+        let ws = WorkspaceReadView::from_registry_and_interp(
+            &reg,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+        );
+        let op = catalog
+            .resolve_operator(
+                "seis.rgt.multi_horizon_rgt",
+                seis_ops::BackendPolicy::AutoFastest,
+            )
+            .expect("resolve multi_horizon_rgt");
+        let dir = std::env::temp_dir().join(format!("seistect_rgt_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cancel = seis_ops::CancelToken::new();
+        cancel.cancel();
+        let ctx = seis_ops::ExecContext::new(
+            cancel,
+            seis_ops::ProgressReporter::default(),
+            OutputStorage::BrickedDir {
+                dir: dir.clone(),
+                brick_dim: 16,
+            },
+        );
+        let res = op.execute(&OperatorRequest::new("seis.rgt.multi_horizon_rgt"), &ws, &ctx);
+        assert!(matches!(res, Err(OpError::Cancelled)), "expected Cancelled");
+        let leftover = std::fs::read_dir(&dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(leftover, 0, "pre-cancelled RGT must leave 0 partial files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_mojo_abi_v3_plugin_full_lifecycle_parity_and_wu_hale_streaming() {
+        let so_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mojo/libseis_mojo_v3.so");
+        if !so_path.is_file() {
+            // Skip cleanly on CI hosts without a prebuilt Mojo `.so`
+            return;
+        }
+
+        let catalog = build_default_catalog(None);
+        let bundle = match seis_ops::LoadedPlugin::load(&so_path) {
+            Ok(b) => b,
+            Err(OpError::PluginLoad(msg)) if msg.contains("libKGENCompilerRTShared") => {
+                // Skip gracefully when running inside a restricted filesystem sandbox without Modular runtime libs.
+                eprintln!("Skipping Mojo runtime test in isolated sandbox: {msg}");
+                return;
+            }
+            Err(e) => panic!("load Pure Mojo ABI v3 .so failed: {e}"),
+        };
+        assert_eq!(bundle.plugin.abi_version, seis_ops::SEIS_PLUGIN_ABI_V3);
+        assert_eq!(bundle.brick_kernels.len(), 6, "6 Mojo 3D BrickKernels expected");
+        assert_eq!(bundle.grid_kernels.len(), 1, "1 Mojo 2D GridKernel2D expected");
+        assert_eq!(bundle.global_ops.len(), 2, "2 Mojo GlobalVolume ops expected");
+        let _pid = catalog.ops.mount_plugin(bundle);
+
+        let vol: Arc<dyn VolumeStore> = Arc::new(generate_synthetic_volume(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 24,
+            n_z: 40,
+            ..Default::default()
+        }));
+        let full_brick = vol.read_brick(vol.survey().full_sampling());
+
+        // 1. Verify Pure Mojo RMS & 5-cube GST Dip parity against RustCpu!
+        let rust_rms = catalog
+            .ops
+            .resolve_brick_kernel(
+                "seis.attrib.rms_energy",
+                seis_ops::BackendPolicy::Force(seis_ops::BackendKind::RustCpu),
+            )
+            .expect("rust rms");
+        let mojo_rms = catalog
+            .ops
+            .resolve_brick_kernel(
+                "seis.attrib.rms_energy",
+                seis_ops::BackendPolicy::Force(seis_ops::BackendKind::MojoCpu),
+            )
+            .expect("mojo rms");
+        let rep_rms = seis_ops::verify_brick_kernel(
+            mojo_rms.as_ref(),
+            Some(rust_rms.as_ref()),
+            &[&full_brick],
+            &ParamMap::new().with("half_window", ParamValue::Int(4)),
+            vol.survey(),
+            1e-4,
+        )
+        .expect("verify mojo rms");
+        assert!(rep_rms.passed, "Mojo RMS parity failed: {rep_rms:?}");
+
+        let rust_gst = catalog
+            .ops
+            .resolve_brick_kernel(
+                "seis.attrib.gst_dip_set",
+                seis_ops::BackendPolicy::Force(seis_ops::BackendKind::RustCpu),
+            )
+            .expect("rust gst");
+        let mojo_gst = catalog
+            .ops
+            .resolve_brick_kernel(
+                "seis.attrib.gst_dip_set",
+                seis_ops::BackendPolicy::Force(seis_ops::BackendKind::MojoCpu),
+            )
+            .expect("mojo gst");
+        let rep_gst = seis_ops::verify_brick_kernel(
+            mojo_gst.as_ref(),
+            Some(rust_gst.as_ref()),
+            &[&full_brick],
+            &ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(2))
+                .with("smooth_z", ParamValue::Int(3)),
+            vol.survey(),
+            1e-2,
+        )
+        .expect("verify mojo gst");
+        assert!(rep_gst.passed, "Mojo GST Dip 5-cube parity failed: {rep_gst:?}");
+
+        // 2. Build dipping horizon + fault surface and run streaming Wu & Hale RGT via JobManager
+        //    (verifies cross-thread Mojo AsyncRT bootstrap + horizon pin + fault wall + barrier!).
+        let mut hor = seis_interp::Horizon3D::new("Dipping Horizon", 24, 24, [1.0, 0.8, 0.2, 1.0]);
+        for il in 0..24 {
+            for xl in 0..24 {
+                hor.z_grid[il * 24 + xl] = 14.0 + 0.15 * il as f32 + 0.1 * xl as f32;
+            }
+        }
+        let mut flt = seis_interp::FaultSurface::new("Test Fault", [1.0, 0.2, 0.2, 1.0]);
+        flt.sticks.push(seis_interp::FaultStick {
+            points: vec![[12.0, 4.0, 6.0], [12.0, 4.0, 34.0]],
+        });
+        flt.sticks.push(seis_interp::FaultStick {
+            points: vec![[12.0, 20.0, 6.0], [12.0, 20.0, 34.0]],
+        });
+
+        let reg = VolumeRegistry::new("Synth", VolumeRole::SeismicRaw, "RAM", "test", vol);
+        let ws = WorkspaceReadView::from_registry_and_interp(
+            &reg,
+            vec![hor],
+            vec![flt],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+        );
+        let (jm, rx) = JobManager::new();
+        let out_dir =
+            std::env::temp_dir().join(format!("seistect_mojo_rgt_sbrk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        for (method, use_bar) in [("hale_wu2015", false), ("wu2022_iterative", true)] {
+            let op = catalog
+                .resolve_operator(
+                    "seis.rgt.multi_horizon_rgt",
+                    seis_ops::BackendPolicy::PreferMojo,
+                )
+                .expect("resolve multi_horizon_rgt");
+            let req = OperatorRequest::new("seis.rgt.multi_horizon_rgt")
+                .with_params(
+                    ParamMap::new()
+                        .with("method", ParamValue::Enum(method.into()))
+                        .with("smooth_iterations", ParamValue::Int(30))
+                        .with("wu_passes", ParamValue::Int(2))
+                        .with("use_active_horizon_barrier", ParamValue::Bool(use_bar))
+                        .with("max_solver_ram_mb", ParamValue::Int(256)),
+                )
+                .with_backend_policy(seis_ops::BackendPolicy::PreferMojo);
+            let plan = op.plan(&req, &ws).expect("plan");
+            assert!(plan.use_sbrk_streaming);
+            let (jid, _) = jm
+                .submit_operator(
+                    op,
+                    req,
+                    ws.clone(),
+                    OutputStorage::BrickedDir {
+                        dir: out_dir.join(method),
+                        brick_dim: 16,
+                    },
+                    JobOrigin::UserUi,
+                    None,
+                )
+                .expect("submit wu_hale");
+            let delta = loop {
+                if let JobEvent::Finished { id, result, .. } = rx.recv_blocking().unwrap()
+                    && id == jid
+                {
+                    break result.expect("mojo wu_hale execute via JobManager");
+                }
+            };
+            assert_eq!(delta.upsert_volumes.len(), 2);
+            assert_eq!(delta.report_json["using_mojo_solver"].as_bool(), Some(true));
+            assert_eq!(delta.report_json["using_mojo_slopes"].as_bool(), Some(true));
+            assert_eq!(delta.report_json["using_mojo_resampler"].as_bool(), Some(true));
+            let oracle = delta.rgt_oracle.as_ref().expect("rgt oracle");
+            assert!(
+                oracle.monotonicity_violation_pct < 0.01,
+                "Mojo Wu & Hale ({method}) must have 0% monotonicity violations: {oracle:?}"
+            );
+            let rgt_b = delta.upsert_volumes[1]
+                .store
+                .read_brick(delta.upsert_volumes[1].store.survey().full_sampling());
+            assert!(rgt_b.data.iter().all(|v| v.is_finite()));
+            for il in 0..24 {
+                for xl in 0..24 {
+                    let tr = rgt_b.trace(il, xl);
+                    for z in 1..tr.len() {
+                        assert!(tr[z] > tr[z - 1], "non-monotonic at ({il},{xl},{z})");
+                    }
+                }
+            }
+        }
+
+        // 3. Also verify standalone `mojo.rgt.native_flatten` AND `seis.surface.fault_smooth` on worker threads!
+        let nf_op = catalog
+            .resolve_operator("mojo.rgt.native_flatten", seis_ops::BackendPolicy::PreferMojo)
+            .expect("resolve mojo.rgt.native_flatten");
+        let (nf_id, _) = jm
+            .submit_operator(
+                nf_op,
+                OperatorRequest::new("mojo.rgt.native_flatten")
+                    .with_params(ParamMap::new().with("cg_iters", ParamValue::Int(20))),
+                ws.clone(),
+                OutputStorage::InMemory,
+                JobOrigin::UserUi,
+                None,
+            )
+            .expect("submit native_flatten");
+        loop {
+            if let JobEvent::Finished { id, result, .. } = rx.recv_blocking().unwrap()
+                && id == nf_id
+            {
+                let d = result.expect("mojo.rgt.native_flatten ok");
+                assert_eq!(d.upsert_volumes.len(), 2);
+                break;
+            }
+        }
+
+        let sm_op = catalog
+            .resolve_operator(
+                "seis.surface.fault_smooth",
+                seis_ops::BackendPolicy::Force(seis_ops::BackendKind::MojoCpu),
+            )
+            .expect("resolve mojo surface smooth");
+        let (sm_id, _) = jm
+            .submit_operator(
+                sm_op,
+                OperatorRequest::new("seis.surface.fault_smooth")
+                    .with_params(ParamMap::new().with("passes", ParamValue::Int(2))),
+                ws,
+                OutputStorage::InMemory,
+                JobOrigin::UserUi,
+                None,
+            )
+            .expect("submit mojo surface smooth");
+        loop {
+            if let JobEvent::Finished { id, result, .. } = rx.recv_blocking().unwrap()
+                && id == sm_id
+            {
+                let d = result.expect("mojo surface smooth ok");
+                assert_eq!(d.upsert_horizons.len(), 1);
+                break;
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn wu_hale_flatten_unflatten_roundtrip_and_multi_methodology_pairing() {
+        use seis_core::{RangeStep, SurvInfo, VolumeBrick, ZDomain, ZRange};
+        use seis_interp::Horizon3D;
+        use seis_io::{InMemoryVolume, VolumeRegistry, VolumeRole};
+        use seis_ops::{BackendPolicy, ExecContext, ParamMap, ParamValue};
+
+        // Synthetic dipping reflectors with realistic physical Z axis (z_start = 400 ms, dt = 4 ms)
+        let (n_il, n_xl, n_z) = (18usize, 18usize, 48usize);
+        let survey = SurvInfo {
+            name: "DippingRoundTrip".into(),
+            inline: RangeStep::new(100, 100 + n_il as i32 - 1, 1),
+            crossline: RangeStep::new(200, 200 + n_xl as i32 - 1, 1),
+            z: ZRange {
+                start: 400.0,
+                step: 4.0,
+                count: n_z,
+            },
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut raw_brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut hor = Horizon3D::new("TopTarget", n_il, n_xl, [1.0, 0.8, 0.2, 1.0]);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let shift = 0.25 * (il as f32 - 8.5) + 0.18 * (xl as f32 - 8.5);
+                hor.set(il, xl, 24.0 + shift);
+                let tr = raw_brick.trace_mut(il, xl);
+                for z in 0..n_z {
+                    let phase = (z as f32 - shift) * 0.45;
+                    tr[z] = phase.sin() + 0.4 * (phase * 1.9).cos();
+                }
+            }
+        }
+        let raw_arc: Arc<dyn seis_io::VolumeStore> =
+            Arc::new(InMemoryVolume::new(survey.clone(), raw_brick.clone()));
+        let mut reg = VolumeRegistry::new(
+            "Dipping Raw",
+            VolumeRole::SeismicRaw,
+            "RAM",
+            "synthetic",
+            raw_arc,
+        );
+
+        let catalog = build_default_catalog(None);
+        let ctx = ExecContext::default();
+        let snap = |r: &VolumeRegistry| {
+            WorkspaceReadView::from_registry_and_interp(
+                r,
+                vec![hor.clone()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                0,
+                0,
+            )
+        };
+
+        // 1. Register a Single-Horizon Surface Flattening pair FIRST (physical-Z RGT!)
+        let surf_op = catalog
+            .resolve_operator("seis.rgt.build_horizon_rgt", BackendPolicy::AutoFastest)
+            .expect("resolve build_horizon_rgt");
+        let surf_delta = surf_op
+            .execute(
+                &OperatorRequest::new("seis.rgt.build_horizon_rgt")
+                    .with_params(ParamMap::new().with("horizon_name", ParamValue::String("TopTarget".into()))),
+                &snap(&reg),
+                &ctx,
+            )
+            .expect("surface flattening succeeds");
+        for out in surf_delta.upsert_volumes {
+            reg.upsert(out.name, out.role, out.storage_label, out.provenance, out.store);
+        }
+
+        // 2. Register Wu & Hale Global Flattening pair SECOND (sample-index RGT!)
+        let wh_op = catalog
+            .resolve_operator("seis.rgt.multi_horizon_rgt", BackendPolicy::AutoFastest)
+            .expect("resolve multi_horizon_rgt");
+        let wh_delta = wh_op
+            .execute(
+                &OperatorRequest::new("seis.rgt.multi_horizon_rgt").with_params(
+                    ParamMap::new()
+                        .with("smooth_iterations", ParamValue::Int(24))
+                        .with("horizon_weight", ParamValue::Float(0.75)),
+                ),
+                &snap(&reg),
+                &ctx,
+            )
+            .expect("wu & hale flattening succeeds");
+        let mut wh_flat_id = None;
+        let mut wh_rgt_id = None;
+        for out in wh_delta.upsert_volumes {
+            let role = out.role;
+            let id = reg.upsert(out.name, role, out.storage_label, out.provenance, out.store);
+            if role == VolumeRole::Flattened {
+                wh_flat_id = Some(id);
+            } else if role == VolumeRole::RelativeGeologicTime {
+                wh_rgt_id = Some(id);
+            }
+        }
+        let wh_flat_id = wh_flat_id.expect("wu & hale flattened registered");
+        let wh_rgt_id = wh_rgt_id.expect("wu & hale rgt registered");
+
+        // 3. Activate the Wu & Hale Flattened volume and run `seis.rgt.unflatten_volume`
+        //    WITHOUT explicitly passing `rgt` — must auto-pair Wu & Hale RGT (NOT Surface RGT!)
+        assert!(reg.set_active(wh_flat_id));
+        let unflat_op = catalog
+            .resolve_operator("seis.rgt.unflatten_volume", BackendPolicy::AutoFastest)
+            .expect("resolve unflatten_volume");
+        let unflat_delta = unflat_op
+            .execute(
+                &OperatorRequest::new("seis.rgt.unflatten_volume"),
+                &snap(&reg),
+                &ctx,
+            )
+            .expect("unflatten wu & hale volume succeeds");
+
+        assert_eq!(
+            unflat_delta.report_json["rgt_volume_id"].as_u64(),
+            Some(wh_rgt_id.0 as u64),
+            "must pair Wu & Hale Flattened with Wu & Hale RGT, NOT earlier Surface RGT!"
+        );
+        assert_eq!(
+            unflat_delta.report_json["rgt_units_mode"].as_str(),
+            Some("sample_index"),
+            "Wu & Hale RGT must be detected as sample_index even with z_start=400, dt=4"
+        );
+
+        // Verify high round-trip fidelity (flatten -> unflatten reconstructs original dipping seismic!)
+        let unflat_brick = unflat_delta.upsert_volumes[0]
+            .store
+            .read_brick(survey.full_sampling());
+        let (mut num, mut den_a, mut den_b) = (0.0f64, 0.0f64, 0.0f64);
+        for il in 3..(n_il - 3) {
+            for xl in 3..(n_xl - 3) {
+                for z in 8..(n_z - 8) {
+                    let a = raw_brick.get(il, xl, z) as f64;
+                    let b = unflat_brick.get(il, xl, z) as f64;
+                    num += a * b;
+                    den_a += a * a;
+                    den_b += b * b;
+                }
+            }
+        }
+        let corr = num / (den_a.sqrt() * den_b.sqrt()).max(1e-12);
+        assert!(
+            corr > 0.94,
+            "Wu & Hale flatten -> unflatten round-trip correlation too low: {corr:.4}"
+        );
+
+        // 4. Verify calling `seis.rgt.unflatten_volume` while SeismicRaw is active targets the
+        //    latest Flattened volume (Wu & Hale) instead of double-warping raw seismic!
+        assert!(reg.set_active(seis_io::VolumeId(0)));
+        let auto_delta = unflat_op
+            .execute(
+                &OperatorRequest::new("seis.rgt.unflatten_volume"),
+                &snap(&reg),
+                &ctx,
+            )
+            .expect("unflatten when raw is active auto-targets latest flattened");
+        assert_eq!(
+            auto_delta.report_json["input_volume_id"].as_u64(),
+            Some(wh_flat_id.0 as u64)
+        );
+        assert_eq!(
+            auto_delta.report_json["rgt_volume_id"].as_u64(),
+            Some(wh_rgt_id.0 as u64)
+        );
     }
 }

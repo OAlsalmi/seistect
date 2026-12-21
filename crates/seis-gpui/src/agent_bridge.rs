@@ -2055,6 +2055,8 @@ impl SeisWorkstation {
                 }
                 if let Some(zex) = z_exaggeration {
                     self.z_exaggeration = zex.clamp(0.25, 6.0);
+                    self.dirty_geom = true;
+                    self.dirty_interp = true;
                 }
                 if let Some(oe) = overlay_enabled {
                     self.overlay_enabled = oe;
@@ -2867,6 +2869,8 @@ impl SeisWorkstation {
                         pt[2] as f32,
                         self.z_exaggeration,
                     );
+                    self.sync_camera_to_3d_tabs();
+                    self.mark_frame_dirty();
                 }
                 res
             }

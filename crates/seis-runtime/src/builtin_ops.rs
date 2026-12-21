@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use seis_attrib::{
     WgpuComputeBackend, register_builtin_attribute_kernels, register_wgpu_attribute_kernels,
 };
@@ -878,39 +880,123 @@ fn extract_col_sub_brick(col: &VolumeBrick, z_start: usize, z_end: usize) -> Vol
     out
 }
 
-fn resolve_trace_volume<'a>(
+const UNFLAT_SINC_NSINC: usize = 513;
+const UNFLAT_SINC_LSINC: usize = 8;
+
+/// 513-phase × 8-tap Blackman-windowed sinc lookup table matching `mojo/rgt_math.mojo`
+/// so inverse RGT unflattening preserves sharp seismic wavelet fidelity.
+fn build_blackman_sinc_table() -> Vec<f32> {
+    let mut table = vec![0.0f32; UNFLAT_SINC_NSINC * UNFLAT_SINC_LSINC];
+    let half = (UNFLAT_SINC_LSINC / 2) as f64;
+    let pi = std::f64::consts::PI;
+    for ks in 0..UNFLAT_SINC_NSINC {
+        let frac = ks as f64 / (UNFLAT_SINC_NSINC - 1) as f64;
+        let mut tmp = [0.0f64; UNFLAT_SINC_LSINC];
+        let mut wsum = 0.0f64;
+        for k in 0..UNFLAT_SINC_LSINC {
+            let x = (k as isize - (UNFLAT_SINC_LSINC as isize / 2 - 1)) as f64 - frac;
+            let sinc_v = if x.abs() < 1e-10 {
+                1.0
+            } else {
+                let px = pi * x;
+                px.sin() / px
+            };
+            let u = (x + half) / (UNFLAT_SINC_LSINC as f64);
+            let win = if (0.0..=1.0).contains(&u) {
+                0.42 - 0.5 * (2.0 * pi * u).cos() + 0.08 * (4.0 * pi * u).cos()
+            } else {
+                0.0
+            };
+            let v = sinc_v * win;
+            tmp[k] = v;
+            wsum += v;
+        }
+        let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
+        for k in 0..UNFLAT_SINC_LSINC {
+            table[ks * UNFLAT_SINC_LSINC + k] = (tmp[k] * inv) as f32;
+        }
+    }
+    table
+}
+
+fn resolve_explicit_volume<'a>(
     req: &OperatorRequest,
     ws: &'a WorkspaceReadView,
     port_key: &str,
-    default_role: Option<VolumeRole>,
+) -> Result<Option<&'a seis_io::VolumeEntry>, OpError> {
+    let Some(b) = req.inputs.get(port_key) else {
+        return Ok(None);
+    };
+    match b {
+        InputBinding::Volume { id } => ws
+            .volume_by_id(seis_io::VolumeId(*id))
+            .map(Some)
+            .ok_or_else(|| OpError::MissingInput(format!("{port_key} (id={id})"))),
+        InputBinding::VolumeName { name } => ws
+            .volume_by_name(name)
+            .map(Some)
+            .ok_or_else(|| OpError::MissingInput(format!("{port_key} ('{name}')"))),
+        _ => Err(OpError::Validation(format!(
+            "Port '{port_key}' expects a Volume3D binding"
+        ))),
+    }
+}
+
+/// Resolve the target volume to unflatten:
+/// - Explicit `"volume"` binding wins.
+/// - Otherwise, if the active volume is a Flattened volume or a derived attribute/fault/coherence
+///   cube (not `SeismicRaw` / `RelativeGeologicTime`), unflatten the active volume.
+/// - If the active volume is `RelativeGeologicTime`, pick its paired Flattened volume.
+/// - If the active volume is `SeismicRaw` (already unflattened!), automatically target the latest
+///   registered `VolumeRole::Flattened` volume instead of double-warping original seismic!
+fn resolve_unflatten_target_volume<'a>(
+    req: &OperatorRequest,
+    ws: &'a WorkspaceReadView,
 ) -> Result<&'a seis_io::VolumeEntry, OpError> {
-    if let Some(b) = req.inputs.get(port_key) {
-        match b {
-            InputBinding::Volume { id } => {
-                return ws
-                    .volume_by_id(seis_io::VolumeId(*id))
-                    .ok_or_else(|| OpError::MissingInput(format!("{port_key} (id={id})")));
+    if let Some(explicit) = resolve_explicit_volume(req, ws, "volume")? {
+        return Ok(explicit);
+    }
+    if let Some(active) = ws.active_volume() {
+        match active.meta.role {
+            VolumeRole::SeismicRaw => {
+                if let Some(flat) = ws.latest_volume_by_role(VolumeRole::Flattened) {
+                    return Ok(flat);
+                }
             }
-            InputBinding::VolumeName { name } => {
-                return ws
-                    .volume_by_name(name)
-                    .ok_or_else(|| OpError::MissingInput(format!("{port_key} ('{name}')")));
+            VolumeRole::RelativeGeologicTime => {
+                if let Some(flat) = ws.paired_flattened_for(active.meta.id) {
+                    return Ok(flat);
+                }
             }
-            _ => {
-                return Err(OpError::Validation(format!(
-                    "Port '{port_key}' expects a Volume3D binding"
-                )));
-            }
+            _ => return Ok(active),
         }
     }
-    if let Some(role) = default_role
-        && let Some(e) = ws.volume_by_role(role)
-    {
-        return Ok(e);
+    ws.latest_volume_by_role(VolumeRole::Flattened)
+        .ok_or_else(|| {
+            OpError::MissingInput(
+                "No flattened volume or derived flattened-domain attribute found to unflatten."
+                    .into(),
+            )
+        })
+}
+
+/// Resolve the RGT volume paired with `paired_with` (or the active volume), matching methodology
+/// (Wu & Hale ↔ Wu & Hale, Surface(Hor) ↔ Surface(Hor)) before falling back to the latest RGT.
+fn resolve_paired_rgt_volume<'a>(
+    req: &OperatorRequest,
+    ws: &'a WorkspaceReadView,
+    paired_with: Option<seis_io::VolumeId>,
+) -> Result<&'a seis_io::VolumeEntry, OpError> {
+    if let Some(explicit) = resolve_explicit_volume(req, ws, "rgt")? {
+        return Ok(explicit);
     }
-    ws.active_volume()
-        .or_else(|| ws.primary_raw_volume())
-        .ok_or_else(|| OpError::MissingInput(port_key.into()))
+    ws.paired_rgt_for(paired_with.unwrap_or(ws.active_volume_id))
+        .ok_or_else(|| {
+            OpError::MissingInput(
+                "No RGT volume found in workspace. Run Flattening / Build Horizon RGT / Wu & Hale RGT first."
+                    .into(),
+            )
+        })
 }
 
 /// Inverse warp of a flattened-domain volume back into original structural space using the
@@ -983,8 +1069,8 @@ impl Operator for UnflattenVolumeOperator {
 
     fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
         let _ = req.params.resolve_against(&self.descriptor.params)?;
-        let input = resolve_trace_volume(req, ws, "volume", None)?;
-        let rgt = resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let input = resolve_unflatten_target_volume(req, ws)?;
+        let rgt = resolve_paired_rgt_volume(req, ws, Some(input.meta.id))?;
         let dims = |s: &seis_core::SurvInfo| (s.n_il(), s.n_xl(), s.n_z());
         let expect = (ws.survey.n_il(), ws.survey.n_xl(), ws.survey.n_z());
         if dims(input.store.survey()) != expect {
@@ -1031,13 +1117,13 @@ impl Operator for UnflattenVolumeOperator {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let rgt_units_choice = p.get_str("rgt_units", "auto");
-        let input = resolve_trace_volume(req, ws, "volume", None)?;
-        let rgt_entry =
-            resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let input = resolve_unflatten_target_volume(req, ws)?;
+        let rgt_entry = resolve_paired_rgt_volume(req, ws, Some(input.meta.id))?;
         let survey = ws.survey.clone();
         let n_il = survey.n_il();
         let n_xl = survey.n_xl();
         let n_z = survey.n_z();
+        let sinc_table = build_blackman_sinc_table();
 
         // Robustly detect whether RGT values are physical Z (ms/m) vs sample indices [0..n_z-1]
         let stats = rgt_entry.store.stats();
@@ -1126,13 +1212,26 @@ impl Operator for UnflattenVolumeOperator {
                 let ni = il_end - il_start;
                 let nx = xl_end - xl_start;
                 let mut out_col = VolumeBrick::zeros(ni, nx, n_z);
-                let z_max_f = (n_z - 1) as f32;
+                let z_max_f = (n_z.saturating_sub(1)) as f32;
+                let nm1 = n_z.saturating_sub(1);
+                let half_m1 = (UNFLAT_SINC_LSINC / 2 - 1) as isize;
+                let nsinc_m1 = (UNFLAT_SINC_NSINC - 1) as f64;
+                let nxum = n_z as isize - UNFLAT_SINC_LSINC as isize;
 
-                for li in 0..ni {
-                    for lx in 0..nx {
-                        let src_trc = in_col.trace(li, lx);
-                        let rgt_trc = rgt_col.trace(li, lx);
-                        let dst_trc = out_col.trace_mut(li, lx);
+                // Parallel 8-tap Blackman-sinc inverse RGT resampling across all traces in the column.
+                let (c_min, c_max, c_sum, c_cnt, c_clamp) = out_col
+                    .data
+                    .par_chunks_mut(n_z)
+                    .enumerate()
+                    .map(|(ti, dst_trc)| {
+                        let base = ti * n_z;
+                        let src_trc = &in_col.data[base..base + n_z];
+                        let rgt_trc = &rgt_col.data[base..base + n_z];
+                        let mut l_min = f32::INFINITY;
+                        let mut l_max = f32::NEG_INFINITY;
+                        let mut l_sum = 0.0f64;
+                        let mut l_cnt = 0u64;
+                        let mut l_clamp = 0u64;
                         for z in 0..n_z {
                             let r = rgt_trc[z];
                             if !r.is_finite() {
@@ -1152,24 +1251,47 @@ impl Operator for UnflattenVolumeOperator {
                                 (u_raw, false)
                             };
                             if clamped {
-                                clamped_samples += 1;
+                                l_clamp += 1;
                             }
-                            let z0 = (u.floor() as usize).min(n_z - 1);
-                            let z1 = (z0 + 1).min(n_z - 1);
-                            let f = (u - z0 as f32).clamp(0.0, 1.0);
-                            dst_trc[z] = src_trc[z0] * (1.0 - f) + src_trc[z1] * f;
+                            let ix = u.floor() as isize;
+                            let f = (u as f64) - (ix as f64);
+                            let ks = ((f * nsinc_m1 + 0.5) as usize).min(UNFLAT_SINC_NSINC - 1);
+                            let ao = ks * UNFLAT_SINC_LSINC;
+                            let kyu = ix - half_m1;
+                            let mut acc = 0.0f32;
+                            if kyu >= 0 && kyu <= nxum {
+                                let k0 = kyu as usize;
+                                for k in 0..UNFLAT_SINC_LSINC {
+                                    acc += src_trc[k0 + k] * sinc_table[ao + k];
+                                }
+                            } else {
+                                for k in 0..UNFLAT_SINC_LSINC {
+                                    let kk = (kyu + k as isize).clamp(0, nm1 as isize) as usize;
+                                    acc += src_trc[kk] * sinc_table[ao + k];
+                                }
+                            }
+                            dst_trc[z] = acc;
                             let sh = (z as f32) - u;
-                            if sh < shift_min {
-                                shift_min = sh;
+                            if sh < l_min {
+                                l_min = sh;
                             }
-                            if sh > shift_max {
-                                shift_max = sh;
+                            if sh > l_max {
+                                l_max = sh;
                             }
-                            shift_sum += sh as f64;
-                            shift_cnt += 1;
+                            l_sum += sh as f64;
+                            l_cnt += 1;
                         }
-                    }
-                }
+                        (l_min, l_max, l_sum, l_cnt, l_clamp)
+                    })
+                    .reduce(
+                        || (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0u64, 0u64),
+                        |a, b| (a.0.min(b.0), a.1.max(b.1), a.2 + b.2, a.3 + b.3, a.4 + b.4),
+                    );
+                shift_min = shift_min.min(c_min);
+                shift_max = shift_max.max(c_max);
+                shift_sum += c_sum;
+                shift_cnt += c_cnt;
+                clamped_samples += c_clamp;
 
                 if let Some(g) = guard.as_mut() {
                     for bz in 0..nbz {
@@ -1403,13 +1525,7 @@ impl Operator for TransformObjectsRgtOperator {
 
     fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
         let _ = req.params.resolve_against(&self.descriptor.params)?;
-        let _ = resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))
-            .map_err(|_| {
-                OpError::MissingInput(
-                    "No RGT volume found in workspace. Run Flattening / Build Horizon RGT / Multi-Horizon RGT first."
-                        .into(),
-                )
-            })?;
+        let _ = resolve_paired_rgt_volume(req, ws, None)?;
         Ok(())
     }
 
@@ -1427,13 +1543,12 @@ impl Operator for TransformObjectsRgtOperator {
         let types_raw = p.get_str("object_types", "all").to_ascii_lowercase();
         let names_raw = p.get_str("object_names", "").trim().to_string();
 
-        let rgt_entry =
-            resolve_trace_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let rgt_entry = resolve_paired_rgt_volume(req, ws, None)?;
         let rgt_store = rgt_entry.store.as_ref();
         let target_seismic = match dir {
             TransformDirection::FlattenedToOriginal => ws.primary_raw_volume().map(|v| v.store.as_ref()),
             TransformDirection::OriginalToFlattened => ws
-                .volume_by_role(VolumeRole::Flattened)
+                .paired_flattened_for(rgt_entry.meta.id)
                 .map(|v| v.store.as_ref()),
         };
 

@@ -8,12 +8,14 @@ use gpui::{
 use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::{
-    HorizonAttrMode, chain_2d_segments, compute_isopach, extract_horizon_attribute,
-    extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
-    extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
+    HorizonAttrMode, HorizonAttributeMap, RgtUnitsMode, chain_2d_segments, compute_isopach,
+    detect_rgt_is_physical, extract_horizon_attribute, extract_horizon_level_contours,
+    extract_horizon_rgb_probe, extract_horizon_structure_map, extract_proportional_stratal_slice,
+    extract_stratal_rgb_probe,
 };
-use seis_io::{VolumeRole, extract_random_line};
+use seis_io::{DEFAULT_BRICK_DIM, extract_random_line};
 
+use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
 use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
 use crate::state::{InteractionMode, SeisWorkstation};
@@ -354,6 +356,60 @@ impl SeisWorkstation {
                 );
         }
         left_controls = left_controls
+            .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
+            .child({
+                let has_flat = self.active_flattened_entry().is_some();
+                let is_flat = self.flatten_display_mode == FlattenDisplayMode::Flattened;
+                let lbl = if is_flat {
+                    "Flattened"
+                } else if has_flat {
+                    "Unflattened"
+                } else {
+                    "Flatten…"
+                };
+                div()
+                    .id(("v2d-flatten-toggle", tab_id))
+                    .px(px(7.))
+                    .py(px(2.5))
+                    .rounded(px(5.))
+                    .bg(if is_flat { c(0x34d399) } else { c(BG_CONTROL) })
+                    .hover(move |s| {
+                        if is_flat {
+                            s.bg(c(0x34d399))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .border_1()
+                    .border_color(if is_flat || has_flat {
+                        c(0x34d399)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .font_weight(if is_flat {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_flat {
+                        rgb(0x0b0e14)
+                    } else if has_flat {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_flattened_view();
+                            cx.notify();
+                        }),
+                    )
+                    .child(lbl)
+            })
             .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
             .child(step_btn(
                 ("v2d-prev", tab_id),
@@ -2893,10 +2949,10 @@ impl SeisWorkstation {
             Map2DMode::HorizonProbeRgb => 6u8,
             Map2DMode::HorizonStructure => 7u8,
         };
-        let hor_rev: u64 = self
-            .horizons
-            .iter()
-            .fold(0u64, |acc, h| acc.wrapping_mul(131).wrapping_add(h.pick_count() as u64));
+        let hor_rev: u64 = (0..self.horizons.len()).fold(0u64, |acc, i| {
+            acc.wrapping_mul(131)
+                .wrapping_add(self.horizon_cached_stats(i).0 as u64)
+        });
         let extra_hash = if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
             self.rgb_dialog.render_hash() ^ hor_rev
         } else {
@@ -3213,12 +3269,88 @@ impl SeisWorkstation {
                 m
             }
             Map2DMode::StratalRgt => {
-                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
-                if let Some(rgt_e) = self.volumes.get_by_role(VolumeRole::RelativeGeologicTime) {
-                    let rgt_brick = rgt_e.store.read_brick(TrcKeyZSampling::full(&survey));
-                    let target_rgt = survey.z.value_at(self.z_idx);
-                    extract_rgt_stratal_slice(&raw_brick, &rgt_brick, target_rgt)
+                if let Some(flat_e) = self.active_flattened_entry().cloned() {
+                    // O(1) out-of-core stratal slice directly from the active Flattened cube
+                    // (works identically for Wu & Hale Mojo ABI v3 AND Single-Horizon Surface RGT
+                    // with zero full-cube RAM allocation!).
+                    let sl = flat_e.store.read_slice(SliceAxis::ZSlice, self.z_idx);
+                    let set_lbl = seis_io::flattening_set_short_label(&flat_e.meta.name);
+                    HorizonAttributeMap::from_grid(
+                        format!(
+                            "Stratal ({set_lbl} · Z={:.0}{})",
+                            survey.z.value_at(self.z_idx),
+                            survey.z_domain.unit_label()
+                        ),
+                        "amp",
+                        sl.height,
+                        sl.width,
+                        sl.values,
+                        true,
+                    )
+                } else if let Some(rgt_e) = self.active_rgt_entry().cloned() {
+                    // Bounded-RAM 64×64 column-streaming stratal slice when only RGT exists
+                    // (correctly handles both physical-Z and sample-index RGT units!).
+                    let raw_e = self.volumes.primary_raw().clone();
+                    let st = rgt_e.store.stats();
+                    let is_phys = detect_rgt_is_physical(st.min, st.max, &survey, RgtUnitsMode::Auto);
+                    let target_rgt = if is_phys {
+                        survey.z.value_at(self.z_idx)
+                    } else {
+                        self.z_idx as f32
+                    };
+                    let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
+                    let mut vals = vec![f32::NAN; n_il * n_xl];
+                    let bdim = DEFAULT_BRICK_DIM;
+                    for il0 in (0..n_il).step_by(bdim) {
+                        let il1 = (il0 + bdim).min(n_il);
+                        for xl0 in (0..n_xl).step_by(bdim) {
+                            let xl1 = (xl0 + bdim).min(n_xl);
+                            let req = TrcKeyZSampling {
+                                il_start: il0,
+                                il_end: il1,
+                                xl_start: xl0,
+                                xl_end: xl1,
+                                z_start: 0,
+                                z_end: n_z,
+                            };
+                            let s_col = raw_e.store.read_brick(req);
+                            let r_col = rgt_e.store.read_brick(req);
+                            for li in 0..(il1 - il0) {
+                                for lx in 0..(xl1 - xl0) {
+                                    let rtrc = r_col.trace(li, lx);
+                                    let strc = s_col.trace(li, lx);
+                                    for z in 0..n_z.saturating_sub(1) {
+                                        let r0 = rtrc[z];
+                                        let r1 = rtrc[z + 1];
+                                        if (r0 <= target_rgt && target_rgt <= r1)
+                                            || (r1 <= target_rgt && target_rgt <= r0)
+                                        {
+                                            let denom = r1 - r0;
+                                            let f = if denom.abs() > 1e-6 {
+                                                ((target_rgt - r0) / denom).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            vals[(il0 + li) * n_xl + (xl0 + lx)] =
+                                                strc[z] * (1.0 - f) + strc[z + 1] * f;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let set_lbl = seis_io::flattening_set_short_label(&rgt_e.meta.name);
+                    HorizonAttributeMap::from_grid(
+                        format!("Stratal ({set_lbl} · RGT={target_rgt:.1})"),
+                        "amp",
+                        n_il,
+                        n_xl,
+                        vals,
+                        true,
+                    )
                 } else if self.horizons.len() >= 2 {
+                    let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
                     let alpha = self.z_idx as f32 / survey.n_z().saturating_sub(1).max(1) as f32;
                     extract_proportional_stratal_slice(
                         &raw_brick,

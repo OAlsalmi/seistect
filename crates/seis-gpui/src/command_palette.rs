@@ -5,8 +5,9 @@ use gpui::{
 use seis_core::SliceAxis;
 use seis_render::VolumeOpacityMode;
 
+use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
-use crate::state::{PendingConfirm, SeisWorkstation};
+use crate::state::{InspectorView, PendingConfirm, RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL, ACCENT_ZSLICE,
     BG_ACTIVE_TINT, BG_CARD, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_STRONG, BORDER_SUBTLE,
@@ -86,6 +87,12 @@ enum PaletteAction {
     LoadSynthetic,
     ToggleInspector,
     ToggleDrawer,
+    OpenFlatteningPanel,
+    SwitchToOriginalView,
+    SwitchToFlattenedView,
+    SwitchToRgtView,
+    UnflattenVolumeViaRgt,
+    ReturnInterpsToOriginal,
 }
 
 impl PaletteAction {
@@ -98,6 +105,8 @@ impl PaletteAction {
             Self::MakeHorizonSurface => Some("seis.interp.make_surface".into()),
             Self::FindClosures => Some("seis.detect.horizon_closures".into()),
             Self::RunOracles => Some("seis.qc.verify_horizon".into()),
+            Self::UnflattenVolumeViaRgt => Some("seis.rgt.unflatten_volume".into()),
+            Self::ReturnInterpsToOriginal => Some("seis.rgt.transform_objects".into()),
             _ => None,
         }
     }
@@ -137,6 +146,54 @@ fn all_palette_commands() -> Vec<PaletteCommand> {
             subtitle: "Drape live seismic amplitude, structural dip, or azimuth relief onto the 3D horizon",
             accent: ACCENT_HORIZON,
             action: PaletteAction::CycleHorizonColorMode,
+        },
+        StaticPaletteCommand {
+            id: "cmd-open-flattening",
+            category: "FLATTENING & RGT",
+            title: "Open 3D Flattening & RGT Panel (Wu & Hale Pure Mojo + Surface)",
+            subtitle: "Configure and run Wu & Hale PCG / Wu 2022 or Single-Horizon Surface flattening",
+            accent: 0x34d399,
+            action: PaletteAction::OpenFlatteningPanel,
+        },
+        StaticPaletteCommand {
+            id: "cmd-unflatten-original-view",
+            category: "FLATTENING & RGT",
+            title: "Unflatten View — Switch to Original Standard Seismic",
+            subtitle: "Instantly returns 3D/2D viewports to the original unflattened seismic cube (zero copy)",
+            accent: ACCENT_BLUE,
+            action: PaletteAction::SwitchToOriginalView,
+        },
+        StaticPaletteCommand {
+            id: "cmd-switch-flattened-view",
+            category: "FLATTENING & RGT",
+            title: "Switch to Flattened Seismic View (Active Wu & Hale / Surface Set)",
+            subtitle: "Displays the active Flattened stratal/Wheeler seismic cube in 3D & 2D",
+            accent: 0x34d399,
+            action: PaletteAction::SwitchToFlattenedView,
+        },
+        StaticPaletteCommand {
+            id: "cmd-switch-rgt-view",
+            category: "FLATTENING & RGT",
+            title: "Switch to Relative Geologic Time (RGT) View",
+            subtitle: "Displays the paired 3D RGT cube for the active flattening set",
+            accent: 0xf59e0b,
+            action: PaletteAction::SwitchToRgtView,
+        },
+        StaticPaletteCommand {
+            id: "cmd-unflatten-volume-warp",
+            category: "FLATTENING & RGT",
+            title: "Unflatten Volume / Attribute via Paired RGT (Inverse Warp)",
+            subtitle: "Inverse-warps a flattened cube or flattened-domain attribute back into Original structural Z",
+            accent: ACCENT_ZSLICE,
+            action: PaletteAction::UnflattenVolumeViaRgt,
+        },
+        StaticPaletteCommand {
+            id: "cmd-return-interps-original",
+            category: "FLATTENING & RGT",
+            title: "Return All Interpretations → Original Structural Space (Unflatten)",
+            subtitle: "Warps horizons, faults, geobodies, polygons & points back to Original Z via paired RGT",
+            accent: 0x34d399,
+            action: PaletteAction::ReturnInterpsToOriginal,
         },
         StaticPaletteCommand {
             id: "cmd-find-closures",
@@ -751,7 +808,7 @@ impl SeisWorkstation {
             }
             PaletteAction::ToggleSliceIntersections => {
                 self.show_slice_intersections = !self.show_slice_intersections;
-                self.dirty_interp = true;
+                self.dirty_slice_interp = true;
                 self.mark_frame_dirty();
             }
             PaletteAction::ToggleWellRibbons => {
@@ -827,6 +884,26 @@ impl SeisWorkstation {
             PaletteAction::ToggleDrawer => {
                 self.drawer_open = !self.drawer_open;
                 self.mark_frame_dirty();
+            }
+            PaletteAction::OpenFlatteningPanel => {
+                self.inspector_open = true;
+                self.inspector_view = InspectorView::Advanced;
+                self.ribbon_tab = RibbonTab::Flattening;
+            }
+            PaletteAction::SwitchToOriginalView => {
+                self.set_flatten_display_mode(FlattenDisplayMode::Original);
+            }
+            PaletteAction::SwitchToFlattenedView => {
+                self.set_flatten_display_mode(FlattenDisplayMode::Flattened);
+            }
+            PaletteAction::SwitchToRgtView => {
+                self.set_flatten_display_mode(FlattenDisplayMode::Rgt);
+            }
+            PaletteAction::UnflattenVolumeViaRgt => {
+                self.unflatten_volume_via_paired_rgt(None, cx);
+            }
+            PaletteAction::ReturnInterpsToOriginal => {
+                self.transform_interps_via_active_rgt(None, true, true, cx);
             }
         }
     }
@@ -1502,7 +1579,7 @@ impl SeisWorkstation {
                         self.show_slice_intersections,
                         Box::new(|t| {
                             t.show_slice_intersections = !t.show_slice_intersections;
-                            t.dirty_interp = true;
+                            t.dirty_slice_interp = true;
                             t.mark_frame_dirty();
                         }),
                     ))

@@ -6,8 +6,12 @@ use gpui::{
 use seis_core::{ColormapPreset, SliceAxis};
 use seis_render::{MultiSlicePickHit, SliceRef};
 
+use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
-use crate::state::{ContourLabelMode, DragAction, InteractionMode, SeisWorkstation, TreeSelection};
+use crate::state::{
+    ContourLabelMode, DragAction, InteractionMode, ProjectedContourLabel, SeisWorkstation,
+    TreeSelection,
+};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_CONTROL, BG_HOVER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
@@ -74,7 +78,7 @@ impl SeisWorkstation {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle);
-                    this.tree_search_focused = false;
+                    this.clear_tree_search_focus();
                     if this.active_viz_tab != tab_idx {
                         this.focus_viz_tab(tab_idx);
                     }
@@ -104,6 +108,7 @@ impl SeisWorkstation {
                                 h.z_f,
                                 this.z_exaggeration,
                             );
+                            this.sync_camera_to_active_3d_tab();
                             this.status_msg =
                                 format!("Focused camera on {} feature", h.axis.label());
                             this.mark_frame_dirty();
@@ -172,7 +177,7 @@ impl SeisWorkstation {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, _cx| {
                     window.focus(&this.focus_handle);
-                    this.tree_search_focused = false;
+                    this.clear_tree_search_focus();
                     if this.active_viz_tab != tab_idx {
                         this.focus_viz_tab(tab_idx);
                     }
@@ -188,7 +193,7 @@ impl SeisWorkstation {
                 MouseButton::Middle,
                 cx.listener(move |this, ev: &MouseDownEvent, window, _cx| {
                     window.focus(&this.focus_handle);
-                    this.tree_search_focused = false;
+                    this.clear_tree_search_focus();
                     if this.active_viz_tab != tab_idx {
                         this.focus_viz_tab(tab_idx);
                     }
@@ -704,18 +709,103 @@ impl SeisWorkstation {
             );
         }
 
+        // Active Flattened / RGT Domain HUD Banner (always visible in 3D when viewing a flattened or RGT cube!)
+        if self.flatten_display_mode != FlattenDisplayMode::Original {
+            let is_flat = self.flatten_display_mode == FlattenDisplayMode::Flattened;
+            let accent = if is_flat { 0x34d399u32 } else { 0xf59e0bu32 };
+            let set_lbl = self.active_flatten_set_short_label();
+            let mode_lbl = if is_flat {
+                format!("FLATTENED · {set_lbl}")
+            } else {
+                format!("RGT · {set_lbl}")
+            };
+            let has_rgt = self.active_rgt_entry().is_some();
+            let mut dom_banner = div()
+                .absolute()
+                .top(px(54.))
+                .right(px(12.))
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(hud_bg())
+                .border_1()
+                .border_color(c(accent))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(accent)))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(mode_lbl),
+                )
+                .child(
+                    div()
+                        .id("hud-unflatten-orig")
+                        .px(px(7.))
+                        .py(px(2.5))
+                        .rounded(px(5.))
+                        .bg(c(ACCENT_BLUE))
+                        .hover(|s| s.bg(c(crate::theme::ACCENT_BLUE_HOVER)))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_flatten_display_mode(FlattenDisplayMode::Original);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Unflatten → Original"),
+                );
+            if has_rgt {
+                dom_banner = dom_banner.child(
+                    div()
+                        .id("hud-unflatten-interps")
+                        .px(px(7.))
+                        .py(px(2.5))
+                        .rounded(px(5.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .border_1()
+                        .border_color(c(BORDER_STRONG))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.transform_interps_via_active_rgt(None, true, true, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Return Interps → Original"),
+                );
+            }
+            container = container.child(dom_banner);
+        }
+
         // Floating Zed-glass HUD overlays directly on the 3D scene
         container = container
             .child(self.render_3d_contour_annotations(tab_idx, tab_id))
-            .child(self.render_3d_structure_callouts(tab_id, cx))
+            .child(self.render_3d_structure_callouts(tab_idx, tab_id, cx))
             .child(self.render_hud_top_left(cx))
             .child(self.render_hud_top_right(cx))
             .child(self.render_agent_activity_hud(cx))
             .child(self.render_structure_highlight_strip(cx))
             .child(self.render_hud_right_colorbar(cx))
-            .child(self.render_hud_orientation_triad())
+            .child(self.render_hud_orientation_triad(tab_idx, tab_id))
             .child(self.render_hud_bottom_left())
-            .child(self.render_hud_bottom_right(tab_idx, cx));
+            .child(self.render_hud_bottom_right(tab_idx, tab_id, cx));
 
         if let Some(menu) = self.render_context_menu(cx) {
             container = container.child(menu);
@@ -1036,6 +1126,50 @@ impl SeisWorkstation {
                     )
                     .child("Coherence"),
             )
+            .child(div().w(px(1.)).h(px(14.)).bg(rgba(0xffffff22)).mx(px(2.)))
+            .child({
+                let has_flat = self.active_flattened_entry().is_some();
+                let is_flat = self.flatten_display_mode == FlattenDisplayMode::Flattened;
+                let lbl = if is_flat {
+                    "Flattened ✓"
+                } else if has_flat {
+                    "Unflattened ⇄"
+                } else {
+                    "Flatten…"
+                };
+                div()
+                    .id("chip-flatten-toggle")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(0x34d399, is_flat))
+                    .border_1()
+                    .border_color(glass_chip_border(0x34d399, is_flat || has_flat))
+                    .hover(|st| st.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(if is_flat {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_flat {
+                        c(0x34d399)
+                    } else if has_flat {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_flattened_view();
+                            cx.notify();
+                        }),
+                    )
+                    .child(lbl)
+            })
             .into_any_element()
     }
 
@@ -1375,12 +1509,34 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    /// Interactive 3D Orientation Triad & North Arrow honoring survey azimuth and live camera rotation.
-    fn render_hud_orientation_triad(&self) -> AnyElement {
-        let yaw = self.camera.yaw;
-        let pitch = self.camera.pitch;
+    /// Resolve the live camera owning `tab_idx` (matches `ensure_rendered_frame_for_tab`).
+    fn camera_for_3d_tab(&self, tab_idx: usize) -> &seis_render::OrbitCamera {
+        if tab_idx == self.active_viz_tab {
+            &self.camera
+        } else {
+            self.viz_tabs
+                .get(tab_idx)
+                .and_then(|t| t.camera.as_ref())
+                .unwrap_or(&self.camera)
+        }
+    }
+
+    /// Resolve the exact camera that rendered `tab_id`'s currently displayed GPU framebuffer,
+    /// keeping 3D labels, contour elevations, and triad locked 1:1 to the painted cube pixels.
+    fn rendered_camera_for_3d_tab(&self, tab_idx: usize, tab_id: u64) -> &seis_render::OrbitCamera {
+        self.tab_caches
+            .get(&tab_id)
+            .and_then(|c| c.rendered_camera.as_ref())
+            .unwrap_or_else(|| self.camera_for_3d_tab(tab_idx))
+    }
+
+    /// Interactive 3D Orientation Triad & North Arrow honoring survey azimuth and the exact
+    /// 3D view rotation of `tab_idx`'s rendered cube.
+    fn render_hud_orientation_triad(&self, tab_idx: usize, tab_id: u64) -> AnyElement {
+        let cam = self.rendered_camera_for_3d_tab(tab_idx, tab_id);
         let az = self.volume.survey().azimuth_deg.to_radians();
-        let view_rot = glam::Mat3::from_rotation_x(-pitch) * glam::Mat3::from_rotation_y(-yaw);
+        let view_rot =
+            glam::Mat3::from_mat4(glam::Mat4::look_at_rh(cam.eye(), cam.target, glam::Vec3::Y));
         // Survey axes in scene coordinates: +X = XL, -Z = IL, -Y = Depth down
         let north_world = glam::Vec3::new(az.sin(), 0.0, -az.cos());
         let east_world = glam::Vec3::new(az.cos(), 0.0, az.sin());
@@ -1391,7 +1547,7 @@ impl SeisWorkstation {
 
         div()
             .absolute()
-            .bottom(px(46.))
+            .bottom(px(82.))
             .left(px(12.))
             .w(px(58.))
             .h(px(58.))
@@ -1508,12 +1664,18 @@ impl SeisWorkstation {
             .into_any_element()
     }
 
-    fn render_hud_bottom_right(&self, tab_idx: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_hud_bottom_right(
+        &self,
+        tab_idx: usize,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tid = tab_id as usize;
         let cam_btn = |id: &'static str,
                        label: &'static str,
                        cb: Box<dyn Fn(&mut SeisWorkstation)>| {
             div()
-                .id(id)
+                .id((id, tid))
                 .px(px(7.))
                 .py(px(3.))
                 .rounded(px(5.))
@@ -1882,32 +2044,43 @@ impl SeisWorkstation {
             return div().into_any_element();
         }
 
-        let tab_cam = self
-            .viz_tabs
-            .get(tab_idx)
-            .and_then(|t| t.camera.as_ref())
-            .unwrap_or(&self.camera);
+        let tab_cam = self.rendered_camera_for_3d_tab(tab_idx, tab_id);
         let tab_vis = self.viz_tabs.get(tab_idx).map(|t| &t.vis);
-        let aspect = vw / vh;
-        let vp = tab_cam.view_proj(aspect);
-        let eye = tab_cam.eye();
         let survey = self.volume.survey();
         let spotlight = self.highlight.is_spotlight_active();
-        let major_only = self.contour_label_mode == ContourLabelMode::MajorOnly;
+        let is_interacting = tab_idx == self.active_viz_tab && self.is_actively_interacting();
+        // During active camera/slice drags, show only major index contour elevations (capped at 18)
+        // for silky 60 FPS orbiting, then immediately restore full major+minor annotations on settle.
+        let major_only = is_interacting || self.contour_label_mode == ContourLabelMode::MajorOnly;
+        let max_labels = if is_interacting { 18usize } else { 64usize };
 
-        struct ProjectedContourLabel {
-            sx: f32,
-            sy: f32,
-            dist: f32,
-            is_major: bool,
-            level_key: i32,
-            text: String,
-            hor_col: u32,
-            opacity: f32,
-            h_idx: usize,
+        #[inline]
+        fn mix_u64(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
         }
 
-        let mut cands: Vec<ProjectedContourLabel> = Vec::new();
+        let mut cache_key = 0xcbf29ce484222325u64;
+        mix_u64(&mut cache_key, tab_cam.yaw.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.pitch.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.distance.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.target.x.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.target.y.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.target.z.to_bits() as u64);
+        mix_u64(&mut cache_key, tab_cam.fov_y_rad.to_bits() as u64);
+        mix_u64(&mut cache_key, vw.round() as u64);
+        mix_u64(&mut cache_key, vh.round() as u64);
+        mix_u64(&mut cache_key, self.contour_label_mode as u64);
+        mix_u64(&mut cache_key, self.contour_opacity.to_bits() as u64);
+        mix_u64(&mut cache_key, major_only as u64);
+        mix_u64(&mut cache_key, max_labels as u64);
+        mix_u64(&mut cache_key, self.z_exaggeration.to_bits() as u64);
+        mix_u64(&mut cache_key, survey.n_il() as u64);
+        mix_u64(&mut cache_key, survey.n_xl() as u64);
+        mix_u64(&mut cache_key, survey.n_z() as u64);
+        mix_u64(&mut cache_key, spotlight as u64);
+
+        let mut vis_horizons: Vec<(usize, u32, f32)> = Vec::new();
         for (h_idx, h) in self.horizons.iter().enumerate() {
             let vis = tab_vis
                 .and_then(|v| v.horizons.get(h_idx).copied())
@@ -1915,7 +2088,7 @@ impl SeisWorkstation {
             if !vis {
                 continue;
             }
-            let Some((_, cset)) = self.horizon_contours_cache.get(&h_idx) else {
+            let Some((ck, _)) = self.horizon_contours_cache.get(&h_idx) else {
                 continue;
             };
             let hl_op = if spotlight {
@@ -1930,8 +2103,102 @@ impl SeisWorkstation {
             let hor_col = (((h.color[0].clamp(0.0, 1.0) * 255.0) as u32) << 16)
                 | (((h.color[1].clamp(0.0, 1.0) * 255.0) as u32) << 8)
                 | ((h.color[2].clamp(0.0, 1.0) * 255.0) as u32);
+            mix_u64(&mut cache_key, h_idx as u64);
+            mix_u64(&mut cache_key, ck.0 as u64);
+            mix_u64(&mut cache_key, ck.1 as u64);
+            mix_u64(&mut cache_key, ck.2 as u64);
+            mix_u64(&mut cache_key, ck.3 as u64);
+            mix_u64(&mut cache_key, ck.4 as u64);
+            mix_u64(&mut cache_key, ck.5);
+            mix_u64(&mut cache_key, hl_op.to_bits() as u64);
+            mix_u64(&mut cache_key, hor_col as u64);
+            vis_horizons.push((h_idx, hor_col, hl_op));
+        }
 
-            for lb in &cset.labels {
+        if vis_horizons.is_empty() {
+            return div().into_any_element();
+        }
+
+        let render_labels = |labels: &[ProjectedContourLabel]| -> AnyElement {
+            if labels.is_empty() {
+                return div().into_any_element();
+            }
+            let mut layer = div().absolute().inset_0();
+            for lb in labels {
+                if lb.is_major {
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(lb.sx))
+                            .top(px(lb.sy))
+                            .ml(px(-22.))
+                            .mt(px(-8.))
+                            .opacity(lb.opacity)
+                            .px(px(4.5))
+                            .py(px(1.))
+                            .rounded(px(3.5))
+                            .bg(rgba(0x090d14dc))
+                            .border_l_2()
+                            .border_color(rgb(lb.hor_col))
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(lb.text.clone()),
+                    );
+                } else {
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(lb.sx))
+                            .top(px(lb.sy))
+                            .ml(px(-15.))
+                            .mt(px(-6.5))
+                            .opacity(lb.opacity * 0.88)
+                            .px(px(3.))
+                            .py(px(0.5))
+                            .rounded(px(2.5))
+                            .bg(rgba(0x090d14b2))
+                            .text_size(px(7.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(lb.text.clone()),
+                    );
+                }
+            }
+            layer.into_any_element()
+        };
+
+        if let Some(cache) = self.tab_caches.get(&tab_id) {
+            let borrow = cache.contour_labels_cache.borrow();
+            if let Some((cached_key, cached_labels)) = borrow.as_ref()
+                && *cached_key == cache_key
+            {
+                return render_labels(cached_labels);
+            }
+        }
+
+        let aspect = vw / vh;
+        let vp = tab_cam.view_proj(aspect);
+        let eye = tab_cam.eye();
+
+        struct LabelCandidate {
+            sx: f32,
+            sy: f32,
+            dist: f32,
+            is_major: bool,
+            level_key: i32,
+            hor_col: u32,
+            opacity: f32,
+            h_idx: usize,
+            lb_idx: usize,
+        }
+
+        let mut cands: Vec<LabelCandidate> = Vec::new();
+        for &(h_idx, hor_col, hl_op) in &vis_horizons {
+            let Some((_, cset)) = self.horizon_contours_cache.get(&h_idx) else {
+                continue;
+            };
+            for (lb_idx, lb) in cset.labels.iter().enumerate() {
                 if major_only && !lb.is_major {
                     continue;
                 }
@@ -1964,27 +2231,19 @@ impl SeisWorkstation {
                 let dist = (world - eye).length();
                 // Gentle perspective distance fade so foreground contours read crisply
                 let dist_fade = (1.15 - (dist - 1.2).max(0.0) * 0.14).clamp(0.45, 1.0);
-                let text = if lb.is_major {
-                    lb.text_with_unit.clone()
-                } else {
-                    lb.text.clone()
-                };
-                cands.push(ProjectedContourLabel {
+                cands.push(LabelCandidate {
                     sx,
                     sy,
                     dist,
                     is_major: lb.is_major,
                     level_key: (lb.level_phys * 100.0).round() as i32,
-                    text,
                     hor_col,
-                    opacity: (hl_op * dist_fade * (0.45 + 0.55 * self.contour_opacity)).clamp(0.22, 0.98),
+                    opacity: (hl_op * dist_fade * (0.45 + 0.55 * self.contour_opacity))
+                        .clamp(0.22, 0.98),
                     h_idx,
+                    lb_idx,
                 });
             }
-        }
-
-        if cands.is_empty() {
-            return div().into_any_element();
         }
 
         // Priority order: Major index contours closest-to-camera first, then minor contours
@@ -1996,12 +2255,12 @@ impl SeisWorkstation {
 
         // Screen-space decluttering: guarantee one clean label per visible contour level first,
         // then allow repeated labels along wide contours where screen space is clear!
-        let mut accepted: Vec<ProjectedContourLabel> = Vec::new();
+        let mut accepted: Vec<LabelCandidate> = Vec::with_capacity(max_labels);
         let mut seen_levels: std::collections::HashSet<(usize, i32)> =
             std::collections::HashSet::new();
-        let mut deferred: Vec<ProjectedContourLabel> = Vec::new();
+        let mut deferred: Vec<LabelCandidate> = Vec::new();
 
-        let overlaps = |x: f32, y: f32, is_major: bool, placed: &[ProjectedContourLabel]| -> bool {
+        let overlaps = |x: f32, y: f32, is_major: bool, placed: &[LabelCandidate]| -> bool {
             let (dx_min, dy_min) = if is_major { (46.0f32, 17.0f32) } else { (38.0f32, 14.5f32) };
             placed.iter().any(|p| {
                 let wx = dx_min.max(if p.is_major { 46.0 } else { 38.0 });
@@ -2023,13 +2282,13 @@ impl SeisWorkstation {
             } else {
                 deferred.push(cand);
             }
-            if accepted.len() >= 64 {
+            if accepted.len() >= max_labels {
                 break;
             }
         }
         // Pass 2: Fill remaining clear slots with repeated labels along long contours
         for cand in deferred {
-            if accepted.len() >= 64 {
+            if accepted.len() >= max_labels {
                 break;
             }
             if !overlaps(cand.sx, cand.sy, cand.is_major, &accepted) {
@@ -2037,54 +2296,42 @@ impl SeisWorkstation {
             }
         }
 
-        let mut layer = div().absolute().inset_0();
-        for lb in accepted {
-            if lb.is_major {
-                layer = layer.child(
-                    div()
-                        .absolute()
-                        .left(px(lb.sx))
-                        .top(px(lb.sy))
-                        .ml(px(-22.))
-                        .mt(px(-8.))
-                        .opacity(lb.opacity)
-                        .px(px(4.5))
-                        .py(px(1.))
-                        .rounded(px(3.5))
-                        .bg(rgba(0x090d14dc))
-                        .border_l_2()
-                        .border_color(rgb(lb.hor_col))
-                        .text_size(px(8.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(c(TEXT_PRIMARY))
-                        .child(lb.text),
-                );
-            } else {
-                layer = layer.child(
-                    div()
-                        .absolute()
-                        .left(px(lb.sx))
-                        .top(px(lb.sy))
-                        .ml(px(-15.))
-                        .mt(px(-6.5))
-                        .opacity(lb.opacity * 0.88)
-                        .px(px(3.))
-                        .py(px(0.5))
-                        .rounded(px(2.5))
-                        .bg(rgba(0x090d14b2))
-                        .text_size(px(7.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(lb.text),
-                );
-            }
+        let projected: Vec<ProjectedContourLabel> = accepted
+            .into_iter()
+            .filter_map(|cand| {
+                let (_, cset) = self.horizon_contours_cache.get(&cand.h_idx)?;
+                let lb = cset.labels.get(cand.lb_idx)?;
+                let text: SharedString = if lb.is_major {
+                    lb.text_with_unit.clone().into()
+                } else {
+                    lb.text.clone().into()
+                };
+                Some(ProjectedContourLabel {
+                    sx: cand.sx,
+                    sy: cand.sy,
+                    is_major: cand.is_major,
+                    text,
+                    hor_col: cand.hor_col,
+                    opacity: cand.opacity,
+                })
+            })
+            .collect();
+
+        let elem = render_labels(&projected);
+        if let Some(cache) = self.tab_caches.get(&tab_id) {
+            *cache.contour_labels_cache.borrow_mut() = Some((cache_key, projected));
         }
-        layer.into_any_element()
+        elem
     }
 
     /// Projected 3D floating callout badges for every visible `GeologicalStructure`.
     /// Clicking spotlights & focuses the structure; Shift+Click multi-selects structures together.
-    fn render_3d_structure_callouts(&self, tab_id: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_3d_structure_callouts(
+        &self,
+        tab_idx: usize,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.highlight.show_labels || self.structures.is_empty() {
             return div().into_any_element();
         }
@@ -2099,7 +2346,7 @@ impl SeisWorkstation {
             return div().into_any_element();
         }
         let aspect = vw / vh;
-        let vp = self.camera.view_proj(aspect);
+        let vp = self.rendered_camera_for_3d_tab(tab_idx, tab_id).view_proj(aspect);
         let survey = self.volume.survey();
         let spotlight = self.highlight.is_spotlight_active();
 
@@ -2360,6 +2607,7 @@ impl SeisWorkstation {
                         h.z_f,
                         this.z_exaggeration,
                     );
+                    this.sync_camera_to_active_3d_tab();
                     this.mark_frame_dirty();
                 }))
                 .child(div().h(px(1.)).bg(c(0x283244)).my(px(2.)));
@@ -2426,6 +2674,7 @@ impl SeisWorkstation {
             }))
             .child(ctx_item("ctx-reset", "Reset Camera (Iso)", cx, |this| {
                 this.camera.reset_isometric();
+                this.sync_camera_to_active_3d_tab();
                 this.mark_frame_dirty();
             }));
 

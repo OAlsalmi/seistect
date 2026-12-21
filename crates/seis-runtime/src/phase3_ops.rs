@@ -6,17 +6,21 @@ use rayon::prelude::*;
 use rustfft::{FftPlanner, num_complex::Complex};
 use seis_attrib::{
     AttributeKind, ComputeBackend, DipConfig, RustCpuBackend, compute_structure_tensor_dip,
+    compute_structure_tensor_slopes_brick,
 };
-use seis_core::{BrickLayout, ColormapPreset, TrcKeyZSampling, VolumeBrick};
+use seis_core::{
+    BrickLayout, ColormapPreset, FaultMask2DView, Grid2D, SurvInfo, TrcKeyZSampling, VolumeBrick,
+};
 use seis_interp::{
-    FaultExtractParams, Horizon3D, WellBore, build_continuous_fault_barriers,
-    compute_well_tie_oracle, extract_fault_surfaces, verify_rgt_oracle,
+    FaultExtractParams, Horizon3D, RgtOracleReport, WellBore, build_continuous_fault_barriers,
+    compute_well_tie_oracle, extract_fault_surfaces,
 };
 use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
 use seis_ops::{
-    DisplayHints, EnumChoice, ExecContext, ExecutionHint, JobClass, OpError, OperatorCategory,
-    OperatorDescriptor, OperatorId, OutputStorage, ParamSpec, PortKind, PortSpec, ProgressScope,
-    SafetyTier, SbrkOutputGuard,
+    BrickView, BrickViewMut, DisplayHints, EnumChoice, ExecContext, ExecutionHint, JobClass,
+    KernelCtx, OpError, OperatorCategory, OperatorDescriptor, OperatorId, OperatorRegistry,
+    OutputStorage, ParamMap, ParamSpec, ParamValue, PortKind, PortSpec, ProgressScope, SafetyTier,
+    SbrkOutputGuard,
 };
 use serde_json::json;
 
@@ -2441,32 +2445,483 @@ impl Operator for SeismicFaciesOperator {
 }
 
 // =================================================================================================
-// 6. Multi-Horizon Constrained Global RGT / HorizonCube Solver (`seis.rgt.multi_horizon_rgt`)
+// 6. Memory-Bounded Mojo-Accelerated Wu & Hale Global RGT / Flattener (`seis.rgt.multi_horizon_rgt`)
 // =================================================================================================
+
+/// Choose balanced `(s_il, s_xl, s_z)` decimation strides so the global Wu & Hale PCG solver grid
+/// stays strictly within `max_solver_ram_mb` (9× `f32` grids worst-case = 36 bytes/voxel), while
+/// preserving 1:1 full resolution whenever the survey fits in budget!
+pub fn compute_solver_grid_strides(
+    n_il: usize,
+    n_xl: usize,
+    n_z: usize,
+    max_solver_ram_mb: usize,
+) -> ([usize; 3], [usize; 3], u64) {
+    let budget_bytes = (max_solver_ram_mb.clamp(128, 4096) as u64) * 1024 * 1024;
+    let bytes_per_voxel: u64 = 36; // p_il, p_xl, wp, eff_wp, rgt, res, d, q, z_buf
+    let max_voxels = (budget_bytes / bytes_per_voxel).max(64);
+
+    let mut s = [1usize, 1usize, 1usize];
+    let dims = [n_il.max(1), n_xl.max(1), n_z.max(1)];
+    let min_grid = [3usize.min(dims[0]), 3usize.min(dims[1]), 4usize.min(dims[2])];
+
+    loop {
+        let g = [
+            dims[0].div_ceil(s[0]),
+            dims[1].div_ceil(s[1]),
+            dims[2].div_ceil(s[2]),
+        ];
+        let vox = (g[0] as u64)
+            .saturating_mul(g[1] as u64)
+            .saturating_mul(g[2] as u64);
+        if vox <= max_voxels {
+            return (s, g, vox.saturating_mul(bytes_per_voxel));
+        }
+        // Pick the axis with largest effective extent (slight preference to decimate lateral axes
+        // first because structural shifts are laterally smoother than high-freq vertical sampling).
+        let mut best_axis = None;
+        let mut best_score = 0.0f64;
+        for ax in 0..3 {
+            let next_g = dims[ax].div_ceil(s[ax] + 1);
+            if next_g < min_grid[ax] {
+                continue;
+            }
+            let weight = if ax < 2 { 1.35 } else { 1.0 };
+            let score = (g[ax] as f64) * weight;
+            if score > best_score {
+                best_score = score;
+                best_axis = Some(ax);
+            }
+        }
+        match best_axis {
+            Some(ax) => s[ax] += 1,
+            None => return (s, g, vox.saturating_mul(bytes_per_voxel)),
+        }
+    }
+}
+
+fn downsample_horizon_grid(
+    hor: &Horizon3D,
+    g_il: usize,
+    g_xl: usize,
+    s_il: usize,
+    s_xl: usize,
+    s_z: usize,
+    g_z: usize,
+) -> Grid2D {
+    let mut grid = Grid2D::empty_nan(g_il, g_xl);
+    let max_gz = (g_z.saturating_sub(1)) as f32;
+    for gi in 0..g_il {
+        let il = (gi * s_il).min(hor.n_il.saturating_sub(1));
+        for gx in 0..g_xl {
+            let xl = (gx * s_xl).min(hor.n_xl.saturating_sub(1));
+            if let Some(z) = hor.get(il, xl) {
+                grid.values[gi * g_xl + gx] = (z / s_z as f32).clamp(0.0, max_gz);
+            }
+        }
+    }
+    grid
+}
+
+fn trilinear_upsample_rgt_column(
+    rgt_g: &VolumeBrick,
+    il_start: usize,
+    il_end: usize,
+    xl_start: usize,
+    xl_end: usize,
+    n_z: usize,
+    strides: [usize; 3],
+) -> VolumeBrick {
+    let ni = il_end - il_start;
+    let nx = xl_end - xl_start;
+    let mut out = VolumeBrick::zeros(ni, nx, n_z);
+    let g_il = rgt_g.layout.n_il;
+    let g_xl = rgt_g.layout.n_xl;
+    let g_z = rgt_g.layout.n_z;
+
+    if strides == [1, 1, 1] && g_z == n_z {
+        for li in 0..ni {
+            for lx in 0..nx {
+                let src = rgt_g.trace(il_start + li, xl_start + lx);
+                out.trace_mut(li, lx).copy_from_slice(src);
+            }
+        }
+        return out;
+    }
+
+    let z_scale = if g_z > 1 {
+        (n_z.saturating_sub(1) as f32) / ((g_z - 1) as f32)
+    } else {
+        1.0
+    };
+    let inv_si = 1.0 / (strides[0] as f32);
+    let inv_sx = 1.0 / (strides[1] as f32);
+    let inv_sz = 1.0 / (strides[2] as f32);
+    let max_gi = (g_il.saturating_sub(1)) as f32;
+    let max_gx = (g_xl.saturating_sub(1)) as f32;
+    let max_gz = (g_z.saturating_sub(1)) as f32;
+
+    out.data
+        .par_chunks_mut(n_z)
+        .enumerate()
+        .for_each(|(tr_idx, dst)| {
+            let li = tr_idx / nx;
+            let lx = tr_idx % nx;
+            let fi = ((il_start + li) as f32 * inv_si).clamp(0.0, max_gi);
+            let fx = ((xl_start + lx) as f32 * inv_sx).clamp(0.0, max_gx);
+            let i0 = fi.floor() as usize;
+            let i1 = (i0 + 1).min(g_il - 1);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(g_xl - 1);
+            let wi = fi - i0 as f32;
+            let wx = fx - x0 as f32;
+            let w00 = (1.0 - wi) * (1.0 - wx);
+            let w10 = wi * (1.0 - wx);
+            let w01 = (1.0 - wi) * wx;
+            let w11 = wi * wx;
+
+            let t00 = rgt_g.trace(i0, x0);
+            let t10 = rgt_g.trace(i1, x0);
+            let t01 = rgt_g.trace(i0, x1);
+            let t11 = rgt_g.trace(i1, x1);
+
+            for z in 0..n_z {
+                let fz = (z as f32 * inv_sz).clamp(0.0, max_gz);
+                let z0 = fz.floor() as usize;
+                let z1 = (z0 + 1).min(g_z - 1);
+                let wz = fz - z0 as f32;
+                let v0 = w00 * t00[z0] + w10 * t10[z0] + w01 * t01[z0] + w11 * t11[z0];
+                let v1 = w00 * t00[z1] + w10 * t10[z1] + w01 * t01[z1] + w11 * t11[z1];
+                dst[z] = (v0 * (1.0 - wz) + v1 * wz) * z_scale;
+            }
+        });
+    out
+}
+
+fn resample_column_rust_fallback(
+    seis_col: &VolumeBrick,
+    rgt_in: &VolumeBrick,
+) -> (VolumeBrick, VolumeBrick) {
+    let n_il = seis_col.layout.n_il;
+    let n_xl = seis_col.layout.n_xl;
+    let n_z = seis_col.layout.n_z;
+    let mut flat = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let mut rgt_out = rgt_in.clone();
+
+    rgt_out
+        .data
+        .par_chunks_mut(n_z)
+        .zip(flat.data.par_chunks_mut(n_z))
+        .enumerate()
+        .for_each(|(ti, (rgt_tr, flat_tr))| {
+            let seis_tr = &seis_col.data[ti * n_z..(ti + 1) * n_z];
+            if !rgt_tr[0].is_finite() {
+                rgt_tr[0] = 0.0;
+            }
+            for z in 1..n_z {
+                if !rgt_tr[z].is_finite() {
+                    rgt_tr[z] = z as f32;
+                }
+                if rgt_tr[z] <= rgt_tr[z - 1] + 1e-3 {
+                    rgt_tr[z] = rgt_tr[z - 1] + 1e-3;
+                }
+            }
+            let t_min = rgt_tr[0];
+            let t_max = rgt_tr[n_z - 1];
+            let span = (t_max - t_min).max(1e-5);
+            let scale = (n_z.saturating_sub(1) as f32) / span;
+            for v in rgt_tr.iter_mut() {
+                *v = (*v - t_min) * scale;
+            }
+
+            let mut z_cursor = 0usize;
+            for tau in 0..n_z {
+                let t_target = tau as f32;
+                while z_cursor + 1 < n_z && rgt_tr[z_cursor + 1] < t_target {
+                    z_cursor += 1;
+                }
+                let z0 = z_cursor;
+                let z1 = (z0 + 1).min(n_z - 1);
+                let denom = (rgt_tr[z1] - rgt_tr[z0]).max(1e-6);
+                let f = ((t_target - rgt_tr[z0]) / denom).clamp(0.0, 1.0);
+                flat_tr[tau] = seis_tr[z0] * (1.0 - f) + seis_tr[z1] * f;
+            }
+        });
+    (flat, rgt_out)
+}
+
+fn compose_monotone_rgt_inplace(u_prev: &mut VolumeBrick, du: &VolumeBrick) {
+    let n_z = u_prev.layout.n_z;
+    let max_z = (n_z.saturating_sub(1)) as f32;
+    u_prev
+        .data
+        .par_chunks_mut(n_z)
+        .enumerate()
+        .for_each(|(ti, prev_tr)| {
+            let du_tr = &du.data[ti * n_z..(ti + 1) * n_z];
+            for v in prev_tr.iter_mut() {
+                let u = v.clamp(0.0, max_z);
+                let i0 = (u.floor() as usize).min(n_z - 1);
+                let i1 = (i0 + 1).min(n_z - 1);
+                let f = (u - i0 as f32).clamp(0.0, 1.0);
+                *v = du_tr[i0] * (1.0 - f) + du_tr[i1] * f;
+            }
+            for z in 1..n_z {
+                if prev_tr[z] <= prev_tr[z - 1] + 1e-3 {
+                    prev_tr[z] = prev_tr[z - 1] + 1e-3;
+                }
+            }
+            let t0 = prev_tr[0];
+            let span = (prev_tr[n_z - 1] - t0).max(1e-5);
+            let scale = max_z / span;
+            for v in prev_tr.iter_mut() {
+                *v = (*v - t0) * scale;
+            }
+        });
+}
+
+fn solve_rgt_rust_fallback(
+    p_il: &VolumeBrick,
+    p_xl: &VolumeBrick,
+    hors_coarse: &[(&Horizon3D, f32)],
+    fault_wall: Option<&[bool]>,
+    iters: usize,
+    h_weight: f32,
+    strides: [usize; 3],
+    ctx: &ExecContext,
+    scope: &ProgressScope,
+) -> Result<VolumeBrick, OpError> {
+    let (n_il, n_xl, n_z) = (p_il.layout.n_il, p_il.layout.n_xl, p_il.layout.n_z);
+    let n_vox = n_il * n_xl * n_z;
+    let mut rgt = vec![0.0f32; n_vox];
+    let mut pin_target = vec![f32::NAN; n_vox];
+    let idx_of = |il: usize, xl: usize, z: usize| (il * n_xl + xl) * n_z + z;
+    let max_z = (n_z.saturating_sub(1)) as f32;
+
+    for il in 0..n_il {
+        let full_il = (il * strides[0]).min(
+            hors_coarse
+                .first()
+                .map(|(h, _)| h.n_il.saturating_sub(1))
+                .unwrap_or(0),
+        );
+        for xl in 0..n_xl {
+            let full_xl = (xl * strides[1]).min(
+                hors_coarse
+                    .first()
+                    .map(|(h, _)| h.n_xl.saturating_sub(1))
+                    .unwrap_or(0),
+            );
+            let mut knots: Vec<(f32, f32)> = Vec::with_capacity(hors_coarse.len() + 2);
+            knots.push((0.0, 0.0));
+            for &(h, mean_z_c) in hors_coarse {
+                if let Some(zh) = h.get(full_il, full_xl) {
+                    let zc = (zh / strides[2] as f32).clamp(0.0, max_z);
+                    if knots
+                        .last()
+                        .is_none_or(|last| zc > last.0 + 0.25 && mean_z_c > last.1 + 0.25)
+                    {
+                        knots.push((zc, mean_z_c));
+                    }
+                    let zi = zc.round().clamp(0.0, max_z) as usize;
+                    pin_target[idx_of(il, xl, zi)] = mean_z_c;
+                }
+            }
+            knots.push((max_z, max_z));
+
+            for z in 0..n_z {
+                let zf = z as f32;
+                let mut seg = 0usize;
+                while seg + 1 < knots.len() && knots[seg + 1].0 < zf {
+                    seg += 1;
+                }
+                let (z0, t0_k) = knots[seg];
+                let (z1, t1_k) = knots[(seg + 1).min(knots.len() - 1)];
+                let frac = if (z1 - z0).abs() > 1e-5 {
+                    ((zf - z0) / (z1 - z0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                rgt[idx_of(il, xl, z)] = t0_k + frac * (t1_k - t0_k);
+            }
+        }
+    }
+
+    let mut next_rgt = rgt.clone();
+    let stride_il = n_xl * n_z;
+    for it in 0..iters {
+        ctx.check_cancelled()?;
+        next_rgt
+            .par_chunks_mut(stride_il)
+            .enumerate()
+            .for_each(|(il, plane)| {
+                for xl in 0..n_xl {
+                    let blocked_self = fault_wall.is_some_and(|w| w[il * n_xl + xl]);
+                    let off = xl * n_z;
+                    for z in 0..n_z {
+                        let id = il * stride_il + off + z;
+                        let cur = rgt[id];
+                        if blocked_self {
+                            plane[off + z] = cur;
+                            continue;
+                        }
+                        let pd = p_il.data[id];
+                        let qd = p_xl.data[id];
+                        let mut sum = 0.0f32;
+                        let mut w_sum = 0.0f32;
+                        for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let ni = il as isize + di;
+                            let nx = xl as isize + dx;
+                            if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                                continue;
+                            }
+                            let (ui, ux) = (ni as usize, nx as usize);
+                            if fault_wall.is_some_and(|w| w[ui * n_xl + ux]) {
+                                continue;
+                            }
+                            let zf = (z as f32 + pd * di as f32 + qd * dx as f32).clamp(0.0, max_z);
+                            let z0 = zf.floor() as usize;
+                            let z1 = (z0 + 1).min(n_z - 1);
+                            let f = zf - z0 as f32;
+                            let nb =
+                                rgt[idx_of(ui, ux, z0)] * (1.0 - f) + rgt[idx_of(ui, ux, z1)] * f;
+                            sum += nb;
+                            w_sum += 1.0;
+                        }
+                        let mut updated = if w_sum > 0.0 {
+                            0.5 * cur + 0.5 * (sum / w_sum)
+                        } else {
+                            cur
+                        };
+                        let pin = pin_target[id];
+                        if pin.is_finite() {
+                            updated = updated * (1.0 - h_weight) + pin * h_weight;
+                        }
+                        plane[off + z] = updated;
+                    }
+                }
+            });
+        std::mem::swap(&mut rgt, &mut next_rgt);
+        scope.set_units((it + 1) as u64, iters as u64);
+    }
+
+    rgt.par_chunks_mut(n_z).for_each(|tr| {
+        for z in 1..n_z {
+            if tr[z] <= tr[z - 1] + 1e-3 {
+                tr[z] = tr[z - 1] + 1e-3;
+            }
+        }
+        let t_min = tr[0];
+        let span = (tr[n_z - 1] - t_min).max(1e-5);
+        let scale = max_z / span;
+        for v in tr.iter_mut() {
+            *v = (*v - t_min) * scale;
+        }
+    });
+
+    Ok(VolumeBrick {
+        layout: p_il.layout,
+        data: rgt,
+    })
+}
+
+fn build_inline_rgt_oracle(
+    total_steps: usize,
+    violations: usize,
+    active_horizons: &[&Horizon3D],
+    hor_rgt_vals: Vec<Vec<f32>>,
+    survey: &SurvInfo,
+) -> RgtOracleReport {
+    let mut horizon_flatness_std_z = Vec::new();
+    for (h, vals) in active_horizons.iter().zip(hor_rgt_vals.into_iter()) {
+        if vals.len() >= 2 {
+            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+            let var = vals
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f32>()
+                / vals.len() as f32;
+            horizon_flatness_std_z.push((h.name.clone(), var.sqrt()));
+        }
+    }
+    let violation_pct = if total_steps > 0 {
+        (violations as f32 / total_steps as f32) * 100.0
+    } else {
+        0.0
+    };
+    let avg_std = if horizon_flatness_std_z.is_empty() {
+        0.0
+    } else {
+        horizon_flatness_std_z.iter().map(|(_, s)| *s).sum::<f32>()
+            / horizon_flatness_std_z.len() as f32
+    };
+    let z_span = (survey.n_z().max(1) as f32) * 0.05;
+    let flatness_pen = (avg_std / z_span.max(1.0)).clamp(0.0, 0.5);
+    let mono_pen = (violation_pct / 5.0).clamp(0.0, 0.5);
+    let quality_score = (1.0 - flatness_pen - mono_pen).clamp(0.0, 1.0);
+    let passed = violation_pct < 1.0 && quality_score >= 0.65;
+    let mut diagnostics = Vec::new();
+    diagnostics.push(format!(
+        "RGT monotonicity violations: {violation_pct:.3}% ({violations}/{total_steps})"
+    ));
+    for (name, sd) in &horizon_flatness_std_z {
+        diagnostics.push(format!("Horizon '{name}' flatness σ_τ = {sd:.2} samples"));
+    }
+    RgtOracleReport {
+        monotonicity_violation_pct: violation_pct,
+        horizon_flatness_std_z,
+        quality_score,
+        passed,
+        diagnostics,
+    }
+}
 
 pub struct MultiHorizonRgtOperator {
     descriptor: OperatorDescriptor,
+    ops_registry: Option<Arc<OperatorRegistry>>,
 }
 
 impl MultiHorizonRgtOperator {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn with_registry(ops: Arc<OperatorRegistry>) -> Self {
+        Self::build(Some(ops))
+    }
+
+    fn build(ops_registry: Option<Arc<OperatorRegistry>>) -> Self {
         Self {
             descriptor: OperatorDescriptor {
                 id: OperatorId::new("seis.rgt.multi_horizon_rgt"),
-                version: 1,
-                name: "Multi-Horizon Global RGT & Flattener".into(),
+                version: 2,
+                name: "Wu & Hale Global 3D RGT & Flattener".into(),
                 category: OperatorCategory::Flattening,
-                description: "Wu & Hale (2015) dip-integrated global 3D RGT solver constrained simultaneously by ALL visible horizons and fault barriers, producing basin-wide Flattened + monotonic RGT cubes.".into(),
+                description: "Memory-bounded out-of-core Wu & Hale (2015) / Wu (2022) global 3D RGT flattener accelerated by Pure Mojo ABI v3 SIMD kernels (zero Python), constrained by visible horizons, fault walls, and optional unconformity barriers.".into(),
                 safety_tier: SafetyTier::InterpretationEdit,
                 job_class: JobClass::ComputeHeavy,
                 inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
                 outputs: vec![
-                    PortSpec::volume_styled("flattened", "Multi-Horizon Flattened", VolumeRole::Flattened, ColormapPreset::PetrelRwb, true),
-                    PortSpec::volume_styled("rgt", "Multi-Horizon RGT", VolumeRole::RelativeGeologicTime, ColormapPreset::Spectrum, false),
+                    PortSpec::volume_styled("flattened", "Wu & Hale Flattened", VolumeRole::Flattened, ColormapPreset::PetrelRwb, true),
+                    PortSpec::volume_styled("rgt", "Wu & Hale RGT", VolumeRole::RelativeGeologicTime, ColormapPreset::Spectrum, false),
                 ],
                 params: vec![
-                    ParamSpec::int("smooth_iterations", "Dip-Integration Iterations", 24, 5, 100),
-                    ParamSpec::float("horizon_weight", "Horizon Constraint Weight", 0.85, 0.1, 1.0),
+                    ParamSpec::enumeration(
+                        "method",
+                        "Flattening Method",
+                        "hale_wu2015",
+                        vec![
+                            EnumChoice::new("hale_wu2015", "Wu & Hale (2015) PCG"),
+                            EnumChoice::new("wu2022_iterative", "Wu (2022) Iterative"),
+                        ],
+                    ),
+                    ParamSpec::float("sigma1", "Vertical Smooth σ₁", 6.0, 1.0, 20.0),
+                    ParamSpec::float("sigma2", "Lateral Smooth σ₂", 6.0, 1.0, 20.0),
+                    ParamSpec::int("smooth_iterations", "Max PCG Iterations", 60, 5, 300),
+                    ParamSpec::int("wu_passes", "Wu 2022 Passes", 2, 1, 5),
+                    ParamSpec::float("horizon_weight", "Horizon Constraint Weight", 0.85, 0.0, 2.0),
+                    ParamSpec::bool("use_active_horizon_barrier", "Unconformity Barrier (Active Hor)", false),
+                    ParamSpec::int("max_solver_ram_mb", "Solver RAM Budget (MB)", 1024, 128, 4096),
                     ParamSpec::bool("open_wheeler", "Open Wheeler View", false),
                 ],
                 execution: ExecutionHint::GlobalVolume,
@@ -2476,9 +2931,14 @@ impl MultiHorizonRgtOperator {
                     role: VolumeRole::RelativeGeologicTime,
                     accent_hex: Some(0xf59e0b),
                 },
-                aliases: vec!["multi_horizon_rgt".into(), "horizon_cube_rgt".into()],
+                aliases: vec![
+                    "multi_horizon_rgt".into(),
+                    "horizon_cube_rgt".into(),
+                    "wu_hale_flatten".into(),
+                ],
                 doc: None,
             },
+            ops_registry,
         }
     }
 }
@@ -2499,7 +2959,7 @@ impl Operator for MultiHorizonRgtOperator {
         let _ = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
         if ws.survey.n_il() < 3 || ws.survey.n_xl() < 3 || ws.survey.n_z() < 4 {
             return Err(OpError::Validation(
-                "Multi-Horizon RGT requires a volume of at least 3×3×4 samples".into(),
+                "Wu & Hale Global RGT requires a volume of at least 3×3×4 samples".into(),
             ));
         }
         Ok(())
@@ -2511,17 +2971,36 @@ impl Operator for MultiHorizonRgtOperator {
         ws: &WorkspaceReadView,
     ) -> Result<ExecutionPlan, OpError> {
         let p = req.params.resolve_against(&self.descriptor.params)?;
-        let iters = p.get_usize("smooth_iterations", 24).clamp(5, 100);
-        let n_vox = ws.survey.n_il() * ws.survey.n_xl() * ws.survey.n_z();
+        let iters = p.get_usize("smooth_iterations", 60).clamp(5, 300);
+        let max_ram_mb = p.get_usize("max_solver_ram_mb", 1024).clamp(128, 4096);
+        let (strides, g, est_bytes) = compute_solver_grid_strides(
+            ws.survey.n_il(),
+            ws.survey.n_xl(),
+            ws.survey.n_z(),
+            max_ram_mb,
+        );
+        let streaming_overhead = 96 * 1024 * 1024u64;
+        let has_mojo = self.ops_registry.as_ref().is_some_and(|reg| {
+            reg.resolve_global_plugin("mojo.rgt.wu_hale_solve", req.backend_policy)
+                .is_ok()
+        });
         Ok(ExecutionPlan {
-            estimated_ram_bytes: (n_vox as u64) * 4 * 7,
-            use_sbrk_streaming: false,
+            estimated_ram_bytes: est_bytes.saturating_add(streaming_overhead),
+            use_sbrk_streaming: true,
             total_work_units: Some(iters as u64),
             summary: format!(
-                "Global dip-integrated RGT relaxation ({iters} iters over {}×{}×{})",
+                "{} Wu & Hale RGT on {}×{}×{} (solver grid {}×{}×{}, stride {}×{}×{}, est {:.0} MB, .sbrk streaming)",
+                if has_mojo { "Mojo ABI v3" } else { "Rust CPU" },
                 ws.survey.n_il(),
                 ws.survey.n_xl(),
-                ws.survey.n_z()
+                ws.survey.n_z(),
+                g[0],
+                g[1],
+                g[2],
+                strides[0],
+                strides[1],
+                strides[2],
+                (est_bytes as f64) / (1024.0 * 1024.0),
             ),
         })
     }
@@ -2534,20 +3013,294 @@ impl Operator for MultiHorizonRgtOperator {
     ) -> Result<WorkspaceDelta, OpError> {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
-        let iters = p.get_usize("smooth_iterations", 24).clamp(5, 100);
-        let h_weight = p.get_f32("horizon_weight", 0.85).clamp(0.1, 1.0);
+        let method = p.get_str("method", "hale_wu2015").to_string();
+        let sigma1 = p.get_f32("sigma1", 6.0).clamp(1.0, 20.0);
+        let sigma2 = p.get_f32("sigma2", 6.0).clamp(1.0, 20.0);
+        let iters = p.get_usize("smooth_iterations", 60).clamp(5, 300);
+        let wu_passes = if method.eq_ignore_ascii_case("wu2022_iterative") {
+            p.get_usize("wu_passes", 2).clamp(1, 5)
+        } else {
+            1
+        };
+        let h_weight = p.get_f32("horizon_weight", 0.85).clamp(0.0, 2.0);
+        let use_barrier = p.get_bool("use_active_horizon_barrier", false);
+        let max_ram_mb = p.get_usize("max_solver_ram_mb", 1024).clamp(128, 4096);
         let open_wheeler = p.get_bool("open_wheeler", false);
 
         let raw = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
         let survey = ws.survey.clone();
         let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
+        let (strides, [g_il, g_xl, g_z], _) =
+            compute_solver_grid_strides(n_il, n_xl, n_z, max_ram_mb);
+        let [s_il, s_xl, s_z] = strides;
 
-        let s1 = ctx.scope(0.0, 0.25, "Computing 3D structural dip & collecting horizon constraints");
-        let brick = raw.store.read_brick(TrcKeyZSampling::full(&survey));
-        let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+        // Resolve optional Pure Mojo ABI v3 building-block kernels from registry (respecting BackendPolicy!)
+        let mojo_slopes_kernel = self.ops_registry.as_ref().and_then(|reg| {
+            reg.resolve_brick_kernel("seis.attrib.local_slopes_3d", req.backend_policy)
+                .ok()
+        });
+        let mojo_solver_op = self.ops_registry.as_ref().and_then(|reg| {
+            reg.resolve_global_plugin("mojo.rgt.wu_hale_solve", req.backend_policy)
+                .ok()
+        });
+        let mojo_resampler_kernel = self.ops_registry.as_ref().and_then(|reg| {
+            reg.resolve_brick_kernel("mojo.rgt.resample_column", req.backend_policy)
+                .ok()
+        });
+        let using_mojo_solver = mojo_solver_op.is_some();
+
+        // -----------------------------------------------------------------------------------------
+        // Stage 1 (0%..35%): Stream local 3D slopes directly into the RAM-budgeted solver grid!
+        //   Never holds full-res seismic or full-res GST cubes in RAM!
+        // -----------------------------------------------------------------------------------------
+        let s1 = ctx.scope(
+            0.0,
+            0.35,
+            format!(
+                "Streaming 3D slopes -> {}×{}×{} solver grid ({})",
+                g_il,
+                g_xl,
+                g_z,
+                if mojo_slopes_kernel.is_some() {
+                    "Mojo ABI v3"
+                } else {
+                    "Rust CPU"
+                }
+            ),
+        );
+
+        let mut p_il_g = VolumeBrick::zeros(g_il, g_xl, g_z);
+        let mut p_xl_g = VolumeBrick::zeros(g_il, g_xl, g_z);
+        let mut wp_g = VolumeBrick::zeros(g_il, g_xl, g_z);
+        let mut coarse_seis: Option<VolumeBrick> =
+            (wu_passes > 1).then(|| VolumeBrick::zeros(g_il, g_xl, g_z));
+
+        let existing_dip_il = ws.volume_by_role(VolumeRole::DipInline).filter(|v| {
+            let s = v.store.survey();
+            s.n_il() == n_il && s.n_xl() == n_xl && s.n_z() == n_z
+        });
+        let existing_dip_xl = ws.volume_by_role(VolumeRole::DipCrossline).filter(|v| {
+            let s = v.store.survey();
+            s.n_il() == n_il && s.n_xl() == n_xl && s.n_z() == n_z
+        });
+        let existing_coh = ws.volume_by_role(VolumeRole::StructureCoherence).filter(|v| {
+            let s = v.store.survey();
+            s.n_il() == n_il && s.n_xl() == n_xl && s.n_z() == n_z
+        });
+        let reused_workspace_dip = existing_dip_il.is_some() && existing_dip_xl.is_some();
+
+        let tile_dim = match &ctx.storage {
+            OutputStorage::BrickedDir { brick_dim, .. } => (*brick_dim).clamp(32, 128),
+            OutputStorage::InMemory => DEFAULT_BRICK_DIM,
+        };
+        let spacing = [
+            survey.crossline_bin_size,
+            survey.inline_bin_size,
+            survey.z.step.max(1e-3),
+        ];
+
+        if let (Some(dil_vol), Some(dxl_vol)) = (existing_dip_il, existing_dip_xl) {
+            let nbi = n_il.div_ceil(tile_dim);
+            let nbx = n_xl.div_ceil(tile_dim);
+            let total_cols = (nbi * nbx).max(1) as u64;
+            let mut done = 0u64;
+            for bi in 0..nbi {
+                let il0 = bi * tile_dim;
+                let il1 = (il0 + tile_dim).min(n_il);
+                for bx in 0..nbx {
+                    ctx.check_cancelled()?;
+                    let xl0 = bx * tile_dim;
+                    let xl1 = (xl0 + tile_dim).min(n_xl);
+                    let col_req = TrcKeyZSampling {
+                        il_start: il0,
+                        il_end: il1,
+                        xl_start: xl0,
+                        xl_end: xl1,
+                        z_start: 0,
+                        z_end: n_z,
+                    };
+                    let b_il = dil_vol.store.read_brick(col_req);
+                    let b_xl = dxl_vol.store.read_brick(col_req);
+                    let b_coh = existing_coh.map(|c| c.store.read_brick(col_req));
+                    let b_raw = coarse_seis.as_ref().map(|_| raw.store.read_brick(col_req));
+
+                    let gi0 = il0.div_ceil(s_il);
+                    let gx0 = xl0.div_ceil(s_xl);
+                    let mut gi = gi0;
+                    while gi < g_il && gi * s_il < il1 {
+                        let li = gi * s_il - il0;
+                        let mut gx = gx0;
+                        while gx < g_xl && gx * s_xl < xl1 {
+                            let lx = gx * s_xl - xl0;
+                            let til = b_il.trace(li, lx);
+                            let txl = b_xl.trace(li, lx);
+                            let tcoh = b_coh.as_ref().map(|c| c.trace(li, lx));
+                            let traw = b_raw.as_ref().map(|r| r.trace(li, lx));
+                            let dst_il = p_il_g.trace_mut(gi, gx);
+                            let dst_xl = p_xl_g.trace_mut(gi, gx);
+                            let dst_wp = wp_g.trace_mut(gi, gx);
+                            for gz in 0..g_z {
+                                let z = (gz * s_z).min(n_z - 1);
+                                dst_il[gz] = til[z];
+                                dst_xl[gz] = txl[z];
+                                let ep = tcoh.map(|t| t[z]).unwrap_or(0.85).clamp(0.0, 1.0);
+                                dst_wp[gz] = (ep * ep).max(0.05);
+                            }
+                            if let (Some(cs), Some(tr)) = (coarse_seis.as_mut(), traw) {
+                                let dst_s = cs.trace_mut(gi, gx);
+                                for gz in 0..g_z {
+                                    dst_s[gz] = tr[(gz * s_z).min(n_z - 1)];
+                                }
+                            }
+                            gx += 1;
+                        }
+                        gi += 1;
+                    }
+                    done += 1;
+                    s1.set_units(done, total_cols);
+                }
+            }
+        } else {
+            // Stream 64³ halo bricks out-of-core through Mojo ABI v3 (or Rust) tiled GST!
+            let dip_cfg = DipConfig::default();
+            let pad_xy = dip_cfg.smooth_xy * 2 + 2;
+            let pad_z = dip_cfg.smooth_z * 2 + 2;
+            let slope_params = ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(dip_cfg.smooth_xy as i64))
+                .with("smooth_z", ParamValue::Int(dip_cfg.smooth_z as i64))
+                .with("max_dip", ParamValue::Float(dip_cfg.max_dip));
+            let prepared_mojo = match mojo_slopes_kernel.as_ref() {
+                Some(k) => Some(k.prepare_erased(&slope_params, &survey)?),
+                None => None,
+            };
+
+            let nbi = n_il.div_ceil(tile_dim);
+            let nbx = n_xl.div_ceil(tile_dim);
+            let nbz = n_z.div_ceil(tile_dim);
+            let total_tiles = (nbi * nbx * nbz).max(1) as u64;
+            let mut done = 0u64;
+
+            for bi in 0..nbi {
+                let il0 = bi * tile_dim;
+                let il1 = (il0 + tile_dim).min(n_il);
+                for bx in 0..nbx {
+                    let xl0 = bx * tile_dim;
+                    let xl1 = (xl0 + tile_dim).min(n_xl);
+                    for bz in 0..nbz {
+                        ctx.check_cancelled()?;
+                        let z0 = bz * tile_dim;
+                        let z1 = (z0 + tile_dim).min(n_z);
+
+                        // Skip brick if no strided solver-grid point falls inside it!
+                        let gi0 = il0.div_ceil(s_il);
+                        let gx0 = xl0.div_ceil(s_xl);
+                        let gz0 = z0.div_ceil(s_z);
+                        if gi0 >= g_il
+                            || gi0 * s_il >= il1
+                            || gx0 >= g_xl
+                            || gx0 * s_xl >= xl1
+                            || gz0 >= g_z
+                            || gz0 * s_z >= z1
+                        {
+                            done += 1;
+                            s1.set_units(done, total_tiles);
+                            continue;
+                        }
+
+                        let tile = TrcKeyZSampling {
+                            il_start: il0,
+                            il_end: il1,
+                            xl_start: xl0,
+                            xl_end: xl1,
+                            z_start: z0,
+                            z_end: z1,
+                        };
+                        let req_halo = tile.expanded(pad_xy, pad_xy, pad_z, &survey);
+                        let in_sub = raw.store.read_brick(req_halo);
+                        ctx.check_cancelled()?;
+
+                        let (t_dil, t_dxl, t_pl) = if let (Some(k), Some(prep)) =
+                            (mojo_slopes_kernel.as_ref(), prepared_mojo.as_ref())
+                        {
+                            let lay = in_sub.layout;
+                            let mut o0 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                            let mut o1 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                            let mut o2 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                            let in_v = [BrickView::from_brick(&in_sub)];
+                            let mut out_v = [
+                                BrickViewMut::from_brick(&mut o0),
+                                BrickViewMut::from_brick(&mut o1),
+                                BrickViewMut::from_brick(&mut o2),
+                            ];
+                            let kctx = KernelCtx {
+                                cancel: &ctx.cancel,
+                                progress: &s1,
+                                spacing,
+                            };
+                            k.eval_tile_erased(prep.as_ref(), &in_v, &mut out_v, &kctx)?;
+                            (o0, o1, o2)
+                        } else {
+                            let sl = compute_structure_tensor_slopes_brick(&in_sub, &dip_cfg);
+                            (sl.dip_il, sl.dip_xl, sl.planarity)
+                        };
+
+                        let mut gi = gi0;
+                        while gi < g_il && gi * s_il < il1 {
+                            let li = gi * s_il - req_halo.il_start;
+                            let mut gx = gx0;
+                            while gx < g_xl && gx * s_xl < xl1 {
+                                let lx = gx * s_xl - req_halo.xl_start;
+                                let til = t_dil.trace(li, lx);
+                                let txl = t_dxl.trace(li, lx);
+                                let tpl = t_pl.trace(li, lx);
+                                let tin = in_sub.trace(li, lx);
+                                let dst_il = p_il_g.trace_mut(gi, gx);
+                                let dst_xl = p_xl_g.trace_mut(gi, gx);
+                                let dst_wp = wp_g.trace_mut(gi, gx);
+                                let mut gz = gz0;
+                                while gz < g_z && gz * s_z < z1 {
+                                    let lz = gz * s_z - req_halo.z_start;
+                                    dst_il[gz] = til[lz];
+                                    dst_xl[gz] = txl[lz];
+                                    let ep = tpl[lz].clamp(0.0, 1.0);
+                                    dst_wp[gz] = (ep * ep).max(0.05);
+                                    gz += 1;
+                                }
+                                if let Some(cs) = coarse_seis.as_mut() {
+                                    let dst_s = cs.trace_mut(gi, gx);
+                                    let mut gz2 = gz0;
+                                    while gz2 < g_z && gz2 * s_z < z1 {
+                                        let lz = gz2 * s_z - req_halo.z_start;
+                                        dst_s[gz2] = tin[lz];
+                                        gz2 += 1;
+                                    }
+                                }
+                                gx += 1;
+                            }
+                            gi += 1;
+                        }
+                        done += 1;
+                        s1.set_units(done, total_tiles);
+                    }
+                }
+            }
+        }
+
+        // Scale slopes to solver-grid sample units: p_il_g = (dz/dil)*(s_il/s_z)
+        let scale_il = (s_il as f32) / (s_z as f32);
+        let scale_xl = (s_xl as f32) / (s_z as f32);
+        if (scale_il - 1.0).abs() > 1e-6 {
+            p_il_g.data.par_iter_mut().for_each(|v| *v *= scale_il);
+        }
+        if (scale_xl - 1.0).abs() > 1e-6 {
+            p_xl_g.data.par_iter_mut().for_each(|v| *v *= scale_xl);
+        }
+        s1.finish();
         ctx.check_cancelled()?;
 
-        // Sort all visible horizons with picks from shallowest to deepest by mean Z.
+        // -----------------------------------------------------------------------------------------
+        // Stage 2 (35%..72%): Wu & Hale PCG Global RGT Solve on Solver Grid (Mojo ABI v3 / Rust)
+        // -----------------------------------------------------------------------------------------
         let mut hors: Vec<(&Horizon3D, f32)> = ws
             .horizons
             .iter()
@@ -2561,207 +3314,493 @@ impl Operator for MultiHorizonRgtOperator {
                         cnt += 1;
                     }
                 }
-                (h, (sum / cnt.max(1) as f64) as f32)
+                (h, ((sum / cnt.max(1) as f64) as f32) / (s_z as f32))
             })
             .collect();
         hors.sort_by(|a, b| a.1.total_cmp(&b.1));
         let hor_names: Vec<String> = hors.iter().map(|(h, _)| h.name.clone()).collect();
 
-        // Build optional 2D fault wall mask so RGT discontinuities aren't smeared across faults.
-        let fault_wall: Option<Vec<bool>> = if !ws.faults.is_empty() {
+        // Build coarse fault wall mask (u8 & bool) when faults exist
+        let fault_wall_bool: Option<Vec<bool>> = if !ws.faults.is_empty() {
             let ref_grid = vec![(n_z as f32) * 0.5; n_il * n_xl];
-            Some(
-                build_continuous_fault_barriers(n_il, n_xl, &ref_grid, &ws.faults, 3.0, true).wall,
-            )
+            let full_wall =
+                build_continuous_fault_barriers(n_il, n_xl, &ref_grid, &ws.faults, 3.0, true).wall;
+            let mut coarse_wall = vec![false; g_il * g_xl];
+            for gi in 0..g_il {
+                let il0 = gi * s_il;
+                let il1 = (il0 + s_il).min(n_il);
+                for gx in 0..g_xl {
+                    let xl0 = gx * s_xl;
+                    let xl1 = (xl0 + s_xl).min(n_xl);
+                    'fscan: for il in il0..il1 {
+                        for xl in xl0..xl1 {
+                            if full_wall[il * n_xl + xl] {
+                                coarse_wall[gi * g_xl + gx] = true;
+                                break 'fscan;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(coarse_wall)
         } else {
             None
         };
-        s1.finish();
+        let fault_wall_u8: Option<Vec<u8>> = fault_wall_bool
+            .as_ref()
+            .map(|w| w.iter().map(|&b| u8::from(b)).collect());
 
-        // 2. Initialize RGT τ(il, xl, z) via piecewise-linear interpolation across ALL constrained horizons!
-        let s2 = ctx.scope(0.25, 0.70, format!("Solving dip-integrated RGT ({iters} iters, {} horizons)", hors.len()));
-        let n_vox = n_il * n_xl * n_z;
-        let mut rgt = vec![0.0f32; n_vox];
-        // Hard/soft pin targets: NaN if unconstrained, else target τ_h.
-        let mut pin_target = vec![f32::NAN; n_vox];
-        let idx_of = |il: usize, xl: usize, z: usize| (il * n_xl + xl) * n_z + z;
+        // Optional primary horizon constraint grid & optional active-horizon unconformity barrier
+        let pin_grid_opt: Option<Grid2D> = if h_weight > 0.0 {
+            hors.get(hors.len() / 2)
+                .map(|(h, _)| downsample_horizon_grid(h, g_il, g_xl, s_il, s_xl, s_z, g_z))
+        } else {
+            None
+        };
+        let barrier_grid_opt: Option<Grid2D> = if use_barrier {
+            ws.active_horizon_ref()
+                .filter(|h| h.n_il == n_il && h.n_xl == n_xl && h.pick_count() >= 4)
+                .map(|h| downsample_horizon_grid(h, g_il, g_xl, s_il, s_xl, s_z, g_z))
+        } else {
+            None
+        };
 
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let mut knots: Vec<(f32, f32)> = Vec::with_capacity(hors.len() + 2);
-                knots.push((0.0, 0.0));
-                for &(h, mean_z) in &hors {
-                    if let Some(zh) = h.get(il, xl) {
-                        let zc = zh.clamp(0.0, (n_z - 1) as f32);
-                        if knots.last().is_none_or(|last| zc > last.0 + 0.25 && mean_z > last.1 + 0.25) {
-                            knots.push((zc, mean_z));
-                        }
-                        let zi = zc.round().clamp(0.0, (n_z - 1) as f32) as usize;
-                        pin_target[idx_of(il, xl, zi)] = mean_z;
-                    }
-                }
-                let max_z = (n_z - 1) as f32;
-                knots.push((max_z, max_z));
+        let s2 = ctx.scope(
+            0.35,
+            0.72,
+            format!(
+                "Solving Wu & Hale RGT ({}, {} pass{}, {} horizons)",
+                if using_mojo_solver {
+                    "Mojo ABI v3 PCG"
+                } else {
+                    "Rust Fallback"
+                },
+                wu_passes,
+                if wu_passes == 1 { "" } else { "es" },
+                hors.len()
+            ),
+        );
 
-                for z in 0..n_z {
-                    let zf = z as f32;
-                    let mut seg = 0usize;
-                    while seg + 1 < knots.len() && knots[seg + 1].0 < zf {
-                        seg += 1;
-                    }
-                    let (z0, t0_k) = knots[seg];
-                    let (z1, t1_k) = knots[(seg + 1).min(knots.len() - 1)];
-                    let frac = if (z1 - z0).abs() > 1e-5 {
-                        ((zf - z0) / (z1 - z0)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
+        let mut rgt_g: VolumeBrick = if let Some(ref wu_op) = mojo_solver_op {
+            let mut opt_grids = Vec::new();
+            let empty_grid = Grid2D::empty_nan(g_il, g_xl);
+            if let Some(ref pg) = pin_grid_opt {
+                opt_grids.push(pg.as_view());
+            } else if barrier_grid_opt.is_some() {
+                // Slot 0 = horizon pin (empty NaN), slot 1 = unconformity barrier
+                opt_grids.push(empty_grid.as_view());
+            }
+            if let Some(ref bg) = barrier_grid_opt {
+                opt_grids.push(bg.as_view());
+            }
+            let opt_masks: Vec<FaultMask2DView<'_>> = fault_wall_u8
+                .as_deref()
+                .map(|m| FaultMask2DView::new(g_il, g_xl, m))
+                .into_iter()
+                .collect();
+
+            let solve_params = ParamMap::new()
+                .with("sigma1", ParamValue::Float((sigma1 / s_z as f32).clamp(0.5, 24.0)))
+                .with("sigma2", ParamValue::Float((sigma2 / s_xl as f32).clamp(0.5, 24.0)))
+                .with("sigma3", ParamValue::Float((sigma2 / s_il as f32).clamp(0.5, 24.0)))
+                .with("weight1", ParamValue::Float(0.01))
+                .with("horizon_weight", ParamValue::Float(h_weight))
+                .with("cg_iters", ParamValue::Int(iters as i64))
+                .with("cg_tol", ParamValue::Float(0.01))
+                .with("fix_bottom", ParamValue::Bool(barrier_grid_opt.is_none()));
+
+            let sub_ctx = ExecContext::new(
+                ctx.cancel.clone(),
+                ctx.progress.clone(),
+                OutputStorage::InMemory,
+            );
+            let mut outs = wu_op.execute_global_with_masks(
+                &[&p_il_g, &p_xl_g, &wp_g],
+                &opt_grids,
+                &opt_masks,
+                &solve_params,
+                &survey,
+                &sub_ctx,
+            )?;
+            outs.pop()
+                .ok_or_else(|| OpError::BackendFault {
+                    backend: wu_op.label.clone(),
+                    code: -2,
+                    message: "mojo.rgt.wu_hale_solve returned 0 volumes".into(),
+                })?
+        } else {
+            solve_rgt_rust_fallback(
+                &p_il_g,
+                &p_xl_g,
+                &hors,
+                fault_wall_bool.as_deref(),
+                iters,
+                h_weight,
+                strides,
+                ctx,
+                &s2,
+            )?
+        };
+
+        // Free Stage 1 slope cubes immediately (reclaiming 3× solver grids before any Wu 2022 pass or Stage 3!)
+        drop(p_il_g);
+        drop(p_xl_g);
+        drop(wp_g);
+
+        // Optional Wu (2022) iterative residual refinement passes on the coarse solver grid!
+        if wu_passes > 1
+            && let Some(c_seis) = coarse_seis.take()
+        {
+            let res_cfg = DipConfig {
+                smooth_xy: 2,
+                smooth_z: 3,
+                max_dip: 2.0,
+            };
+            let res_slope_params = ParamMap::new()
+                .with("smooth_xy", ParamValue::Int(res_cfg.smooth_xy as i64))
+                .with("smooth_z", ParamValue::Int(res_cfg.smooth_z as i64))
+                .with("max_dip", ParamValue::Float(res_cfg.max_dip));
+
+            for pass in 1..wu_passes {
+                ctx.check_cancelled()?;
+                s2.set_units(pass as u64, wu_passes as u64);
+                let (g_flat, _) = resample_column_rust_fallback(&c_seis, &rgt_g);
+                let (dp_il, dp_xl, mut dwp) = if let Some(ref k) = mojo_slopes_kernel {
+                    let prep = k.prepare_erased(&res_slope_params, &survey)?;
+                    let lay = g_flat.layout;
+                    let mut o0 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                    let mut o1 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                    let mut o2 = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                    let in_v = [BrickView::from_brick(&g_flat)];
+                    let mut out_v = [
+                        BrickViewMut::from_brick(&mut o0),
+                        BrickViewMut::from_brick(&mut o1),
+                        BrickViewMut::from_brick(&mut o2),
+                    ];
+                    let kctx = KernelCtx {
+                        cancel: &ctx.cancel,
+                        progress: &s2,
+                        spacing,
                     };
-                    rgt[idx_of(il, xl, z)] = t0_k + frac * (t1_k - t0_k);
-                }
+                    k.eval_tile_erased(prep.as_ref(), &in_v, &mut out_v, &kctx)?;
+                    (o0, o1, o2)
+                } else {
+                    let sl = compute_structure_tensor_slopes_brick(&g_flat, &res_cfg);
+                    (sl.dip_il, sl.dip_xl, sl.planarity)
+                };
+                drop(g_flat);
+                dwp.data
+                    .par_iter_mut()
+                    .for_each(|v| *v = (v.clamp(0.0, 1.0).powi(2)).max(0.05));
+
+                let du = if let Some(ref wu_op) = mojo_solver_op {
+                    let opt_masks: Vec<FaultMask2DView<'_>> = fault_wall_u8
+                        .as_deref()
+                        .map(|m| FaultMask2DView::new(g_il, g_xl, m))
+                        .into_iter()
+                        .collect();
+                    let pass_params = ParamMap::new()
+                        .with("sigma1", ParamValue::Float((sigma1 / s_z as f32).clamp(0.5, 24.0)))
+                        .with("sigma2", ParamValue::Float((sigma2 / s_xl as f32).clamp(0.5, 24.0)))
+                        .with("sigma3", ParamValue::Float((sigma2 / s_il as f32).clamp(0.5, 24.0)))
+                        .with("weight1", ParamValue::Float(0.02))
+                        .with("horizon_weight", ParamValue::Float(0.0))
+                        .with("cg_iters", ParamValue::Int((iters / 2).max(10) as i64))
+                        .with("cg_tol", ParamValue::Float(0.015))
+                        .with("fix_bottom", ParamValue::Bool(barrier_grid_opt.is_none()));
+                    let sub_ctx = ExecContext::new(
+                        ctx.cancel.clone(),
+                        ctx.progress.clone(),
+                        OutputStorage::InMemory,
+                    );
+                    let mut outs = wu_op.execute_global_with_masks(
+                        &[&dp_il, &dp_xl, &dwp],
+                        &[],
+                        &opt_masks,
+                        &pass_params,
+                        &survey,
+                        &sub_ctx,
+                    )?;
+                    outs.pop().ok_or_else(|| OpError::BackendFault {
+                        backend: wu_op.label.clone(),
+                        code: -2,
+                        message: "mojo.rgt.wu_hale_solve pass returned 0 volumes".into(),
+                    })?
+                } else {
+                    solve_rgt_rust_fallback(
+                        &dp_il,
+                        &dp_xl,
+                        &[],
+                        fault_wall_bool.as_deref(),
+                        (iters / 2).max(8),
+                        0.0,
+                        strides,
+                        ctx,
+                        &s2,
+                    )?
+                };
+                compose_monotone_rgt_inplace(&mut rgt_g, &du);
             }
         }
+        s2.finish();
+        ctx.check_cancelled()?;
 
-        // Fault-masked dip-guided relaxation: τ(il, xl, z) ≈ τ(il+di, xl+dx, z + p*di + q*dx).
-        let mut next_rgt = rgt.clone();
-        let stride_il = n_xl * n_z;
-        for it in 0..iters {
-            ctx.check_cancelled()?;
-            next_rgt
-                .par_chunks_mut(stride_il)
-                .enumerate()
-                .for_each(|(il, plane)| {
-                    for xl in 0..n_xl {
-                        let blocked_self = fault_wall
-                            .as_ref()
-                            .is_some_and(|w| w[il * n_xl + xl]);
-                        let off = xl * n_z;
-                        for z in 0..n_z {
-                            let id = il * stride_il + off + z;
-                            let cur = rgt[id];
-                            if blocked_self {
-                                plane[off + z] = cur;
-                                continue;
-                            }
-                            let p_dip = dip.dip_il.data[id];
-                            let q_dip = dip.dip_xl.data[id];
-                            let mut sum = 0.0f32;
-                            let mut w_sum = 0.0f32;
-                            for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                                let ni = il as isize + di;
-                                let nx = xl as isize + dx;
-                                if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
-                                    continue;
-                                }
-                                let (ui, ux) = (ni as usize, nx as usize);
-                                if fault_wall.as_ref().is_some_and(|w| w[ui * n_xl + ux]) {
-                                    continue;
-                                }
-                                let zf = (z as f32 + p_dip * di as f32 + q_dip * dx as f32)
-                                    .clamp(0.0, (n_z - 1) as f32);
-                                let z0 = zf.floor() as usize;
-                                let z1 = (z0 + 1).min(n_z - 1);
-                                let f = zf - z0 as f32;
-                                let nb = rgt[idx_of(ui, ux, z0)] * (1.0 - f)
-                                    + rgt[idx_of(ui, ux, z1)] * f;
-                                sum += nb;
-                                w_sum += 1.0;
-                            }
-                            let mut updated = if w_sum > 0.0 {
-                                0.5 * cur + 0.5 * (sum / w_sum)
-                            } else {
-                                cur
+        // -----------------------------------------------------------------------------------------
+        // Stage 3 (72%..95%): Full-Resolution Out-of-Core Streaming Resample (Mojo 8-Tap Sinc!)
+        //   Streams 64×64×n_z columns straight into SbrkOutputGuard + inline RGT Oracle!
+        // -----------------------------------------------------------------------------------------
+        let s3 = ctx.scope(
+            0.72,
+            0.95,
+            format!(
+                "Streaming full-res {}×{}×{} flattening ({})",
+                n_il,
+                n_xl,
+                n_z,
+                if mojo_resampler_kernel.is_some() {
+                    "Mojo 8-Tap Sinc"
+                } else {
+                    "Rust Linear"
+                }
+            ),
+        );
+
+        let prepared_resampler = match mojo_resampler_kernel.as_ref() {
+            Some(k) => Some(k.prepare_erased(&ParamMap::new(), &survey)?),
+            None => None,
+        };
+
+        let active_horizons: Vec<&Horizon3D> = ws
+            .horizons
+            .iter()
+            .filter(|h| h.n_il == n_il && h.n_xl == n_xl && h.pick_count() >= 10)
+            .collect();
+        let mut hor_rgt_vals: Vec<Vec<f32>> = vec![Vec::new(); active_horizons.len()];
+        let mut total_steps = 0usize;
+        let mut violations = 0usize;
+
+        let (flat_store, flat_path, flat_lbl, rgt_store, rgt_path, rgt_lbl): (
+            Arc<dyn VolumeStore>,
+            Option<std::path::PathBuf>,
+            String,
+            Arc<dyn VolumeStore>,
+            Option<std::path::PathBuf>,
+            String,
+        ) = match &ctx.storage {
+            OutputStorage::BrickedDir { dir, brick_dim } => {
+                std::fs::create_dir_all(dir)?;
+                let bdim = (*brick_dim).clamp(16, 128);
+                let flat_p = dir.join("flattened_wu_hale_rgt.sbrk");
+                let rgt_p = dir.join("rgt_wu_hale_rgt.sbrk");
+                let mut flat_guard = SbrkOutputGuard::create(&flat_p, survey.clone(), bdim)?;
+                let mut rgt_guard = SbrkOutputGuard::create(&rgt_p, survey.clone(), bdim)?;
+                let (bi_n, bx_n, bz_n) = flat_guard.brick_counts();
+                let total_cols = (bi_n * bx_n).max(1) as u64;
+                let mut done_cols = 0u64;
+
+                for bi in 0..bi_n {
+                    for bx in 0..bx_n {
+                        ctx.check_cancelled()?;
+                        let first = flat_guard.brick_sampling(bi, bx, 0);
+                        let col_req = TrcKeyZSampling {
+                            il_start: first.il_start,
+                            il_end: first.il_end,
+                            xl_start: first.xl_start,
+                            xl_end: first.xl_end,
+                            z_start: 0,
+                            z_end: n_z,
+                        };
+                        let seis_col = raw.store.read_brick(col_req);
+                        let rgt_up = trilinear_upsample_rgt_column(
+                            &rgt_g,
+                            col_req.il_start,
+                            col_req.il_end,
+                            col_req.xl_start,
+                            col_req.xl_end,
+                            n_z,
+                            strides,
+                        );
+                        let (flat_col, rgt_col) = if let (Some(k), Some(prep)) =
+                            (mojo_resampler_kernel.as_ref(), prepared_resampler.as_ref())
+                        {
+                            let lay = seis_col.layout;
+                            let mut f_out = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                            let mut r_out = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                            let in_v = [
+                                BrickView::from_brick(&seis_col),
+                                BrickView::from_brick(&rgt_up),
+                            ];
+                            let mut out_v = [
+                                BrickViewMut::from_brick(&mut f_out),
+                                BrickViewMut::from_brick(&mut r_out),
+                            ];
+                            let kctx = KernelCtx {
+                                cancel: &ctx.cancel,
+                                progress: &s3,
+                                spacing,
                             };
-                            let pin = pin_target[id];
-                            if pin.is_finite() {
-                                updated = updated * (1.0 - h_weight) + pin * h_weight;
+                            k.eval_tile_erased(prep.as_ref(), &in_v, &mut out_v, &kctx)?;
+                            (f_out, r_out)
+                        } else {
+                            resample_column_rust_fallback(&seis_col, &rgt_up)
+                        };
+
+                        // Inline RGT Oracle accumulation (zero extra volume read!)
+                        let ni = col_req.n_il();
+                        let nx = col_req.n_xl();
+                        for li in 0..ni {
+                            let il = col_req.il_start + li;
+                            for lx in 0..nx {
+                                let xl = col_req.xl_start + lx;
+                                let rtr = rgt_col.trace(li, lx);
+                                for z in 1..n_z {
+                                    total_steps += 1;
+                                    if rtr[z] < rtr[z - 1] - 1e-4 {
+                                        violations += 1;
+                                    }
+                                }
+                                for (hi, h) in active_horizons.iter().enumerate() {
+                                    if let Some(zh) = h.get(il, xl) {
+                                        let zi = (zh.round().clamp(0.0, (n_z - 1) as f32)) as usize;
+                                        hor_rgt_vals[hi].push(rtr[zi]);
+                                    }
+                                }
                             }
-                            plane[off + z] = updated;
+                        }
+
+                        for bz in 0..bz_n {
+                            ctx.check_cancelled()?;
+                            let samp = flat_guard.brick_sampling(bi, bx, bz);
+                            let mut f_sub = VolumeBrick::zeros(samp.n_il(), samp.n_xl(), samp.n_z());
+                            let mut r_sub = VolumeBrick::zeros(samp.n_il(), samp.n_xl(), samp.n_z());
+                            for li in 0..samp.n_il() {
+                                for lx in 0..samp.n_xl() {
+                                    f_sub
+                                        .trace_mut(li, lx)
+                                        .copy_from_slice(&flat_col.trace(li, lx)[samp.z_start..samp.z_end]);
+                                    r_sub
+                                        .trace_mut(li, lx)
+                                        .copy_from_slice(&rgt_col.trace(li, lx)[samp.z_start..samp.z_end]);
+                                }
+                            }
+                            flat_guard.write_brick(bi, bx, bz, &f_sub)?;
+                            rgt_guard.write_brick(bi, bx, bz, &r_sub)?;
+                        }
+                        done_cols += 1;
+                        s3.set_units(done_cols, total_cols);
+                    }
+                }
+                s3.finish();
+
+                let s4_flat = ctx.scope(0.95, 0.975, "Finalizing Flattened .sbrk LOD pyramid");
+                let fv = flat_guard.finish(&ctx.cancel, &s4_flat)?;
+                let s4_rgt = ctx.scope(0.975, 1.0, "Finalizing RGT .sbrk LOD pyramid");
+                let rv = rgt_guard.finish(&ctx.cancel, &s4_rgt)?;
+                let tag = if using_mojo_solver {
+                    format!("MMAP {bdim}³ Mojo")
+                } else {
+                    format!("MMAP {bdim}³ RGT")
+                };
+                (
+                    Arc::new(fv),
+                    Some(flat_p),
+                    tag.clone(),
+                    Arc::new(rv),
+                    Some(rgt_p),
+                    tag,
+                )
+            }
+            OutputStorage::InMemory => {
+                let seis_full = raw.store.read_brick(TrcKeyZSampling::full(&survey));
+                let rgt_up = trilinear_upsample_rgt_column(&rgt_g, 0, n_il, 0, n_xl, n_z, strides);
+                let (flat_brick, rgt_brick) = if let (Some(k), Some(prep)) =
+                    (mojo_resampler_kernel.as_ref(), prepared_resampler.as_ref())
+                {
+                    let lay = seis_full.layout;
+                    let mut f_out = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                    let mut r_out = VolumeBrick::zeros(lay.n_il, lay.n_xl, lay.n_z);
+                    let in_v = [
+                        BrickView::from_brick(&seis_full),
+                        BrickView::from_brick(&rgt_up),
+                    ];
+                    let mut out_v = [
+                        BrickViewMut::from_brick(&mut f_out),
+                        BrickViewMut::from_brick(&mut r_out),
+                    ];
+                    let kctx = KernelCtx {
+                        cancel: &ctx.cancel,
+                        progress: &s3,
+                        spacing,
+                    };
+                    k.eval_tile_erased(prep.as_ref(), &in_v, &mut out_v, &kctx)?;
+                    (f_out, r_out)
+                } else {
+                    resample_column_rust_fallback(&seis_full, &rgt_up)
+                };
+                for il in 0..n_il {
+                    for xl in 0..n_xl {
+                        let rtr = rgt_brick.trace(il, xl);
+                        for z in 1..n_z {
+                            total_steps += 1;
+                            if rtr[z] < rtr[z - 1] - 1e-4 {
+                                violations += 1;
+                            }
+                        }
+                        for (hi, h) in active_horizons.iter().enumerate() {
+                            if let Some(zh) = h.get(il, xl) {
+                                let zi = (zh.round().clamp(0.0, (n_z - 1) as f32)) as usize;
+                                hor_rgt_vals[hi].push(rtr[zi]);
+                            }
                         }
                     }
-                });
-            std::mem::swap(&mut rgt, &mut next_rgt);
-            s2.set_units((it + 1) as u64, iters as u64);
-        }
-
-        // Strict vertical monotonicity projection (0% inversions guaranteed!).
-        rgt.par_chunks_mut(n_z).for_each(|tr| {
-            for z in 1..n_z {
-                if tr[z] <= tr[z - 1] + 1e-3 {
-                    tr[z] = tr[z - 1] + 1e-3;
                 }
+                s3.finish();
+                let tag = if using_mojo_solver {
+                    "RAM Mojo".to_string()
+                } else {
+                    "RAM RGT".to_string()
+                };
+                (
+                    Arc::new(InMemoryVolume::new(survey.clone(), flat_brick)),
+                    None,
+                    tag.clone(),
+                    Arc::new(InMemoryVolume::new(survey.clone(), rgt_brick)),
+                    None,
+                    tag,
+                )
             }
-            // Rescale trace endpoints cleanly into [0, n_z - 1] while preserving monotonic shape.
-            let t_min = tr[0];
-            let t_max = tr[n_z - 1];
-            let span = (t_max - t_min).max(1e-5);
-            let scale = (n_z.saturating_sub(1) as f32) / span;
-            for v in tr.iter_mut() {
-                *v = (*v - t_min) * scale;
-            }
-        });
-        s2.finish();
-
-        // 3. Resample seismic along iso-RGT surfaces -> Flattened cube!
-        let s3 = ctx.scope(0.70, 0.92, "Flattening 3D seismic along multi-horizon RGT");
-        let mut flat_data = vec![0.0f32; n_vox];
-        flat_data
-            .par_chunks_mut(n_z)
-            .enumerate()
-            .for_each(|(ti, flat_tr)| {
-                let rgt_tr = &rgt[ti * n_z..(ti + 1) * n_z];
-                let seis_tr = &brick.data[ti * n_z..(ti + 1) * n_z];
-                let mut z_cursor = 0usize;
-                for tau in 0..n_z {
-                    let t_target = tau as f32;
-                    while z_cursor + 1 < n_z && rgt_tr[z_cursor + 1] < t_target {
-                        z_cursor += 1;
-                    }
-                    let z0 = z_cursor;
-                    let z1 = (z0 + 1).min(n_z - 1);
-                    let denom = (rgt_tr[z1] - rgt_tr[z0]).max(1e-6);
-                    let f = ((t_target - rgt_tr[z0]) / denom).clamp(0.0, 1.0);
-                    flat_tr[tau] = seis_tr[z0] * (1.0 - f) + seis_tr[z1] * f;
-                }
-            });
-        s3.finish();
-
-        let s4 = ctx.scope(0.92, 1.0, "Verifying RGT Oracle & persisting cubes");
-        let rgt_brick = VolumeBrick {
-            layout: brick.layout,
-            data: rgt,
         };
-        let flat_brick = VolumeBrick {
-            layout: brick.layout,
-            data: flat_data,
-        };
-        let oracle = verify_rgt_oracle(&rgt_brick, &ws.horizons, &survey);
 
-        let (flat_store, flat_path, flat_lbl) = write_brick_to_storage(
-            flat_brick,
-            survey.clone(),
-            "flattened_multi_horizon",
-            ctx,
-        )?;
-        let (rgt_store, rgt_path, rgt_lbl) =
-            write_brick_to_storage(rgt_brick, survey, "rgt_multi_horizon", ctx)?;
-        s4.finish();
+        drop(prepared_resampler);
+        drop(rgt_g);
 
+        let oracle = build_inline_rgt_oracle(
+            total_steps,
+            violations,
+            &active_horizons,
+            hor_rgt_vals,
+            &survey,
+        );
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let backend_tag = if using_mojo_solver {
+            "Pure Mojo ABI v3"
+        } else {
+            "Rust CPU (Streaming)"
+        };
+
         let mut delta = WorkspaceDelta::empty(
             self.descriptor.id.clone(),
             &self.descriptor.name,
             self.descriptor.safety_tier,
         );
         let prov = format!(
-            "Multi-Horizon RGT ({} horizons, {} iters, {}³)",
-            hor_names.len(),
-            iters,
-            DEFAULT_BRICK_DIM
+            "Wu & Hale RGT [{backend_tag}] ({method}, {} horizons, grid {g_il}×{g_xl}×{g_z}, stride {s_il}×{s_xl}×{s_z})",
+            hor_names.len()
         );
         delta.upsert_volumes = vec![
             DeltaVolumeOutput {
                 port_key: "flattened".into(),
-                name: format!("Flattened (Multi-Horizon, {})", hor_names.len()),
+                name: format!("Flattened (Wu & Hale · {backend_tag})"),
                 role: VolumeRole::Flattened,
                 storage_label: flat_lbl,
                 provenance: prov.clone(),
@@ -2772,7 +3811,7 @@ impl Operator for MultiHorizonRgtOperator {
             },
             DeltaVolumeOutput {
                 port_key: "rgt".into(),
-                name: format!("RGT (Multi-Horizon, {})", hor_names.len()),
+                name: format!("RGT (Wu & Hale · {backend_tag})"),
                 role: VolumeRole::RelativeGeologicTime,
                 storage_label: rgt_lbl,
                 provenance: prov,
@@ -2785,7 +3824,7 @@ impl Operator for MultiHorizonRgtOperator {
         delta.rgt_oracle = Some(oracle.clone());
         delta.elapsed_ms = ms;
         delta.provenance_summary = format!(
-            "Multi-Horizon RGT ({} horizons, violation {:.2}%, quality {:.2}, {ms:.0} ms)",
+            "Wu & Hale RGT [{backend_tag}] ({} horizons, stride {s_il}×{s_xl}×{s_z}, violation {:.2}%, quality {:.2}, {ms:.0} ms)",
             hor_names.len(),
             oracle.monotonicity_violation_pct,
             oracle.quality_score
@@ -2793,11 +3832,21 @@ impl Operator for MultiHorizonRgtOperator {
         delta.ui_hints = UiCommitHints {
             activate_volume_index: req.activate_output.then_some(0),
             toast_message: Some(delta.provenance_summary.clone()),
-            canvas_summary: Some(format!("Multi-Horizon RGT ({ms:.0} ms)")),
+            canvas_summary: Some(format!("Wu & Hale RGT ({ms:.0} ms)")),
             open_wheeler_tab: open_wheeler,
             ..Default::default()
         };
         delta.report_json = json!({
+            "method": method,
+            "backend": backend_tag,
+            "using_mojo_solver": using_mojo_solver,
+            "using_mojo_slopes": mojo_slopes_kernel.is_some(),
+            "using_mojo_resampler": mojo_resampler_kernel.is_some(),
+            "reused_workspace_dip": reused_workspace_dip,
+            "solver_grid": [g_il, g_xl, g_z],
+            "strides": strides,
+            "ram_budget_mb": max_ram_mb,
+            "wu_passes": wu_passes,
             "constrained_horizons": hor_names,
             "smooth_iterations": iters,
             "rgt_oracle": oracle,
@@ -2815,5 +3864,7 @@ pub fn register_phase3_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(DtwWellTieOperator::new()));
     catalog.register_operator(Arc::new(MultiAttribPcaOperator::new()));
     catalog.register_operator(Arc::new(SeismicFaciesOperator::new()));
-    catalog.register_operator(Arc::new(MultiHorizonRgtOperator::new()));
+    catalog.register_operator(Arc::new(MultiHorizonRgtOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
 }

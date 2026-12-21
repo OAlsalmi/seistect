@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui::{Bounds, Context, Pixels, Point, RenderImage, Task, Window};
+use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Task, Window};
 use image::{Frame, RgbaImage};
 use seis_attrib::{
     AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig, MojoBackend,
@@ -18,9 +18,9 @@ use seis_agent::{WorkspaceSnapshot, WorkspaceUndoStack};
 use seis_interp::{
     FaultSurface, FindingStatus, Geobody3D, GeologicalHypothesis, GeologicalStructure,
     GeologicalSynthesis, GeometryRef, GridInterpMode, HighlightState, Horizon3D,
-    HorizonOracleReport, HorizonTracker, InterpGridRegion, MeshBuildOptions, PointSet3D,
+    HorizonOracleReport, HorizonTracker, InterpGridRegion, PointSet3D,
     Polygon3D, RgtOracleReport, SeedPoint, StructureStatus, TrackerConfig, WellBore,
-    WellTieReport, build_interp_geometry_studio, canonical_kind_label, compute_polygon_roi_stats,
+    WellTieReport, canonical_kind_label, compute_polygon_roi_stats,
     default_color_for_structure_kind, generate_synthetic_pointsets, generate_synthetic_wells,
     parse_las_2_0, run_autonomous_discovery_scan,
 };
@@ -32,7 +32,7 @@ use seis_io::{
 };
 use serde::{Deserialize, Serialize};
 use seis_render::{
-    DEFAULT_POOL_SLOT_GRID, ExtraSliceUpload, LineVertex, MeshVertex, OrbitCamera,
+    DEFAULT_POOL_SLOT_GRID, ExtraSliceUpload, OrbitCamera,
     RenderFrameParams, SlicePickHit, SliceRef, VolumeOpacityMode, VolumeRenderParams,
     select_visible_bricks_by_priority,
 };
@@ -46,8 +46,8 @@ use crate::flattener_ui::{
     FlattenDisplayMode, FlattenerArtifacts, FlattenerParams, detect_flattener_python,
 };
 use crate::render_worker::{
-    BrickPoolStreamRequest, ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpUpload,
-    RenderJob, RenderWorker, Volume3dRequest,
+    BrickPoolStreamRequest, ExtraSlicesUpload, GeometryUpload, GpuSyncDelta, InterpBuildRequest,
+    RenderJob, RenderWorker, SliceInterpRequest, Volume3dRequest,
 };
 use crate::slice_dialog::SceneSliceObject;
 use crate::viz_tabs::{VizWindow, VizWindowKind, WindowVisibility};
@@ -148,6 +148,52 @@ pub enum TreeContextTarget {
     Structure(usize),
 }
 
+/// Accordion object group in the left Project Tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TreeGroup {
+    Structures,
+    Surveys,
+    Surfaces,
+    Faults,
+    Points,
+    Polygons,
+    Wells,
+    Geobodies,
+}
+
+impl TreeGroup {
+    pub const ALL: [Self; 8] = [
+        Self::Structures,
+        Self::Surveys,
+        Self::Surfaces,
+        Self::Faults,
+        Self::Points,
+        Self::Polygons,
+        Self::Wells,
+        Self::Geobodies,
+    ];
+
+    pub fn search_placeholder(self) -> &'static str {
+        match self {
+            Self::Structures => "Search structures...",
+            Self::Surveys => "Search volumes & slices...",
+            Self::Surfaces => "Search horizons...",
+            Self::Faults => "Search faults...",
+            Self::Points => "Search point sets & picks...",
+            Self::Polygons => "Search polygons...",
+            Self::Wells => "Search wells & curves...",
+            Self::Geobodies => "Search geobodies...",
+        }
+    }
+}
+
+/// Which search box in the Project Tree currently captures keyboard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSearchTarget {
+    Global,
+    Group(TreeGroup),
+}
+
 /// Compact object-centric Inspector sub-views (replaces the 7 legacy ribbon modules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorView {
@@ -234,11 +280,27 @@ pub enum DragAction {
     },
 }
 
+/// Cached screen-space 3D contour elevation label so GPUI repaints without camera/contour changes
+/// skip all 3D projection, sorting, and overlap decluttering.
+#[derive(Debug, Clone)]
+pub struct ProjectedContourLabel {
+    pub sx: f32,
+    pub sy: f32,
+    pub is_major: bool,
+    pub text: SharedString,
+    pub hor_col: u32,
+    pub opacity: f32,
+}
+
 /// Per-tab runtime render/image caches keyed by `VizWindow::id`, preventing collisions when
 /// two 3D, two 2D Map, or two Wheeler windows are tiled side-by-side in 2-Up mode.
 pub struct TabRenderCache {
     pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub frame_image: Option<Arc<RenderImage>>,
+    /// Exact `OrbitCamera` used by `RenderWorker` to render `frame_image` so 3D world-space
+    /// annotations & callouts lock 1:1 to the displayed cube pixels without detaching/rotating ahead.
+    pub rendered_camera: Option<OrbitCamera>,
+    pub contour_labels_cache: RefCell<Option<(u64, Vec<ProjectedContourLabel>)>>,
     pub last_logical_px: (u32, u32),
     pub resize_gen: u64,
     pub dirty_frame: bool,
@@ -258,6 +320,8 @@ impl Default for TabRenderCache {
         Self {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             frame_image: None,
+            rendered_camera: None,
+            contour_labels_cache: RefCell::new(None),
             last_logical_px: (0, 0),
             resize_gen: 0,
             dirty_frame: true,
@@ -334,6 +398,10 @@ pub struct SeisWorkstation {
             Arc<seis_interp::HorizonContourSet>,
         ),
     >,
+    /// Monotonic revision bumped whenever `dirty_interp` flushes, invalidating O(1) horizon stats cache.
+    pub interp_version: u64,
+    /// Per-horizon O(1) cached `(sig, pick_count, z_bounds)` so 60 FPS repaints never rescan `z_grid`.
+    pub horizon_stats_cache: RefCell<HashMap<usize, (u64, usize, Option<(f32, f32)>)>>,
     pub show_slice_intersections: bool,
     pub show_well_log_ribbons: bool,
     pub vol_render: VolumeRenderParams,
@@ -344,6 +412,7 @@ pub struct SeisWorkstation {
     /// for multi-GB surveys exceeding the single-texture `512³` / `64M`-voxel budget.
     pub vol_pool_resident: HashSet<[u32; 3]>,
     pub vol_pool_needs_reset: bool,
+    pub vol_pool_inflight: bool,
 
     // Attributes & colormaps
     pub primary_attrib: AttributeKind,
@@ -376,6 +445,8 @@ pub struct SeisWorkstation {
     pub dirty_zslice: bool,
     pub dirty_volume_3d: bool,
     pub dirty_interp: bool,
+    pub dirty_slice_interp: bool,
+    pub last_slice_interp_sig: Option<([usize; 3], [bool; 3], bool, u32)>,
     pub dirty_frame: bool,
 
     // Interpretation
@@ -481,6 +552,9 @@ pub struct SeisWorkstation {
     pub tree_filter_compatible: bool,
     pub tree_search_query: String,
     pub tree_search_focused: bool,
+    pub tree_group_search: HashMap<TreeGroup, String>,
+    pub tree_active_search: Option<TreeSearchTarget>,
+    pub tree_accordion_solo: bool,
     pub tree_expanded_pointsets: Vec<bool>,
     pub tree_context_menu: Option<(f32, f32, TreeContextTarget)>,
     pub tree_rename_target: Option<(TreeContextTarget, String)>,
@@ -605,6 +679,7 @@ pub struct SeisWorkstation {
     pub retrack_debounce_task: Option<Task<()>>,
 
     // 3D Seismic Flattening & RGT (Projects/flattener Hale / Wu 2022 + Mojo)
+    #[allow(dead_code)]
     pub flattener_env: Option<(PathBuf, PathBuf)>,
     pub flattener_params: FlattenerParams,
     pub flattener_running: bool,
@@ -612,6 +687,8 @@ pub struct SeisWorkstation {
     pub flattener_task: Option<Task<()>>,
     pub flattener_artifacts: Option<FlattenerArtifacts>,
     pub flatten_display_mode: FlattenDisplayMode,
+    pub active_flattened_volume_id: Option<VolumeId>,
+    pub active_rgt_volume_id: Option<VolumeId>,
     pub flatten_original_backup: Option<(Box<dyn VolumeStore>, String)>,
 
     // Closable multi-window visualization tabs + 2-Up tiling + resizable pane layout
@@ -676,6 +753,29 @@ impl SeisWorkstation {
 
         // Spawn the unified multi-lane JobManager + default Operator Catalog (19 attributes + 2D surface + Tier-2 ops)
         let op_catalog = seis_runtime::build_default_catalog(None);
+        // Auto-mount prebuilt Pure-Mojo ABI v3 plugin (`mojo/libseis_mojo_v3.so`) if present
+        // so SIMD multi-core GST dip & Wu & Hale RGT kernels are ready at launch with zero Python!
+        let mut startup_mojo_plugin_id = None;
+        let mut startup_mojo_log = String::new();
+        if let Some(so_path) = crate::mojo_studio::detect_prebuilt_mojo_v3_plugin() {
+            match seis_ops::LoadedPlugin::load(&so_path) {
+                Ok(bundle) => {
+                    let n_ops = bundle.brick_kernels.len()
+                        + bundle.grid_kernels.len()
+                        + bundle.global_ops.len();
+                    let pid = op_catalog.ops.mount_plugin(bundle);
+                    startup_mojo_plugin_id = Some(pid);
+                    startup_mojo_log = format!(
+                        "Auto-mounted Pure Mojo ABI v3 ({n_ops} ops) from {}",
+                        so_path.display()
+                    );
+                }
+                Err(err) => {
+                    startup_mojo_log =
+                        format!("Found {} but failed to mount: {err}", so_path.display());
+                }
+            }
+        }
         let (job_manager, job_rx) = seis_runtime::JobManager::new();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = job_rx.recv().await {
@@ -808,12 +908,15 @@ impl SeisWorkstation {
             contour_interval: None,
             contour_label_mode: ContourLabelMode::AllContours,
             horizon_contours_cache: HashMap::new(),
+            interp_version: 0,
+            horizon_stats_cache: RefCell::new(HashMap::new()),
             show_slice_intersections: true,
             show_well_log_ribbons: true,
             vol_render: VolumeRenderParams::default(),
             vol_uploaded_crop: None,
             vol_pool_resident: HashSet::new(),
             vol_pool_needs_reset: false,
+            vol_pool_inflight: false,
             primary_attrib,
             overlay_attrib,
             overlay_enabled: false,
@@ -836,6 +939,8 @@ impl SeisWorkstation {
             dirty_zslice: true,
             dirty_volume_3d: true,
             dirty_interp: true,
+            dirty_slice_interp: true,
+            last_slice_interp_sig: None,
             dirty_frame: true,
             interaction_mode: InteractionMode::Navigate,
             tracker_cfg,
@@ -928,6 +1033,9 @@ impl SeisWorkstation {
             tree_filter_compatible: false,
             tree_search_query: String::new(),
             tree_search_focused: false,
+            tree_group_search: HashMap::new(),
+            tree_active_search: None,
+            tree_accordion_solo: false,
             tree_expanded_pointsets: Vec::new(),
             tree_context_menu: None,
             tree_rename_target: None,
@@ -978,7 +1086,7 @@ impl SeisWorkstation {
             mojo_source_path: crate::mojo_studio::resolve_mojo_asset("mojo/seis_kernels_v3.mojo"),
             mojo_cli_path: crate::mojo_studio::detect_mojo_cli(),
             native_cc_path: crate::mojo_studio::detect_native_cc(),
-            mojo_build_log: String::new(),
+            mojo_build_log: startup_mojo_log,
             mojo_build_seq: 0,
             mojo_auto_watch: false,
             mojo_last_mtime: None,
@@ -1025,7 +1133,7 @@ impl SeisWorkstation {
             jobs_popover_open: false,
             algo_doc_modal_op_id: None,
             op_backend_policy: seis_ops::BackendPolicy::AutoFastest,
-            mojo_plugin_id: None,
+            mojo_plugin_id: startup_mojo_plugin_id,
             active_op_inspector_id: None,
             active_op_params: seis_ops::ParamMap::new(),
             trace_fft_cache: None,
@@ -1037,6 +1145,8 @@ impl SeisWorkstation {
             flattener_task: None,
             flattener_artifacts: None,
             flatten_display_mode: FlattenDisplayMode::Original,
+            active_flattened_volume_id: None,
+            active_rgt_volume_id: None,
             flatten_original_backup: None,
             viz_tabs,
             tab_caches: std::collections::HashMap::new(),
@@ -1085,6 +1195,82 @@ impl SeisWorkstation {
             .store(read_only, Ordering::SeqCst);
     }
 
+    pub fn is_tree_search_focused(&self) -> bool {
+        self.tree_search_focused || self.tree_active_search.is_some()
+    }
+
+    pub fn focus_tree_search(&mut self, target: TreeSearchTarget) {
+        self.tree_active_search = Some(target);
+        self.tree_search_focused = true;
+        self.tree_context_menu = None;
+    }
+
+    pub fn clear_tree_search_focus(&mut self) {
+        self.tree_active_search = None;
+        self.tree_search_focused = false;
+    }
+
+    /// Fast cached `(pick_count, z_bounds)` for horizon `h_idx` so 60 FPS UI repaints (object
+    /// tree, inspector, contour spacing, contour warm-up) never re-scan multi-million-cell
+    /// `z_grid`s on every mouse move or orbit frame.
+    pub fn horizon_cached_stats(&self, h_idx: usize) -> (usize, Option<(f32, f32)>) {
+        let Some(h) = self.horizons.get(h_idx) else {
+            return (0, None);
+        };
+        let len = h.z_grid.len();
+        let mut sig = 0xcbf29ce484222325u64;
+        #[inline]
+        fn mix(hash: &mut u64, v: u64) {
+            *hash ^= v;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+        mix(&mut sig, self.interp_version);
+        mix(&mut sig, h.n_il as u64);
+        mix(&mut sig, h.n_xl as u64);
+        mix(&mut sig, len as u64);
+        mix(&mut sig, h.seeds.len() as u64);
+        let step = (len / 32).max(1);
+        for &v in h.z_grid.iter().step_by(step) {
+            mix(
+                &mut sig,
+                if v.is_finite() {
+                    v.to_bits() as u64
+                } else {
+                    0x7fc0_0000
+                },
+            );
+        }
+
+        if !self.dirty_interp
+            && let Some(&(cached_sig, cnt, bounds)) = self.horizon_stats_cache.borrow().get(&h_idx)
+            && cached_sig == sig
+        {
+            return (cnt, bounds);
+        }
+
+        let mut cnt = 0usize;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in &h.z_grid {
+            if v.is_finite() {
+                cnt += 1;
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+        }
+        let bounds = if cnt > 0 { Some((lo, hi)) } else { None };
+        if !self.dirty_interp {
+            self.horizon_stats_cache
+                .borrow_mut()
+                .insert(h_idx, (sig, cnt, bounds));
+        }
+        (cnt, bounds)
+    }
+
     /// Resolve effective `(interval_phys, spacing_world_y, origin_world_y)` for 3D shader & 2D map contours.
     ///
     /// When `self.contour_interval` is `None` (Auto), selects a clean cartographic interval based
@@ -1100,14 +1286,14 @@ impl SeisWorkstation {
             let mut relief_phys = 0.0f32;
             if let Some(h) = self.horizons.get(self.active_horizon)
                 && h.visible
-                && let Some((lo, hi)) = h.z_bounds()
+                && let (_, Some((lo, hi))) = self.horizon_cached_stats(self.active_horizon)
             {
                 relief_phys = (hi - lo) * survey.z.step;
             }
             if relief_phys <= 1e-3 {
-                for h in &self.horizons {
+                for (hi_idx, h) in self.horizons.iter().enumerate() {
                     if h.visible
-                        && let Some((lo, hi)) = h.z_bounds()
+                        && let (_, Some((lo, hi))) = self.horizon_cached_stats(hi_idx)
                     {
                         relief_phys = relief_phys.max((hi - lo) * survey.z.step);
                     }
@@ -1131,12 +1317,21 @@ impl SeisWorkstation {
         &mut self,
         h_idx: usize,
     ) -> Option<Arc<seis_interp::HorizonContourSet>> {
-        let h = self.horizons.get(h_idx)?;
-        if h.pick_count() < 4 {
+        let (interval_phys, _, _) = self.effective_contour_params();
+        self.ensure_horizon_contours_with_interval(h_idx, interval_phys)
+    }
+
+    fn ensure_horizon_contours_with_interval(
+        &mut self,
+        h_idx: usize,
+        interval_phys: f32,
+    ) -> Option<Arc<seis_interp::HorizonContourSet>> {
+        let (picks, bounds) = self.horizon_cached_stats(h_idx);
+        if picks < 4 {
             return None;
         }
-        let (zlo, zhi) = h.z_bounds()?;
-        let (interval_phys, _, _) = self.effective_contour_params();
+        let (zlo, zhi) = bounds?;
+        let h = self.horizons.get(h_idx)?;
         let max_tear = self.tracker_cfg.max_fault_tear_samples;
         // 32-sample fingerprint catches in-place smoothing / reflector-snapping edits too
         let mut fp = 0xcbf29ce484222325u64;
@@ -1147,7 +1342,7 @@ impl SeisWorkstation {
             fp = fp.wrapping_mul(0x100000001b3);
         }
         let key = (
-            h.pick_count(),
+            picks,
             zlo.to_bits(),
             zhi.to_bits(),
             interval_phys.to_bits(),
@@ -1178,9 +1373,13 @@ impl SeisWorkstation {
         }
         let n = self.horizons.len();
         self.horizon_contours_cache.retain(|&idx, _| idx < n);
+        if n == 0 {
+            return;
+        }
+        let (interval_phys, _, _) = self.effective_contour_params();
         for h_idx in 0..n {
-            if self.horizons[h_idx].visible && self.horizons[h_idx].pick_count() >= 4 {
-                let _ = self.ensure_horizon_contours(h_idx);
+            if self.horizons[h_idx].visible && self.horizon_cached_stats(h_idx).0 >= 4 {
+                let _ = self.ensure_horizon_contours_with_interval(h_idx, interval_phys);
             }
         }
     }
@@ -1188,17 +1387,14 @@ impl SeisWorkstation {
     /// Return cached fault-tear-respecting Marching-Squares elevation contours for the active
     /// (or first visible) horizon for fast 2D Map rendering.
     pub fn ensure_active_horizon_contours(&mut self) -> Option<Arc<seis_interp::HorizonContourSet>> {
-        let h_idx = if self
-            .horizons
-            .get(self.active_horizon)
-            .is_some_and(|h| h.pick_count() >= 4)
-        {
+        let h_idx = if self.horizon_cached_stats(self.active_horizon).0 >= 4 {
             self.active_horizon
         } else {
-            self.horizons
-                .iter()
-                .position(|h| h.visible && h.pick_count() >= 4)
-                .or_else(|| self.horizons.iter().position(|h| h.pick_count() >= 4))?
+            (0..self.horizons.len())
+                .find(|&i| self.horizons[i].visible && self.horizon_cached_stats(i).0 >= 4)
+                .or_else(|| {
+                    (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4)
+                })?
         };
         self.ensure_horizon_contours(h_idx)
     }
@@ -1445,6 +1641,12 @@ impl SeisWorkstation {
     }
 
     pub fn consume_completed_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(err) = self.worker.runtime_error() {
+            if self.renderer_err.as_deref() != Some(err.as_str()) {
+                self.renderer_err = Some(err);
+                cx.notify();
+            }
+        }
         let frames = self.worker.take_completed_all();
         if frames.is_empty() {
             return;
@@ -1452,6 +1654,9 @@ impl SeisWorkstation {
         let active_tab_id = self.active_viz_window().map(|t| t.id);
         let mut any_applied = false;
         for done in frames {
+            if done.streamed_bricks {
+                self.vol_pool_inflight = false;
+            }
             let cache = self.tab_caches.entry(done.tab_id).or_default();
             if done.resize_gen < cache.resize_gen {
                 cx.drop_image(done.image, Some(window));
@@ -1460,6 +1665,7 @@ impl SeisWorkstation {
             if let Some(old_img) = cache.frame_image.replace(done.image.clone()) {
                 cx.drop_image(old_img, Some(window));
             }
+            cache.rendered_camera = Some(done.camera);
             if active_tab_id == Some(done.tab_id) || active_tab_id.is_none() {
                 self.frame_image = Some(done.image);
                 self.last_render_px = (done.width, done.height);
@@ -1480,6 +1686,36 @@ impl SeisWorkstation {
         }
         self.last_interact_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+    }
+
+    /// Snapshot static 3D interpretation state for off-UI-thread cached mesh building on `RenderWorker`.
+    fn build_interp_request(&self) -> InterpBuildRequest {
+        InterpBuildRequest {
+            survey: self.volume.survey().clone(),
+            z_exaggeration: self.z_exaggeration,
+            horizons: self.horizons.clone(),
+            max_fault_tear: self.tracker_cfg.max_fault_tear_samples,
+            faults: self.faults.clone(),
+            wells: self.wells.clone(),
+            point_sets: self.point_sets.clone(),
+            geobodies: self.geobodies.clone(),
+            polygons: self.polygons.clone(),
+            interp_grid_box: self.show_interp_grid_box.then_some(self.interp_grid),
+            structures: self.structures.clone(),
+            highlight: self.highlight.clone(),
+            show_well_log_ribbons: self.show_well_log_ribbons,
+            agent_scan_roi: self.active_agent_scan_roi(),
+        }
+    }
+
+    /// Zero-allocation 40-byte request to refresh ONLY dynamic 3D slice-intersection curves.
+    fn build_slice_interp_request(&self, slice_vis: [bool; 3]) -> SliceInterpRequest {
+        SliceInterpRequest {
+            slice_idx: [self.il_idx, self.xl_idx, self.z_idx],
+            slice_vis,
+            z_exaggeration: self.z_exaggeration,
+            enabled: self.show_slice_intersections,
+        }
     }
 
     /// Dispatch dirty GPU uploads and a per-tab render job to the background GPU thread without blocking UI!
@@ -1519,6 +1755,18 @@ impl SeisWorkstation {
         if full_w <= 64 && full_h <= 64 && has_img {
             return;
         }
+        let (show_il, show_xl, show_zs) = if is_active_tab {
+            (self.show_inline, self.show_crossline, self.show_zslice)
+        } else {
+            (tab.vis.show_inline, tab.vis.show_crossline, tab.vis.show_zslice)
+        };
+        let cur_slice_sig = (
+            [self.il_idx, self.xl_idx, self.z_idx],
+            [show_il, show_xl, show_zs],
+            self.show_slice_intersections,
+            self.z_exaggeration.to_bits(),
+        );
+        let slice_sig_changed = self.last_slice_interp_sig != Some(cur_slice_sig);
         let size_changed = prev_logical != (full_w, full_h);
         let global_dirty = self.dirty_frame
             || self.dirty_luts
@@ -1527,6 +1775,8 @@ impl SeisWorkstation {
             || self.dirty_zslice
             || self.dirty_extra_slices
             || self.dirty_interp
+            || self.dirty_slice_interp
+            || slice_sig_changed
             || self.dirty_geom;
         if !tab_dirty && !global_dirty && !size_changed && has_img {
             return;
@@ -1612,61 +1862,15 @@ impl SeisWorkstation {
             self.vol_uploaded_crop = Some(cur_crop);
             self.vol_pool_resident.clear();
             self.vol_pool_needs_reset = true;
+            self.vol_pool_inflight = false;
             self.dirty_volume_3d = false;
         }
-        let (show_il, show_xl, show_zs) = if is_active_tab {
-            (self.show_inline, self.show_crossline, self.show_zslice)
-        } else {
-            (tab.vis.show_inline, tab.vis.show_crossline, tab.vis.show_zslice)
-        };
-        if self.dirty_geom && self.show_slice_intersections {
-            self.dirty_interp = true;
-        }
         if self.dirty_interp {
-            let active_agent_roi = self.active_agent_scan_roi();
-            let geom = build_interp_geometry_studio(
-                self.volume.survey(),
-                self.z_exaggeration,
-                &self.horizons,
-                self.tracker_cfg.max_fault_tear_samples,
-                &self.faults,
-                &self.wells,
-                &self.point_sets,
-                &self.geobodies,
-                &self.polygons,
-                self.show_interp_grid_box.then_some(self.interp_grid),
-                &self.structures,
-                &self.highlight,
-                MeshBuildOptions {
-                    active_slices: Some(([self.il_idx, self.xl_idx, self.z_idx], [show_il, show_xl, show_zs])),
-                    show_slice_intersections: self.show_slice_intersections,
-                    show_well_log_ribbons: self.show_well_log_ribbons,
-                    agent_scan_roi: active_agent_roi,
-                },
-            );
-            let mesh_verts = geom
-                .mesh_vertices
-                .into_iter()
-                .map(|v| MeshVertex {
-                    pos: v.pos,
-                    normal: v.normal,
-                    color: v.color,
-                })
-                .collect();
-            let line_verts = geom
-                .line_vertices
-                .into_iter()
-                .map(|v| LineVertex {
-                    pos: v.pos,
-                    color: v.color,
-                })
-                .collect();
-            delta.interp = Some(InterpUpload {
-                mesh_verts,
-                mesh_indices: geom.mesh_indices,
-                line_verts,
-            });
+            delta.interp_build = Some(self.build_interp_request());
             self.dirty_interp = false;
+            self.dirty_slice_interp = true;
+            self.interp_version = self.interp_version.wrapping_add(1);
+            self.horizon_stats_cache.borrow_mut().clear();
         }
         if self.dirty_geom {
             delta.geometry = Some(GeometryUpload {
@@ -1677,6 +1881,13 @@ impl SeisWorkstation {
                 z_exaggeration: self.z_exaggeration,
             });
             self.dirty_geom = false;
+            self.dirty_slice_interp = true;
+        }
+        if self.dirty_slice_interp || slice_sig_changed {
+            delta.slice_interp_build =
+                Some(self.build_slice_interp_request([show_il, show_xl, show_zs]));
+            self.last_slice_interp_sig = Some(cur_slice_sig);
+            self.dirty_slice_interp = false;
         }
 
         let active_slice_ref = if is_active_tab {
@@ -1721,16 +1932,21 @@ impl SeisWorkstation {
         let mut vol_pool_has_more = false;
         if tab_show_cloud && !is_preview {
             if self.needs_virtual_brick_pool() {
-                if let Some((req, has_more)) =
-                    self.build_virtual_brick_pool_request(&tab_camera, 6)
+                if !self.vol_pool_inflight
+                    && let Some((req, has_more)) =
+                        self.build_virtual_brick_pool_request(&tab_camera, 6)
                 {
                     delta.brick_pool = Some(req);
+                    self.vol_pool_inflight = true;
                     vol_pool_has_more = has_more;
+                } else if self.vol_pool_inflight {
+                    vol_pool_has_more = true;
                 }
             } else if self.vol_pool_needs_reset || !self.vol_pool_resident.is_empty() {
                 delta.clear_brick_pool = true;
                 self.vol_pool_resident.clear();
                 self.vol_pool_needs_reset = false;
+                self.vol_pool_inflight = false;
             }
         }
 
@@ -2367,6 +2583,8 @@ impl SeisWorkstation {
         self.flattener_artifacts = None;
         self.flatten_original_backup = None;
         self.flatten_display_mode = FlattenDisplayMode::Original;
+        self.active_flattened_volume_id = None;
+        self.active_rgt_volume_id = None;
         self.engine.invalidate();
         let survey = self.volume.survey().clone();
         self.il_idx = survey.n_il() / 2;
@@ -2435,6 +2653,8 @@ impl SeisWorkstation {
         }
         self.apply_tab_to_runtime(self.active_viz_tab);
         self.camera.reset_isometric();
+        self.sync_camera_to_3d_tabs();
+        self.vol_pool_inflight = false;
         self.sync_camera_to_active_3d_tab();
         self.random_waypoints = default_random_waypoints(&survey);
         self.dirty_random_section = true;
@@ -2588,6 +2808,7 @@ impl SeisWorkstation {
         self.vol_uploaded_crop = None;
         self.vol_pool_resident.clear();
         self.vol_pool_needs_reset = true;
+        self.vol_pool_inflight = false;
         self.status_msg = "Reset 3D volume crop bounds to full survey".into();
         self.mark_frame_dirty();
     }
@@ -3555,6 +3776,8 @@ impl SeisWorkstation {
         self.flattener_artifacts = None;
         self.flatten_original_backup = None;
         self.flatten_display_mode = FlattenDisplayMode::Original;
+        self.active_flattened_volume_id = None;
+        self.active_rgt_volume_id = None;
         self.engine.invalidate();
         let survey = self.volume.survey().clone();
         self.il_idx = f3.il_idx;
@@ -3625,6 +3848,8 @@ impl SeisWorkstation {
         }
         self.apply_tab_to_runtime(self.active_viz_tab);
         self.camera.reset_isometric();
+        self.sync_camera_to_3d_tabs();
+        self.vol_pool_inflight = false;
         self.sync_camera_to_active_3d_tab();
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = ColormapPreset::SeismicRwb;
@@ -3706,18 +3931,45 @@ impl SeisWorkstation {
         self.vol_uploaded_crop = None;
         self.vol_pool_resident.clear();
         self.vol_pool_needs_reset = true;
+        self.vol_pool_inflight = false;
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];
         self.invalidate_all_tab_2d_caches();
         self.dirty_luts = true;
         self.refresh_all_slices_fast();
         if entry.meta.role == VolumeRole::RelativeGeologicTime {
-            let s = self.volume.survey();
-            self.primary_mapper.clip_min = s.z.start;
-            self.primary_mapper.clip_max = s.z.stop();
+            let st = self.volume.stats();
+            if st.max > st.min + 1e-6 {
+                self.primary_mapper.clip_min = st.min;
+                self.primary_mapper.clip_max = st.max;
+            } else {
+                let s = self.volume.survey();
+                self.primary_mapper.clip_min = s.z.start;
+                self.primary_mapper.clip_max = s.z.stop();
+            }
         } else {
             self.auto_clip_primary();
         }
+        // Keep the Flattened / Original / RGT display switcher & active flattening pair synchronized!
+        self.flatten_display_mode = match entry.meta.role {
+            VolumeRole::Flattened => {
+                self.active_flattened_volume_id = Some(entry.meta.id);
+                self.active_rgt_volume_id = self
+                    .volumes
+                    .paired_rgt_for(entry.meta.id)
+                    .map(|e| e.meta.id);
+                FlattenDisplayMode::Flattened
+            }
+            VolumeRole::RelativeGeologicTime => {
+                self.active_rgt_volume_id = Some(entry.meta.id);
+                self.active_flattened_volume_id = self
+                    .volumes
+                    .paired_flattened_for(entry.meta.id)
+                    .map(|e| e.meta.id);
+                FlattenDisplayMode::Rgt
+            }
+            _ => FlattenDisplayMode::Original,
+        };
         self.status_msg = format!(
             "Active volume -> {} [{}] ({})",
             entry.meta.name,
@@ -4051,6 +4303,7 @@ impl SeisWorkstation {
                 st.focus_grid[2] as f32,
                 self.z_exaggeration,
             );
+            self.sync_camera_to_3d_tabs();
             self.status_msg = format!("Spotlight: {} [{}]", st.name, st.kind);
         }
         self.dirty_interp = true;
@@ -4211,50 +4464,11 @@ impl SeisWorkstation {
             self.dirty_volume_3d = false;
         }
         if self.dirty_interp {
-            let geom = build_interp_geometry_studio(
-                self.volume.survey(),
-                self.z_exaggeration,
-                &self.horizons,
-                self.tracker_cfg.max_fault_tear_samples,
-                &self.faults,
-                &self.wells,
-                &self.point_sets,
-                &self.geobodies,
-                &self.polygons,
-                self.show_interp_grid_box.then_some(self.interp_grid),
-                &self.structures,
-                &self.highlight,
-                MeshBuildOptions {
-                    active_slices: Some((
-                        [self.il_idx, self.xl_idx, self.z_idx],
-                        [self.show_inline, self.show_crossline, self.show_zslice],
-                    )),
-                    show_slice_intersections: self.show_slice_intersections,
-                    show_well_log_ribbons: self.show_well_log_ribbons,
-                    agent_scan_roi: self.active_agent_scan_roi(),
-                },
-            );
-            delta.interp = Some(InterpUpload {
-                mesh_verts: geom
-                    .mesh_vertices
-                    .into_iter()
-                    .map(|v| MeshVertex {
-                        pos: v.pos,
-                        normal: v.normal,
-                        color: v.color,
-                    })
-                    .collect(),
-                mesh_indices: geom.mesh_indices,
-                line_verts: geom
-                    .line_vertices
-                    .into_iter()
-                    .map(|v| LineVertex {
-                        pos: v.pos,
-                        color: v.color,
-                    })
-                    .collect(),
-            });
+            delta.interp_build = Some(self.build_interp_request());
             self.dirty_interp = false;
+            self.dirty_slice_interp = true;
+            self.interp_version = self.interp_version.wrapping_add(1);
+            self.horizon_stats_cache.borrow_mut().clear();
         }
         if self.dirty_geom {
             delta.geometry = Some(GeometryUpload {
@@ -4265,6 +4479,19 @@ impl SeisWorkstation {
                 z_exaggeration: self.z_exaggeration,
             });
             self.dirty_geom = false;
+            self.dirty_slice_interp = true;
+        }
+        let slice_vis = [self.show_inline, self.show_crossline, self.show_zslice];
+        let cur_slice_sig = (
+            [self.il_idx, self.xl_idx, self.z_idx],
+            slice_vis,
+            self.show_slice_intersections,
+            self.z_exaggeration.to_bits(),
+        );
+        if self.dirty_slice_interp || self.last_slice_interp_sig != Some(cur_slice_sig) {
+            delta.slice_interp_build = Some(self.build_slice_interp_request(slice_vis));
+            self.last_slice_interp_sig = Some(cur_slice_sig);
+            self.dirty_slice_interp = false;
         }
 
         let mut vol_params = self.vol_render.clone();

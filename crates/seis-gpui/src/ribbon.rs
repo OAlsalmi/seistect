@@ -3,8 +3,9 @@ use gpui::{
     px, rgb, rgba,
 };
 
+use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
-use crate::state::SeisWorkstation;
+use crate::state::{InspectorView, RibbonTab, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_HORIZON, ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CONTROL, BG_HOVER,
     BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -168,17 +169,132 @@ impl SeisWorkstation {
                     }),
             );
 
-        // Center group: Ctrl+K Command Palette search trigger + Quick 2-Up / +View
+        // Center group: Ctrl+K Command Palette search trigger + Quick 2-Up + Always-Visible Flatten Switcher
+        let has_flat = self.active_flattened_entry().is_some();
+        let has_rgt = self.active_rgt_entry().is_some();
+        let mode = self.flatten_display_mode;
+        let flatten_control: AnyElement = if has_flat || has_rgt {
+            let dom_btn = |id: &'static str,
+                           target: FlattenDisplayMode,
+                           lbl: &'static str,
+                           accent: u32,
+                           dark_txt: bool| {
+                let active = mode == target;
+                div()
+                    .id(id)
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(4.))
+                    .bg(if active { c(accent) } else { rgba(0x00000000) })
+                    .hover(move |st| {
+                        if active {
+                            st.bg(c(accent))
+                        } else {
+                            st.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .text_size(px(9.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        if dark_txt {
+                            rgb(0x0b0e14)
+                        } else {
+                            rgb(0xffffff)
+                        }
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_flatten_display_mode(target);
+                            cx.notify();
+                        }),
+                    )
+                    .child(lbl)
+            };
+            let mut pill = div()
+                .h(px(26.))
+                .px(px(2.))
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .bg(c(0x111723))
+                .border_1()
+                .border_color(match mode {
+                    FlattenDisplayMode::Flattened => c(0x34d399),
+                    FlattenDisplayMode::Rgt => c(0xf59e0b),
+                    FlattenDisplayMode::Original => c(BORDER_SUBTLE),
+                })
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(dom_btn(
+                    "hdr-dom-orig",
+                    FlattenDisplayMode::Original,
+                    "Unflattened",
+                    ACCENT_BLUE,
+                    false,
+                ));
+            if has_flat {
+                pill = pill.child(dom_btn(
+                    "hdr-dom-flat",
+                    FlattenDisplayMode::Flattened,
+                    "Flattened",
+                    0x34d399,
+                    true,
+                ));
+            }
+            if has_rgt {
+                pill = pill.child(dom_btn(
+                    "hdr-dom-rgt",
+                    FlattenDisplayMode::Rgt,
+                    "RGT",
+                    0xf59e0b,
+                    true,
+                ));
+            }
+            pill.into_any_element()
+        } else {
+            chip(
+                "hdr-open-flatten",
+                Icon::Layers,
+                0x34d399,
+                "Flatten".into(),
+                self.inspector_open
+                    && self.inspector_view == InspectorView::Advanced
+                    && self.ribbon_tab == RibbonTab::Flattening,
+                false,
+                Box::new(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.inspector_open = true;
+                    this.inspector_view = InspectorView::Advanced;
+                    this.ribbon_tab = RibbonTab::Flattening;
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
+        };
+
         let center = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(5.))
             .child(
                 div()
                     .id("hdr-cmd-palette")
                     .h(px(26.))
-                    .w(px(290.))
-                    .px(px(9.))
+                    .w(px(210.))
+                    .min_w(px(130.))
+                    .px(px(8.))
                     .rounded(px(6.))
                     .bg(c(0x111723))
                     .hover(|st| st.bg(c(BG_HOVER)))
@@ -192,6 +308,7 @@ impl SeisWorkstation {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -204,13 +321,14 @@ impl SeisWorkstation {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(5.))
+                            .overflow_hidden()
                             .child(icon(Icon::Bolt, 11.5, ACCENT_BLUE))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.))
                                     .text_color(c(TEXT_MUTED))
-                                    .child("Actions, attributes & structure scans…"),
+                                    .child("Search actions…"),
                             ),
                     )
                     .child(
@@ -218,6 +336,7 @@ impl SeisWorkstation {
                             .px(px(5.))
                             .py(px(1.))
                             .rounded(px(4.))
+                            .flex_shrink_0()
                             .bg(c(BG_CONTROL))
                             .text_size(px(9.))
                             .text_color(c(TEXT_SECONDARY))
@@ -244,7 +363,8 @@ impl SeisWorkstation {
                     this.mark_frame_dirty();
                     cx.notify();
                 })),
-            ));
+            ))
+            .child(flatten_control);
 
         // Right group: Display · Layers · Props · Single RO/Edit Mode · Agent Co-Pilot
         let right = div()

@@ -515,4 +515,14 @@ mod tests {
         drop(out);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn abi_v3_wire_struct_sizes_match_mojo_sdk_layout() {
+        // Must match `mojo/seistect_sdk.mojo` byte-for-byte on 64-bit targets: [40, 80, 80, 40, 40].
+        assert_eq!(std::mem::size_of::<CExecContext>(), 40);
+        assert_eq!(std::mem::size_of::<CTensorView>(), 80);
+        assert_eq!(std::mem::size_of::<CTensorViewMut>(), 80);
+        assert_eq!(std::mem::size_of::<CParamValue>(), 40);
+        assert_eq!(std::mem::size_of::<CSurveyInfo>(), 40);
+    }
 }

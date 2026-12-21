@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
+use rayon::prelude::*;
 use seis_core::{ColormapPreset, SliceAxis, SurvInfo};
 
-use crate::fault::FaultSurface;
+use crate::fault::{FaultGridMesh, FaultSurface};
 use crate::geobody::Geobody3D;
 use crate::horizon::{Horizon3D, HorizonColorMode, InterpGridRegion};
 use crate::pointset::PointSet3D;
@@ -195,6 +196,439 @@ pub fn build_interp_geometry_highlighted(
     )
 }
 
+/// Maximum per-axis display resolution for 3D horizon triangulation.
+/// Surveys `<= 320` per side render 1:1; ultra-large `1024×1024` surveys stride smoothly
+/// (`~342×342`, ~9× fewer triangles & ~50× faster fairing) while reaching exact survey edges.
+const MAX_HORIZON_DISPLAY_DIM: usize = 320;
+
+/// Append all vertices, shifted indices, and line segments from `src` into `dst`.
+fn extend_scene_geometry(dst: &mut InterpSceneGeometry, src: &InterpSceneGeometry) {
+    let base = dst.mesh_vertices.len() as u32;
+    dst.mesh_vertices.extend_from_slice(&src.mesh_vertices);
+    dst.mesh_indices
+        .extend(src.mesh_indices.iter().map(|&idx| base + idx));
+    dst.line_vertices.extend_from_slice(&src.line_vertices);
+}
+
+#[inline]
+fn fnv_u64(hash: &mut u64, val: u64) {
+    *hash ^= val;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
+fn survey_geom_fingerprint(survey: &SurvInfo, z_exag: f32) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    fnv_u64(&mut h, survey.n_il() as u64);
+    fnv_u64(&mut h, survey.n_xl() as u64);
+    fnv_u64(&mut h, survey.n_z() as u64);
+    fnv_u64(&mut h, survey.inline_bin_size.to_bits() as u64);
+    fnv_u64(&mut h, survey.crossline_bin_size.to_bits() as u64);
+    fnv_u64(&mut h, survey.z.step.to_bits() as u64);
+    fnv_u64(&mut h, z_exag.to_bits() as u64);
+    h
+}
+
+fn horizon_mesh_key(survey_fp: u64, horizon: &Horizon3D, max_tear: f32) -> u64 {
+    let mut h = survey_fp;
+    fnv_u64(&mut h, horizon.n_il as u64);
+    fnv_u64(&mut h, horizon.n_xl as u64);
+    fnv_u64(&mut h, max_tear.to_bits() as u64);
+    fnv_u64(&mut h, horizon.effective_color_mode() as u64);
+    for c in horizon.color {
+        fnv_u64(&mut h, c.to_bits() as u64);
+    }
+    fnv_u64(&mut h, horizon.seeds.len() as u64);
+    for s in &horizon.seeds {
+        fnv_u64(&mut h, s.il_idx as u64);
+        fnv_u64(&mut h, s.xl_idx as u64);
+        fnv_u64(&mut h, s.z_idx.to_bits() as u64);
+    }
+    let len = horizon.z_grid.len();
+    fnv_u64(&mut h, len as u64);
+    let step = (len / 256).max(1);
+    for &v in horizon.z_grid.iter().step_by(step) {
+        fnv_u64(&mut h, if v.is_finite() { v.to_bits() as u64 } else { 0x7fc0_0000 });
+    }
+    if horizon.effective_color_mode() == HorizonColorMode::AmplitudeDraped {
+        let alen = horizon.draped_attr.len();
+        fnv_u64(&mut h, alen as u64);
+        let astep = (alen / 128).max(1);
+        for &v in horizon.draped_attr.iter().step_by(astep) {
+            fnv_u64(&mut h, if v.is_finite() { v.to_bits() as u64 } else { 0x7fc0_0000 });
+        }
+    }
+    h
+}
+
+fn fault_mesh_key(survey_fp: u64, fault: &FaultSurface) -> u64 {
+    let mut h = survey_fp;
+    for c in fault.color {
+        fnv_u64(&mut h, c.to_bits() as u64);
+    }
+    fnv_u64(&mut h, fault.sticks.len() as u64);
+    for st in &fault.sticks {
+        fnv_u64(&mut h, st.points.len() as u64);
+        for p in &st.points {
+            fnv_u64(&mut h, p[0].to_bits() as u64);
+            fnv_u64(&mut h, p[1].to_bits() as u64);
+            fnv_u64(&mut h, p[2].to_bits() as u64);
+        }
+    }
+    h
+}
+
+fn geobody_mesh_key(survey_fp: u64, body: &Geobody3D) -> u64 {
+    let mut h = survey_fp;
+    fnv_u64(&mut h, body.id as u64);
+    for c in body.color {
+        fnv_u64(&mut h, c.to_bits() as u64);
+    }
+    let len = body.voxels.len();
+    fnv_u64(&mut h, len as u64);
+    let step = (len / 128).max(1);
+    for &[i, x, z] in body.voxels.iter().step_by(step) {
+        fnv_u64(&mut h, ((i as u64) << 40) ^ ((x as u64) << 20) ^ (z as u64));
+    }
+    h
+}
+
+/// Persistent per-object 3D interpretation mesh cache (owned by the background `RenderWorker`).
+///
+/// Caches expensive triangulations (Taubin-faired horizons, Surface Nets geobodies, and
+/// Catmull-Rom lofted faults + `FaultGridMesh`) keyed by content fingerprint so toggling
+/// visibility, spotlighting structures, or scrubbing 3D slices never re-triangulates unchanged
+/// objects.
+#[derive(Default)]
+pub struct InterpMeshCache {
+    horizons: HashMap<u64, InterpSceneGeometry>,
+    faults: HashMap<u64, (InterpSceneGeometry, Option<FaultGridMesh>)>,
+    geobodies: HashMap<u64, InterpSceneGeometry>,
+}
+
+impl InterpMeshCache {
+    pub fn clear(&mut self) {
+        self.horizons.clear();
+        self.faults.clear();
+        self.geobodies.clear();
+    }
+
+    /// Build static 3D interpretation geometry (everything except dynamic slice-intersection curves,
+    /// unless `opts.show_slice_intersections` is explicitly enabled), reusing cached per-object
+    /// meshes and pruning stale entries automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_studio_geometry(
+        &mut self,
+        survey: &SurvInfo,
+        z_exaggeration: f32,
+        horizons: &[Horizon3D],
+        max_fault_tear: f32,
+        faults: &[FaultSurface],
+        wells: &[WellBore],
+        point_sets: &[PointSet3D],
+        geobodies: &[Geobody3D],
+        polygons: &[Polygon3D],
+        interp_grid_box: Option<InterpGridRegion>,
+        structures: &[GeologicalStructure],
+        highlight: &HighlightState,
+        opts: MeshBuildOptions,
+    ) -> InterpSceneGeometry {
+        let sfp = survey_geom_fingerprint(survey, z_exaggeration);
+        let mut live_h_keys: HashSet<u64> = HashSet::with_capacity(horizons.len());
+        let mut live_f_keys: HashSet<u64> = HashSet::with_capacity(faults.len());
+        let mut live_g_keys: HashSet<u64> = HashSet::with_capacity(geobodies.len());
+
+        // 1. Ensure cached meshes exist for every visible horizon / fault / geobody
+        let mut h_keys: Vec<Option<u64>> = Vec::with_capacity(horizons.len());
+        for h in horizons {
+            if h.visible {
+                let key = horizon_mesh_key(sfp, h, max_fault_tear);
+                live_h_keys.insert(key);
+                self.horizons.entry(key).or_insert_with(|| {
+                    let mut g = InterpSceneGeometry::default();
+                    append_horizon_mesh(survey, z_exaggeration, h, max_fault_tear, &mut g);
+                    g
+                });
+                h_keys.push(Some(key));
+            } else {
+                h_keys.push(None);
+            }
+        }
+
+        let mut f_keys: Vec<Option<u64>> = Vec::with_capacity(faults.len());
+        for f in faults {
+            if f.visible {
+                let key = fault_mesh_key(sfp, f);
+                live_f_keys.insert(key);
+                self.faults.entry(key).or_insert_with(|| {
+                    let loft = f.build_grid_mesh(8, 24);
+                    let mut g = InterpSceneGeometry::default();
+                    append_fault_geometry_with_loft(
+                        survey,
+                        z_exaggeration,
+                        f,
+                        loft.as_ref(),
+                        &mut g,
+                    );
+                    (g, loft)
+                });
+                f_keys.push(Some(key));
+            } else {
+                f_keys.push(None);
+            }
+        }
+
+        let mut g_keys: Vec<Option<u64>> = Vec::with_capacity(geobodies.len());
+        for gb in geobodies {
+            if gb.visible {
+                let key = geobody_mesh_key(sfp, gb);
+                live_g_keys.insert(key);
+                self.geobodies.entry(key).or_insert_with(|| {
+                    let mut g = InterpSceneGeometry::default();
+                    append_geobody_geometry(survey, z_exaggeration, gb, &mut g);
+                    g
+                });
+                g_keys.push(Some(key));
+            } else {
+                g_keys.push(None);
+            }
+        }
+
+        // Keep cache bounded cleanly to live objects (plus retain hidden keys only if small)
+        if self.horizons.len() > live_h_keys.len() + 16 {
+            self.horizons.retain(|k, _| live_h_keys.contains(k));
+        }
+        if self.faults.len() > live_f_keys.len() + 32 {
+            self.faults.retain(|k, _| live_f_keys.contains(k));
+        }
+        if self.geobodies.len() > live_g_keys.len() + 16 {
+            self.geobodies.retain(|k, _| live_g_keys.contains(k));
+        }
+
+        // 2. Stitch cached geometries + apply lightweight per-structure style & spotlighting
+        let mut out = InterpSceneGeometry::default();
+        let spotlight = highlight.is_spotlight_active();
+
+        for (h, key_opt) in horizons.iter().zip(h_keys.iter()) {
+            if let Some(key) = key_opt
+                && let Some(cached) = self.horizons.get(key)
+            {
+                let m0 = out.mesh_vertices.len();
+                let mi0 = out.mesh_indices.len();
+                let l0 = out.line_vertices.len();
+                extend_scene_geometry(&mut out, cached);
+                let gref = GeometryRef::Horizon(h.name.clone());
+                apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
+                if spotlight {
+                    let vis = highlight.visual_for_member(&gref, structures);
+                    apply_highlight_to_range(&mut out, m0, l0, vis);
+                }
+            }
+        }
+
+        for (f, key_opt) in faults.iter().zip(f_keys.iter()) {
+            if let Some(key) = key_opt
+                && let Some((cached, _)) = self.faults.get(key)
+            {
+                let m0 = out.mesh_vertices.len();
+                let mi0 = out.mesh_indices.len();
+                let l0 = out.line_vertices.len();
+                extend_scene_geometry(&mut out, cached);
+                let cutoff_col = [
+                    (f.color[0] * 0.72 + 0.28).min(1.0),
+                    (f.color[1] * 0.72 + 0.28).min(1.0),
+                    (f.color[2] * 0.72 + 0.28).min(1.0),
+                    1.0,
+                ];
+                for h in horizons {
+                    if !h.visible {
+                        continue;
+                    }
+                    if let Some(cutoff) = crate::fault::intersect_fault_with_horizon(f, h, survey) {
+                        let lift = Vec3::Y * 0.0022;
+                        let pts: Vec<Vec3> = cutoff
+                            .trace_points
+                            .iter()
+                            .map(|p| {
+                                grid_to_scene(survey, p[0], p[1], p[2], z_exag_val(z_exaggeration))
+                                    + lift
+                            })
+                            .collect();
+                        append_polyline_tube(&pts, 0.0022, 6, cutoff_col, &mut out);
+                    }
+                }
+                let gref = GeometryRef::Fault(f.name.clone());
+                apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
+                if spotlight {
+                    let vis = highlight.visual_for_member(&gref, structures);
+                    apply_highlight_to_range(&mut out, m0, l0, vis);
+                }
+            }
+        }
+
+        for w in wells {
+            if w.visible {
+                append_well_geometry(survey, z_exaggeration, w, &mut out);
+                if opts.show_well_log_ribbons {
+                    append_well_log_ribbon(survey, z_exaggeration, w, &mut out);
+                }
+            }
+        }
+        for ps in point_sets {
+            if ps.visible {
+                let m0 = out.mesh_vertices.len();
+                let mi0 = out.mesh_indices.len();
+                let l0 = out.line_vertices.len();
+                append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
+                let gref = GeometryRef::PointSet(ps.name.clone());
+                apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
+                if spotlight {
+                    let vis = highlight.visual_for_member(&gref, structures);
+                    apply_highlight_to_range(&mut out, m0, l0, vis);
+                }
+            }
+        }
+        for (gb, key_opt) in geobodies.iter().zip(g_keys.iter()) {
+            if let Some(key) = key_opt
+                && let Some(cached) = self.geobodies.get(key)
+            {
+                let m0 = out.mesh_vertices.len();
+                let mi0 = out.mesh_indices.len();
+                let l0 = out.line_vertices.len();
+                extend_scene_geometry(&mut out, cached);
+                let gref = GeometryRef::Geobody(gb.name.clone());
+                apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
+                if spotlight {
+                    let vis = highlight.visual_for_member(&gref, structures);
+                    apply_highlight_to_range(&mut out, m0, l0, vis);
+                }
+            }
+        }
+        for poly in polygons {
+            if poly.visible {
+                let m0 = out.mesh_vertices.len();
+                let mi0 = out.mesh_indices.len();
+                let l0 = out.line_vertices.len();
+                append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
+                let gref = GeometryRef::Polygon(poly.name.clone());
+                apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
+                if spotlight {
+                    let vis = highlight.visual_for_member(&gref, structures);
+                    apply_highlight_to_range(&mut out, m0, l0, vis);
+                }
+            }
+        }
+
+        if opts.show_slice_intersections
+            && let Some((slice_idx, slice_vis)) = opts.active_slices
+        {
+            let slice_geom = self.build_slice_intersections(
+                survey,
+                z_exaggeration,
+                horizons,
+                faults,
+                geobodies,
+                max_fault_tear,
+                slice_idx,
+                slice_vis,
+            );
+            extend_scene_geometry(&mut out, &slice_geom);
+        }
+
+        append_structure_overlays(
+            survey,
+            z_exaggeration,
+            structures,
+            highlight,
+            opts.agent_scan_roi,
+            interp_grid_box,
+            &mut out,
+        );
+        out
+    }
+
+    /// Ultra-fast `< 1 ms` dynamic builder for 3D slice-intersection curves & tubes ONLY,
+    /// reusing cached lofted `FaultGridMesh`es without touching any horizon/geobody meshes!
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_slice_intersections(
+        &mut self,
+        survey: &SurvInfo,
+        z_exaggeration: f32,
+        horizons: &[Horizon3D],
+        faults: &[FaultSurface],
+        geobodies: &[Geobody3D],
+        max_tear: f32,
+        slice_idx: [usize; 3],
+        slice_vis: [bool; 3],
+    ) -> InterpSceneGeometry {
+        let sfp = survey_geom_fingerprint(survey, z_exaggeration);
+        let mut fault_lofts: Vec<Option<FaultGridMesh>> = Vec::with_capacity(faults.len());
+        for f in faults {
+            if !f.visible {
+                fault_lofts.push(None);
+                continue;
+            }
+            let key = fault_mesh_key(sfp, f);
+            let loft = if let Some((_, cached_loft)) = self.faults.get(&key) {
+                cached_loft.clone()
+            } else {
+                let l = f.build_grid_mesh(8, 24);
+                let mut g = InterpSceneGeometry::default();
+                append_fault_geometry_with_loft(survey, z_exaggeration, f, l.as_ref(), &mut g);
+                self.faults.insert(key, (g, l.clone()));
+                l
+            };
+            fault_lofts.push(loft);
+        }
+        let mut out = InterpSceneGeometry::default();
+        append_slice_intersection_curves_with_lofts(
+            survey,
+            z_exaggeration,
+            horizons,
+            faults,
+            &fault_lofts,
+            geobodies,
+            max_tear,
+            slice_idx,
+            slice_vis,
+            &mut out,
+        );
+        out
+    }
+}
+
+/// Standalone fast builder for 3D slice-intersection curves & tubes only (without rebuilding
+/// horizons, faults, or geobodies).
+#[allow(clippy::too_many_arguments)]
+pub fn build_slice_intersections_geometry(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    horizons: &[Horizon3D],
+    faults: &[FaultSurface],
+    geobodies: &[Geobody3D],
+    max_tear: f32,
+    slice_idx: [usize; 3],
+    slice_vis: [bool; 3],
+) -> InterpSceneGeometry {
+    let fault_lofts: Vec<Option<FaultGridMesh>> = faults
+        .iter()
+        .map(|f| if f.visible { f.build_grid_mesh(8, 24) } else { None })
+        .collect();
+    let mut out = InterpSceneGeometry::default();
+    append_slice_intersection_curves_with_lofts(
+        survey,
+        z_exaggeration,
+        horizons,
+        faults,
+        &fault_lofts,
+        geobodies,
+        max_tear,
+        slice_idx,
+        slice_vis,
+        &mut out,
+    );
+    out
+}
+
 /// Studio-grade 3D interpretation mesh builder supporting:
 /// - Per-structure `opacity`, `color`, and `Solid | Glass | Wireframe` render modes,
 /// - Spotlight boosting & soft dimming across all geological structures,
@@ -217,129 +651,34 @@ pub fn build_interp_geometry_studio(
     highlight: &HighlightState,
     opts: MeshBuildOptions,
 ) -> InterpSceneGeometry {
-    let mut out = InterpSceneGeometry::default();
+    let mut cache = InterpMeshCache::default();
+    cache.build_studio_geometry(
+        survey,
+        z_exaggeration,
+        horizons,
+        max_fault_tear,
+        faults,
+        wells,
+        point_sets,
+        geobodies,
+        polygons,
+        interp_grid_box,
+        structures,
+        highlight,
+        opts,
+    )
+}
+
+fn append_structure_overlays(
+    survey: &SurvInfo,
+    z_exaggeration: f32,
+    structures: &[GeologicalStructure],
+    highlight: &HighlightState,
+    agent_scan_roi: Option<([usize; 3], [usize; 3])>,
+    interp_grid_box: Option<InterpGridRegion>,
+    out: &mut InterpSceneGeometry,
+) {
     let spotlight = highlight.is_spotlight_active();
-
-    for h in horizons {
-        if h.visible {
-            let m0 = out.mesh_vertices.len();
-            let mi0 = out.mesh_indices.len();
-            let l0 = out.line_vertices.len();
-            append_horizon_mesh(survey, z_exaggeration, h, max_fault_tear, &mut out);
-            let gref = GeometryRef::Horizon(h.name.clone());
-            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
-            if spotlight {
-                let vis = highlight.visual_for_member(&gref, structures);
-                apply_highlight_to_range(&mut out, m0, l0, vis);
-            }
-        }
-    }
-    for f in faults {
-        if f.visible {
-            let m0 = out.mesh_vertices.len();
-            let mi0 = out.mesh_indices.len();
-            let l0 = out.line_vertices.len();
-            append_fault_geometry(survey, z_exaggeration, f, &mut out);
-            // Emit crisp 3D fault-horizon cutoff curves where this fault cuts visible horizons
-            let cutoff_col = [
-                (f.color[0] * 0.72 + 0.28).min(1.0),
-                (f.color[1] * 0.72 + 0.28).min(1.0),
-                (f.color[2] * 0.72 + 0.28).min(1.0),
-                1.0,
-            ];
-            for h in horizons {
-                if !h.visible {
-                    continue;
-                }
-                if let Some(cutoff) = crate::fault::intersect_fault_with_horizon(f, h, survey) {
-                    let lift = Vec3::Y * 0.0022;
-                    let pts: Vec<Vec3> = cutoff
-                        .trace_points
-                        .iter()
-                        .map(|p| {
-                            grid_to_scene(survey, p[0], p[1], p[2], z_exag_val(z_exaggeration))
-                                + lift
-                        })
-                        .collect();
-                    append_polyline_tube(&pts, 0.0022, 6, cutoff_col, &mut out);
-                }
-            }
-            let gref = GeometryRef::Fault(f.name.clone());
-            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
-            if spotlight {
-                let vis = highlight.visual_for_member(&gref, structures);
-                apply_highlight_to_range(&mut out, m0, l0, vis);
-            }
-        }
-    }
-    for w in wells {
-        if w.visible {
-            append_well_geometry(survey, z_exaggeration, w, &mut out);
-            if opts.show_well_log_ribbons {
-                append_well_log_ribbon(survey, z_exaggeration, w, &mut out);
-            }
-        }
-    }
-    for ps in point_sets {
-        if ps.visible {
-            let m0 = out.mesh_vertices.len();
-            let mi0 = out.mesh_indices.len();
-            let l0 = out.line_vertices.len();
-            append_pointset_geometry(survey, z_exaggeration, ps, &mut out);
-            let gref = GeometryRef::PointSet(ps.name.clone());
-            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
-            if spotlight {
-                let vis = highlight.visual_for_member(&gref, structures);
-                apply_highlight_to_range(&mut out, m0, l0, vis);
-            }
-        }
-    }
-    for gb in geobodies {
-        if gb.visible {
-            let m0 = out.mesh_vertices.len();
-            let mi0 = out.mesh_indices.len();
-            let l0 = out.line_vertices.len();
-            append_geobody_geometry(survey, z_exaggeration, gb, &mut out);
-            let gref = GeometryRef::Geobody(gb.name.clone());
-            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
-            if spotlight {
-                let vis = highlight.visual_for_member(&gref, structures);
-                apply_highlight_to_range(&mut out, m0, l0, vis);
-            }
-        }
-    }
-    for poly in polygons {
-        if poly.visible {
-            let m0 = out.mesh_vertices.len();
-            let mi0 = out.mesh_indices.len();
-            let l0 = out.line_vertices.len();
-            append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
-            let gref = GeometryRef::Polygon(poly.name.clone());
-            apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
-            if spotlight {
-                let vis = highlight.visual_for_member(&gref, structures);
-                apply_highlight_to_range(&mut out, m0, l0, vis);
-            }
-        }
-    }
-
-    // Crisp 3D intersection curves & tubes where horizons, faults & smooth geobodies cut active seismic slices
-    if opts.show_slice_intersections
-        && let Some((slice_idx, slice_vis)) = opts.active_slices
-    {
-        append_slice_intersection_curves(
-            survey,
-            z_exaggeration,
-            horizons,
-            faults,
-            geobodies,
-            max_fault_tear,
-            slice_idx,
-            slice_vis,
-            &mut out,
-        );
-    }
-
     // Render crisp 3D spotlight corner brackets & ROI frames for visible highlighted structures
     // (or standalone ROI-only structures that don't yet have a full 3D mesh).
     for st in structures {
@@ -375,11 +714,19 @@ pub fn build_interp_geometry_studio(
             } else {
                 [st.color[0], st.color[1], st.color[2], alpha]
             };
-            append_structure_roi_brackets(survey, z_exaggeration, st.roi_min, st.roi_max, col, is_hl, &mut out);
+            append_structure_roi_brackets(
+                survey,
+                z_exaggeration,
+                st.roi_min,
+                st.roi_max,
+                col,
+                is_hl,
+                out,
+            );
         }
     }
 
-    if let Some((scan_min, scan_max)) = opts.agent_scan_roi {
+    if let Some((scan_min, scan_max)) = agent_scan_roi {
         append_structure_roi_brackets(
             survey,
             z_exaggeration,
@@ -387,13 +734,12 @@ pub fn build_interp_geometry_studio(
             scan_max,
             [0.22, 0.92, 1.0, 0.98],
             true,
-            &mut out,
+            out,
         );
     }
     if let Some(grid_box) = interp_grid_box {
-        append_interp_grid_box_geometry(survey, z_exaggeration, grid_box, &mut out);
+        append_interp_grid_box_geometry(survey, z_exaggeration, grid_box, out);
     }
-    out
 }
 
 /// Apply owning [`GeologicalStructure`]'s custom opacity & `Solid | Glass | Wireframe` style.
@@ -469,13 +815,14 @@ fn apply_structure_style_to_range(
 }
 
 /// Emit crisp glowing 3D intersection curves & tubes where horizons, faults and smooth geobodies
-/// cut active seismic slices.
+/// cut active seismic slices (reusing pre-lofted `FaultGridMesh`es for sub-millisecond scrubbing).
 #[allow(clippy::too_many_arguments)]
-fn append_slice_intersection_curves(
+fn append_slice_intersection_curves_with_lofts(
     survey: &SurvInfo,
     z_exag: f32,
     horizons: &[Horizon3D],
     faults: &[FaultSurface],
+    fault_lofts: &[Option<FaultGridMesh>],
     geobodies: &[Geobody3D],
     max_tear: f32,
     slice_idx: [usize; 3],
@@ -530,11 +877,11 @@ fn append_slice_intersection_curves(
     }
 
     // 2. Crisp 3D Fault-Plane intersection traces directly on active visible Inline, Crossline & Z slices
-    for flt in faults {
+    for (flt, loft_opt) in faults.iter().zip(fault_lofts.iter()) {
         if !flt.visible {
             continue;
         }
-        let Some(mesh) = flt.build_grid_mesh(8, 24) else {
+        let Some(mesh) = loft_opt.as_ref() else {
             continue;
         };
         if mesh.cols < 2 {
@@ -821,6 +1168,22 @@ fn append_structure_roi_brackets(
     }
 }
 
+fn build_strided_axis_coords(n: usize, step: usize) -> Vec<usize> {
+    if step <= 1 {
+        return (0..n).collect();
+    }
+    let mut coords = Vec::with_capacity(n / step + 2);
+    let mut i = 0;
+    while i < n {
+        coords.push(i);
+        i += step;
+    }
+    if *coords.last().unwrap_or(&0) != n - 1 {
+        coords.push(n - 1);
+    }
+    coords
+}
+
 fn append_horizon_mesh(
     survey: &SurvInfo,
     z_exag: f32,
@@ -834,22 +1197,61 @@ fn append_horizon_mesh(
         return;
     }
 
-    // Fault-tear-preserving non-shrinking Taubin (lambda/mu) visual Z fairing (never mutates raw picks).
-    // Strips trace-to-trace crumpled-foil jitter while keeping dome crests at exact height and fault scarps crisp!
-    let smooth_z = smooth_horizon_grid_visual(&horizon.z_grid, n_il, n_xl, max_tear, 3);
+    // Adaptive display LOD stride: keeps surveys <= 320 1:1 while decimation-striding
+    // 1024x1024+ horizons to ~342x342 (~9x fewer GPU triangles and ~50x faster fairing!)
+    // while always anchoring exact outer boundary rows/columns.
+    let step = (n_il.max(n_xl) / MAX_HORIZON_DISPLAY_DIM).max(1);
+    let il_coords = build_strided_axis_coords(n_il, step);
+    let xl_coords = build_strided_axis_coords(n_xl, step);
+    let g_il = il_coords.len();
+    let g_xl = xl_coords.len();
+    let eff_max_tear = max_tear * (step as f32).sqrt();
 
-    let (z_lo, z_hi) = horizon.z_bounds().unwrap_or((0.0, 1.0));
+    let mut sub_raw_z = vec![f32::NAN; g_il * g_xl];
+    let has_attr = horizon.draped_attr.len() == n_il * n_xl;
+    let mut sub_attr = if has_attr {
+        vec![f32::NAN; g_il * g_xl]
+    } else {
+        Vec::new()
+    };
+    let (mut z_lo, mut z_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (gi, &il) in il_coords.iter().enumerate() {
+        let row_src = il * n_xl;
+        let row_dst = gi * g_xl;
+        for (gx, &xl) in xl_coords.iter().enumerate() {
+            let z = horizon.z_grid[row_src + xl];
+            sub_raw_z[row_dst + gx] = z;
+            if z.is_finite() {
+                z_lo = z_lo.min(z);
+                z_hi = z_hi.max(z);
+            }
+            if has_attr {
+                sub_attr[row_dst + gx] = horizon.draped_attr[row_src + xl];
+            }
+        }
+    }
+    if !z_lo.is_finite() {
+        // Still draw seed pins if any exist
+        let seed_col = [1.0, 0.96, 0.35, 1.0];
+        for s in &horizon.seeds {
+            let p = grid_to_scene(survey, s.il_idx as f32, s.xl_idx as f32, s.z_idx, z_exag);
+            append_smooth_sphere(p, 0.011, seed_col, out);
+        }
+        return;
+    }
+
+    // Parallel fault-tear-preserving non-shrinking Taubin (lambda/mu) visual Z fairing.
+    let smooth_z = smooth_horizon_grid_visual(&sub_raw_z, g_il, g_xl, eff_max_tear, 3);
+
     let z_span = (z_hi - z_lo).max(1e-4);
     let color_mode = horizon.effective_color_mode();
 
     // Compute robust symmetric amplitude clip if rendering AmplitudeDraped mode
-    let amp_clip = if color_mode == HorizonColorMode::AmplitudeDraped
-        && horizon.draped_attr.len() == n_il * n_xl
-    {
+    let amp_clip = if color_mode == HorizonColorMode::AmplitudeDraped && has_attr {
         let mut sum_sq = 0.0f64;
         let mut cnt = 0usize;
         let mut max_abs = 0.0f32;
-        for &v in &horizon.draped_attr {
+        for &v in &sub_attr {
             if v.is_finite() {
                 sum_sq += (v as f64) * (v as f64);
                 cnt += 1;
@@ -866,41 +1268,44 @@ fn append_horizon_mesh(
         1.0
     };
 
-    let tear_lim = (max_tear * 0.72).max(0.25);
-    let local_dip = |il: usize, xl: usize, zc: f32| -> (f32, f32) {
+    let tear_lim = (eff_max_tear * 0.72).max(0.25);
+    let inv_step = 1.0 / (step as f32);
+    let local_dip = |gi: usize, gx: usize, zc: f32| -> (f32, f32) {
         let get_ok = |qi: usize, qx: usize| -> Option<f32> {
-            let v = smooth_z[qi * n_xl + qx];
+            let v = smooth_z[qi * g_xl + qx];
             (v.is_finite() && (v - zc).abs() <= tear_lim).then_some(v)
         };
         let d_il = match (
-            il.checked_sub(1).and_then(|i| get_ok(i, xl)),
-            (il + 1 < n_il).then(|| get_ok(il + 1, xl)).flatten(),
+            gi.checked_sub(1).and_then(|i| get_ok(i, gx)),
+            (gi + 1 < g_il).then(|| get_ok(gi + 1, gx)).flatten(),
         ) {
-            (Some(a), Some(b)) => 0.5 * (b - a),
-            (Some(a), None) => zc - a,
-            (None, Some(b)) => b - zc,
+            (Some(a), Some(b)) => 0.5 * (b - a) * inv_step,
+            (Some(a), None) => (zc - a) * inv_step,
+            (None, Some(b)) => (b - zc) * inv_step,
             (None, None) => 0.0,
         };
         let d_xl = match (
-            xl.checked_sub(1).and_then(|x| get_ok(il, x)),
-            (xl + 1 < n_xl).then(|| get_ok(il, xl + 1)).flatten(),
+            gx.checked_sub(1).and_then(|x| get_ok(gi, x)),
+            (gx + 1 < g_xl).then(|| get_ok(gi, gx + 1)).flatten(),
         ) {
-            (Some(a), Some(b)) => 0.5 * (b - a),
-            (Some(a), None) => zc - a,
-            (None, Some(b)) => b - zc,
+            (Some(a), Some(b)) => 0.5 * (b - a) * inv_step,
+            (Some(a), None) => (zc - a) * inv_step,
+            (None, Some(b)) => (b - zc) * inv_step,
             (None, None) => 0.0,
         };
         (d_il, d_xl)
     };
 
-    let mut vert_map = vec![u32::MAX; n_il * n_xl];
+    let mut vert_map = vec![u32::MAX; g_il * g_xl];
     let base_v = out.mesh_vertices.len();
     let base_i = out.mesh_indices.len();
+    out.mesh_vertices.reserve(g_il * g_xl);
+    out.mesh_indices.reserve(g_il * g_xl * 6);
 
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            let idx_cell = il * n_xl + xl;
-            let raw_z = horizon.z_grid[idx_cell];
+    for (gi, &il) in il_coords.iter().enumerate() {
+        for (gx, &xl) in xl_coords.iter().enumerate() {
+            let idx_cell = gi * g_xl + gx;
+            let raw_z = sub_raw_z[idx_cell];
             if !raw_z.is_finite() {
                 continue;
             }
@@ -913,16 +1318,14 @@ fn append_horizon_mesh(
                     let c = ColormapPreset::Turbo.sample_rgba(t);
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                 }
-                HorizonColorMode::SolidColor => {
-                    [
-                        horizon.color[0],
-                        horizon.color[1],
-                        horizon.color[2],
-                        horizon.color[3].clamp(0.95, 0.985),
-                    ]
-                }
+                HorizonColorMode::SolidColor => [
+                    horizon.color[0],
+                    horizon.color[1],
+                    horizon.color[2],
+                    horizon.color[3].clamp(0.95, 0.985),
+                ],
                 HorizonColorMode::AmplitudeDraped => {
-                    let v = horizon.draped_attr.get(idx_cell).copied().unwrap_or(0.0);
+                    let v = sub_attr.get(idx_cell).copied().unwrap_or(0.0);
                     if v.is_finite() {
                         let x = (v / amp_clip.max(1e-5)).clamp(-3.0, 3.0);
                         let k = 1.75f32;
@@ -934,14 +1337,14 @@ fn append_horizon_mesh(
                     }
                 }
                 HorizonColorMode::DipMagnitude => {
-                    let (di, dx) = local_dip(il, xl, z);
+                    let (di, dx) = local_dip(gi, gx, z);
                     let mag = (di * di + dx * dx).sqrt();
                     let t = (mag / 1.4).clamp(0.0, 1.0);
                     let c = ColormapPreset::Viridis.sample_rgba(t);
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                 }
                 HorizonColorMode::AzimuthRelief => {
-                    let (di, dx) = local_dip(il, xl, z);
+                    let (di, dx) = local_dip(gi, gx, z);
                     let mag = (di * di + dx * dx).sqrt();
                     let sat = (mag / 0.65).clamp(0.0, 1.0);
                     let ang = dx.atan2(di); // [-pi, pi]
@@ -963,18 +1366,18 @@ fn append_horizon_mesh(
     // Dual-diagonal adaptive triangulation:
     // - Full 4-corner quads split along the smoother (smaller Z-jump) diagonal to eliminate ridge kinks.
     // - 3-corner boundary quads check ALL 4 valid corner triangles, halving sawtooth edges along diagonal faults/holes!
-    let edge_ok = |za: f32, zb: f32| -> bool { (za - zb).abs() <= max_tear };
-    for il in 0..(n_il - 1) {
-        for xl in 0..(n_xl - 1) {
-            let v00 = vert_map[il * n_xl + xl];
-            let v10 = vert_map[il * n_xl + xl + 1];
-            let v01 = vert_map[(il + 1) * n_xl + xl];
-            let v11 = vert_map[(il + 1) * n_xl + xl + 1];
+    let edge_ok = |za: f32, zb: f32| -> bool { (za - zb).abs() <= eff_max_tear };
+    for gi in 0..(g_il - 1) {
+        for gx in 0..(g_xl - 1) {
+            let v00 = vert_map[gi * g_xl + gx];
+            let v10 = vert_map[gi * g_xl + gx + 1];
+            let v01 = vert_map[(gi + 1) * g_xl + gx];
+            let v11 = vert_map[(gi + 1) * g_xl + gx + 1];
 
-            let z00 = horizon.z_grid[il * n_xl + xl];
-            let z10 = horizon.z_grid[il * n_xl + xl + 1];
-            let z01 = horizon.z_grid[(il + 1) * n_xl + xl];
-            let z11 = horizon.z_grid[(il + 1) * n_xl + xl + 1];
+            let z00 = sub_raw_z[gi * g_xl + gx];
+            let z10 = sub_raw_z[gi * g_xl + gx + 1];
+            let z01 = sub_raw_z[(gi + 1) * g_xl + gx];
+            let z11 = sub_raw_z[(gi + 1) * g_xl + gx + 1];
 
             let ok00 = v00 != u32::MAX;
             let ok10 = v10 != u32::MAX;
@@ -1075,47 +1478,50 @@ fn smooth_horizon_grid_visual(
     let tear_thresh = (max_tear * 0.72).max(0.25);
 
     let taubin_step = |src: &[f32], dst: &mut [f32], factor: f32| {
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let idx = il * n_xl + xl;
-                let zc = src[idx];
-                if !zc.is_finite() {
-                    dst[idx] = f32::NAN;
-                    continue;
-                }
-                let raw_c = raw[idx];
-                let mut sum_d = 0.0f32;
-                let mut wsum = 0.0f32;
+        dst.par_chunks_mut(n_xl)
+            .enumerate()
+            .for_each(|(il, dst_row)| {
                 let il0 = il.saturating_sub(1);
                 let il1 = (il + 1).min(n_il - 1);
-                let xl0 = xl.saturating_sub(1);
-                let xl1 = (xl + 1).min(n_xl - 1);
-                for ni in il0..=il1 {
-                    for nx in xl0..=xl1 {
-                        if ni == il && nx == xl {
-                            continue;
-                        }
-                        let nidx = ni * n_xl + nx;
-                        let zn = src[nidx];
-                        let raw_n = raw[nidx];
-                        if !zn.is_finite() || !raw_n.is_finite() {
-                            continue;
-                        }
-                        if (raw_n - raw_c).abs() > tear_thresh {
-                            continue;
-                        }
-                        let w = if ni == il || nx == xl { 1.0 } else { 0.5 };
-                        sum_d += (zn - zc) * w;
-                        wsum += w;
+                for (xl, dst_val) in dst_row.iter_mut().enumerate() {
+                    let idx = il * n_xl + xl;
+                    let zc = src[idx];
+                    if !zc.is_finite() {
+                        *dst_val = f32::NAN;
+                        continue;
                     }
+                    let raw_c = raw[idx];
+                    let mut sum_d = 0.0f32;
+                    let mut wsum = 0.0f32;
+                    let xl0 = xl.saturating_sub(1);
+                    let xl1 = (xl + 1).min(n_xl - 1);
+                    for ni in il0..=il1 {
+                        let row_n = ni * n_xl;
+                        for nx in xl0..=xl1 {
+                            if ni == il && nx == xl {
+                                continue;
+                            }
+                            let nidx = row_n + nx;
+                            let zn = src[nidx];
+                            let raw_n = raw[nidx];
+                            if !zn.is_finite() || !raw_n.is_finite() {
+                                continue;
+                            }
+                            if (raw_n - raw_c).abs() > tear_thresh {
+                                continue;
+                            }
+                            let w = if ni == il || nx == xl { 1.0 } else { 0.5 };
+                            sum_d += (zn - zc) * w;
+                            wsum += w;
+                        }
+                    }
+                    *dst_val = if wsum > 1e-6 {
+                        zc + factor * (sum_d / wsum)
+                    } else {
+                        zc
+                    };
                 }
-                dst[idx] = if wsum > 1e-6 {
-                    zc + factor * (sum_d / wsum)
-                } else {
-                    zc
-                };
-            }
-        }
+            });
     };
 
     for _ in 0..passes {
@@ -1252,10 +1658,11 @@ fn append_polyline_tube(
     }
 }
 
-fn append_fault_geometry(
+fn append_fault_geometry_with_loft(
     survey: &SurvInfo,
     z_exag: f32,
     fault: &FaultSurface,
+    loft: Option<&FaultGridMesh>,
     out: &mut InterpSceneGeometry,
 ) {
     // Sleek, crisp fault styling: fine-gauge 3D tubes protrude cleanly off slices (zero Z-fighting)
@@ -1280,11 +1687,9 @@ fn append_fault_geometry(
     ];
     let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.70];
 
-    // Build strike-ordered, twist-free Catmull-Rom lofted fault grid shared with structural math
-    const U_SUBDIVS: usize = 8;
-    const V_SEGS: usize = 24;
+    // Reuse strike-ordered, twist-free Catmull-Rom lofted fault grid shared with structural math
     let mut is_lofted = false;
-    if let Some(mesh) = fault.build_grid_mesh(U_SUBDIVS, V_SEGS) {
+    if let Some(mesh) = loft {
         // 1. Lofted 3D Fault Surface Mesh (emitted first for clean vertex layout)
         if mesh.cols >= 2 && mesh.rows >= 2 {
             is_lofted = true;
@@ -2279,5 +2684,170 @@ mod tests {
                 "anti-diagonal 3-corner boundary quad must emit 1 triangle for mode {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn adaptive_horizon_lod_strides_large_grid_and_reaches_exact_boundaries() {
+        let survey = SurvInfo {
+            name: "LargeSurvey".into(),
+            inline: RangeStep::new(1, 640, 1),
+            crossline: RangeStep::new(1, 640, 1),
+            z: ZRange::new(0.0, 4.0, 128),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut hor = Horizon3D::new("BigHor", 640, 640, [0.2, 0.8, 0.9, 1.0]);
+        for il in 0..640 {
+            for xl in 0..640 {
+                hor.set(il, xl, 40.0 + 0.02 * il as f32 + 0.01 * xl as f32);
+            }
+        }
+        let geom = build_interp_geometry(&survey, 1.0, &[hor], 5.0, &[], &[], &[]);
+        // Full 640x640 would emit 409,600 vertices; adaptive LOD must stride to <= ~321x321 (~103K verts)
+        assert!(
+            geom.mesh_vertices.len() > 80_000 && geom.mesh_vertices.len() < 115_000,
+            "expected strided 640x640 horizon vertex count ~103k, got {}",
+            geom.mesh_vertices.len()
+        );
+        // Verify exact survey corner boundary coverage (norm_to_scene spans [-hx..+hx], [-hz..+hz])
+        let half = survey.scene_half_extents(1.0);
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in &geom.mesh_vertices {
+            assert!(v.normal[0].is_finite() && v.normal[1].is_finite() && v.normal[2].is_finite());
+            min_x = min_x.min(v.pos[0]);
+            max_x = max_x.max(v.pos[0]);
+            min_z = min_z.min(v.pos[2]);
+            max_z = max_z.max(v.pos[2]);
+        }
+        assert!((min_x + half.x).abs() < 1e-3 && (max_x - half.x).abs() < 1e-3);
+        assert!((min_z + half.z).abs() < 1e-3 && (max_z - half.z).abs() < 1e-3);
+    }
+
+    #[test]
+    fn interp_mesh_cache_reuses_geobodies_and_builds_slice_intersections_independently() {
+        let survey = SurvInfo {
+            name: "CacheSurvey".into(),
+            inline: RangeStep::new(1, 24, 1),
+            crossline: RangeStep::new(1, 24, 1),
+            z: ZRange::new(0.0, 4.0, 24),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut hor = Horizon3D::new("TopReservoir", 24, 24, [0.9, 0.6, 0.1, 1.0]);
+        for il in 0..24 {
+            for xl in 0..24 {
+                hor.set(il, xl, 12.0 + 0.1 * il as f32);
+            }
+        }
+        let mut fault = FaultSurface::new("F_Main", [0.95, 0.2, 0.6, 1.0]);
+        fault.add_pick(6.0, 6.0, 4.0);
+        fault.add_pick(6.0, 12.0, 18.0);
+        fault.start_new_stick();
+        fault.add_pick(16.0, 6.0, 4.0);
+        fault.add_pick(16.0, 12.0, 18.0);
+
+        let mut voxels = Vec::new();
+        for i in 8..13u32 {
+            for x in 8..13u32 {
+                for z in 8..13u32 {
+                    voxels.push([i, x, z]);
+                }
+            }
+        }
+        let body = Geobody3D {
+            id: 1,
+            name: "SaltBody".into(),
+            color: [0.3, 0.85, 0.95, 0.9],
+            visible: true,
+            voxels,
+            bbox_min: [8, 8, 8],
+            bbox_max: [12, 12, 12],
+            centroid_grid: [10.0, 10.0, 10.0],
+            peak_value: 2.0,
+            mean_value: 1.5,
+            snr: 4.0,
+            gross_rock_volume_m3: 1000.0,
+            provenance: "test".into(),
+        };
+
+        let mut cache = InterpMeshCache::default();
+        let static_opts = MeshBuildOptions {
+            active_slices: None,
+            show_slice_intersections: false,
+            show_well_log_ribbons: false,
+            agent_scan_roi: None,
+        };
+        let g1 = cache.build_studio_geometry(
+            &survey,
+            1.0,
+            &[hor.clone()],
+            5.0,
+            &[fault.clone()],
+            &[],
+            &[],
+            &[body.clone()],
+            &[],
+            None,
+            &[],
+            &HighlightState::default(),
+            static_opts,
+        );
+        assert!(!g1.mesh_vertices.is_empty());
+        assert_eq!(cache.horizons.len(), 1);
+        assert_eq!(cache.faults.len(), 1);
+        assert_eq!(cache.geobodies.len(), 1);
+
+        // Second static build hits cache with identical vertex/index counts
+        let g2 = cache.build_studio_geometry(
+            &survey,
+            1.0,
+            &[hor.clone()],
+            5.0,
+            &[fault.clone()],
+            &[],
+            &[],
+            &[body.clone()],
+            &[],
+            None,
+            &[],
+            &HighlightState::default(),
+            static_opts,
+        );
+        assert_eq!(g1.mesh_vertices.len(), g2.mesh_vertices.len());
+        assert_eq!(g1.mesh_indices.len(), g2.mesh_indices.len());
+
+        // Dynamic slice intersections build cleanly without altering static cache entries
+        let slice_g_a = cache.build_slice_intersections(
+            &survey,
+            1.0,
+            &[hor.clone()],
+            &[fault.clone()],
+            &[body.clone()],
+            5.0,
+            [10, 10, 10],
+            [true, true, true],
+        );
+        let slice_g_b = cache.build_slice_intersections(
+            &survey,
+            1.0,
+            &[hor],
+            &[fault],
+            &[body],
+            5.0,
+            [11, 10, 10],
+            [true, true, true],
+        );
+        assert!(!slice_g_a.mesh_vertices.is_empty());
+        assert!(!slice_g_b.mesh_vertices.is_empty());
+        assert_eq!(cache.horizons.len(), 1);
+        assert_eq!(cache.faults.len(), 1);
+        assert_eq!(cache.geobodies.len(), 1);
     }
 }

@@ -577,6 +577,7 @@ pub fn load_provenance_jsonl(ws: &ProjectWorkspace) -> Vec<seis_agent::Provenanc
 impl SeisWorkstation {
     /// Register a newly computed `InMemoryVolume`, automatically spilling it to `<project>/volumes/*.sbrk`
     /// (`BrickedVolume` mmap) if the cube size or total derived RAM exceeds the project's auto-spill budget.
+    #[allow(dead_code)]
     pub fn register_or_spill_volume(
         &mut self,
         name: impl Into<String>,
@@ -1344,7 +1345,33 @@ impl SeisWorkstation {
         self.tracker_cfg = manifest.tracker_cfg;
         self.dip_guided_tracking = manifest.dip_guided_tracking;
         self.flattener_params = manifest.flattener_params;
-        self.flatten_display_mode = manifest.flatten_display_mode;
+        let active_role = self.volumes.active().meta.role;
+        let active_vid = self.volumes.active_id();
+        self.active_flattened_volume_id = if active_role == VolumeRole::Flattened {
+            Some(active_vid)
+        } else if active_role == VolumeRole::RelativeGeologicTime {
+            self.volumes
+                .paired_flattened_for(active_vid)
+                .map(|e| e.meta.id)
+        } else {
+            self.volumes
+                .get_latest_by_role(VolumeRole::Flattened)
+                .map(|e| e.meta.id)
+        };
+        self.active_rgt_volume_id = if active_role == VolumeRole::RelativeGeologicTime {
+            Some(active_vid)
+        } else if let Some(fid) = self.active_flattened_volume_id {
+            self.volumes.paired_rgt_for(fid).map(|e| e.meta.id)
+        } else {
+            self.volumes
+                .get_latest_by_role(VolumeRole::RelativeGeologicTime)
+                .map(|e| e.meta.id)
+        };
+        self.flatten_display_mode = match active_role {
+            VolumeRole::Flattened => FlattenDisplayMode::Flattened,
+            VolumeRole::RelativeGeologicTime => FlattenDisplayMode::Rgt,
+            _ => manifest.flatten_display_mode,
+        };
         self.xplot_x_curve = manifest.xplot_x_curve;
         self.xplot_y_curve = manifest.xplot_y_curve;
         self.log_fixed_scale = manifest.log_fixed_scale;
@@ -1650,6 +1677,7 @@ impl SeisWorkstation {
             self.camera.yaw = snap.layout.camera_yaw;
             self.camera.pitch = snap.layout.camera_pitch;
             self.camera.distance = snap.layout.camera_distance;
+            self.sync_camera_to_active_3d_tab();
             self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
             self.apply_tab_to_runtime(self.active_viz_tab);
@@ -1705,6 +1733,8 @@ impl SeisWorkstation {
         self.flattener_artifacts = None;
         self.flatten_original_backup = None;
         self.flatten_display_mode = FlattenDisplayMode::Original;
+        self.active_flattened_volume_id = None;
+        self.active_rgt_volume_id = None;
         self.engine.invalidate();
         self.il_idx = 0;
         self.xl_idx = 0;
@@ -1773,6 +1803,8 @@ impl SeisWorkstation {
         self.tile_split_mode = false;
         self.next_viz_tab_id = 2;
         self.camera.reset_isometric();
+        self.sync_camera_to_3d_tabs();
+        self.vol_pool_inflight = false;
         self.has_unsaved_changes = false;
         self.pending_autosave_recovery = false;
         self.project_created_unix = None;

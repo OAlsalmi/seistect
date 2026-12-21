@@ -134,6 +134,21 @@ impl HeadlessSeismicRenderer {
         );
     }
 
+    pub fn upload_slice_interp_geometry(
+        &mut self,
+        mesh_verts: &[MeshVertex],
+        mesh_indices: &[u32],
+        line_verts: &[LineVertex],
+    ) {
+        self.renderer.upload_slice_interp_geometry(
+            &self.device,
+            &self.queue,
+            mesh_verts,
+            mesh_indices,
+            line_verts,
+        );
+    }
+
     pub fn update_geometry(
         &mut self,
         survey: &SurvInfo,

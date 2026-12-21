@@ -95,6 +95,22 @@ impl WorkspaceReadView {
         self.volumes.iter().find(|e| e.meta.role == role)
     }
 
+    /// Most recently registered volume matching `role`.
+    pub fn latest_volume_by_role(&self, role: VolumeRole) -> Option<&VolumeEntry> {
+        self.volumes.iter().rev().find(|e| e.meta.role == role)
+    }
+
+    /// Resolve the RGT volume paired with `vol_id` (matching methodology/name/provenance before
+    /// falling back to the latest RGT volume).
+    pub fn paired_rgt_for(&self, vol_id: VolumeId) -> Option<&VolumeEntry> {
+        seis_io::find_paired_rgt_in(&self.volumes, vol_id)
+    }
+
+    /// Resolve the Flattened volume paired with `rgt_id` (falls back to the latest Flattened volume).
+    pub fn paired_flattened_for(&self, rgt_id: VolumeId) -> Option<&VolumeEntry> {
+        seis_io::find_paired_flattened_in(&self.volumes, rgt_id)
+    }
+
     pub fn volume_by_name(&self, name: &str) -> Option<&VolumeEntry> {
         self.volumes
             .iter()

@@ -5,8 +5,12 @@ use gpui::{
 use seis_core::SliceAxis;
 use seis_render::VolumeOpacityMode;
 
+use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
-use crate::state::{DrawerTab, InteractionMode, SeisWorkstation, TreeContextTarget, TreeSelection};
+use crate::state::{
+    DrawerTab, InteractionMode, SeisWorkstation, TreeContextTarget, TreeGroup, TreeSearchTarget,
+    TreeSelection,
+};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CLOUD, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE,
     ACCENT_WELL, ACCENT_ZSLICE, BG_ACTIVE_TINT, BG_CARD, BG_CONTROL, BG_HOVER, BORDER_SUBTLE,
@@ -16,69 +20,691 @@ use crate::viz_tabs::{
     DisplaySupport, TRACK_KEY_SEISMIC_TIE, TRACK_KEY_SYNTHETIC, TreeObjectKind, VizWindowKind,
 };
 use crate::widgets::{
-    checkbox, radio_box, sleek_slider, step_btn, toggle_switch, unsupported_slot,
+    CheckState, checkbox, radio_box, sleek_slider, step_btn, toggle_switch, tri_checkbox,
+    unsupported_slot,
 };
 
 const ACCENT_POINT: u32 = 0x2dd4bf;
 
 impl SeisWorkstation {
-    /// Window-Scoped & Capability-Enforced Hierarchical Object Tree:
-    /// - Every window kind (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`) explicitly declares which
-    ///   `TreeObjectKind`s it can display (`MultiToggle`, `ExclusiveSelect`, or `Unsupported`).
-    /// - Supported objects display live square checkboxes (multi-select) or circular radios
-    ///   (exclusive select) bound to the focused window tab/tile.
-    /// - Unsupported objects NEVER show a fake checkbox (e.g., Well Log windows cannot check
-    ///   seismic volumes, slices, horizons, faults, or point sets; 3D/2D windows cannot check
-    ///   individual 1D log curves). Instead they show a subtle `—` slot + a clickable badge to
-    ///   jump straight into a compatible window, or can be hidden via the "Compatible Only" filter.
-    pub fn render_tab_object_tree(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = self.volume.survey();
-        let max_il = s.n_il().saturating_sub(1).max(1) as f32;
-        let max_xl = s.n_xl().saturating_sub(1).max(1) as f32;
-        let max_z = s.n_z().saturating_sub(1).max(1) as f32;
+    pub fn is_tree_group_open(&self, group: TreeGroup) -> bool {
+        match group {
+            TreeGroup::Structures => self.tree_open_structures,
+            TreeGroup::Surveys => self.tree_open_surveys,
+            TreeGroup::Surfaces => self.tree_open_surfaces,
+            TreeGroup::Faults => self.tree_open_faults,
+            TreeGroup::Points => self.tree_open_points,
+            TreeGroup::Polygons => self.tree_open_polygons,
+            TreeGroup::Wells => self.tree_open_wells,
+            TreeGroup::Geobodies => self.tree_open_geobodies,
+        }
+    }
 
-        let active_tab = self.active_viz_window().cloned();
+    pub fn set_tree_group_open(&mut self, group: TreeGroup, open: bool) {
+        match group {
+            TreeGroup::Structures => self.tree_open_structures = open,
+            TreeGroup::Surveys => self.tree_open_surveys = open,
+            TreeGroup::Surfaces => self.tree_open_surfaces = open,
+            TreeGroup::Faults => self.tree_open_faults = open,
+            TreeGroup::Points => self.tree_open_points = open,
+            TreeGroup::Polygons => self.tree_open_polygons = open,
+            TreeGroup::Wells => self.tree_open_wells = open,
+            TreeGroup::Geobodies => self.tree_open_geobodies = open,
+        }
+    }
+
+    pub fn toggle_tree_group(&mut self, group: TreeGroup) {
+        let next = !self.is_tree_group_open(group);
+        if next && self.tree_accordion_solo {
+            self.set_all_tree_groups_open(false);
+        }
+        self.set_tree_group_open(group, next);
+    }
+
+    pub fn any_tree_group_open(&self) -> bool {
+        TreeGroup::ALL.iter().any(|&g| {
+            if g == TreeGroup::Geobodies && self.geobodies.is_empty() {
+                false
+            } else {
+                self.is_tree_group_open(g)
+            }
+        })
+    }
+
+    pub fn set_all_tree_groups_open(&mut self, open: bool) {
+        for g in TreeGroup::ALL {
+            self.set_tree_group_open(g, open);
+        }
+    }
+
+    fn tree_group_raw_query(&self, group: TreeGroup) -> &str {
+        self.tree_group_search
+            .get(&group)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Match an item's searchable fields against BOTH the global tree search query and this
+    /// accordion group's own inline search query.
+    pub fn tree_item_matches(&self, group: TreeGroup, fields: &[&str]) -> bool {
+        let gq = self.tree_search_query.trim().to_ascii_lowercase();
+        let lq = self.tree_group_raw_query(group).trim().to_ascii_lowercase();
+        let matches_term = |term: &str| {
+            term.is_empty()
+                || fields
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(term))
+        };
+        matches_term(&gq) && matches_term(&lq)
+    }
+
+    fn group_has_global_match(&self, group: TreeGroup) -> bool {
+        let gq = self.tree_search_query.trim().to_ascii_lowercase();
+        if gq.is_empty() {
+            return false;
+        }
+        let hit = |txt: &str| txt.to_ascii_lowercase().contains(&gq);
+        match group {
+            TreeGroup::Structures => self
+                .structures
+                .iter()
+                .any(|st| hit(&st.name) || hit(&st.kind) || hit(&st.conclusion)),
+            TreeGroup::Surveys => {
+                self.has_loaded_volume
+                    && (self
+                        .volumes
+                        .entries()
+                        .iter()
+                        .any(|e| hit(&e.meta.name) || hit(e.meta.role.short_badge()))
+                        || self.extra_slices.iter().any(|sl| hit(&sl.name))
+                        || hit("inline")
+                        || hit("crossline")
+                        || hit("z-slice")
+                        || hit("3d volume cloud")
+                        || hit("random line"))
+            }
+            TreeGroup::Surfaces => self.horizons.iter().any(|h| hit(&h.name)),
+            TreeGroup::Faults => self.faults.iter().any(|f| hit(&f.name)),
+            TreeGroup::Points => self
+                .point_sets
+                .iter()
+                .any(|ps| hit(&ps.name) || ps.points.iter().any(|p| hit(&p.label))),
+            TreeGroup::Polygons => self
+                .polygons
+                .iter()
+                .any(|p| hit(&p.name) || hit(&p.category)),
+            TreeGroup::Wells => self
+                .wells
+                .iter()
+                .any(|w| hit(&w.name) || w.logs.iter().any(|l| hit(&l.name))),
+            TreeGroup::Geobodies => self.geobodies.iter().any(|g| hit(&g.name)),
+        }
+    }
+
+    /// Return `(checked, total)` visibility counts for a single object group in the active window.
+    pub fn group_vis_counts(&self, group: TreeGroup) -> (usize, usize) {
+        let active_tab = self.active_viz_window();
         let active_kind = self.active_viz_kind();
-        let support_of = |obj: TreeObjectKind| -> DisplaySupport {
+        let is_log = active_kind == Some(VizWindowKind::WellLogs);
+        let sup = |k: TreeObjectKind| {
             active_kind
-                .map(|k| k.supports(obj))
+                .map(|ak| ak.supports(k))
                 .unwrap_or(DisplaySupport::Unsupported)
         };
+
+        match group {
+            TreeGroup::Structures => {
+                let total = self.structures.len();
+                let checked = self.structures.iter().filter(|st| st.visible).count();
+                (checked, total)
+            }
+            TreeGroup::Surveys => {
+                if !self.has_loaded_volume {
+                    return (0, 0);
+                }
+                match active_kind {
+                    Some(VizWindowKind::Scene3D) => {
+                        let mut total = 3usize + self.extra_slices.len();
+                        let mut checked = 0usize;
+                        if let Some(t) = active_tab {
+                            if t.vis.show_inline {
+                                checked += 1;
+                            }
+                            if t.vis.show_crossline {
+                                checked += 1;
+                            }
+                            if t.vis.show_zslice {
+                                checked += 1;
+                            }
+                            for (ei, sl) in self.extra_slices.iter().enumerate() {
+                                if t.vis.extra_slices.get(ei).copied().unwrap_or(sl.visible) {
+                                    checked += 1;
+                                }
+                            }
+                        } else {
+                            total = 0;
+                        }
+                        (checked, total)
+                    }
+                    Some(VizWindowKind::Map2D) => {
+                        let checked = usize::from(
+                            active_tab.is_some_and(|t| t.vis.show_zslice),
+                        );
+                        (checked, 1)
+                    }
+                    _ => (0, 0),
+                }
+            }
+            TreeGroup::Surfaces => {
+                if !sup(TreeObjectKind::HorizonSurface).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.horizons.len();
+                let checked = self
+                    .horizons
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, h)| {
+                        active_tab
+                            .and_then(|t| t.vis.horizons.get(*i).copied())
+                            .unwrap_or(h.visible)
+                    })
+                    .count();
+                (checked, total)
+            }
+            TreeGroup::Faults => {
+                if !sup(TreeObjectKind::FaultSurface).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.faults.len();
+                let checked = self
+                    .faults
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, f)| {
+                        active_tab
+                            .and_then(|t| t.vis.faults.get(*i).copied())
+                            .unwrap_or(f.visible)
+                    })
+                    .count();
+                (checked, total)
+            }
+            TreeGroup::Points => {
+                if !sup(TreeObjectKind::PointSet).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.point_sets.len();
+                let checked = self
+                    .point_sets
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| {
+                        active_tab
+                            .and_then(|t| t.vis.point_sets.get(*i).copied())
+                            .unwrap_or(p.visible)
+                    })
+                    .count();
+                (checked, total)
+            }
+            TreeGroup::Polygons => {
+                if !sup(TreeObjectKind::Polygon).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.polygons.len();
+                let checked = self
+                    .polygons
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| {
+                        active_tab
+                            .and_then(|t| t.vis.polygons.get(*i).copied())
+                            .unwrap_or(p.visible)
+                    })
+                    .count();
+                (checked, total)
+            }
+            TreeGroup::Wells => {
+                if !sup(TreeObjectKind::WellTrajectory).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.wells.len();
+                let checked = self
+                    .wells
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, w)| {
+                        active_tab
+                            .and_then(|t| t.vis.wells.get(*i).copied())
+                            .unwrap_or(if is_log { false } else { w.visible })
+                    })
+                    .count();
+                (checked, total)
+            }
+            TreeGroup::Geobodies => {
+                if !sup(TreeObjectKind::Geobody).is_supported() {
+                    return (0, 0);
+                }
+                let total = self.geobodies.len();
+                let checked = self
+                    .geobodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, g)| {
+                        active_tab
+                            .and_then(|t| t.vis.geobodies.get(*i).copied())
+                            .unwrap_or(g.visible)
+                    })
+                    .count();
+                (checked, total)
+            }
+        }
+    }
+
+    /// Return `(checked, total, cloud_on)` across all compatible object groups in the active window.
+    pub fn total_tree_vis_counts(&self) -> (usize, usize, bool) {
+        let mut checked = 0usize;
+        let mut total = 0usize;
+        for g in TreeGroup::ALL {
+            let (c, t) = self.group_vis_counts(g);
+            checked += c;
+            total += t;
+        }
+        let cloud_on = self.active_viz_kind() == Some(VizWindowKind::Scene3D)
+            && self
+                .active_viz_window()
+                .is_some_and(|t| t.vis.show_cloud);
+        (checked, total, cloud_on)
+    }
+
+    /// Toggle visibility for all (or currently search-filtered) objects inside a single accordion group.
+    pub fn set_group_objects_visible(
+        &mut self,
+        group: TreeGroup,
+        visible: bool,
+        respect_filter: bool,
+    ) {
+        self.normalize_all_window_vis();
+        let active_idx = self.active_viz_tab;
+        let active_kind = self.active_viz_kind();
+
+        match group {
+            TreeGroup::Structures => {
+                let matching: Vec<usize> = self
+                    .structures
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, st)| {
+                        !respect_filter
+                            || self.tree_item_matches(
+                                TreeGroup::Structures,
+                                &[&st.name, &st.kind, &st.conclusion],
+                            )
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut member_refs = Vec::new();
+                for si in matching {
+                    if let Some(st) = self.structures.get_mut(si) {
+                        st.visible = visible;
+                        member_refs.extend(st.members.iter().cloned());
+                    }
+                }
+                for gref in member_refs {
+                    match gref {
+                        seis_interp::GeometryRef::Horizon(ref name) => {
+                            if let Some(h) = self.horizons.iter_mut().find(|h| &h.name == name) {
+                                h.visible = visible;
+                            }
+                        }
+                        seis_interp::GeometryRef::Fault(ref name) => {
+                            if let Some(f) = self.faults.iter_mut().find(|f| &f.name == name) {
+                                f.visible = visible;
+                            }
+                        }
+                        seis_interp::GeometryRef::Geobody(ref name) => {
+                            if let Some(g) = self.geobodies.iter_mut().find(|g| &g.name == name) {
+                                g.visible = visible;
+                            }
+                        }
+                        seis_interp::GeometryRef::Polygon(ref name) => {
+                            if let Some(p) = self.polygons.iter_mut().find(|p| &p.name == name) {
+                                p.visible = visible;
+                            }
+                        }
+                        seis_interp::GeometryRef::PointSet(ref name) => {
+                            if let Some(ps) =
+                                self.point_sets.iter_mut().find(|p| &p.name == name)
+                            {
+                                ps.visible = visible;
+                            }
+                        }
+                        seis_interp::GeometryRef::RoiBox { .. } => {}
+                    }
+                }
+                if visible {
+                    self.highlight.clear();
+                }
+                self.sync_runtime_into_active_tab();
+                self.has_unsaved_changes = true;
+                self.dirty_interp = true;
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Surveys => {
+                if !self.has_loaded_volume {
+                    return;
+                }
+                let s = self.volume.survey().clone();
+                let il_lbl = format!("Inline {}", s.inline.value_at(self.il_idx));
+                let xl_lbl = format!("Crossline {}", s.crossline.value_at(self.xl_idx));
+                let z_lbl = format!(
+                    "Z-Slice {:.0} {}",
+                    s.z.value_at(self.z_idx),
+                    s.z_domain.unit_label()
+                );
+                let il_ok = !respect_filter
+                    || self.tree_item_matches(TreeGroup::Surveys, &[&il_lbl, "inline"]);
+                let xl_ok = !respect_filter
+                    || self.tree_item_matches(TreeGroup::Surveys, &[&xl_lbl, "crossline"]);
+                let z_ok = !respect_filter
+                    || self.tree_item_matches(TreeGroup::Surveys, &[&z_lbl, "z-slice", "zslice"]);
+                let extra_ok: Vec<bool> = self
+                    .extra_slices
+                    .iter()
+                    .map(|sl| !respect_filter || self.tree_item_matches(TreeGroup::Surveys, &[&sl.name]))
+                    .collect();
+
+                if let Some(tab) = self.active_viz_window_mut() {
+                    match tab.kind {
+                        VizWindowKind::Scene3D => {
+                            if il_ok {
+                                tab.vis.show_inline = visible;
+                            }
+                            if xl_ok {
+                                tab.vis.show_crossline = visible;
+                            }
+                            if z_ok {
+                                tab.vis.show_zslice = visible;
+                            }
+                            if !visible {
+                                tab.vis.show_cloud = false;
+                            }
+                            for (ei, ok) in extra_ok.into_iter().enumerate() {
+                                if ok {
+                                    if ei >= tab.vis.extra_slices.len() {
+                                        tab.vis.extra_slices.resize(ei + 1, visible);
+                                    }
+                                    tab.vis.extra_slices[ei] = visible;
+                                }
+                            }
+                        }
+                        VizWindowKind::Map2D => {
+                            if z_ok {
+                                tab.vis.show_zslice = visible;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Surfaces => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::HorizonSurface)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .horizons
+                    .iter()
+                    .map(|h| !respect_filter || self.tree_item_matches(TreeGroup::Surfaces, &[&h.name]))
+                    .collect();
+                if let Some(tab) = self.active_viz_window_mut() {
+                    for (i, ok) in mask.into_iter().enumerate() {
+                        if ok && let Some(slot) = tab.vis.horizons.get_mut(i) {
+                            *slot = visible;
+                        }
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Faults => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::FaultSurface)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .faults
+                    .iter()
+                    .map(|f| !respect_filter || self.tree_item_matches(TreeGroup::Faults, &[&f.name]))
+                    .collect();
+                if let Some(tab) = self.active_viz_window_mut() {
+                    for (i, ok) in mask.into_iter().enumerate() {
+                        if ok && let Some(slot) = tab.vis.faults.get_mut(i) {
+                            *slot = visible;
+                        }
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Points => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::PointSet)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .point_sets
+                    .iter()
+                    .map(|ps| {
+                        !respect_filter
+                            || self.tree_item_matches(TreeGroup::Points, &[&ps.name])
+                            || ps
+                                .points
+                                .iter()
+                                .any(|pt| self.tree_item_matches(TreeGroup::Points, &[&pt.label]))
+                    })
+                    .collect();
+                if let Some(tab) = self.active_viz_window_mut() {
+                    for (i, ok) in mask.into_iter().enumerate() {
+                        if ok && let Some(slot) = tab.vis.point_sets.get_mut(i) {
+                            *slot = visible;
+                        }
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Polygons => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::Polygon)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .polygons
+                    .iter()
+                    .map(|p| {
+                        !respect_filter
+                            || self.tree_item_matches(TreeGroup::Polygons, &[&p.name, &p.category])
+                    })
+                    .collect();
+                if let Some(tab) = self.active_viz_window_mut() {
+                    for (i, ok) in mask.into_iter().enumerate() {
+                        if ok && let Some(slot) = tab.vis.polygons.get_mut(i) {
+                            *slot = visible;
+                        }
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Wells => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::WellTrajectory)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .wells
+                    .iter()
+                    .map(|w| {
+                        !respect_filter
+                            || self.tree_item_matches(TreeGroup::Wells, &[&w.name])
+                            || w.logs
+                                .iter()
+                                .any(|l| self.tree_item_matches(TreeGroup::Wells, &[&l.name]))
+                    })
+                    .collect();
+                if active_kind == Some(VizWindowKind::WellLogs) {
+                    for (wi, ok) in mask.into_iter().enumerate() {
+                        if ok {
+                            self.set_well_in_log_tab(active_idx, wi, visible);
+                        }
+                    }
+                } else {
+                    if let Some(tab) = self.active_viz_window_mut() {
+                        for (i, ok) in mask.into_iter().enumerate() {
+                            if ok && let Some(slot) = tab.vis.wells.get_mut(i) {
+                                *slot = visible;
+                            }
+                        }
+                    }
+                    self.apply_tab_to_runtime(active_idx);
+                }
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+            TreeGroup::Geobodies => {
+                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::Geobody)) {
+                    return;
+                }
+                let mask: Vec<bool> = self
+                    .geobodies
+                    .iter()
+                    .map(|g| !respect_filter || self.tree_item_matches(TreeGroup::Geobodies, &[&g.name]))
+                    .collect();
+                if let Some(tab) = self.active_viz_window_mut() {
+                    for (i, ok) in mask.into_iter().enumerate() {
+                        if ok {
+                            if i >= tab.vis.geobodies.len() {
+                                tab.vis.geobodies.resize(i + 1, visible);
+                            }
+                            tab.vis.geobodies[i] = visible;
+                        }
+                    }
+                }
+                self.apply_tab_to_runtime(active_idx);
+                self.dirty_section_2d = true;
+                self.mark_frame_dirty();
+            }
+        }
+    }
+
+    /// Project-wide View All / Unselect All across every compatible object group in the active window.
+    pub fn set_all_tree_objects_visible(&mut self, visible: bool) {
+        self.normalize_all_window_vis();
+        let active_idx = self.active_viz_tab;
+        let active_kind = self.active_viz_kind();
+
+        for st in &mut self.structures {
+            st.visible = visible;
+        }
+        if visible {
+            self.highlight.clear();
+        }
+
+        let has_vol = self.has_loaded_volume;
+        if active_kind == Some(VizWindowKind::WellLogs) {
+            let n = self.wells.len();
+            for wi in 0..n {
+                self.set_well_in_log_tab(active_idx, wi, visible);
+            }
+        } else if let Some(tab) = self.active_viz_window_mut() {
+            let k = tab.kind;
+            if k == VizWindowKind::Scene3D {
+                if has_vol {
+                    tab.vis.show_inline = visible;
+                    tab.vis.show_crossline = visible;
+                    tab.vis.show_zslice = visible;
+                }
+                if !visible {
+                    tab.vis.show_cloud = false;
+                }
+                tab.vis.extra_slices.fill(visible);
+            } else if k == VizWindowKind::Map2D && has_vol {
+                tab.vis.show_zslice = visible;
+            }
+            if k.can_display(TreeObjectKind::HorizonSurface) {
+                tab.vis.horizons.fill(visible);
+            }
+            if k.can_display(TreeObjectKind::FaultSurface) {
+                tab.vis.faults.fill(visible);
+            }
+            if k.can_display(TreeObjectKind::PointSet) {
+                tab.vis.point_sets.fill(visible);
+            }
+            if k.can_display(TreeObjectKind::Polygon) {
+                tab.vis.polygons.fill(visible);
+            }
+            if k.can_display(TreeObjectKind::WellTrajectory) {
+                tab.vis.wells.fill(visible);
+            }
+            if k.can_display(TreeObjectKind::Geobody) {
+                tab.vis.geobodies.fill(visible);
+            }
+        }
+
+        self.apply_tab_to_runtime(active_idx);
+        self.dirty_interp = true;
+        self.dirty_section_2d = true;
+        self.mark_frame_dirty();
+        self.status_msg = if visible {
+            "Showing all compatible project objects".into()
+        } else {
+            "Unselected all project objects".into()
+        };
+    }
+
+    /// Sticky top toolbar for the Project Tree: active window context, global search box,
+    /// and global View All / Unselect All toggle.
+    pub fn render_tree_pinned_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_tab = self.active_viz_window().cloned();
         let filter_compat = self.tree_filter_compatible;
+        let (checked_cnt, total_cnt, cloud_on) = self.total_tree_vis_counts();
+        let effective_any = checked_cnt > 0 || cloud_on;
+        let all_checked = total_cnt > 0 && checked_cnt >= total_cnt;
+        let master_state = if all_checked {
+            CheckState::Checked
+        } else if effective_any {
+            CheckState::Partial
+        } else {
+            CheckState::Unchecked
+        };
+        let next_master_vis = !all_checked;
 
-        let is_3d = active_kind == Some(VizWindowKind::Scene3D);
-        let is_2d_sec = active_kind == Some(VizWindowKind::Section2D);
-        let is_wheeler = active_kind == Some(VizWindowKind::Wheeler);
-        let is_log = active_kind == Some(VizWindowKind::WellLogs);
-        let is_xplot = active_kind == Some(VizWindowKind::Crossplot);
-        let q = self.tree_search_query.trim().to_ascii_lowercase();
-        let matches_query = |s: &str| q.is_empty() || s.to_ascii_lowercase().contains(&q);
-
-        // ---------------------------------------------------------------------
-        // 0. COMPACT ACTIVE WINDOW CONTEXT BAR (1 clean row)
-        // ---------------------------------------------------------------------
         let context_banner = if let Some(tab) = &active_tab {
             let accent = tab.kind.accent();
             div()
-                .px(px(8.))
-                .py(px(5.))
-                .rounded(px(7.))
+                .px(px(7.))
+                .py(px(4.))
+                .rounded(px(6.))
                 .bg(c(0x131b29))
                 .border_1()
                 .border_color(c(accent))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.))
+                .gap(px(5.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .child(icon(tab.kind.icon(), 12.5, accent))
+                        .gap(px(5.))
+                        .overflow_hidden()
+                        .child(icon(tab.kind.icon(), 12.0, accent))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(10.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(TEXT_PRIMARY))
                                 .child(tab.title.clone()),
@@ -103,6 +729,7 @@ impl SeisWorkstation {
                             }
                         })
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .text_size(px(9.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(if filter_compat {
@@ -121,17 +748,19 @@ impl SeisWorkstation {
                 )
         } else {
             div()
-                .px(px(9.))
-                .py(px(6.))
-                .rounded(px(7.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
                 .bg(c(BG_CARD))
                 .border_1()
                 .border_color(c(BORDER_SUBTLE))
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .text_color(c(TEXT_MUTED))
                 .child("No active window — click + New in the tab bar")
         };
 
+        let global_focused = self.tree_active_search == Some(TreeSearchTarget::Global)
+            || (self.tree_search_focused && self.tree_active_search.is_none());
         let mut search_bar = div()
             .id("tree-search-box")
             .px(px(7.))
@@ -139,7 +768,7 @@ impl SeisWorkstation {
             .rounded(px(6.))
             .bg(c(0x0d121b))
             .border_1()
-            .border_color(if self.tree_search_focused {
+            .border_color(if global_focused {
                 c(ACCENT_BLUE)
             } else {
                 c(BORDER_SUBTLE)
@@ -154,11 +783,19 @@ impl SeisWorkstation {
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus_handle);
-                    this.tree_search_focused = true;
-                    this.tree_context_menu = None;
+                    this.focus_tree_search(TreeSearchTarget::Global);
                     cx.notify();
                 }),
             )
+            .child(icon(
+                Icon::Search,
+                11.5,
+                if global_focused || !self.tree_search_query.is_empty() {
+                    ACCENT_BLUE
+                } else {
+                    TEXT_MUTED
+                },
+            ))
             .child(
                 div()
                     .flex_1()
@@ -170,12 +807,12 @@ impl SeisWorkstation {
                         c(TEXT_PRIMARY)
                     })
                     .child(if self.tree_search_query.is_empty() {
-                        if self.tree_search_focused {
-                            "Type to filter objects...|".to_string()
+                        if global_focused {
+                            "Search all objects...|".to_string()
                         } else {
-                            "Filter objects...".to_string()
+                            "Search all objects...".to_string()
                         }
-                    } else if self.tree_search_focused {
+                    } else if global_focused {
                         format!("{}|", self.tree_search_query)
                     } else {
                         self.tree_search_query.clone()
@@ -196,7 +833,7 @@ impl SeisWorkstation {
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.tree_search_query.clear();
-                            this.tree_search_focused = false;
+                            this.clear_tree_search_focus();
                             cx.notify();
                         }),
                     )
@@ -204,12 +841,333 @@ impl SeisWorkstation {
             );
         }
 
-        let mut root = div()
+        let vis_toggle_bar = div()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(c(0x101622))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_1()
+                    .child(tri_checkbox(
+                        "tree-master-vis-cb",
+                        master_state,
+                        ACCENT_BLUE,
+                        total_cnt > 0 || cloud_on,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_all_tree_objects_visible(next_master_vis);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("tree-global-view-all")
+                            .flex_1()
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(if all_checked {
+                                rgba((ACCENT_BLUE << 8) | 0x38)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .border_1()
+                            .border_color(if all_checked {
+                                c(ACCENT_BLUE)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(c(ACCENT_BLUE)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if all_checked {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_PRIMARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_all_tree_objects_visible(true);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("View All"),
+                    )
+                    .child(
+                        div()
+                            .id("tree-global-unselect-all")
+                            .flex_1()
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(if !effective_any && total_cnt > 0 {
+                                c(0x281e24)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .border_1()
+                            .border_color(if !effective_any && total_cnt > 0 {
+                                c(0xf87171)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if !effective_any && total_cnt > 0 {
+                                c(0xfca5a5)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_all_tree_objects_visible(false);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Unselect All"),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(4.5))
+                    .py(px(1.5))
+                    .rounded(px(4.))
+                    .bg(c(0x0b0f17))
+                    .flex_shrink_0()
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if effective_any {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .child(format!("{checked_cnt}/{total_cnt}")),
+            );
+
+        div()
+            .px(px(8.))
+            .py(px(7.))
+            .bg(c(0x0e131d))
+            .border_b_1()
+            .border_color(c(BORDER_SUBTLE))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(5.))
             .child(context_banner)
-            .child(search_bar);
+            .child(search_bar)
+            .child(vis_toggle_bar)
+            .into_any_element()
+    }
+
+    /// Compact inline search box + filtered `All` / `None` quick toggle rendered at the top of
+    /// every expanded accordion group body.
+    fn render_group_inline_toolbar(
+        &self,
+        group: TreeGroup,
+        accent: u32,
+        compatible: bool,
+        has_items: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gid = group as usize;
+        let query = self.tree_group_raw_query(group).to_string();
+        let focused = self.tree_active_search == Some(TreeSearchTarget::Group(group));
+
+        let mut search_box = div()
+            .id(("tree-grp-search", gid))
+            .flex_1()
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .bg(c(0x090d14))
+            .border_1()
+            .border_color(if focused {
+                c(accent)
+            } else if !query.is_empty() {
+                rgba((accent << 8) | 0x88)
+            } else {
+                c(BORDER_SUBTLE)
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle);
+                    this.focus_tree_search(TreeSearchTarget::Group(group));
+                    cx.notify();
+                }),
+            )
+            .child(icon(
+                Icon::Search,
+                10.5,
+                if focused || !query.is_empty() {
+                    accent
+                } else {
+                    TEXT_MUTED
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(9.5))
+                    .text_color(if query.is_empty() {
+                        c(TEXT_MUTED)
+                    } else {
+                        c(TEXT_PRIMARY)
+                    })
+                    .child(if query.is_empty() {
+                        if focused {
+                            format!("{}|", group.search_placeholder())
+                        } else {
+                            group.search_placeholder().to_string()
+                        }
+                    } else if focused {
+                        format!("{query}|")
+                    } else {
+                        query.clone()
+                    }),
+            );
+
+        if !query.is_empty() {
+            search_box = search_box.child(
+                div()
+                    .id(("tree-grp-search-clr", gid))
+                    .px(px(3.))
+                    .rounded(px(3.))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_SECONDARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.tree_group_search.remove(&group);
+                            if this.tree_active_search == Some(TreeSearchTarget::Group(group)) {
+                                this.clear_tree_search_focus();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("×"),
+            );
+        }
+
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pb(px(3.))
+            .child(search_box);
+
+        if compatible && has_items {
+            bar = bar
+                .child(
+                    div()
+                        .id(("tree-grp-all", gid))
+                        .px(px(5.))
+                        .py(px(2.5))
+                        .rounded(px(4.))
+                        .bg(c(BG_CONTROL))
+                        .hover(move |s| s.bg(c(accent)))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_group_objects_visible(group, true, true);
+                                cx.notify();
+                            }),
+                        )
+                        .child("All"),
+                )
+                .child(
+                    div()
+                        .id(("tree-grp-none", gid))
+                        .px(px(5.))
+                        .py(px(2.5))
+                        .rounded(px(4.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(TEXT_MUTED))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_group_objects_visible(group, false, true);
+                                cx.notify();
+                            }),
+                        )
+                        .child("None"),
+                );
+        }
+
+        bar.into_any_element()
+    }
+
+    /// Window-Scoped & Capability-Enforced Hierarchical Accordion Project Tree:
+    /// - Every window kind (`Scene3D`, `Section2D`, `Map2D`, `WellLogs`) explicitly declares which
+    ///   `TreeObjectKind`s it can display (`MultiToggle`, `ExclusiveSelect`, or `Unsupported`).
+    /// - Every object group is a collapsible accordion panel with a header master tri-checkbox,
+    ///   its own inline search box, and filtered `All` / `None` visibility controls.
+    pub fn render_tab_object_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.volume.survey();
+        let max_il = s.n_il().saturating_sub(1).max(1) as f32;
+        let max_xl = s.n_xl().saturating_sub(1).max(1) as f32;
+        let max_z = s.n_z().saturating_sub(1).max(1) as f32;
+
+        let active_tab = self.active_viz_window().cloned();
+        let active_kind = self.active_viz_kind();
+        let support_of = |obj: TreeObjectKind| -> DisplaySupport {
+            active_kind
+                .map(|k| k.supports(obj))
+                .unwrap_or(DisplaySupport::Unsupported)
+        };
+        let filter_compat = self.tree_filter_compatible;
+
+        let is_3d = active_kind == Some(VizWindowKind::Scene3D);
+        let is_2d_sec = active_kind == Some(VizWindowKind::Section2D);
+        let is_wheeler = active_kind == Some(VizWindowKind::Wheeler);
+        let is_log = active_kind == Some(VizWindowKind::WellLogs);
+        let is_xplot = active_kind == Some(VizWindowKind::Crossplot);
+        let global_q = self.tree_search_query.trim().to_ascii_lowercase();
+
+        let mut root = div().flex().flex_col().gap(px(5.));
 
         if let Some((_, ref buf)) = self.tree_rename_target {
             root = root.child(
@@ -274,7 +1232,15 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         {
             let has_spot = self.highlight.is_spotlight_active();
-            let struct_count = self.structures.len();
+            let (st_vis, st_tot) = self.group_vis_counts(TreeGroup::Structures);
+            let st_open = self.is_tree_group_open(TreeGroup::Structures)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Structures));
+            let st_filtered = !self.tree_group_raw_query(TreeGroup::Structures).trim().is_empty();
+            let st_badge = if st_tot > 0 {
+                format!("{st_vis}/{st_tot}")
+            } else {
+                "0".to_string()
+            };
             let struct_action: Option<(
                 &'static str,
                 &'static str,
@@ -306,36 +1272,64 @@ impl SeisWorkstation {
                     })),
                 ))
             };
-            let mut struct_sec = tree_section_header(
+            let st_next_vis = st_vis < st_tot;
+            let mut struct_sec = accordion_group_section(
                 "tree-sec-structures",
                 Icon::Layers,
                 "GEOLOGICAL STRUCTURES",
-                format!("{struct_count}"),
-                self.tree_open_structures,
+                st_badge,
+                st_open,
+                st_filtered,
                 0xa78bfa,
                 true,
                 active_kind.map(|k| k.badge()),
+                (st_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-structures",
+                        CheckState::from_counts(st_vis, st_tot),
+                        0xa78bfa,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(
+                                TreeGroup::Structures,
+                                st_next_vis,
+                                false,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                }),
                 struct_action,
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_structures = !this.tree_open_structures;
+                    this.toggle_tree_group(TreeGroup::Structures);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_structures {
+            if st_open {
+                let mut body = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Structures,
+                    0xa78bfa,
+                    true,
+                    st_tot > 0,
+                    cx,
+                ));
                 if self.structures.is_empty() {
-                    struct_sec = struct_sec.child(empty_tree_hint(
+                    body = body.child(empty_tree_hint(
                         "No structures yet — sketch a polygon or ask the Agent to interpret seismic.",
                     ));
                 } else {
                     let mut list = div().flex().flex_col().gap(px(3.));
+                    let mut rendered_st = 0usize;
                     for (si, st) in self.structures.iter().enumerate() {
-                        if !matches_query(&st.name)
-                            && !matches_query(&st.kind)
-                            && !matches_query(&st.conclusion)
-                        {
+                        if !self.tree_item_matches(
+                            TreeGroup::Structures,
+                            &[&st.name, &st.kind, &st.conclusion],
+                        ) {
                             continue;
                         }
+                        rendered_st += 1;
                         let st_id = st.id;
                         let st_name = st.name.clone();
                         let st_name_ask = st.name.clone();
@@ -379,7 +1373,7 @@ impl SeisWorkstation {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        this.tree_search_focused = false;
+                                        this.clear_tree_search_focus();
                                         this.tree_context_menu = None;
                                         this.selected_node = TreeSelection::Structure(si);
                                         let multi = ev.modifiers.shift || ev.modifiers.control;
@@ -566,8 +1560,12 @@ impl SeisWorkstation {
                                 ),
                         );
                     }
-                    struct_sec = struct_sec.child(list);
+                    if rendered_st == 0 {
+                        list = list.child(empty_tree_hint("No matching structures"));
+                    }
+                    body = body.child(list);
                 }
+                struct_sec = struct_sec.child(body);
             }
             root = root.child(struct_sec);
         }
@@ -586,24 +1584,41 @@ impl SeisWorkstation {
             || cloud_sup.is_supported();
 
         if any_seismic_sup || !filter_compat {
+            let (sv_vis, sv_tot) = self.group_vis_counts(TreeGroup::Surveys);
+            let sv_open = self.is_tree_group_open(TreeGroup::Surveys)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Surveys));
+            let sv_filtered = !self.tree_group_raw_query(TreeGroup::Surveys).trim().is_empty();
             let vol_count_str = if !self.has_loaded_volume {
-                "0 vol".to_string()
+                "0".to_string()
+            } else if sv_tot > 0 {
+                format!("{sv_vis}/{sv_tot}")
             } else {
-                format!(
-                    "{} vol · {} slices",
-                    self.volumes.len(),
-                    3 + self.extra_slices.len()
-                )
+                format!("{} vol", self.volumes.len())
             };
-            let mut surveys_sec = tree_section_header(
+            let sv_next_vis = sv_vis < sv_tot;
+            let mut surveys_sec = accordion_group_section(
                 "tree-sec-surveys",
                 Icon::Cube3D,
                 "SEISMIC VOLUMES & SLICES",
                 &vol_count_str,
-                self.tree_open_surveys,
+                sv_open,
+                sv_filtered,
                 ACCENT_ZSLICE,
                 any_seismic_sup,
                 active_kind.map(|k| k.badge()),
+                (any_seismic_sup && sv_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-surveys",
+                        CheckState::from_counts(sv_vis, sv_tot),
+                        ACCENT_ZSLICE,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(TreeGroup::Surveys, sv_next_vis, false);
+                            cx.notify();
+                        }),
+                    )
+                }),
                 if self.has_loaded_volume {
                     Some((
                         "tree-add-slice-hdr",
@@ -618,24 +1633,128 @@ impl SeisWorkstation {
                     None
                 },
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_surveys = !this.tree_open_surveys;
+                    this.toggle_tree_group(TreeGroup::Surveys);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_surveys && !self.has_loaded_volume {
-                surveys_sec = surveys_sec.child(empty_tree_hint(
-                    "No seismic volume loaded yet — import a 3D SEG-Y or load a survey from the canvas.",
-                ));
-            } else if self.tree_open_surveys {
+            if sv_open && !self.has_loaded_volume {
+                surveys_sec = surveys_sec.child(
+                    accordion_body()
+                        .child(self.render_group_inline_toolbar(
+                            TreeGroup::Surveys,
+                            ACCENT_ZSLICE,
+                            any_seismic_sup,
+                            false,
+                            cx,
+                        ))
+                        .child(empty_tree_hint(
+                            "No seismic volume loaded yet — import a 3D SEG-Y or load a survey from the canvas.",
+                        )),
+                );
+            } else if sv_open {
                 let active_vol_id = self.volumes.active_id();
                 let is_3d_tab = active_kind == Some(VizWindowKind::Scene3D);
                 let any_primary_shown = active_tab.as_ref().is_some_and(|t| {
                     t.vis.show_inline || t.vis.show_crossline || t.vis.show_zslice || t.vis.show_cloud
                 });
                 let mut vol_list = div().flex().flex_col().gap(px(3.));
+
+                // Compact quick Flattened <-> Unflattened (Original) <-> RGT switcher right inside the tree!
+                let tree_has_flat = self.active_flattened_entry().is_some();
+                let tree_has_rgt = self.active_rgt_entry().is_some();
+                if tree_has_flat || tree_has_rgt {
+                    let cur_mode = self.flatten_display_mode;
+                    let tree_dom_btn = |id: &'static str,
+                                        target: FlattenDisplayMode,
+                                        lbl: &'static str,
+                                        accent: u32,
+                                        dark_txt: bool| {
+                        let active = cur_mode == target;
+                        div()
+                            .id(id)
+                            .flex_1()
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(if active { c(accent) } else { c(BG_CONTROL) })
+                            .hover(move |st| {
+                                if active {
+                                    st.bg(c(accent))
+                                } else {
+                                    st.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(9.))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                if dark_txt {
+                                    rgb(0x0b0e14)
+                                } else {
+                                    rgb(0xffffff)
+                                }
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_flatten_display_mode(target);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lbl)
+                    };
+                    let mut dom_row = div()
+                        .px(px(4.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(c(0x0d1421))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(tree_dom_btn(
+                            "tvol-dom-orig",
+                            FlattenDisplayMode::Original,
+                            "Original",
+                            ACCENT_BLUE,
+                            false,
+                        ));
+                    if tree_has_flat {
+                        dom_row = dom_row.child(tree_dom_btn(
+                            "tvol-dom-flat",
+                            FlattenDisplayMode::Flattened,
+                            "Flattened",
+                            0x34d399,
+                            true,
+                        ));
+                    }
+                    if tree_has_rgt {
+                        dom_row = dom_row.child(tree_dom_btn(
+                            "tvol-dom-rgt",
+                            FlattenDisplayMode::Rgt,
+                            "RGT",
+                            0xf59e0b,
+                            true,
+                        ));
+                    }
+                    vol_list = vol_list.child(dom_row);
+                }
+
                 for entry in self.volumes.entries() {
-                    if !matches_query(&entry.meta.name) && !matches_query(entry.meta.role.short_badge()) {
+                    if !self.tree_item_matches(
+                        TreeGroup::Surveys,
+                        &[&entry.meta.name, entry.meta.role.short_badge()],
+                    ) {
                         continue;
                     }
                     let vid = entry.meta.id;
@@ -646,6 +1765,11 @@ impl SeisWorkstation {
                         is_active && any_seismic_sup
                     };
                     let role = entry.meta.role;
+                    let is_flatten_derived = matches!(
+                        role,
+                        seis_io::VolumeRole::Flattened
+                            | seis_io::VolumeRole::RelativeGeologicTime
+                    );
                     let accent = role.accent_hex();
                     let name = entry.meta.name.clone();
                     let badge = role.short_badge();
@@ -695,27 +1819,89 @@ impl SeisWorkstation {
                             }),
                         )
                     };
+                    let mut row = div()
+                        .id(("tree-vol-entry", vid.0))
+                        .px(px(6.))
+                        .py(px(3.5))
+                        .rounded(px(5.))
+                        .bg(if is_vol_shown {
+                            c(BG_ACTIVE_TINT)
+                        } else {
+                            c(0x111722)
+                        })
+                        .hover(|st| st.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.));
+                    if is_flatten_derived {
+                        row = row.ml(px(8.)).border_l_2().border_color(c(accent));
+                    }
+                    let mut right_badges = div().flex().items_center().gap(px(3.));
+                    if is_active && is_flatten_derived {
+                        right_badges = right_badges.child(
+                            div()
+                                .id(("tvol-unflat-quick", vid.0))
+                                .px(px(4.5))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(c(ACCENT_BLUE))
+                                .hover(|st| st.bg(c(crate::theme::ACCENT_BLUE_HOVER)))
+                                .cursor_pointer()
+                                .text_size(px(8.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_flatten_display_mode(
+                                            FlattenDisplayMode::Original,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Unflatten"),
+                        );
+                    }
+                    right_badges = right_badges
+                        .child(
+                            div()
+                                .px(px(3.5))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(if is_disk_backed {
+                                    c(0x0f2922)
+                                } else {
+                                    c(0x241d11)
+                                })
+                                .text_size(px(8.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_disk_backed {
+                                    c(0x34d399)
+                                } else {
+                                    c(0xfbbf24)
+                                })
+                                .child(if is_disk_backed { "DISK" } else { "RAM" }),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(c(accent))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0x0b0e14))
+                                .child(badge),
+                        );
+
                     vol_list = vol_list.child(
-                        div()
-                            .id(("tree-vol-entry", vid.0))
-                            .px(px(6.))
-                            .py(px(3.5))
-                            .rounded(px(5.))
-                            .bg(if is_vol_shown {
-                                c(BG_ACTIVE_TINT)
-                            } else {
-                                c(0x111722)
-                            })
-                            .hover(|st| st.bg(c(BG_HOVER)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(5.))
-                            .on_mouse_down(
+                        row.on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.tree_search_focused = false;
+                                    this.clear_tree_search_focus();
                                     this.tree_context_menu = None;
                                     if !any_seismic_sup {
                                         this.open_compatible_window_for(
@@ -766,6 +1952,7 @@ impl SeisWorkstation {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
+                                    .overflow_x_hidden()
                                     .child(toggle_ctrl)
                                     .child(
                                         div()
@@ -783,42 +1970,7 @@ impl SeisWorkstation {
                                             .child(name),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .px(px(3.5))
-                                            .py(px(1.))
-                                            .rounded(px(3.))
-                                            .bg(if is_disk_backed {
-                                                c(0x0f2922)
-                                            } else {
-                                                c(0x241d11)
-                                            })
-                                            .text_size(px(8.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(if is_disk_backed {
-                                                c(0x34d399)
-                                            } else {
-                                                c(0xfbbf24)
-                                            })
-                                            .child(if is_disk_backed { "DISK" } else { "RAM" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(4.))
-                                            .py(px(1.))
-                                            .rounded(px(3.))
-                                            .bg(c(accent))
-                                            .text_size(px(8.5))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0x0b0e14))
-                                            .child(badge),
-                                    ),
-                            ),
+                            .child(right_badges),
                     );
                 }
 
@@ -855,11 +2007,14 @@ impl SeisWorkstation {
                 let cloud_checked = cloud_sup.is_supported()
                     && active_tab.as_ref().is_some_and(|t| t.vis.show_cloud);
 
-                let mut survey_body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .pl(px(4.))
+                let mut survey_body = accordion_body()
+                    .child(self.render_group_inline_toolbar(
+                        TreeGroup::Surveys,
+                        ACCENT_ZSLICE,
+                        any_seismic_sup,
+                        sv_tot > 0,
+                        cx,
+                    ))
                     .child(vol_list)
                     .child(
                         div()
@@ -870,11 +2025,14 @@ impl SeisWorkstation {
                             .child(survey_badge),
                     );
 
-                if il_sup.is_supported() || !filter_compat {
+                let il_label = format!("Inline {}", s.inline.value_at(self.il_idx));
+                if (il_sup.is_supported() || !filter_compat)
+                    && self.tree_item_matches(TreeGroup::Surveys, &[&il_label, "inline"])
+                {
                     survey_body = survey_body.child(self.tree_slice_item(
                         SliceAxis::Inline,
                         TreeObjectKind::SeismicInline,
-                        format!("Inline {}", s.inline.value_at(self.il_idx)),
+                        il_label,
                         il_checked,
                         il_sup,
                         self.il_idx as f32 / max_il,
@@ -882,11 +2040,14 @@ impl SeisWorkstation {
                         cx,
                     ));
                 }
-                if xl_sup.is_supported() || !filter_compat {
+                let xl_label = format!("Crossline {}", s.crossline.value_at(self.xl_idx));
+                if (xl_sup.is_supported() || !filter_compat)
+                    && self.tree_item_matches(TreeGroup::Surveys, &[&xl_label, "crossline"])
+                {
                     survey_body = survey_body.child(self.tree_slice_item(
                         SliceAxis::Crossline,
                         TreeObjectKind::SeismicCrossline,
-                        format!("Crossline {}", s.crossline.value_at(self.xl_idx)),
+                        xl_label,
                         xl_checked,
                         xl_sup,
                         self.xl_idx as f32 / max_xl,
@@ -894,15 +2055,18 @@ impl SeisWorkstation {
                         cx,
                     ));
                 }
-                if z_sup.is_supported() || !filter_compat {
+                let z_label = format!(
+                    "Z-Slice {:.0} {}",
+                    s.z.value_at(self.z_idx),
+                    s.z_domain.unit_label()
+                );
+                if (z_sup.is_supported() || !filter_compat)
+                    && self.tree_item_matches(TreeGroup::Surveys, &[&z_label, "z-slice", "zslice"])
+                {
                     survey_body = survey_body.child(self.tree_slice_item(
                         SliceAxis::ZSlice,
                         TreeObjectKind::SeismicZSlice,
-                        format!(
-                            "Z-Slice {:.0} {}",
-                            s.z.value_at(self.z_idx),
-                            s.z_domain.unit_label()
-                        ),
+                        z_label,
                         z_checked,
                         z_sup,
                         self.z_idx as f32 / max_z,
@@ -913,7 +2077,7 @@ impl SeisWorkstation {
 
                 // User-added Georeferenced Slices (Inlines / Crosslines / Z-Slices of any volume, attribute, or geobody)
                 for (ei, sl) in self.extra_slices.iter().enumerate() {
-                    if !matches_query(&sl.name) {
+                    if !self.tree_item_matches(TreeGroup::Surveys, &[&sl.name]) {
                         continue;
                     }
                     let is_3d = active_kind == Some(VizWindowKind::Scene3D);
@@ -1165,7 +2329,9 @@ impl SeisWorkstation {
                 }
 
                 // 3D Volume Cloud (ONLY displayable in Scene3D!)
-                if cloud_sup.is_supported() || !filter_compat {
+                if (cloud_sup.is_supported() || !filter_compat)
+                    && self.tree_item_matches(TreeGroup::Surveys, &["3D Volume Cloud", "cloud"])
+                {
                     let cloud_control: AnyElement = if cloud_sup.is_supported() {
                         checkbox(
                             "tcb-cloud",
@@ -1256,7 +2422,12 @@ impl SeisWorkstation {
                 }
 
                 // Random Line 2D quick link (when not filtered out)
-                if !filter_compat || any_seismic_sup {
+                if (!filter_compat || any_seismic_sup)
+                    && self.tree_item_matches(
+                        TreeGroup::Surveys,
+                        &["Random Line 2D Traverse", "random"],
+                    )
+                {
                     survey_body = survey_body.child(
                         div()
                             .id("tree-randline")
@@ -1294,8 +2465,6 @@ impl SeisWorkstation {
                     );
                 }
 
-                surveys_sec = surveys_sec.child(survey_body);
-
                 if is_3d && cloud_checked {
                     let db_f = (self.vol_render.deadband / 0.92).clamp(0.0, 1.0);
                     let den_f = ((self.vol_render.density - 0.2) / 5.8).clamp(0.0, 1.0);
@@ -1330,7 +2499,7 @@ impl SeisWorkstation {
                                 )
                                 .child(mode.label())
                         }));
-                    surveys_sec = surveys_sec.child(
+                    survey_body = survey_body.child(
                         div()
                             .pl(px(14.))
                             .pr(px(4.))
@@ -1379,6 +2548,8 @@ impl SeisWorkstation {
                             )),
                     );
                 }
+
+                surveys_sec = surveys_sec.child(survey_body);
             }
             root = root.child(surveys_sec);
         }
@@ -1388,15 +2559,43 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         let hor_sup = support_of(TreeObjectKind::HorizonSurface);
         if hor_sup.is_supported() || !filter_compat {
-            let mut surfaces_sec = tree_section_header(
+            let (hor_vis, hor_tot) = self.group_vis_counts(TreeGroup::Surfaces);
+            let hor_open = self.is_tree_group_open(TreeGroup::Surfaces)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Surfaces));
+            let hor_filtered = !self.tree_group_raw_query(TreeGroup::Surfaces).trim().is_empty();
+            let hor_badge = if hor_sup.is_supported() && hor_tot > 0 {
+                format!("{hor_vis}/{hor_tot}")
+            } else {
+                format!("{}", self.horizons.len())
+            };
+            let hor_next_vis = hor_vis < hor_tot;
+            let mut surfaces_sec = accordion_group_section(
                 "tree-sec-surfaces",
                 Icon::Horizon,
                 "SURFACES & HORIZONS",
-                format!("{}", self.horizons.len()),
-                self.tree_open_surfaces,
+                hor_badge,
+                hor_open,
+                hor_filtered,
                 ACCENT_HORIZON,
                 hor_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (hor_sup.is_supported() && hor_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-surfaces",
+                        CheckState::from_counts(hor_vis, hor_tot),
+                        ACCENT_HORIZON,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(
+                                TreeGroup::Surfaces,
+                                hor_next_vis,
+                                false,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                }),
                 Some((
                     "tree-add-hor",
                     "+ New",
@@ -1407,39 +2606,22 @@ impl SeisWorkstation {
                     })),
                 )),
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_surfaces = !this.tree_open_surfaces;
+                    this.toggle_tree_group(TreeGroup::Surfaces);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_surfaces {
-                let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
-                if hor_sup.is_supported() && self.horizons.len() > 1 {
-                    list = list.child(bulk_vis_bar(
-                        1,
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if let Some(tab) = this.active_viz_window_mut() {
-                                tab.vis.horizons.fill(true);
-                            }
-                            let idx = this.active_viz_tab;
-                            this.apply_tab_to_runtime(idx);
-                            cx.notify();
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if let Some(tab) = this.active_viz_window_mut() {
-                                tab.vis.horizons.fill(false);
-                            }
-                            let idx = this.active_viz_tab;
-                            this.apply_tab_to_runtime(idx);
-                            cx.notify();
-                        }),
-                    ));
-                }
+            if hor_open {
+                let mut list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Surfaces,
+                    ACCENT_HORIZON,
+                    hor_sup.is_supported(),
+                    !self.horizons.is_empty(),
+                    cx,
+                ));
                 let mut rendered_hor = 0usize;
                 for (idx, h) in self.horizons.iter().enumerate() {
-                    if !matches_query(&h.name) {
+                    if !self.tree_item_matches(TreeGroup::Surfaces, &[&h.name]) {
                         continue;
                     }
                     rendered_hor += 1;
@@ -1450,7 +2632,7 @@ impl SeisWorkstation {
                         .and_then(|t| t.vis.horizons.get(idx).copied())
                         .unwrap_or(h.visible);
                     let name = h.name.clone();
-                    let picks = h.pick_count();
+                    let picks = self.horizon_cached_stats(idx).0;
 
                     let ctrl: AnyElement = if hor_sup.is_supported() {
                         checkbox(
@@ -1570,15 +2752,39 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         let flt_sup = support_of(TreeObjectKind::FaultSurface);
         if flt_sup.is_supported() || !filter_compat {
-            let mut faults_sec = tree_section_header(
+            let (flt_vis, flt_tot) = self.group_vis_counts(TreeGroup::Faults);
+            let flt_open = self.is_tree_group_open(TreeGroup::Faults)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Faults));
+            let flt_filtered = !self.tree_group_raw_query(TreeGroup::Faults).trim().is_empty();
+            let flt_badge = if flt_sup.is_supported() && flt_tot > 0 {
+                format!("{flt_vis}/{flt_tot}")
+            } else {
+                format!("{}", self.faults.len())
+            };
+            let flt_next_vis = flt_vis < flt_tot;
+            let mut faults_sec = accordion_group_section(
                 "tree-sec-faults",
                 Icon::Fault,
                 "FAULTS",
-                format!("{}", self.faults.len()),
-                self.tree_open_faults,
+                flt_badge,
+                flt_open,
+                flt_filtered,
                 ACCENT_FAULT,
                 flt_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (flt_sup.is_supported() && flt_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-faults",
+                        CheckState::from_counts(flt_vis, flt_tot),
+                        ACCENT_FAULT,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(TreeGroup::Faults, flt_next_vis, false);
+                            cx.notify();
+                        }),
+                    )
+                }),
                 Some((
                     "tree-add-flt",
                     "+ Stick",
@@ -1595,16 +2801,22 @@ impl SeisWorkstation {
                     })),
                 )),
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_faults = !this.tree_open_faults;
+                    this.toggle_tree_group(TreeGroup::Faults);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_faults {
-                let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+            if flt_open {
+                let mut list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Faults,
+                    ACCENT_FAULT,
+                    flt_sup.is_supported(),
+                    !self.faults.is_empty(),
+                    cx,
+                ));
                 let mut rendered_flt = 0usize;
                 for (idx, flt) in self.faults.iter().enumerate() {
-                    if !matches_query(&flt.name) {
+                    if !self.tree_item_matches(TreeGroup::Faults, &[&flt.name]) {
                         continue;
                     }
                     rendered_flt += 1;
@@ -1733,16 +2945,40 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         let pt_sup = support_of(TreeObjectKind::PointSet);
         if pt_sup.is_supported() || !filter_compat {
+            let (ps_vis, ps_tot) = self.group_vis_counts(TreeGroup::Points);
+            let ps_open = self.is_tree_group_open(TreeGroup::Points)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Points));
+            let ps_filtered = !self.tree_group_raw_query(TreeGroup::Points).trim().is_empty();
             let total_pts: usize = self.point_sets.iter().map(|p| p.points.len()).sum();
-            let mut points_sec = tree_section_header(
+            let ps_badge = if pt_sup.is_supported() && ps_tot > 0 {
+                format!("{ps_vis}/{ps_tot}")
+            } else {
+                format!("{total_pts}")
+            };
+            let ps_next_vis = ps_vis < ps_tot;
+            let mut points_sec = accordion_group_section(
                 "tree-sec-points",
                 Icon::TargetPin,
                 "POINT SETS & PICKS",
-                format!("{total_pts}"),
-                self.tree_open_points,
+                ps_badge,
+                ps_open,
+                ps_filtered,
                 ACCENT_POINT,
                 pt_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (pt_sup.is_supported() && ps_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-points",
+                        CheckState::from_counts(ps_vis, ps_tot),
+                        ACCENT_POINT,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(TreeGroup::Points, ps_next_vis, false);
+                            cx.notify();
+                        }),
+                    )
+                }),
                 Some((
                     "tree-add-pt",
                     "+ Pick",
@@ -1760,17 +2996,27 @@ impl SeisWorkstation {
                     })),
                 )),
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_points = !this.tree_open_points;
+                    this.toggle_tree_group(TreeGroup::Points);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_points {
-                let mut list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
+            if ps_open {
+                let mut list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Points,
+                    ACCENT_POINT,
+                    pt_sup.is_supported(),
+                    !self.point_sets.is_empty(),
+                    cx,
+                ));
+                let any_pt_filter = !global_q.is_empty() || ps_filtered;
                 let mut rendered_ps = 0usize;
                 for (p_idx, ps) in self.point_sets.iter().enumerate() {
-                    let any_pt_match = ps.points.iter().any(|pt| matches_query(&pt.label));
-                    if !matches_query(&ps.name) && !any_pt_match {
+                    let any_pt_match = ps
+                        .points
+                        .iter()
+                        .any(|pt| self.tree_item_matches(TreeGroup::Points, &[&pt.label]));
+                    if !self.tree_item_matches(TreeGroup::Points, &[&ps.name]) && !any_pt_match {
                         continue;
                     }
                     rendered_ps += 1;
@@ -1888,12 +3134,14 @@ impl SeisWorkstation {
                             .get(p_idx)
                             .copied()
                             .unwrap_or(false)
-                            || !q.is_empty();
+                            || any_pt_filter;
                         let matching_pts: Vec<_> = ps
                             .points
                             .iter()
                             .enumerate()
-                            .filter(|(_, pt)| matches_query(&ps.name) || matches_query(&pt.label))
+                            .filter(|(_, pt)| {
+                                self.tree_item_matches(TreeGroup::Points, &[&ps.name, &pt.label])
+                            })
                             .collect();
                         let limit = if show_all_pts { matching_pts.len() } else { 6 };
                         for &(i, pt) in matching_pts.iter().take(limit) {
@@ -1966,7 +3214,7 @@ impl SeisWorkstation {
                                     ),
                             );
                         }
-                        if matching_pts.len() > 6 && q.is_empty() {
+                        if matching_pts.len() > 6 && !any_pt_filter {
                             let remaining = matching_pts.len() - 6;
                             list = list.child(
                                 div()
@@ -2016,15 +3264,43 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         let poly_sup = support_of(TreeObjectKind::Polygon);
         if poly_sup.is_supported() || !filter_compat {
-            let mut poly_sec = tree_section_header(
+            let (poly_vis, poly_tot) = self.group_vis_counts(TreeGroup::Polygons);
+            let poly_open = self.is_tree_group_open(TreeGroup::Polygons)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Polygons));
+            let poly_filtered = !self.tree_group_raw_query(TreeGroup::Polygons).trim().is_empty();
+            let poly_badge = if poly_sup.is_supported() && poly_tot > 0 {
+                format!("{poly_vis}/{poly_tot}")
+            } else {
+                format!("{}", self.polygons.len())
+            };
+            let poly_next_vis = poly_vis < poly_tot;
+            let mut poly_sec = accordion_group_section(
                 "tree-sec-polygons",
                 Icon::Polygon,
                 "POLYGONS",
-                format!("{}", self.polygons.len()),
-                self.tree_open_polygons,
+                poly_badge,
+                poly_open,
+                poly_filtered,
                 0x38bdf8,
                 poly_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (poly_sup.is_supported() && poly_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-polygons",
+                        CheckState::from_counts(poly_vis, poly_tot),
+                        0x38bdf8,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(
+                                TreeGroup::Polygons,
+                                poly_next_vis,
+                                false,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                }),
                 Some((
                     "tree-add-polygon",
                     "+ Poly",
@@ -2036,16 +3312,22 @@ impl SeisWorkstation {
                     })),
                 )),
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_polygons = !this.tree_open_polygons;
+                    this.toggle_tree_group(TreeGroup::Polygons);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_polygons {
-                let mut list = div().flex().flex_col().gap(px(2.)).pl(px(4.));
+            if poly_open {
+                let mut list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Polygons,
+                    0x38bdf8,
+                    poly_sup.is_supported(),
+                    !self.polygons.is_empty(),
+                    cx,
+                ));
                 let mut rendered_poly = 0usize;
                 for (p_idx, poly) in self.polygons.iter().enumerate() {
-                    if !matches_query(&poly.name) && !matches_query(&poly.category) {
+                    if !self.tree_item_matches(TreeGroup::Polygons, &[&poly.name, &poly.category]) {
                         continue;
                     }
                     rendered_poly += 1;
@@ -2189,15 +3471,39 @@ impl SeisWorkstation {
         let tie_sup = support_of(TreeObjectKind::SeismicWellTie);
 
         if well_sup.is_supported() || curve_sup.is_supported() || !filter_compat {
-            let mut wells_sec = tree_section_header(
+            let (wl_vis, wl_tot) = self.group_vis_counts(TreeGroup::Wells);
+            let wl_open = self.is_tree_group_open(TreeGroup::Wells)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Wells));
+            let wl_filtered = !self.tree_group_raw_query(TreeGroup::Wells).trim().is_empty();
+            let wl_badge = if well_sup.is_supported() && wl_tot > 0 {
+                format!("{wl_vis}/{wl_tot}")
+            } else {
+                format!("{}", self.wells.len())
+            };
+            let wl_next_vis = wl_vis < wl_tot;
+            let mut wells_sec = accordion_group_section(
                 "tree-sec-wells",
                 Icon::Well,
                 "WELLS & LOGS",
-                format!("{}", self.wells.len()),
-                self.tree_open_wells,
+                wl_badge,
+                wl_open,
+                wl_filtered,
                 ACCENT_WELL,
                 well_sup.is_supported() || curve_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (well_sup.is_supported() && wl_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-wells",
+                        CheckState::from_counts(wl_vis, wl_tot),
+                        ACCENT_WELL,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(TreeGroup::Wells, wl_next_vis, false);
+                            cx.notify();
+                        }),
+                    )
+                }),
                 Some((
                     "tree-add-las",
                     "+ LAS",
@@ -2208,56 +3514,26 @@ impl SeisWorkstation {
                     })),
                 )),
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_wells = !this.tree_open_wells;
+                    this.toggle_tree_group(TreeGroup::Wells);
                     cx.notify();
                 }),
             );
 
-            if self.tree_open_wells {
-                let mut list = div().flex().flex_col().gap(px(4.)).pl(px(4.));
-                if well_sup.is_supported() && self.wells.len() > 1 {
-                    list = list.child(bulk_vis_bar(
-                        2,
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if this.active_viz_kind() == Some(VizWindowKind::WellLogs) {
-                                let idx = this.active_viz_tab;
-                                let n = this.wells.len();
-                                for wi in 0..n {
-                                    this.set_well_in_log_tab(idx, wi, true);
-                                }
-                            } else {
-                                if let Some(tab) = this.active_viz_window_mut() {
-                                    tab.vis.wells.fill(true);
-                                }
-                                let idx = this.active_viz_tab;
-                                this.apply_tab_to_runtime(idx);
-                            }
-                            cx.notify();
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if this.active_viz_kind() == Some(VizWindowKind::WellLogs) {
-                                let idx = this.active_viz_tab;
-                                let n = this.wells.len();
-                                for wi in 0..n {
-                                    this.set_well_in_log_tab(idx, wi, false);
-                                }
-                            } else {
-                                if let Some(tab) = this.active_viz_window_mut() {
-                                    tab.vis.wells.fill(false);
-                                }
-                                let idx = this.active_viz_tab;
-                                this.apply_tab_to_runtime(idx);
-                            }
-                            cx.notify();
-                        }),
-                    ));
-                }
+            if wl_open {
+                let mut list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Wells,
+                    ACCENT_WELL,
+                    well_sup.is_supported(),
+                    !self.wells.is_empty(),
+                    cx,
+                ));
                 let mut rendered_wells = 0usize;
                 for (w_idx, w) in self.wells.iter().enumerate() {
-                    let any_curve_match = w.logs.iter().any(|l| matches_query(&l.name));
-                    if !matches_query(&w.name) && !any_curve_match {
+                    let any_curve_match = w
+                        .logs
+                        .iter()
+                        .any(|l| self.tree_item_matches(TreeGroup::Wells, &[&l.name]));
+                    if !self.tree_item_matches(TreeGroup::Wells, &[&w.name]) && !any_curve_match {
                         continue;
                     }
                     rendered_wells += 1;
@@ -2515,7 +3791,7 @@ impl SeisWorkstation {
                     }
 
                     for (c_idx, log) in w.logs.iter().enumerate() {
-                        if !matches_query(&w.name) && !matches_query(&log.name) {
+                        if !self.tree_item_matches(TreeGroup::Wells, &[&w.name, &log.name]) {
                             continue;
                         }
                         let sel = self.selected_node == TreeSelection::WellLog(w_idx, c_idx);
@@ -2677,51 +3953,63 @@ impl SeisWorkstation {
         // ---------------------------------------------------------------------
         let gb_sup = support_of(TreeObjectKind::Geobody);
         if !self.geobodies.is_empty() && (gb_sup.is_supported() || !filter_compat) {
-            let gb_count = self.geobodies.len().to_string();
-            let mut gb_sec = tree_section_header(
+            let (gb_vis, gb_tot) = self.group_vis_counts(TreeGroup::Geobodies);
+            let gb_open = self.is_tree_group_open(TreeGroup::Geobodies)
+                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Geobodies));
+            let gb_filtered = !self.tree_group_raw_query(TreeGroup::Geobodies).trim().is_empty();
+            let gb_count = if gb_sup.is_supported() && gb_tot > 0 {
+                format!("{gb_vis}/{gb_tot}")
+            } else {
+                self.geobodies.len().to_string()
+            };
+            let gb_next_vis = gb_vis < gb_tot;
+            let mut gb_sec = accordion_group_section(
                 "tree-sec-geobodies",
                 Icon::Cloud3D,
                 "3D GEOBODIES",
                 &gb_count,
-                self.tree_open_geobodies,
+                gb_open,
+                gb_filtered,
                 ACCENT_HORIZON,
                 gb_sup.is_supported(),
                 active_kind.map(|k| k.badge()),
+                (gb_sup.is_supported() && gb_tot > 0).then(|| {
+                    tri_checkbox(
+                        "tgrp-cb-geobodies",
+                        CheckState::from_counts(gb_vis, gb_tot),
+                        ACCENT_HORIZON,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_group_objects_visible(
+                                TreeGroup::Geobodies,
+                                gb_next_vis,
+                                false,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                }),
                 None,
                 cx.listener(|this, _, _, cx| {
-                    this.tree_open_geobodies = !this.tree_open_geobodies;
+                    this.toggle_tree_group(TreeGroup::Geobodies);
                     cx.notify();
                 }),
             );
-            if self.tree_open_geobodies {
-                let mut g_list = div().flex().flex_col().gap(px(3.)).pl(px(4.));
-                if gb_sup.is_supported() && self.geobodies.len() > 1 {
-                    g_list = g_list.child(bulk_vis_bar(
-                        3,
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if let Some(tab) = this.active_viz_window_mut() {
-                                tab.vis.geobodies.fill(true);
-                            }
-                            let idx = this.active_viz_tab;
-                            this.apply_tab_to_runtime(idx);
-                            cx.notify();
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.normalize_all_window_vis();
-                            if let Some(tab) = this.active_viz_window_mut() {
-                                tab.vis.geobodies.fill(false);
-                            }
-                            let idx = this.active_viz_tab;
-                            this.apply_tab_to_runtime(idx);
-                            cx.notify();
-                        }),
-                    ));
-                }
+            if gb_open {
+                let mut g_list = accordion_body().child(self.render_group_inline_toolbar(
+                    TreeGroup::Geobodies,
+                    ACCENT_HORIZON,
+                    gb_sup.is_supported(),
+                    !self.geobodies.is_empty(),
+                    cx,
+                ));
+                let mut rendered_gb = 0usize;
                 for (gi, gb) in self.geobodies.iter().enumerate() {
-                    if !matches_query(&gb.name) {
+                    if !self.tree_item_matches(TreeGroup::Geobodies, &[&gb.name]) {
                         continue;
                     }
+                    rendered_gb += 1;
                     let focus = [
                         gb.centroid_grid[0].round() as usize,
                         gb.centroid_grid[1].round() as usize,
@@ -2824,6 +4112,9 @@ impl SeisWorkstation {
                                     ),
                             ),
                     );
+                }
+                if rendered_gb == 0 {
+                    g_list = g_list.child(empty_tree_hint("No matching geobodies"));
                 }
                 gb_sec = gb_sec.child(g_list);
             }
@@ -3152,18 +4443,30 @@ impl SeisWorkstation {
                 }
             }
         }
-        if self.tree_search_focused {
+        let active_search = self.tree_active_search.or_else(|| {
+            self.tree_search_focused
+                .then_some(TreeSearchTarget::Global)
+        });
+        if let Some(target) = active_search {
             match ev.keystroke.key.as_str() {
                 "escape" => {
-                    self.tree_search_focused = false;
+                    self.clear_tree_search_focus();
                     return true;
                 }
                 "enter" | "return" => {
-                    self.tree_search_focused = false;
+                    self.clear_tree_search_focus();
                     return true;
                 }
                 "backspace" => {
-                    self.tree_search_query.pop();
+                    let q = match target {
+                        TreeSearchTarget::Global => &mut self.tree_search_query,
+                        TreeSearchTarget::Group(g) => self.tree_group_search.entry(g).or_default(),
+                    };
+                    if ev.keystroke.modifiers.control {
+                        q.clear();
+                    } else {
+                        q.pop();
+                    }
                     return true;
                 }
                 "delete" => {
@@ -3175,15 +4478,21 @@ impl SeisWorkstation {
                         && !ev.keystroke.modifiers.platform
                         && !ev.keystroke.modifiers.alt
                     {
+                        let q = match target {
+                            TreeSearchTarget::Global => &mut self.tree_search_query,
+                            TreeSearchTarget::Group(g) => {
+                                self.tree_group_search.entry(g).or_default()
+                            }
+                        };
                         for c in ch.chars() {
-                            if !c.is_control() && self.tree_search_query.len() < 48 {
-                                self.tree_search_query.push(c);
+                            if !c.is_control() && q.len() < 48 {
+                                q.push(c);
                             }
                         }
                         return true;
                     }
-                    // Consume unmodified single-key presses while search box is focused
-                    // so shortcuts like 1-4, R, M, [ ] don't fire while typing.
+                    // Consume unmodified single-key presses while any tree search box is focused
+                    // so shortcuts like 1-4, R, M, F, [ ] don't fire while typing.
                     if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.platform {
                         return true;
                     }
@@ -3244,7 +4553,7 @@ impl SeisWorkstation {
         };
         if !current_name.is_empty() {
             self.tree_rename_target = Some((target, current_name));
-            self.tree_search_focused = false;
+            self.clear_tree_search_focus();
         }
     }
 
@@ -3638,6 +4947,7 @@ impl SeisWorkstation {
                 ));
             }
             TreeContextTarget::Volume(vid) => {
+                let vol_role = self.volumes.get(vid).map(|e| e.meta.role);
                 items.push(make_item(
                     "tctx-vol-sel",
                     "Activate Volume",
@@ -3659,6 +4969,120 @@ impl SeisWorkstation {
                         cx.notify();
                     })),
                 ));
+                match vol_role {
+                    Some(seis_io::VolumeRole::Flattened) => {
+                        let paired_rgt_id = self.volumes.paired_rgt_for(vid).map(|e| e.meta.id);
+                        items.push(make_item(
+                            "tctx-vol-orig",
+                            "Unflatten View (Switch to Original)",
+                            0x38bdf8,
+                            Box::new(cx.listener(|this, _, _, cx| {
+                                this.tree_context_menu = None;
+                                this.set_flatten_display_mode(FlattenDisplayMode::Original);
+                                cx.notify();
+                            })),
+                        ));
+                        if let Some(rid) = paired_rgt_id {
+                            items.push(make_item(
+                                "tctx-vol-paired-rgt",
+                                "View Paired RGT Volume",
+                                0xf59e0b,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.select_volume(rid);
+                                    cx.notify();
+                                })),
+                            ));
+                            items.push(make_item(
+                                "tctx-vol-unflat-interps",
+                                "Return All Interps → Original (Paired RGT)",
+                                0x34d399,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.transform_interps_via_active_rgt(Some(rid), true, true, cx);
+                                    cx.notify();
+                                })),
+                            ));
+                            items.push(make_item(
+                                "tctx-vol-inv-warp",
+                                "Inverse-Warp Cube → Original Z (New Vol)",
+                                TEXT_PRIMARY,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.unflatten_volume_via_paired_rgt(Some(vid), cx);
+                                    cx.notify();
+                                })),
+                            ));
+                        }
+                    }
+                    Some(seis_io::VolumeRole::RelativeGeologicTime) => {
+                        let paired_flat_id = self
+                            .volumes
+                            .paired_flattened_for(vid)
+                            .map(|e| e.meta.id);
+                        items.push(make_item(
+                            "tctx-rgt-orig",
+                            "Switch to Original (Unflattened)",
+                            0x38bdf8,
+                            Box::new(cx.listener(|this, _, _, cx| {
+                                this.tree_context_menu = None;
+                                this.set_flatten_display_mode(FlattenDisplayMode::Original);
+                                cx.notify();
+                            })),
+                        ));
+                        if let Some(fid) = paired_flat_id {
+                            items.push(make_item(
+                                "tctx-rgt-paired-flat",
+                                "View Paired Flattened Volume",
+                                0x34d399,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.select_volume(fid);
+                                    cx.notify();
+                                })),
+                            ));
+                        }
+                        items.push(make_item(
+                            "tctx-rgt-unflat-interps",
+                            "Return All Interps → Original (This RGT)",
+                            0x34d399,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.tree_context_menu = None;
+                                this.transform_interps_via_active_rgt(Some(vid), true, true, cx);
+                                cx.notify();
+                            })),
+                        ));
+                    }
+                    Some(seis_io::VolumeRole::SeismicRaw) => {
+                        if self.active_flattened_entry().is_some() {
+                            items.push(make_item(
+                                "tctx-raw-to-flat",
+                                "Switch to Flattened View",
+                                0x34d399,
+                                Box::new(cx.listener(|this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.set_flatten_display_mode(FlattenDisplayMode::Flattened);
+                                    cx.notify();
+                                })),
+                            ));
+                        }
+                    }
+                    Some(_) => {
+                        if self.active_rgt_entry().is_some() {
+                            items.push(make_item(
+                                "tctx-attr-unflat",
+                                "Unflatten Attribute via Paired RGT",
+                                0x34d399,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.tree_context_menu = None;
+                                    this.unflatten_volume_via_paired_rgt(Some(vid), cx);
+                                    cx.notify();
+                                })),
+                            ));
+                        }
+                    }
+                    None => {}
+                }
                 let is_proj_disk = self.volumes.get(vid).is_some_and(|e| {
                     matches!(
                         e.meta.backing,
@@ -3953,46 +5377,16 @@ impl SeisWorkstation {
     }
 }
 
-fn bulk_vis_bar(
-    tag: usize,
-    on_all: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_none: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
+fn accordion_body() -> gpui::Div {
     div()
+        .px(px(6.))
+        .py(px(6.))
+        .bg(c(0x0c1018))
+        .border_t_1()
+        .border_color(c(BORDER_SUBTLE))
         .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(4.))
-        .pb(px(1.))
-        .child(
-            div()
-                .id(("tbulk-all", tag))
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(3.))
-                .bg(c(BG_CONTROL))
-                .hover(|s| s.bg(c(BG_HOVER)))
-                .cursor_pointer()
-                .text_size(px(9.))
-                .text_color(c(TEXT_SECONDARY))
-                .on_mouse_down(MouseButton::Left, on_all)
-                .child("Show All"),
-        )
-        .child(
-            div()
-                .id(("tbulk-none", tag))
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(3.))
-                .bg(c(BG_CONTROL))
-                .hover(|s| s.bg(c(BG_HOVER)))
-                .cursor_pointer()
-                .text_size(px(9.))
-                .text_color(c(TEXT_SECONDARY))
-                .on_mouse_down(MouseButton::Left, on_none)
-                .child("Hide All"),
-        )
-        .into_any_element()
+        .flex_col()
+        .gap(px(3.5))
 }
 
 fn empty_tree_hint(msg: &'static str) -> AnyElement {
@@ -4006,15 +5400,17 @@ fn empty_tree_hint(msg: &'static str) -> AnyElement {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn tree_section_header(
+fn accordion_group_section(
     id: &'static str,
     ic: Icon,
     title: &'static str,
     count: impl Into<SharedString>,
     open: bool,
+    filtered: bool,
     accent: u32,
     compatible: bool,
     active_badge: Option<&'static str>,
+    master_checkbox: Option<AnyElement>,
     action: Option<(
         &'static str,
         &'static str,
@@ -4022,50 +5418,97 @@ fn tree_section_header(
     )>,
     on_toggle: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Div {
+    let mut left_group = div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .overflow_hidden()
+        .child(
+            div()
+                .w(px(2.5))
+                .h(px(14.))
+                .rounded(px(2.))
+                .flex_shrink_0()
+                .bg(if open && compatible {
+                    c(accent)
+                } else if compatible {
+                    rgba((accent << 8) | 0x44)
+                } else {
+                    c(0x252e3f)
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(if open { c(TEXT_PRIMARY) } else { c(TEXT_MUTED) })
+                .child(if open { "▾" } else { "▸" }),
+        );
+
+    if let Some(cb) = master_checkbox {
+        left_group = left_group.child(cb);
+    }
+
+    left_group = left_group
+        .child(icon(
+            ic,
+            12.5,
+            if compatible { accent } else { TEXT_MUTED },
+        ))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if compatible {
+                    if open {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    }
+                } else {
+                    c(TEXT_MUTED)
+                })
+                .child(title),
+        )
+        .child(
+            div()
+                .px(px(4.5))
+                .py(px(0.5))
+                .rounded(px(4.))
+                .bg(if filtered {
+                    rgba((accent << 8) | 0x2e)
+                } else {
+                    c(0x0f141e)
+                })
+                .flex_shrink_0()
+                .text_size(px(9.5))
+                .font_weight(if filtered {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if filtered { c(accent) } else { c(TEXT_MUTED) })
+                .child(count.into()),
+        );
+
     let mut header_row = div()
         .id(id)
+        .px(px(7.))
+        .py(px(6.))
+        .bg(if open && compatible {
+            c(0x141b28)
+        } else if compatible {
+            c(BG_CARD)
+        } else {
+            c(0x0d1119)
+        })
+        .hover(|st| st.bg(c(BG_HOVER)))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(4.))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_toggle)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(c(TEXT_MUTED))
-                        .child(if open { "▾" } else { "▸" }),
-                )
-                .child(icon(
-                    ic,
-                    13.0,
-                    if compatible { accent } else { TEXT_MUTED },
-                ))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if compatible {
-                            c(TEXT_SECONDARY)
-                        } else {
-                            c(TEXT_MUTED)
-                        })
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .bg(c(0x0f141e))
-                        .text_size(px(10.))
-                        .text_color(c(TEXT_MUTED))
-                        .child(count.into()),
-                ),
-        );
+        .child(left_group);
 
     if !compatible {
         if let Some(badge) = active_badge {
@@ -4077,7 +5520,8 @@ fn tree_section_header(
                     .bg(c(0x161c28))
                     .border_1()
                     .border_color(c(0x252e3f))
-                    .text_size(px(9.))
+                    .flex_shrink_0()
+                    .text_size(px(8.5))
                     .text_color(c(TEXT_MUTED))
                     .child(format!("N/A in {badge}")),
             );
@@ -4086,13 +5530,14 @@ fn tree_section_header(
         header_row = header_row.child(
             div()
                 .id(act_id)
-                .px(px(6.))
+                .px(px(5.5))
                 .py(px(1.5))
                 .rounded(px(4.))
                 .bg(c(BG_CONTROL))
                 .hover(|st| st.bg(c(ACCENT_BLUE)))
                 .cursor_pointer()
-                .text_size(px(10.))
+                .flex_shrink_0()
+                .text_size(px(9.5))
                 .text_color(c(TEXT_PRIMARY))
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     act_cb(ev, window, cx);
@@ -4104,12 +5549,15 @@ fn tree_section_header(
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .p(px(9.))
-        .rounded(px(9.))
+        .rounded(px(7.))
+        .overflow_hidden()
         .bg(if compatible { c(BG_CARD) } else { c(0x0d1119) })
         .border_1()
-        .border_color(c(BORDER_SUBTLE))
+        .border_color(if open && compatible {
+            rgba((accent << 8) | 0x48)
+        } else {
+            c(BORDER_SUBTLE)
+        })
         .child(header_row)
 }
 
@@ -4176,4 +5624,28 @@ fn pin_btn(
             if pinned { ACCENT_HORIZON } else { TEXT_MUTED },
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_state_classifies_empty_partial_and_full_selections() {
+        assert_eq!(CheckState::from_counts(0, 0), CheckState::Unchecked);
+        assert_eq!(CheckState::from_counts(0, 5), CheckState::Unchecked);
+        assert_eq!(CheckState::from_counts(2, 5), CheckState::Partial);
+        assert_eq!(CheckState::from_counts(5, 5), CheckState::Checked);
+    }
+
+    #[test]
+    fn all_tree_groups_have_unique_search_placeholders() {
+        let mut seen = std::collections::HashSet::new();
+        for g in TreeGroup::ALL {
+            let ph = g.search_placeholder();
+            assert!(!ph.is_empty());
+            assert!(seen.insert(ph), "duplicate placeholder: {ph}");
+        }
+        assert_eq!(seen.len(), TreeGroup::ALL.len());
+    }
 }

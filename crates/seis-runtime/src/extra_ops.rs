@@ -845,10 +845,7 @@ impl Operator for VerifyRgtOracleOperator {
     }
 
     fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
-        let _ = req;
-        if ws.volume_by_role(VolumeRole::RelativeGeologicTime).is_none()
-            && !req.inputs.contains_key("rgt")
-        {
+        if !req.inputs.contains_key("rgt") && ws.paired_rgt_for(ws.active_volume_id).is_none() {
             return Err(OpError::MissingInput("No RGT volume registered".into()));
         }
         Ok(())
@@ -861,7 +858,12 @@ impl Operator for VerifyRgtOracleOperator {
         ctx: &ExecContext,
     ) -> Result<WorkspaceDelta, OpError> {
         let t0 = Instant::now();
-        let entry = resolve_input_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?;
+        let entry = if req.inputs.contains_key("rgt") {
+            resolve_input_volume(req, ws, "rgt", Some(VolumeRole::RelativeGeologicTime))?
+        } else {
+            ws.paired_rgt_for(ws.active_volume_id)
+                .ok_or_else(|| OpError::MissingInput("No RGT volume registered".into()))?
+        };
         let rep = run_with_atomic_bridge(ctx, "Verifying RGT Oracle", |cb, pu| {
             verify_rgt_oracle_store(entry.store.as_ref(), &ws.horizons, Some(cb), Some(pu))
         })?;

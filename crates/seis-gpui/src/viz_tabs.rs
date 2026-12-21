@@ -744,8 +744,15 @@ impl SeisWorkstation {
                 let mut frame_changed = false;
 
                 if let Some(cam) = tab.camera.clone() {
-                    self.camera = cam;
-                    frame_changed = true;
+                    let cam_diff = (self.camera.yaw - cam.yaw).abs() > 1e-6
+                        || (self.camera.pitch - cam.pitch).abs() > 1e-6
+                        || (self.camera.distance - cam.distance).abs() > 1e-6
+                        || (self.camera.target - cam.target).length_squared() > 1e-10
+                        || (self.camera.fov_y_rad - cam.fov_y_rad).abs() > 1e-6;
+                    if cam_diff {
+                        self.camera = cam;
+                        frame_changed = true;
+                    }
                 }
 
                 if self.show_inline != tab.vis.show_inline {
@@ -981,7 +988,8 @@ impl SeisWorkstation {
             self.point_sets.len(),
             &curve_counts,
         );
-        let tab = VizWindow::new_3d(id, seq, vis);
+        let mut tab = VizWindow::new_3d(id, seq, vis);
+        tab.camera = Some(self.camera.clone());
         let name = tab.title.clone();
         if !self.viz_tabs.is_empty() {
             self.secondary_viz_tab = Some(self.active_viz_tab);
@@ -2137,12 +2145,7 @@ impl SeisWorkstation {
             return div().flex_1().into_any_element();
         };
         match kind {
-            VizWindowKind::Scene3D => {
-                if tab_idx == self.active_viz_tab {
-                    self.apply_tab_to_runtime(tab_idx);
-                }
-                self.render_viewport_3d(tab_idx, window, cx)
-            }
+            VizWindowKind::Scene3D => self.render_viewport_3d(tab_idx, window, cx),
             VizWindowKind::Section2D | VizWindowKind::Map2D => {
                 self.render_view_2d(tab_idx, window, cx)
             }
