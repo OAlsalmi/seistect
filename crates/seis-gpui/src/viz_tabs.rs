@@ -545,7 +545,12 @@ pub struct VizWindow {
     #[serde(default)]
     pub section_arbitrary_line: bool,
     pub map_mode: Map2DMode,
-    /// Optional pinned horizon index for this 2D Surface / Map window (`None` = follow active/first visible).
+    /// When `true`, this tab is a dedicated 2D Surface Viewer restricted strictly to gridded
+    /// horizon surfaces (no faults, geobodies, 3D structure ROI overlays, wells, points, polygons,
+    /// or Z-Slice background).
+    #[serde(default)]
+    pub surface_only: bool,
+    /// Optional pinned horizon index for this 2D Surface / Map window (`None` = follow checked gridded surface).
     #[serde(default)]
     pub map_horizon_idx: Option<usize>,
     /// Enable directional shaded relief (OpendTect / GMT / QGIS hillshade) on 2D surface maps.
@@ -640,6 +645,7 @@ impl VizWindow {
             section_well_composite: false,
             section_arbitrary_line: false,
             map_mode: Map2DMode::ZSlice,
+            surface_only: false,
             map_horizon_idx: None,
             map_shaded_relief: true,
             map_sun_azimuth_deg: 315.0,
@@ -692,6 +698,26 @@ impl VizWindow {
         w
     }
 
+    /// Returns `true` when this tab acts as a dedicated 2D Surface Viewer (gridded surfaces only).
+    pub fn is_surface_viewer(&self) -> bool {
+        self.kind == VizWindowKind::Map2D && (self.surface_only || self.map_mode.is_surface_mode())
+    }
+
+    /// Window-instance-aware Object Tree compatibility (a dedicated 2D Surface Viewer ONLY
+    /// supports gridded `HorizonSurface` objects and rejects faults, geobodies, wells, points,
+    /// polygons, and Z-slices).
+    pub fn supports_object(&self, obj: TreeObjectKind) -> DisplaySupport {
+        if self.is_surface_viewer() {
+            if obj == TreeObjectKind::HorizonSurface {
+                DisplaySupport::MultiToggle
+            } else {
+                DisplaySupport::Unsupported
+            }
+        } else {
+            self.kind.supports(obj)
+        }
+    }
+
     pub fn new_surface_map(
         id: u64,
         seq: usize,
@@ -706,8 +732,9 @@ impl VizWindow {
         let mut w = Self::base(id, VizWindowKind::Map2D, title, vis);
         w.section_axis = SliceAxis::ZSlice;
         w.map_mode = Map2DMode::HorizonStructure;
+        w.surface_only = true;
         w.map_horizon_idx = horizon_idx;
-        w.map_show_closures = true;
+        w.map_show_closures = false;
         w.fit_aspect_2d = true;
         w
     }
@@ -1122,25 +1149,24 @@ impl SeisWorkstation {
         self.status_msg = format!("Opened new {name}");
     }
 
-    /// Open a dedicated 2D Surface Viewer (shaded-relief structural map + high-contrast contours)
-    /// focused on `horizon_idx` (or the active/first picked horizon).
+    /// Open a dedicated 2D Surface Viewer (gridded surfaces ONLY — no faults, geobodies, wells,
+    /// polygons, point sets, or 3D structure overlays).
+    /// When `horizon_idx` is `None`, opens cleanly with NO default surface checked until the user
+    /// selects a gridded surface in the Project Tree or `Surface ▾` picker.
     pub fn add_surface_map_tab(&mut self, horizon_idx: Option<usize>) {
         self.sync_runtime_into_active_tab();
-        let resolved_idx = horizon_idx
-            .filter(|&i| i < self.horizons.len())
-            .or_else(|| {
-                (self.active_horizon < self.horizons.len()
-                    && self.horizon_cached_stats(self.active_horizon).0 >= 4)
-                    .then_some(self.active_horizon)
-            })
-            .or_else(|| {
-                (0..self.horizons.len())
-                    .find(|&i| self.horizons[i].visible && self.horizon_cached_stats(i).0 >= 4)
-            })
-            .or_else(|| {
-                (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4)
-            })
-            .or_else(|| (!self.horizons.is_empty()).then_some(0));
+        let resolved_idx = match horizon_idx {
+            Some(i) if i < self.horizons.len() && self.horizon_is_gridded_surface(i) => Some(i),
+            Some(i) if i < self.horizons.len() => {
+                let hname = self.horizons[i].name.clone();
+                self.push_toast(
+                    crate::state::ToastLevel::Warning,
+                    format!("'{hname}' is not a gridded surface yet — track or grid it first"),
+                );
+                None
+            }
+            _ => None,
+        };
 
         if let Some(hi) = resolved_idx {
             self.active_horizon = hi;
@@ -1152,7 +1178,16 @@ impl SeisWorkstation {
         let id = self.next_viz_tab_id;
         self.next_viz_tab_id += 1;
         let seq = id as usize;
-        let mut vis = self.make_default_window_vis();
+        // Start with clean blank visibility: ONLY an explicitly requested gridded surface is checked.
+        let curve_counts: Vec<usize> = self.wells.iter().map(|w| w.logs.len()).collect();
+        let mut vis = WindowVisibility::new_empty_3d(
+            self.horizons.len(),
+            self.faults.len(),
+            self.point_sets.len(),
+            &curve_counts,
+        );
+        vis.polygons = vec![false; self.polygons.len()];
+        vis.geobodies = vec![false; self.geobodies.len()];
         if let Some(hi) = resolved_idx {
             if hi >= vis.horizons.len() {
                 vis.horizons.resize(hi + 1, false);
@@ -1170,7 +1205,11 @@ impl SeisWorkstation {
         self.apply_tab_to_runtime(self.active_viz_tab);
         self.map_attr_cache_key = None;
         self.dirty_section_2d = true;
-        self.status_msg = format!("Opened {name} (Shaded Relief + Contours)");
+        self.status_msg = if resolved_idx.is_some() {
+            format!("Opened {name} (Gridded Surface Viewer)")
+        } else {
+            format!("Opened {name} — check a gridded surface in Project Tree → Surfaces")
+        };
     }
 
     /// Focus an already-open tab compatible with `obj`, or open the preferred window type for it.
@@ -2544,6 +2583,49 @@ mod tests {
         assert!(vis.wells.iter().all(|&v| !v));
         assert!(vis.geobodies.iter().all(|&v| !v));
         assert!(vis.extra_slices.is_empty());
+    }
+
+    #[test]
+    fn surface_viewer_only_supports_gridded_surfaces_and_starts_without_default_surface() {
+        let vis = WindowVisibility::new_empty_3d(3, 2, 1, &[4]);
+        let tab = VizWindow::new_surface_map(7, 1, None, None, vis);
+        assert!(tab.is_surface_viewer());
+        assert!(tab.surface_only);
+        assert_eq!(tab.map_horizon_idx, None);
+        assert!(!tab.map_show_closures);
+        assert!(tab.vis.horizons.iter().all(|&v| !v));
+        assert!(tab.vis.faults.iter().all(|&v| !v));
+        assert!(tab.vis.geobodies.iter().all(|&v| !v));
+        assert!(!tab.vis.show_zslice);
+
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::HorizonSurface),
+            DisplaySupport::MultiToggle
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::FaultSurface),
+            DisplaySupport::Unsupported
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::Geobody),
+            DisplaySupport::Unsupported
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::WellTrajectory),
+            DisplaySupport::Unsupported
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::PointSet),
+            DisplaySupport::Unsupported
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::Polygon),
+            DisplaySupport::Unsupported
+        );
+        assert_eq!(
+            tab.supports_object(TreeObjectKind::SeismicZSlice),
+            DisplaySupport::Unsupported
+        );
     }
 
     #[test]

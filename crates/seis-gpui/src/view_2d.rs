@@ -44,6 +44,14 @@ impl SeisWorkstation {
             .viz_tabs
             .get(tab_idx)
             .is_some_and(|t| t.kind == crate::viz_tabs::VizWindowKind::Map2D);
+        let is_surface_viewer = self
+            .viz_tabs
+            .get(tab_idx)
+            .is_some_and(|t| t.is_surface_viewer());
+        let surface_only = self
+            .viz_tabs
+            .get(tab_idx)
+            .is_some_and(|t| t.surface_only);
         let (
             tab_id,
             axis,
@@ -272,22 +280,32 @@ impl SeisWorkstation {
         let mut left_controls = div().flex().items_center().gap(px(4.));
         if is_map {
             left_controls = left_controls.child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON));
-            for (mi, m) in [
-                Map2DMode::ZSlice,
-                Map2DMode::HorizonStructure,
-                Map2DMode::HorizonDip,
-                Map2DMode::HorizonAzimuth,
-                Map2DMode::HorizonCurvature,
-                Map2DMode::HorizonRms,
-                Map2DMode::HorizonAmplitude,
-                Map2DMode::Isopach,
-                Map2DMode::StratalRgt,
-                Map2DMode::SpectralRgb,
-                Map2DMode::HorizonProbeRgb,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let mode_list: &[Map2DMode] = if surface_only {
+                &[
+                    Map2DMode::HorizonStructure,
+                    Map2DMode::HorizonDip,
+                    Map2DMode::HorizonAzimuth,
+                    Map2DMode::HorizonCurvature,
+                    Map2DMode::HorizonRms,
+                    Map2DMode::HorizonAmplitude,
+                    Map2DMode::Isopach,
+                ]
+            } else {
+                &[
+                    Map2DMode::ZSlice,
+                    Map2DMode::HorizonStructure,
+                    Map2DMode::HorizonDip,
+                    Map2DMode::HorizonAzimuth,
+                    Map2DMode::HorizonCurvature,
+                    Map2DMode::HorizonRms,
+                    Map2DMode::HorizonAmplitude,
+                    Map2DMode::Isopach,
+                    Map2DMode::StratalRgt,
+                    Map2DMode::SpectralRgb,
+                    Map2DMode::HorizonProbeRgb,
+                ]
+            };
+            for (mi, &m) in mode_list.iter().enumerate() {
                 let active = map_mode == m;
                 left_controls = left_controls.child(
                     div()
@@ -1106,19 +1124,24 @@ impl SeisWorkstation {
                                         cx.stop_propagation();
                                         this.focus_viz_tab(tab_idx);
                                         let picked: Vec<usize> = (0..this.horizons.len())
-                                            .filter(|&i| this.horizon_cached_stats(i).0 >= 4)
+                                            .filter(|&i| this.horizon_is_gridded_surface(i))
                                             .collect();
                                         if !picked.is_empty() {
-                                            let cur = this
+                                            let next_h = match this
                                                 .resolve_map_horizon_idx(tab_idx)
                                                 .and_then(|ci| picked.iter().position(|&x| x == ci))
-                                                .unwrap_or(0);
-                                            let next_h = picked[(cur + 1) % picked.len()];
+                                            {
+                                                Some(cur) => picked[(cur + 1) % picked.len()],
+                                                None => picked[0],
+                                            };
                                             let next_name = this.horizons[next_h].name.clone();
                                             this.active_horizon = next_h;
                                             if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                if tab.is_surface_viewer() {
+                                                    tab.vis.horizons.fill(false);
+                                                }
                                                 tab.map_horizon_idx = Some(next_h);
-                                                if tab.map_mode.is_surface_mode() {
+                                                if tab.is_surface_viewer() {
                                                     tab.title = format!("2D Surface: {next_name}");
                                                 }
                                                 if next_h >= tab.vis.horizons.len() {
@@ -1130,6 +1153,8 @@ impl SeisWorkstation {
                                             if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
                                                 c.map_attr_cache_key = None;
                                             }
+                                        } else {
+                                            this.status_msg = "No gridded surfaces available — track or grid a horizon first".into();
                                         }
                                         cx.notify();
                                     }),
@@ -1332,25 +1357,27 @@ impl SeisWorkstation {
                                     }),
                                 ),
                             )
-                            .child(
-                                pill(
-                                    ("mbar-closures", tab_id),
-                                    map_show_closures,
-                                    0x38e2f5,
-                                    "Closures".to_string(),
+                            .when(!is_surface_viewer, |row| {
+                                row.child(
+                                    pill(
+                                        ("mbar-closures", tab_id),
+                                        map_show_closures,
+                                        0x38e2f5,
+                                        "Closures".to_string(),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_viz_tab(tab_idx);
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                tab.map_show_closures = !tab.map_show_closures;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.focus_viz_tab(tab_idx);
-                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
-                                            tab.map_show_closures = !tab.map_show_closures;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
+                            })
                             .child(
                                 pill(
                                     ("mbar-grid", tab_id),
@@ -1406,7 +1433,7 @@ impl SeisWorkstation {
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.focus_viz_tab(tab_idx);
-                                            const CYCLE: [Map2DMode; 8] = [
+                                            const CYCLE_ALL: [Map2DMode; 8] = [
                                                 Map2DMode::HorizonRms,
                                                 Map2DMode::HorizonAmplitude,
                                                 Map2DMode::HorizonDip,
@@ -1416,17 +1443,30 @@ impl SeisWorkstation {
                                                 Map2DMode::StratalRgt,
                                                 Map2DMode::ZSlice,
                                             ];
+                                            const CYCLE_SURFACE: [Map2DMode; 6] = [
+                                                Map2DMode::HorizonRms,
+                                                Map2DMode::HorizonAmplitude,
+                                                Map2DMode::HorizonDip,
+                                                Map2DMode::HorizonCurvature,
+                                                Map2DMode::HorizonStructure,
+                                                Map2DMode::Isopach,
+                                            ];
                                             if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                let cycle: &[Map2DMode] = if tab.is_surface_viewer() {
+                                                    &CYCLE_SURFACE
+                                                } else {
+                                                    &CYCLE_ALL
+                                                };
                                                 let cur = tab.swipe_compare_map_mode.unwrap_or_else(
                                                     || default_swipe_map_mode(tab.map_mode),
                                                 );
-                                                let start = CYCLE
+                                                let start = cycle
                                                     .iter()
                                                     .position(|&m| m == cur)
                                                     .unwrap_or(0);
-                                                let mut next = CYCLE[(start + 1) % CYCLE.len()];
+                                                let mut next = cycle[(start + 1) % cycle.len()];
                                                 if next == tab.map_mode {
-                                                    next = CYCLE[(start + 2) % CYCLE.len()];
+                                                    next = cycle[(start + 2) % cycle.len()];
                                                 }
                                                 tab.swipe_compare_map_mode = Some(next);
                                                 let tid = tab.id;
@@ -1584,8 +1624,8 @@ impl SeisWorkstation {
                     let vis = tab_vis
                         .as_ref()
                         .and_then(|v| v.horizons.get(h_i).copied())
-                        .unwrap_or(self.horizons[h_i].visible);
-                    if !vis || self.horizon_cached_stats(h_i).0 < 4 {
+                        .unwrap_or(false);
+                    if !vis || !self.horizon_is_gridded_surface(h_i) {
                         continue;
                     }
                     let h_col = rgba_f32_to_hex(self.horizons[h_i].color);
@@ -1608,6 +1648,7 @@ impl SeisWorkstation {
             }
 
             if is_map
+                && !is_surface_viewer
                 && map_show_closures
                 && let Some(prim_hi) = primary_map_h_idx
             {
@@ -1677,7 +1718,7 @@ impl SeisWorkstation {
         let mut fault_heave_polys: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
         let mut fault_nodes: Vec<(u32, bool, f32, f32)> = Vec::new();
         let mut fault_labels: Vec<(u32, bool, f32, f32, String)> = Vec::new();
-        if show_overlays && !well_composite && !arbitrary_line {
+        if show_overlays && !well_composite && !arbitrary_line && !is_surface_viewer {
             let active_hor = primary_map_h_idx
                 .or_else(|| (self.active_horizon < self.horizons.len()).then_some(self.active_horizon))
                 .and_then(|i| self.horizons.get(i));
@@ -1789,7 +1830,7 @@ impl SeisWorkstation {
         let mut well_paths: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
         let mut map_well_pins: Vec<(u32, f32, f32, String)> = Vec::new();
         let mut point_markers: Vec<(u32, f32, f32)> = Vec::new();
-        if show_overlays && !well_composite {
+        if show_overlays && !well_composite && !is_surface_viewer {
             for (w_i, w) in self.wells.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -1866,7 +1907,7 @@ impl SeisWorkstation {
         // Precompute sliced 2D Geobody footprints (Salt Diapirs, Gas Shows, Chimneys, Channels)
         // obeying live `HighlightState` spotlighting & dimming so 3D bodies appear crisply in 2D!
         let mut geobody_2d_cells: Vec<(u32, u8, f32, f32, Vec<(f32, f32)>)> = Vec::new();
-        if show_overlays && !well_composite {
+        if show_overlays && !well_composite && !is_surface_viewer {
             let spotlight = self.highlight.is_spotlight_active();
             let (u_den, v_den) = match axis {
                 SliceAxis::Inline => (n_xl_m1, n_z_m1),
@@ -1916,7 +1957,7 @@ impl SeisWorkstation {
         // Precompute 2D ROI boxes & floating callout badges for all visible GeologicalStructures
         let mut structure_2d_boxes: Vec<(u32, bool, u8, f32, f32, f32, f32)> = Vec::new();
         let mut structure_2d_badges: Vec<(usize, String, String, u32, bool, f32, f32)> = Vec::new();
-        if show_overlays && !well_composite {
+        if show_overlays && !well_composite && !is_surface_viewer {
             let spotlight = self.highlight.is_spotlight_active();
             for st in &self.structures {
                 if !st.visible || st.status == seis_interp::StructureStatus::Archived {
@@ -1992,7 +2033,7 @@ impl SeisWorkstation {
         // Precompute visible Polygon3D overlays (all polygons projected in plan-view on Map/ZSlice,
         // or vertices near the current Inline/Crossline section).
         let mut polygon_overlays: Vec<(u32, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
-        if show_overlays && !well_composite {
+        if show_overlays && !well_composite && !is_surface_viewer {
             for (p_i, poly) in self.polygons.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -2032,7 +2073,7 @@ impl SeisWorkstation {
 
         // Precompute 2D projection of the selected surface-interpretation grid region
         let grid_box_uv: Option<(f32, f32, f32, f32, usize, usize)> = if !well_composite
-            && (self.show_interp_grid_box
+            && ((!is_surface_viewer && self.show_interp_grid_box)
                 || self.interaction_mode == InteractionMode::SelectInterpGrid)
         {
             let r = self
@@ -4784,6 +4825,7 @@ impl SeisWorkstation {
                 ColormapPreset::Viridis | ColormapPreset::Grayscale | ColormapPreset::Coherence
             ),
         };
+        let is_surf_only = tab.is_surface_viewer();
         let style = seis_agent::CartographicMapStyle {
             colormap: cmap,
             reverse_colormap,
@@ -4799,9 +4841,9 @@ impl SeisWorkstation {
             contour_interval_phys: self.contour_interval,
             banded_contours: tab.map_banded_contours,
             light_contour_ink: light_ink,
-            show_faults: tab.section_overlays,
-            show_closures: tab.section_overlays && tab.map_show_closures,
-            show_wells: tab.section_overlays,
+            show_faults: !is_surf_only && tab.section_overlays,
+            show_closures: !is_surf_only && tab.section_overlays && tab.map_show_closures,
+            show_wells: !is_surf_only && tab.section_overlays,
             show_graticule: tab.map_show_graticule,
             max_fault_tear_samples: max_tear,
             max_dim: 1024,
@@ -4819,29 +4861,27 @@ impl SeisWorkstation {
         )
     }
 
-    /// Resolve the target horizon index for a 2D Map / Surface Viewer tab (honors pinned
-    /// `tab.map_horizon_idx` first, then active/checked picked horizon).
+    /// Resolve the active gridded surface index for a 2D Map / Surface Viewer tab.
+    /// Strictly honors this tab's Project Tree checkboxes (`tab.vis.horizons`) AND requires the
+    /// horizon to be an actual 2D gridded surface (`horizon_is_gridded_surface`) — NEVER forces a
+    /// silent default surface when nothing is checked!
     pub fn resolve_map_horizon_idx(&self, tab_idx: usize) -> Option<usize> {
-        let tab = self.viz_tabs.get(tab_idx);
-        if let Some(hi) = tab.and_then(|t| t.map_horizon_idx)
+        let tab = self.viz_tabs.get(tab_idx)?;
+        let is_checked = |i: usize| tab.vis.horizons.get(i).copied().unwrap_or(false);
+        if let Some(hi) = tab.map_horizon_idx
             && hi < self.horizons.len()
-            && self.horizon_cached_stats(hi).0 >= 4
+            && is_checked(hi)
+            && self.horizon_is_gridded_surface(hi)
         {
             return Some(hi);
         }
-        let is_checked = |i: usize| {
-            tab.and_then(|t| t.vis.horizons.get(i).copied())
-                .unwrap_or_else(|| self.horizons.get(i).is_some_and(|h| h.visible))
-        };
         if self.active_horizon < self.horizons.len()
             && is_checked(self.active_horizon)
-            && self.horizon_cached_stats(self.active_horizon).0 >= 4
+            && self.horizon_is_gridded_surface(self.active_horizon)
         {
             return Some(self.active_horizon);
         }
-        (0..self.horizons.len())
-            .find(|&i| is_checked(i) && self.horizon_cached_stats(i).0 >= 4)
-            .or_else(|| (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4))
+        (0..self.horizons.len()).find(|&i| is_checked(i) && self.horizon_is_gridded_surface(i))
     }
 
     /// Bounded-RAM `64x64` column-streaming horizon attribute extraction (Amplitude / RMS Window)
@@ -4968,9 +5008,40 @@ impl SeisWorkstation {
             Map2DMode::HorizonAzimuth => 9u8,
             Map2DMode::HorizonCurvature => 10u8,
         };
-        let target_h_idx = self
-            .resolve_map_horizon_idx(tab_idx)
-            .unwrap_or(self.active_horizon);
+        let target_h_opt = self.resolve_map_horizon_idx(tab_idx);
+        let is_active_tab = self.active_viz_window().is_some_and(|t| t.id == tab_id);
+        let needs_single_surface = matches!(
+            mode,
+            Map2DMode::HorizonStructure
+                | Map2DMode::HorizonDip
+                | Map2DMode::HorizonAzimuth
+                | Map2DMode::HorizonCurvature
+                | Map2DMode::HorizonRms
+                | Map2DMode::HorizonAmplitude
+        );
+        if needs_single_surface && target_h_opt.is_none() {
+            let has_any_gridded = (0..self.horizons.len()).any(|i| self.horizon_is_gridded_surface(i));
+            let msg = if has_any_gridded {
+                "No gridded surface selected — check a gridded surface in Project Tree → Surfaces (or pick via Surface ▾)".to_string()
+            } else {
+                "No gridded surfaces available yet — track or grid a horizon surface first".to_string()
+            };
+            let cache = self.tab_cache_mut(tab_id);
+            if let Some(old) = cache.map_attr_image.take() {
+                window.drop_image(old).ok();
+            }
+            cache.map_attr_cache_key = None;
+            cache.map_attr_values = None;
+            cache.map_attr_summary = msg.clone();
+            if is_active_tab {
+                self.map_attr_image = None;
+                self.map_attr_cache_key = None;
+                self.map_attr_values = None;
+                self.map_attr_summary = msg;
+            }
+            return None;
+        }
+        let target_h_idx = target_h_opt.unwrap_or(usize::MAX);
         let (shaded_relief, sun_az, sun_el, relief_str, banded, custom_cmap) = self
             .viz_tabs
             .get(tab_idx)
@@ -4991,8 +5062,15 @@ impl SeisWorkstation {
             0u64
         };
         let hor_rev: u64 = (0..self.horizons.len()).fold(0u64, |acc, i| {
+            let checked = self
+                .viz_tabs
+                .get(tab_idx)
+                .and_then(|t| t.vis.horizons.get(i).copied())
+                .unwrap_or(false) as u64;
             acc.wrapping_mul(131)
                 .wrapping_add(self.horizon_cached_stats(i).0 as u64)
+                .wrapping_mul(31)
+                .wrapping_add(checked)
         });
         let mut style_hash = hor_rev;
         style_hash = style_hash.wrapping_mul(131).wrapping_add(shaded_relief as u64);
@@ -5025,7 +5103,6 @@ impl SeisWorkstation {
             mode_tag,
             extra_hash,
         );
-        let is_active_tab = self.active_viz_window().is_some_and(|t| t.id == tab_id);
         if let Some(cache) = self.tab_caches.get(&tab_id)
             && cache.map_attr_cache_key == Some(key)
             && let Some(ref img) = cache.map_attr_image
@@ -5338,15 +5415,38 @@ impl SeisWorkstation {
                 self.extract_horizon_attribute_streaming(&h, HorizonAttrMode::Amplitude)
             }
             Map2DMode::Isopach => {
-                if self.horizons.len() < 2 {
-                    let msg = "Isopach requires >= 2 horizons".to_string();
-                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                let checked_gridded: Vec<usize> = (0..self.horizons.len())
+                    .filter(|&i| {
+                        self.viz_tabs
+                            .get(tab_idx)
+                            .and_then(|t| t.vis.horizons.get(i).copied())
+                            .unwrap_or(false)
+                            && self.horizon_is_gridded_surface(i)
+                    })
+                    .collect();
+                if checked_gridded.len() < 2 {
+                    let msg = "Check 2 gridded surfaces in Project Tree → Surfaces for Isopach"
+                        .to_string();
+                    let cache = self.tab_cache_mut(tab_id);
+                    if let Some(old) = cache.map_attr_image.take() {
+                        window.drop_image(old).ok();
+                    }
+                    cache.map_attr_cache_key = None;
+                    cache.map_attr_values = None;
+                    cache.map_attr_summary = msg.clone();
                     if is_active_tab {
+                        self.map_attr_image = None;
+                        self.map_attr_cache_key = None;
+                        self.map_attr_values = None;
                         self.map_attr_summary = msg;
                     }
                     return None;
                 }
-                let (m, crossings) = compute_isopach(&self.horizons[0], &self.horizons[1], &survey);
+                let (m, crossings) = compute_isopach(
+                    &self.horizons[checked_gridded[0]],
+                    &self.horizons[checked_gridded[1]],
+                    &survey,
+                );
                 isopach_summary = Some(format!(
                     "{} · mean {:.1} {} ({crossings} cross)",
                     m.name, m.mean, m.unit
@@ -5671,12 +5771,13 @@ impl SeisWorkstation {
                 .filter(|&m| m != primary_map_mode)
                 .unwrap_or_else(|| default_swipe_map_mode(primary_map_mode));
             if cmp_mode == Map2DMode::ZSlice {
+                if self.viz_tabs.get(tab_idx).is_some_and(|t| t.is_surface_viewer()) {
+                    return None;
+                }
                 let ri = self.ensure_section_2d_image_for(SliceAxis::ZSlice, window, cx)?;
                 return Some((ri, "Z-Slice".to_string()));
             }
-            let target_h_idx = self
-                .resolve_map_horizon_idx(tab_idx)
-                .unwrap_or(self.active_horizon);
+            let target_h_idx = self.resolve_map_horizon_idx(tab_idx)?;
             let (shaded_relief, sun_az, sun_el, relief_str) = self
                 .viz_tabs
                 .get(tab_idx)
@@ -5741,10 +5842,24 @@ impl SeisWorkstation {
                     self.extract_horizon_attribute_streaming(&hor, HorizonAttrMode::Amplitude)
                 }
                 Map2DMode::Isopach => {
-                    if self.horizons.len() < 2 {
+                    let checked_gridded: Vec<usize> = (0..self.horizons.len())
+                        .filter(|&i| {
+                            self.viz_tabs
+                                .get(tab_idx)
+                                .and_then(|t| t.vis.horizons.get(i).copied())
+                                .unwrap_or(false)
+                                && self.horizon_is_gridded_surface(i)
+                        })
+                        .collect();
+                    if checked_gridded.len() < 2 {
                         return None;
                     }
-                    compute_isopach(&self.horizons[0], &self.horizons[1], &survey).0
+                    compute_isopach(
+                        &self.horizons[checked_gridded[0]],
+                        &self.horizons[checked_gridded[1]],
+                        &survey,
+                    )
+                    .0
                 }
                 Map2DMode::StratalRgt => {
                     if let Some(flat_e) = self.active_flattened_entry().cloned() {

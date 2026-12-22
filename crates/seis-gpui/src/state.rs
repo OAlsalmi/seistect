@@ -1248,6 +1248,16 @@ impl SeisWorkstation {
     /// Fast cached `(pick_count, z_bounds)` for horizon `h_idx` so 60 FPS UI repaints (object
     /// tree, inspector, contour spacing, contour warm-up) never re-scan multi-million-cell
     /// `z_grid`s on every mouse move or orbit frame.
+    pub fn horizon_is_gridded_surface(&self, h_idx: usize) -> bool {
+        let Some(h) = self.horizons.get(h_idx) else {
+            return false;
+        };
+        if self.horizon_cached_stats(h_idx).0 < 4 {
+            return false;
+        }
+        h.is_gridded_surface()
+    }
+
     pub fn horizon_cached_stats(&self, h_idx: usize) -> (usize, Option<(f32, f32)>) {
         let Some(h) = self.horizons.get(h_idx) else {
             return (0, None);

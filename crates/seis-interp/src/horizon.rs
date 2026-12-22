@@ -420,6 +420,54 @@ impl Horizon3D {
         self.seeds.clear();
     }
 
+    /// Returns `true` only when this horizon represents an actual 2D gridded or tracked surface
+    /// (at least 4 finite picks spanning multiple inlines AND crosslines, and not solely sparse
+    /// ungridded manual seed clicks).
+    pub fn is_gridded_surface(&self) -> bool {
+        let total = self.n_il.saturating_mul(self.n_xl);
+        if total < 4 || self.z_grid.len() < total {
+            return false;
+        }
+        let has_prov = self.provenance_grid.len() == total;
+        let mut finite_cnt = 0usize;
+        let mut non_seed_prov_cnt = 0usize;
+        let mut il_min = usize::MAX;
+        let mut il_max = 0usize;
+        let mut xl_min = usize::MAX;
+        let mut xl_max = 0usize;
+        for il in 0..self.n_il {
+            let row = il * self.n_xl;
+            for xl in 0..self.n_xl {
+                let idx = row + xl;
+                if self.z_grid[idx].is_finite() {
+                    finite_cnt += 1;
+                    il_min = il_min.min(il);
+                    il_max = il_max.max(il);
+                    xl_min = xl_min.min(xl);
+                    xl_max = xl_max.max(xl);
+                    if has_prov
+                        && matches!(
+                            self.provenance_grid[idx],
+                            PickProvenance::Gridded
+                                | PickProvenance::Tracked
+                                | PickProvenance::HealedDropout
+                        )
+                    {
+                        non_seed_prov_cnt += 1;
+                    }
+                }
+            }
+        }
+        if finite_cnt < 4 || il_max <= il_min || xl_max <= xl_min {
+            return false;
+        }
+        if has_prov {
+            non_seed_prov_cnt > 0
+        } else {
+            self.seeds.is_empty() || finite_cnt > self.seeds.len()
+        }
+    }
+
     #[inline]
     pub fn get(&self, il: usize, xl: usize) -> Option<f32> {
         let v = self.z_grid[il * self.n_xl + xl];
@@ -3137,5 +3185,38 @@ mod tests {
             (z_corner - exp_corner).abs() < 0.75,
             "dip surface corner error too high: got {z_corner}, expected {exp_corner}"
         );
+    }
+
+    #[test]
+    fn is_gridded_surface_distinguishes_empty_seeds_1d_lines_from_2d_surfaces() {
+        // 1. Empty horizon is NOT gridded
+        let empty = Horizon3D::new("Empty", 16, 16, [1.0, 1.0, 1.0, 1.0]);
+        assert!(!empty.is_gridded_surface());
+
+        // 2. Sparse ungridded manual seeds are NOT gridded
+        let mut seeds_only = Horizon3D::new("Seeds Only", 16, 16, [1.0, 1.0, 1.0, 1.0]);
+        for &(il, xl, z) in &[(2, 2, 10.0), (2, 8, 10.5), (8, 2, 11.0), (8, 8, 11.5)] {
+            seeds_only.set(il, xl, z);
+            seeds_only.seeds.push(SeedPoint { il_idx: il, xl_idx: xl, z_idx: z });
+        }
+        assert!(!seeds_only.is_gridded_surface());
+
+        // 3. 1D single-inline line picks are NOT a 2D gridded surface
+        let mut line_1d = Horizon3D::new("1D Line", 16, 16, [1.0, 1.0, 1.0, 1.0]);
+        for xl in 0..16 {
+            line_1d.set(4, xl, 12.0);
+        }
+        assert!(!line_1d.is_gridded_surface());
+
+        // 4. 2D gridded surface IS gridded
+        let mut gridded = Horizon3D::new("Gridded Top", 16, 16, [1.0, 1.0, 1.0, 1.0]);
+        gridded.ensure_metadata_grids();
+        for il in 2..12 {
+            for xl in 2..12 {
+                gridded.set(il, xl, 15.0 + 0.1 * il as f32);
+                gridded.provenance_grid[il * 16 + xl] = PickProvenance::Gridded;
+            }
+        }
+        assert!(gridded.is_gridded_surface());
     }
 }

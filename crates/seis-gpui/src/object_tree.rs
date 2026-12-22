@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, SharedString, Styled, div, px, rgb, rgba,
@@ -146,14 +147,18 @@ impl SeisWorkstation {
         let active_tab = self.active_viz_window();
         let active_kind = self.active_viz_kind();
         let is_log = active_kind == Some(VizWindowKind::WellLogs);
+        let is_surface_viewer = active_tab.is_some_and(|t| t.is_surface_viewer());
         let sup = |k: TreeObjectKind| {
-            active_kind
-                .map(|ak| ak.supports(k))
+            active_tab
+                .map(|t| t.supports_object(k))
                 .unwrap_or(DisplaySupport::Unsupported)
         };
 
         match group {
             TreeGroup::Structures => {
+                if is_surface_viewer {
+                    return (0, 0);
+                }
                 let total = self.structures.len();
                 let checked = self.structures.iter().filter(|st| st.visible).count();
                 (checked, total)
@@ -187,10 +192,14 @@ impl SeisWorkstation {
                         (checked, total)
                     }
                     Some(VizWindowKind::Map2D) => {
-                        let checked = usize::from(
-                            active_tab.is_some_and(|t| t.vis.show_zslice),
-                        );
-                        (checked, 1)
+                        if is_surface_viewer {
+                            (0, 0)
+                        } else {
+                            let checked = usize::from(
+                                active_tab.is_some_and(|t| t.vis.show_zslice),
+                            );
+                            (checked, 1)
+                        }
                     }
                     _ => (0, 0),
                 }
@@ -198,6 +207,20 @@ impl SeisWorkstation {
             TreeGroup::Surfaces => {
                 if !sup(TreeObjectKind::HorizonSurface).is_supported() {
                     return (0, 0);
+                }
+                if is_surface_viewer {
+                    let gridded: Vec<usize> = (0..self.horizons.len())
+                        .filter(|&i| self.horizon_is_gridded_surface(i))
+                        .collect();
+                    let checked = gridded
+                        .iter()
+                        .filter(|&&i| {
+                            active_tab
+                                .and_then(|t| t.vis.horizons.get(i).copied())
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    return (checked, gridded.len());
                 }
                 let total = self.horizons.len();
                 let checked = self
@@ -451,19 +474,58 @@ impl SeisWorkstation {
                 self.mark_frame_dirty();
             }
             TreeGroup::Surfaces => {
-                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::HorizonSurface)) {
+                if !self
+                    .active_viz_window()
+                    .is_some_and(|t| t.supports_object(TreeObjectKind::HorizonSurface).is_supported())
+                {
                     return;
                 }
+                let is_surf_view = self
+                    .active_viz_window()
+                    .is_some_and(|t| t.is_surface_viewer());
                 let mask: Vec<bool> = self
                     .horizons
                     .iter()
-                    .map(|h| !respect_filter || self.tree_item_matches(TreeGroup::Surfaces, &[&h.name]))
+                    .enumerate()
+                    .map(|(i, h)| {
+                        (!respect_filter || self.tree_item_matches(TreeGroup::Surfaces, &[&h.name]))
+                            && (!is_surf_view || self.horizon_is_gridded_surface(i))
+                    })
                     .collect();
+                let hor_names: Vec<String> = self.horizons.iter().map(|h| h.name.clone()).collect();
+                let mut cleared_tid: Option<u64> = None;
+                let mut next_pin: Option<(usize, String)> = None;
                 if let Some(tab) = self.active_viz_window_mut() {
-                    for (i, ok) in mask.into_iter().enumerate() {
+                    for (i, ok) in mask.iter().copied().enumerate() {
                         if ok && let Some(slot) = tab.vis.horizons.get_mut(i) {
                             *slot = visible;
                         }
+                    }
+                    if tab.kind == VizWindowKind::Map2D {
+                        cleared_tid = Some(tab.id);
+                        if !visible {
+                            tab.map_horizon_idx = None;
+                        } else if tab.map_horizon_idx.is_none()
+                            && let Some(first_i) = mask.iter().position(|&ok| ok)
+                        {
+                            tab.map_horizon_idx = Some(first_i);
+                            if let Some(hname) = hor_names.get(first_i) {
+                                next_pin = Some((first_i, hname.clone()));
+                            }
+                        }
+                        if tab.is_surface_viewer() {
+                            if let Some((_, ref hname)) = next_pin {
+                                tab.title = format!("2D Surface: {hname}");
+                            } else if !visible && !tab.vis.horizons.iter().any(|&v| v) {
+                                tab.title = format!("2D Surface #{}", tab.id);
+                            }
+                        }
+                    }
+                }
+                if let Some(tid) = cleared_tid {
+                    self.map_attr_cache_key = None;
+                    if let Some(c) = self.tab_caches.get_mut(&tid) {
+                        c.map_attr_cache_key = None;
                     }
                 }
                 self.apply_tab_to_runtime(active_idx);
@@ -471,7 +533,10 @@ impl SeisWorkstation {
                 self.mark_frame_dirty();
             }
             TreeGroup::Faults => {
-                if !active_kind.is_some_and(|k| k.can_display(TreeObjectKind::FaultSurface)) {
+                if !self
+                    .active_viz_window()
+                    .is_some_and(|t| t.supports_object(TreeObjectKind::FaultSurface).is_supported())
+                {
                     return;
                 }
                 let mask: Vec<bool> = self
@@ -614,6 +679,10 @@ impl SeisWorkstation {
         }
 
         let has_vol = self.has_loaded_volume;
+        let gridded_flags: Vec<bool> = (0..self.horizons.len())
+            .map(|i| self.horizon_is_gridded_surface(i))
+            .collect();
+        let mut invalidated_map_tid: Option<u64> = None;
         if active_kind == Some(VizWindowKind::WellLogs) {
             let n = self.wells.len();
             for wi in 0..n {
@@ -621,36 +690,68 @@ impl SeisWorkstation {
             }
         } else if let Some(tab) = self.active_viz_window_mut() {
             let k = tab.kind;
-            if k == VizWindowKind::Scene3D {
-                if has_vol {
-                    tab.vis.show_inline = visible;
-                    tab.vis.show_crossline = visible;
-                    tab.vis.show_zslice = visible;
+            let surf_only = tab.is_surface_viewer();
+            if surf_only {
+                tab.vis.show_zslice = false;
+                tab.vis.faults.fill(false);
+                tab.vis.point_sets.fill(false);
+                tab.vis.polygons.fill(false);
+                tab.vis.wells.fill(false);
+                tab.vis.geobodies.fill(false);
+                for (i, slot) in tab.vis.horizons.iter_mut().enumerate() {
+                    *slot = visible && gridded_flags.get(i).copied().unwrap_or(false);
                 }
                 if !visible {
-                    tab.vis.show_cloud = false;
+                    tab.map_horizon_idx = None;
+                    tab.title = format!("2D Surface #{}", tab.id);
+                } else if tab.map_horizon_idx.is_none()
+                    && let Some(first_i) = gridded_flags.iter().position(|&g| g)
+                {
+                    tab.map_horizon_idx = Some(first_i);
                 }
-                tab.vis.extra_slices.fill(visible);
-            } else if k == VizWindowKind::Map2D && has_vol {
-                tab.vis.show_zslice = visible;
+                invalidated_map_tid = Some(tab.id);
+            } else {
+                if k == VizWindowKind::Scene3D {
+                    if has_vol {
+                        tab.vis.show_inline = visible;
+                        tab.vis.show_crossline = visible;
+                        tab.vis.show_zslice = visible;
+                    }
+                    if !visible {
+                        tab.vis.show_cloud = false;
+                    }
+                    tab.vis.extra_slices.fill(visible);
+                } else if k == VizWindowKind::Map2D && has_vol {
+                    tab.vis.show_zslice = visible;
+                    invalidated_map_tid = Some(tab.id);
+                }
+                if k.can_display(TreeObjectKind::HorizonSurface) {
+                    tab.vis.horizons.fill(visible);
+                    if k == VizWindowKind::Map2D && !visible {
+                        tab.map_horizon_idx = None;
+                    }
+                }
+                if k.can_display(TreeObjectKind::FaultSurface) {
+                    tab.vis.faults.fill(visible);
+                }
+                if k.can_display(TreeObjectKind::PointSet) {
+                    tab.vis.point_sets.fill(visible);
+                }
+                if k.can_display(TreeObjectKind::Polygon) {
+                    tab.vis.polygons.fill(visible);
+                }
+                if k.can_display(TreeObjectKind::WellTrajectory) {
+                    tab.vis.wells.fill(visible);
+                }
+                if k.can_display(TreeObjectKind::Geobody) {
+                    tab.vis.geobodies.fill(visible);
+                }
             }
-            if k.can_display(TreeObjectKind::HorizonSurface) {
-                tab.vis.horizons.fill(visible);
-            }
-            if k.can_display(TreeObjectKind::FaultSurface) {
-                tab.vis.faults.fill(visible);
-            }
-            if k.can_display(TreeObjectKind::PointSet) {
-                tab.vis.point_sets.fill(visible);
-            }
-            if k.can_display(TreeObjectKind::Polygon) {
-                tab.vis.polygons.fill(visible);
-            }
-            if k.can_display(TreeObjectKind::WellTrajectory) {
-                tab.vis.wells.fill(visible);
-            }
-            if k.can_display(TreeObjectKind::Geobody) {
-                tab.vis.geobodies.fill(visible);
+        }
+        if let Some(tid) = invalidated_map_tid {
+            self.map_attr_cache_key = None;
+            if let Some(c) = self.tab_caches.get_mut(&tid) {
+                c.map_attr_cache_key = None;
             }
         }
 
@@ -1153,9 +1254,11 @@ impl SeisWorkstation {
 
         let active_tab = self.active_viz_window().cloned();
         let active_kind = self.active_viz_kind();
+        let is_surface_viewer = active_tab.as_ref().is_some_and(|t| t.is_surface_viewer());
         let support_of = |obj: TreeObjectKind| -> DisplaySupport {
-            active_kind
-                .map(|k| k.supports(obj))
+            active_tab
+                .as_ref()
+                .map(|t| t.supports_object(obj))
                 .unwrap_or(DisplaySupport::Unsupported)
         };
         let filter_compat = self.tree_filter_compatible;
@@ -1229,17 +1332,19 @@ impl SeisWorkstation {
 
         // ---------------------------------------------------------------------
         // 0b. GEOLOGICAL STRUCTURES (Unified Faults / Salt / Gas / Horizons / Custom)
+        // Hidden/disabled in dedicated 2D Surface Viewer (gridded surfaces only).
         // ---------------------------------------------------------------------
-        {
+        if !is_surface_viewer || !filter_compat {
             let has_spot = self.highlight.is_spotlight_active();
             let (st_vis, st_tot) = self.group_vis_counts(TreeGroup::Structures);
-            let st_open = self.is_tree_group_open(TreeGroup::Structures)
-                || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Structures));
+            let st_open = !is_surface_viewer
+                && (self.is_tree_group_open(TreeGroup::Structures)
+                    || (!global_q.is_empty() && self.group_has_global_match(TreeGroup::Structures)));
             let st_filtered = !self.tree_group_raw_query(TreeGroup::Structures).trim().is_empty();
-            let st_badge = if st_tot > 0 {
+            let st_badge = if !is_surface_viewer && st_tot > 0 {
                 format!("{st_vis}/{st_tot}")
             } else {
-                "0".to_string()
+                format!("{}", self.structures.len())
             };
             let struct_action: Option<(
                 &'static str,
@@ -1281,9 +1386,9 @@ impl SeisWorkstation {
                 st_open,
                 st_filtered,
                 0xa78bfa,
-                true,
+                !is_surface_viewer,
                 active_kind.map(|k| k.badge()),
-                (st_tot > 0).then(|| {
+                (!is_surface_viewer && st_tot > 0).then(|| {
                     tri_checkbox(
                         "tgrp-cb-structures",
                         CheckState::from_counts(st_vis, st_tot),
@@ -2635,8 +2740,10 @@ impl SeisWorkstation {
                         .unwrap_or(h.visible);
                     let name = h.name.clone();
                     let picks = self.horizon_cached_stats(idx).0;
+                    let is_gridded = self.horizon_is_gridded_surface(idx);
+                    let row_supported = hor_sup.is_supported() && (!is_surface_viewer || is_gridded);
 
-                    let ctrl: AnyElement = if hor_sup.is_supported() {
+                    let ctrl: AnyElement = if row_supported {
                         checkbox(
                             ("tcb-hor", idx),
                             checked,
@@ -2645,11 +2752,54 @@ impl SeisWorkstation {
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.normalize_all_window_vis();
+                                let mut invalidated_tid: Option<u64> = None;
+                                let hor_names: Vec<String> =
+                                    this.horizons.iter().map(|h| h.name.clone()).collect();
+                                let h_name = hor_names.get(idx).cloned().unwrap_or_default();
+                                let gridded_mask: Vec<bool> = (0..this.horizons.len())
+                                    .map(|i| this.horizon_is_gridded_surface(i))
+                                    .collect();
                                 if let Some(tab) = this.active_viz_window_mut()
-                                    && tab.kind.can_display(TreeObjectKind::HorizonSurface)
+                                    && tab.supports_object(TreeObjectKind::HorizonSurface).is_supported()
                                     && let Some(slot) = tab.vis.horizons.get_mut(idx)
                                 {
                                     *slot = !*slot;
+                                    let now_checked = *slot;
+                                    if tab.kind == VizWindowKind::Map2D {
+                                        invalidated_tid = Some(tab.id);
+                                        if now_checked {
+                                            tab.map_horizon_idx = Some(idx);
+                                            if tab.is_surface_viewer() {
+                                                tab.title = format!("2D Surface: {h_name}");
+                                            }
+                                        } else if tab.map_horizon_idx == Some(idx) {
+                                            let next_checked = tab
+                                                .vis
+                                                .horizons
+                                                .iter()
+                                                .enumerate()
+                                                .find(|&(i, &v)| {
+                                                    v && gridded_mask.get(i).copied().unwrap_or(false)
+                                                })
+                                                .map(|(i, _)| i);
+                                            tab.map_horizon_idx = next_checked;
+                                            if tab.is_surface_viewer() {
+                                                if let Some(ni) = next_checked
+                                                    && let Some(nh_name) = hor_names.get(ni)
+                                                {
+                                                    tab.title = format!("2D Surface: {nh_name}");
+                                                } else {
+                                                    tab.title = format!("2D Surface #{}", tab.id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(tid) = invalidated_tid {
+                                    this.map_attr_cache_key = None;
+                                    if let Some(c) = this.tab_caches.get_mut(&tid) {
+                                        c.map_attr_cache_key = None;
+                                    }
                                 }
                                 let active_idx = this.active_viz_tab;
                                 this.apply_tab_to_runtime(active_idx);
@@ -2660,7 +2810,7 @@ impl SeisWorkstation {
                         unsupported_slot()
                     };
 
-                    let right_el: AnyElement = if hor_sup.is_supported() {
+                    let right_el: AnyElement = if row_supported {
                         div()
                             .flex()
                             .items_center()
@@ -2671,28 +2821,40 @@ impl SeisWorkstation {
                                     .text_color(c(TEXT_MUTED))
                                     .child(format!("{picks}")),
                             )
-                            .child(
-                                div()
-                                    .id(("tree-hor-2d-btn", idx))
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(c(BG_CONTROL))
-                                    .hover(|st| st.bg(c(ACCENT_HORIZON)))
-                                    .cursor_pointer()
-                                    .text_size(px(9.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(c(ACCENT_HORIZON))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.add_surface_map_tab(Some(idx));
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("2D"),
-                            )
+                            .when(is_gridded, |r| {
+                                r.child(
+                                    div()
+                                        .id(("tree-hor-2d-btn", idx))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(c(BG_CONTROL))
+                                        .hover(|st| st.bg(c(ACCENT_HORIZON)))
+                                        .cursor_pointer()
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(ACCENT_HORIZON))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.add_surface_map_tab(Some(idx));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("2D"),
+                                )
+                            })
+                            .into_any_element()
+                    } else if is_surface_viewer && !is_gridded {
+                        div()
+                            .px(px(4.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(c(0x141923))
+                            .text_size(px(8.5))
+                            .text_color(c(TEXT_MUTED))
+                            .child("not gridded")
                             .into_any_element()
                     } else {
                         compat_open_badge(
