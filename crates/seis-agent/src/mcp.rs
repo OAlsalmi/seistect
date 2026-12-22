@@ -483,7 +483,57 @@ impl McpServer {
                     .get("map_mode")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                horizon_name: args
+                    .get("horizon_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                shaded_relief: args.get("shaded_relief").and_then(|v| v.as_bool()),
+                sun_azimuth_deg: args
+                    .get("sun_azimuth_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                banded_contours: args.get("banded_contours").and_then(|v| v.as_bool()),
+                map_colormap: args
+                    .get("map_colormap")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                contour_style: args
+                    .get("contour_style")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                show_graticule: args.get("show_graticule").and_then(|v| v.as_bool()),
+                show_closures: args.get("show_closures").and_then(|v| v.as_bool()),
             },
+            "seistect_open_arbitrary_line" => {
+                let waypoints: Vec<[f32; 2]> = args
+                    .get("waypoints")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pt| {
+                                let p = pt.as_array()?;
+                                if p.len() >= 2 {
+                                    Some([p[0].as_f64()? as f32, p[1].as_f64()? as f32])
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                AgentCommand::OpenArbitraryLine {
+                    waypoints,
+                    label: args
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    tile_2up: args.get("tile_2up").and_then(|v| v.as_bool()),
+                    output_path: args
+                        .get("output_path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                }
+            }
             "seistect_select_volume" => AgentCommand::SelectVolume {
                 volume_id: args["volume_id"].as_u64().unwrap_or(0) as usize,
             },
@@ -581,6 +631,41 @@ impl McpServer {
                     cloud_crop_il: parse_pair("cloud_crop_il"),
                     cloud_crop_xl: parse_pair("cloud_crop_xl"),
                     cloud_crop_z: parse_pair("cloud_crop_z"),
+                    show_contours: args.get("show_contours").and_then(|v| v.as_bool()),
+                    contour_interval: args
+                        .get("contour_interval")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    shaded_relief: args.get("shaded_relief").and_then(|v| v.as_bool()),
+                    sun_azimuth_deg: args
+                        .get("sun_azimuth_deg")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    banded_contours: args.get("banded_contours").and_then(|v| v.as_bool()),
+                    map_colormap: args
+                        .get("map_colormap")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    contour_style: args
+                        .get("contour_style")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    show_graticule: args.get("show_graticule").and_then(|v| v.as_bool()),
+                    show_closures: args.get("show_closures").and_then(|v| v.as_bool()),
+                    swipe_enabled: args.get("swipe_enabled").and_then(|v| v.as_bool()),
+                    swipe_split: args
+                        .get("swipe_split")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    swipe_blink_b: args.get("swipe_blink_b").and_then(|v| v.as_bool()),
+                    swipe_compare_mode: args
+                        .get("swipe_compare_mode")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    swipe_compare_volume_id: args
+                        .get("swipe_compare_volume_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
                 }
             }
             "seistect_set_object_visibility" => AgentCommand::SetObjectVisibility {
@@ -996,6 +1081,30 @@ impl McpServer {
                 }
             }
             "seistect_verify_framework" => AgentCommand::VerifyFramework,
+            "seistect_manage_memory" => AgentCommand::ManageMemory {
+                action: args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .to_string(),
+                id: args.get("id").and_then(|v| v.as_u64()),
+                category: args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                fact: args
+                    .get("fact")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                confidence: args
+                    .get("confidence")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                source: args
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+            },
             "seistect_highlight_structures" => AgentCommand::HighlightStructures {
                 structure_ids: args.get("structure_ids").and_then(|v| {
                     v.as_array().map(|arr| {
@@ -1433,11 +1542,11 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_render_visual_probe",
-                "description": "Render an annotated, coordinate-gridded, colorbar-banded PNG image (inline, crossline, zslice, horizon_rms, well_composite, or crossplot) for multimodal visual inspection.",
+                "description": "Render an annotated, coordinate-gridded, colorbar-banded PNG image for multimodal visual inspection. Surface kinds (horizon_structure, horizon_dip, horizon_azimuth, horizon_curvature, horizon_rms, horizon_amp, isopach) render publication-grade shaded-relief maps with smoothed elevation contours, fault cutoffs & throw ticks, structural closures, wells, North arrow, and physical scale bar.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["inline", "crossline", "zslice", "horizon_rms", "well_composite", "crossplot"] },
+                        "kind": { "type": "string", "enum": ["inline", "crossline", "zslice", "horizon_structure", "horizon_dip", "horizon_azimuth", "horizon_curvature", "horizon_rms", "horizon_amp", "isopach", "well_composite", "crossplot"] },
                         "index": { "type": "integer" },
                         "output_path": { "type": "string" },
                         "volume_id": { "type": "integer" },
@@ -1503,16 +1612,43 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_open_window",
-                "description": "Open or focus a live desktop visualization window (3d, 2d, map, log, wheeler, crossplot) and optionally enable 2-Up tiling.",
+                "description": "Open or focus a live desktop visualization window (3d, 2d, surface/map, log, wheeler, crossplot) with full 2D Surface Viewer styling (shaded relief, contours, dip/azimuth/curvature, closures, colormap) and optional 2-Up tiling.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["3d", "2d", "map", "log", "wheeler", "crossplot"] },
+                        "kind": { "type": "string", "enum": ["3d", "2d", "map", "surface", "log", "wheeler", "crossplot"] },
                         "tile_2up": { "type": "boolean" },
                         "axis": { "type": "string", "enum": ["inline", "crossline", "well_composite"] },
-                        "map_mode": { "type": "string", "enum": ["zslice", "horizon_rms", "horizon_amp", "isopach", "stratal", "spectral_rgb", "probe_rgb"] }
+                        "map_mode": { "type": "string", "enum": ["zslice", "structure", "dip", "azimuth", "curvature", "horizon_rms", "horizon_amp", "isopach", "stratal", "spectral_rgb", "probe_rgb"] },
+                        "horizon_name": { "type": "string", "description": "Optional horizon name to pin in the 2D Surface Viewer" },
+                        "shaded_relief": { "type": "boolean" },
+                        "sun_azimuth_deg": { "type": "number" },
+                        "banded_contours": { "type": "boolean" },
+                        "map_colormap": { "type": "string", "enum": ["roma", "terrain", "turbo", "viridis", "spectrum", "rwb", "grayscale", "petrel"] },
+                        "contour_style": { "type": "string", "enum": ["auto", "light", "dark", "gold"] },
+                        "show_graticule": { "type": "boolean" },
+                        "show_closures": { "type": "boolean" }
                     },
                     "required": ["kind"]
+                }
+            }),
+            json!({
+                "name": "seistect_open_arbitrary_line",
+                "description": "Draw an arbitrary A—A' cross-section line across the 2D Surface Map using [il, xl] grid waypoints, open/tile a synchronized 2D Arbitrary Seismic Section with draped horizons, and optionally render an annotated PNG probe.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "waypoints": {
+                            "type": "array",
+                            "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                            "minItems": 2,
+                            "description": "List of [il_index, xl_index] waypoints defining the A—A' traverse"
+                        },
+                        "label": { "type": "string", "description": "Optional cross-section label (default 'A — A\\'')" },
+                        "tile_2up": { "type": "boolean", "description": "Tile side-by-side with the active 2D Map / 3D window (default true)" },
+                        "output_path": { "type": "string", "description": "Optional PNG path to also render an annotated arbitrary-line probe for visual inspection" }
+                    },
+                    "required": ["waypoints"]
                 }
             }),
             json!({
@@ -1626,7 +1762,7 @@ impl McpServer {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "colormap": { "type": "string", "enum": ["petrel", "rwb", "bwr", "grayscale", "spectrum", "viridis", "turbo", "coherence"] },
+                        "colormap": { "type": "string", "enum": ["petrel", "rwb", "bwr", "grayscale", "spectrum", "viridis", "turbo", "coherence", "terrain", "roma"] },
                         "clip_min": { "type": "number" },
                         "clip_max": { "type": "number" },
                         "auto_clip": { "type": "boolean" },
@@ -1645,7 +1781,21 @@ impl McpServer {
                         "cloud_tricubic": { "type": "boolean", "description": "Enable 8-fetch zero-ringing C2 tricubic B-spline volume reconstruction" },
                         "cloud_crop_il": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized inline subvolume crop [min, max] in 0..1" },
                         "cloud_crop_xl": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized crossline subvolume crop [min, max] in 0..1" },
-                        "cloud_crop_z": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized depth/time subvolume crop [min, max] in 0..1" }
+                        "cloud_crop_z": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Normalized depth/time subvolume crop [min, max] in 0..1" },
+                        "show_contours": { "type": "boolean", "description": "Toggle horizon elevation contours on 3D & 2D Maps" },
+                        "contour_interval": { "type": "number", "description": "Physical Z contour interval (<= 0 resets to Auto)" },
+                        "shaded_relief": { "type": "boolean", "description": "Toggle directional shaded relief (hillshade) on active 2D Map tab" },
+                        "sun_azimuth_deg": { "type": "number", "description": "Hillshade sun azimuth in degrees (315 = NW)" },
+                        "banded_contours": { "type": "boolean", "description": "Toggle GMT/QGIS hypsometric color bands on active 2D Map tab" },
+                        "map_colormap": { "type": "string", "enum": ["auto", "roma", "terrain", "turbo", "viridis", "spectrum", "rwb", "grayscale", "petrel"] },
+                        "contour_style": { "type": "string", "enum": ["auto", "light", "dark", "gold"] },
+                        "show_graticule": { "type": "boolean", "description": "Toggle IL/XL graticule, physical scale bar & North arrow on active 2D Map tab" },
+                        "show_closures": { "type": "boolean", "description": "Toggle 4-way & fault-bounded structural closure spill contours on active 2D Map tab" },
+                        "swipe_enabled": { "type": "boolean", "description": "Enable interactive Before/After Swipe Curtain & Blink comparator on active 2D Map or 2D Section tab" },
+                        "swipe_split": { "type": "number", "description": "Swipe curtain split position in [0.05..0.95] (0.5 = center)" },
+                        "swipe_blink_b": { "type": "boolean", "description": "Toggle full-frame Blink Layer B mode (same as pressing B)" },
+                        "swipe_compare_mode": { "type": "string", "enum": ["auto", "structure", "dip", "azimuth", "curvature", "rms", "amplitude", "isopach", "stratal", "zslice"], "description": "Layer B map attribute to compare against on active 2D Map tab" },
+                        "swipe_compare_volume_id": { "type": "integer", "description": "Layer B volume_id to compare against on active 2D Section tab (e.g., Flattened vs Original or Seismic vs Coherence)" }
                     }
                 }
             }),
@@ -2152,6 +2302,22 @@ impl McpServer {
                 "description": "Run the global Structural & Stratigraphic Framework Consistency Oracle across all faults (bedding cross-cut angle, 3D sheet planarity, cross-fault waveform break, multi-horizon throw consistency), all horizons (waveform consistency, illegal crossings, terminations), and cross-fault block waveform correlations.",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
+            json!({
+                "name": "seistect_manage_memory",
+                "description": "Read or persist durable project-scoped geological memory (`agent/geology_memory.json`) that survives restarts and is auto-injected into every agent session (e.g., seismic polarity convention, verified stratigraphic markers, datum/velocity notes, or rejected false-positive anomalies).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "add", "remove", "clear"] },
+                        "id": { "type": "integer", "description": "Memory entry id for `remove`" },
+                        "category": { "type": "string", "enum": ["polarity", "stratigraphy", "structure", "well", "convention", "rejected", "note"] },
+                        "fact": { "type": "string", "description": "Concise durable geological fact to remember" },
+                        "confidence": { "type": "number", "description": "Optional confidence [0.0..1.0]" },
+                        "source": { "type": "string", "enum": ["agent", "user"] }
+                    },
+                    "required": ["action"]
+                }
+            }),
         ]
     }
 
@@ -2517,6 +2683,7 @@ mod tests {
                             highlight: &mut g.highlight,
                             undo: &mut g.undo,
                             provenance: &mut g.provenance,
+                            geology_memory: &mut g.geology_memory,
                             next_seq: &mut seq,
                         };
                         match view.execute(&req.actor, req.command, "live_desktop") {
@@ -2554,6 +2721,14 @@ mod tests {
             tile_2up: Some(true),
             axis: None,
             map_mode: None,
+            horizon_name: None,
+            shaded_relief: None,
+            sun_azimuth_deg: None,
+            banded_contours: None,
+            map_colormap: None,
+            contour_style: None,
+            show_graticule: None,
+            show_closures: None,
         }
         .is_mutating());
         assert_eq!(
@@ -2562,6 +2737,14 @@ mod tests {
                 tile_2up: Some(true),
                 axis: None,
                 map_mode: None,
+                horizon_name: None,
+                shaded_relief: None,
+                sun_azimuth_deg: None,
+                banded_contours: None,
+                map_colormap: None,
+                contour_style: None,
+                show_graticule: None,
+                show_closures: None,
             }
             .safety_tier(),
             crate::kernel::SafetyTier::UiNavigation
@@ -3069,5 +3252,60 @@ mod tests {
             let pos_vol = Arc::new(BrickedVolume::open(&pos_sbrk).expect("open Poseidon .sbrk"));
             run_case("Poseidon 3D (6.1 GB)", pos_vol, &scratch.join("poseidon_report"));
         }
+    }
+
+    #[test]
+    fn mcp_manage_memory_add_list_remove_clear_roundtrip() {
+        let mut mcp = McpServer::new(WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il: 16,
+            n_xl: 16,
+            n_z: 32,
+            ..Default::default()
+        }));
+        let call = |mcp: &mut McpServer, id: u64, name: &str, args: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            let line = mcp.handle_line(&req.to_string()).expect("mcp response");
+            let resp: Value = serde_json::from_str(&line).expect("valid rpc");
+            assert_eq!(resp["result"]["isError"], json!(false), "tool {name}: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let added = call(
+            &mut mcp,
+            1,
+            "seistect_manage_memory",
+            json!({
+                "action": "add",
+                "category": "polarity",
+                "fact": "SEG reverse polarity: hard chalk top is a trough",
+                "confidence": 0.95,
+                "source": "user"
+            }),
+        );
+        let eid = added["entry"]["id"].as_u64().expect("entry id");
+        assert_eq!(added["total_entries"].as_u64(), Some(1));
+
+        let listed = call(&mut mcp, 2, "seistect_manage_memory", json!({ "action": "list" }));
+        assert_eq!(listed["count"].as_u64(), Some(1));
+        assert!(
+            listed["prompt_summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SEG reverse polarity")
+        );
+
+        let removed = call(
+            &mut mcp,
+            3,
+            "seistect_manage_memory",
+            json!({ "action": "remove", "id": eid }),
+        );
+        assert_eq!(removed["removed"].as_bool(), Some(true));
+        assert_eq!(removed["total_entries"].as_u64(), Some(0));
     }
 }

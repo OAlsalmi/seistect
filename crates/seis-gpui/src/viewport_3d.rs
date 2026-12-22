@@ -1399,6 +1399,8 @@ impl SeisWorkstation {
             ColormapPreset::Viridis => "Viri",
             ColormapPreset::Turbo => "Turb",
             ColormapPreset::Coherence => "Coh",
+            ColormapPreset::Terrain => "Terr",
+            ColormapPreset::Roma => "Roma",
         };
 
         div()

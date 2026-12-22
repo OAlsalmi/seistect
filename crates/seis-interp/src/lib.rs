@@ -37,12 +37,15 @@ pub use horizon::{
     TrackEvent, TrackerConfig, TrackingConstraints, despike_horizon_grid, make_surface_biharmonic,
 };
 pub use horizon_ops::{
-    ContourLabel, ContourPolyline, HorizonAttrMode, HorizonAttributeMap, HorizonContourSet,
-    StratalRgbProbe, WheelerSection, build_wheeler_section, compute_derived_normalized_amplitude,
-    compute_isopach, extract_horizon_attribute, extract_horizon_contours,
+    ContourLabel, ContourPolyline, HillshadeConfig, HorizonAttrMode, HorizonAttributeMap,
+    HorizonContourSet, StratalRgbProbe, SurfaceMapRenderOptions, WheelerSection,
+    build_wheeler_section, compute_derived_normalized_amplitude, compute_horizon_hillshade,
+    compute_isopach, extract_horizon_attribute, extract_horizon_azimuth_map,
+    extract_horizon_contours, extract_horizon_curvature_map, extract_horizon_dip_map,
     extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
     extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
-    recommend_contour_interval,
+    percentile_clip_range, recommend_contour_interval, render_surface_map_rgba,
+    smooth_contour_polyline_chaikin,
 };
 pub use hypothesis::{
     DiscoveryScanResult, EvidenceItem, FindingStatus, GeologicalHypothesis,

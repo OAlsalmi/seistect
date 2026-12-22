@@ -402,12 +402,14 @@ impl Render for SeisWorkstation {
                     let was_busy = this.active_resize.is_some()
                         || this.drag_action.is_some()
                         || this.colorbar_dragging
-                        || this.pending_pick_down.is_some();
+                        || this.pending_pick_down.is_some()
+                        || this.swipe_dragging_tab.is_some();
                     if was_busy {
                         this.active_resize = None;
                         this.drag_action = None;
                         this.colorbar_dragging = false;
                         this.pending_pick_down = None;
+                        this.swipe_dragging_tab = None;
                         this.last_mouse_pos = None;
                         this.last_interact_at = None;
                         this.mark_frame_dirty();
@@ -712,6 +714,28 @@ impl Render for SeisWorkstation {
                     "f" => {
                         this.toggle_flattened_view();
                         cx.notify();
+                    }
+                    "b" => {
+                        if let Some(tab) = this.viz_tabs.get_mut(this.active_viz_tab)
+                            && matches!(
+                                tab.kind,
+                                viz_tabs::VizWindowKind::Map2D | viz_tabs::VizWindowKind::Section2D
+                            )
+                        {
+                            if !tab.swipe_enabled {
+                                tab.swipe_enabled = true;
+                                tab.swipe_blink_b = true;
+                            } else {
+                                tab.swipe_blink_b = !tab.swipe_blink_b;
+                            }
+                            let showing_b = tab.swipe_blink_b;
+                            this.status_msg = if showing_b {
+                                "Blink Comparator -> Layer B (press B to toggle back)".into()
+                            } else {
+                                "Blink Comparator -> Layer A / Swipe Curtain (press B to blink)".into()
+                            };
+                            cx.notify();
+                        }
                     }
                     "m" => {
                         this.interaction_mode =

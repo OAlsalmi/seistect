@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod chat;
 pub mod datasets;
 pub mod http_mcp;
@@ -16,14 +18,16 @@ pub use ipc::{
     LiveBridgeShutdown, default_socket_path, send_request, serve_connection,
 };
 pub use kernel::{
-    AgentCommand, DomainViewMut, MutationFlags, ProvenanceEntry, RoiStats, SafetyTier,
-    WorkspaceKernel, build_operator_request_from_json, catalog_entry_to_json, parse_backend_kind,
+    AgentCommand, DomainViewMut, GeologicalMemoryEntry, MutationFlags, ProjectGeologicalMemory,
+    ProvenanceEntry, RoiStats, SafetyTier, WorkspaceKernel, build_operator_request_from_json,
+    catalog_entry_to_json, parse_backend_kind,
     parse_backend_policy, parse_op_category,
 };
 pub use mcp::{McpDispatchMode, McpServer};
 pub use probes::{
-    VisualProbeMeta, render_crossplot_probe_png, render_horizon_map_probe_png,
-    render_section_probe_png, render_well_composite_probe_png,
+    CartographicMapStyle, VisualProbeMeta, render_arbitrary_line_probe_png,
+    render_cartographic_surface_map_png, render_crossplot_probe_png, render_horizon_map_probe_png,
+    render_section_probe_annotated_png, render_section_probe_png, render_well_composite_probe_png,
 };
 pub use report::{
     GeologicalReportInput, GeologicalReportOutput, ReportImage, generate_geological_report,

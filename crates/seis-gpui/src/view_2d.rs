@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, RenderImage,
@@ -8,23 +9,25 @@ use gpui::{
 use image::RgbaImage;
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, TrcKeyZSampling};
 use seis_interp::{
-    HorizonAttrMode, HorizonAttributeMap, RgtUnitsMode, chain_2d_segments, compute_isopach,
-    detect_rgt_is_physical, extract_horizon_attribute, extract_horizon_level_contours,
-    extract_horizon_rgb_probe, extract_horizon_structure_map, extract_proportional_stratal_slice,
-    extract_stratal_rgb_probe,
+    HillshadeConfig, HorizonAttrMode, HorizonAttributeMap, RgtUnitsMode, SurfaceMapRenderOptions,
+    chain_2d_segments, compute_horizon_hillshade, compute_isopach, detect_rgt_is_physical,
+    extract_horizon_azimuth_map, extract_horizon_curvature_map, extract_horizon_dip_map,
+    extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
+    extract_proportional_stratal_slice, extract_stratal_rgb_probe, percentile_clip_range,
+    render_surface_map_rgba,
 };
 use seis_io::{DEFAULT_BRICK_DIM, extract_random_line};
 
 use crate::flattener_ui::FlattenDisplayMode;
 use crate::icons::{Icon, icon};
 use crate::rgb_blend_dialog::{RgbProbeGeometry, RgbScalingMode, RgbSourceMode};
-use crate::state::{InteractionMode, SeisWorkstation};
+use crate::state::{ContourLabelMode, InteractionMode, SeisWorkstation};
 use crate::theme::{
     ACCENT_BLUE, ACCENT_CROSSLINE, ACCENT_FAULT, ACCENT_HORIZON, ACCENT_INLINE, ACCENT_WELL,
     ACCENT_ZSLICE, BG_CONTROL, BG_HEADER, BG_HOVER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, c,
 };
-use crate::viz_tabs::Map2DMode;
+use crate::viz_tabs::{Map2DMode, MapContourStyle};
 use crate::widgets::step_btn;
 
 impl SeisWorkstation {
@@ -47,6 +50,7 @@ impl SeisWorkstation {
             show_wiggles_raw,
             show_overlays,
             well_composite,
+            arbitrary_line,
             map_mode,
             zoom_2d,
             pan_2d,
@@ -67,6 +71,7 @@ impl SeisWorkstation {
                     t.section_wiggles,
                     t.section_overlays,
                     !is_map && t.section_well_composite,
+                    !is_map && t.section_arbitrary_line && !t.section_well_composite,
                     if is_map { t.map_mode } else { Map2DMode::ZSlice },
                     t.zoom_2d.clamp(1.0, 16.0),
                     t.pan_2d,
@@ -84,10 +89,58 @@ impl SeisWorkstation {
                 self.section_2d_show_wiggles,
                 self.section_2d_show_overlays,
                 false,
+                false,
                 Map2DMode::ZSlice,
                 1.0,
                 [0.0, 0.0],
                 is_map,
+                None,
+            ));
+
+        let (
+            map_shaded_relief,
+            map_sun_azimuth_deg,
+            map_banded_contours,
+            map_colormap,
+            map_contour_style,
+            map_show_graticule,
+            map_show_closures,
+            swipe_enabled,
+            swipe_split,
+            swipe_blink_b,
+            swipe_compare_map_mode,
+            swipe_compare_volume_id,
+        ) = self
+            .viz_tabs
+            .get(tab_idx)
+            .map(|t| {
+                (
+                    t.map_shaded_relief,
+                    t.map_sun_azimuth_deg,
+                    t.map_banded_contours,
+                    t.map_colormap,
+                    t.map_contour_style,
+                    t.map_show_graticule,
+                    t.map_show_closures,
+                    t.swipe_enabled,
+                    t.swipe_split.clamp(0.05, 0.95),
+                    t.swipe_blink_b,
+                    t.swipe_compare_map_mode,
+                    t.swipe_compare_volume_id,
+                )
+            })
+            .unwrap_or((
+                true,
+                315.0,
+                false,
+                None,
+                MapContourStyle::Auto,
+                true,
+                false,
+                false,
+                0.5,
+                false,
+                None,
                 None,
             ));
 
@@ -108,13 +161,41 @@ impl SeisWorkstation {
                 .unwrap_or(true);
         let img = if well_composite {
             self.ensure_well_composite_image(&checked_wells_for_comp, window)
+        } else if arbitrary_line {
+            self.ensure_arbitrary_line_image(window)
         } else if is_map && map_mode != Map2DMode::ZSlice {
-            self.ensure_map_attr_image(tab_id as u64, map_mode, window)
+            self.ensure_map_attr_image(tab_idx, tab_id as u64, map_mode, window)
         } else if show_zslice_bg {
             self.ensure_section_2d_image_for(axis, window, cx)
         } else {
             None
         };
+        let swipe_compare = if swipe_enabled && !well_composite {
+            self.ensure_swipe_compare_image(
+                tab_idx,
+                tab_id as u64,
+                is_map,
+                axis,
+                arbitrary_line,
+                map_mode,
+                swipe_compare_map_mode,
+                swipe_compare_volume_id,
+                window,
+                cx,
+            )
+        } else {
+            None
+        };
+        let swipe_compare_img = swipe_compare.as_ref().map(|(ri, _)| ri.clone());
+        let swipe_layer_a_label = if is_map {
+            map_mode.label().to_string()
+        } else {
+            self.volumes.active().meta.name.clone()
+        };
+        let swipe_layer_b_label = swipe_compare
+            .as_ref()
+            .map(|(_, lbl)| lbl.clone())
+            .unwrap_or_else(|| "Compare".to_string());
 
         let survey = self.volume.survey().clone();
         let idx = self.slice_index(axis);
@@ -125,6 +206,8 @@ impl SeisWorkstation {
             .unwrap_or_default();
         let title = if well_composite {
             format!("Well Composite ({} wells)", checked_wells_for_comp.len())
+        } else if arbitrary_line {
+            format!("Arbitrary {}", self.arbitrary_line_label)
         } else if is_map && map_mode != Map2DMode::ZSlice {
             if tab_map_summary.is_empty() {
                 map_mode.label().to_string()
@@ -144,7 +227,7 @@ impl SeisWorkstation {
         };
 
         let axis_btn = |id: &'static str, target: SliceAxis, lbl: &'static str, accent: u32| {
-            let active = !well_composite && axis == target;
+            let active = !well_composite && !arbitrary_line && axis == target;
             div()
                 .id((id, tab_id))
                 .px(px(8.))
@@ -176,6 +259,7 @@ impl SeisWorkstation {
                         {
                             tab.section_axis = target;
                             tab.section_well_composite = false;
+                            tab.section_arbitrary_line = false;
                             tab.title = format!("2D {}", target.label());
                         }
                         this.dirty_section_2d = true;
@@ -185,18 +269,21 @@ impl SeisWorkstation {
                 .child(lbl)
         };
 
-        let mut left_controls = div().flex().items_center().gap(px(5.));
+        let mut left_controls = div().flex().items_center().gap(px(4.));
         if is_map {
             left_controls = left_controls.child(icon(Icon::Map2D, 13.0, ACCENT_HORIZON));
             for (mi, m) in [
                 Map2DMode::ZSlice,
                 Map2DMode::HorizonStructure,
-                Map2DMode::SpectralRgb,
-                Map2DMode::HorizonProbeRgb,
+                Map2DMode::HorizonDip,
+                Map2DMode::HorizonAzimuth,
+                Map2DMode::HorizonCurvature,
                 Map2DMode::HorizonRms,
                 Map2DMode::HorizonAmplitude,
                 Map2DMode::Isopach,
                 Map2DMode::StratalRgt,
+                Map2DMode::SpectralRgb,
+                Map2DMode::HorizonProbeRgb,
             ]
             .into_iter()
             .enumerate()
@@ -205,7 +292,7 @@ impl SeisWorkstation {
                 left_controls = left_controls.child(
                     div()
                         .id(("map-mode-btn", (tab_id << 4) | mi))
-                        .px(px(6.))
+                        .px(px(5.5))
                         .py(px(2.5))
                         .rounded(px(4.))
                         .bg(if active {
@@ -221,7 +308,8 @@ impl SeisWorkstation {
                             }
                         })
                         .cursor_pointer()
-                        .text_size(px(10.))
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
                         .font_weight(if active {
                             gpui::FontWeight::SEMIBOLD
                         } else {
@@ -342,6 +430,9 @@ impl SeisWorkstation {
                                     && tab.kind == crate::viz_tabs::VizWindowKind::Section2D
                                 {
                                     tab.section_well_composite = !tab.section_well_composite;
+                                    if tab.section_well_composite {
+                                        tab.section_arbitrary_line = false;
+                                    }
                                     tab.title = if tab.section_well_composite {
                                         "2D Well Section".into()
                                     } else {
@@ -354,6 +445,59 @@ impl SeisWorkstation {
                         )
                         .child("Well Line"),
                 );
+            if self.arbitrary_line_waypoints.len() >= 2 {
+                left_controls = left_controls.child(
+                    div()
+                        .id(("v2d-arb-line", tab_id))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(if arbitrary_line {
+                            c(0x38bdf8)
+                        } else {
+                            c(BG_CONTROL)
+                        })
+                        .hover(move |s| {
+                            if arbitrary_line {
+                                s.bg(c(0x38bdf8))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(if arbitrary_line {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if arbitrary_line {
+                            rgb(0x0b0e14)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_viz_tab(tab_idx);
+                                if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
+                                    && tab.kind == crate::viz_tabs::VizWindowKind::Section2D
+                                {
+                                    tab.section_arbitrary_line = !tab.section_arbitrary_line;
+                                    if tab.section_arbitrary_line {
+                                        tab.section_well_composite = false;
+                                        tab.title = format!("2D {}", this.arbitrary_line_label);
+                                    } else {
+                                        tab.title = format!("2D {}", tab.section_axis.label());
+                                    }
+                                }
+                                this.arbitrary_section_cache_key = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("A–A'"),
+                );
+            }
         }
         left_controls = left_controls
             .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_SUBTLE)).mx(px(3.)))
@@ -547,6 +691,149 @@ impl SeisWorkstation {
                     ))
                     .child("Wiggles"),
             );
+            // Swipe Curtain & Blink (B) comparator controls for 2D Sections (e.g. Flattened vs Original or Seismic vs Attribute)
+            right_controls = right_controls.child(
+                div()
+                    .id(("v2d-sec-swipe", tab_id))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if swipe_enabled {
+                        c(0x38bdf8)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(move |s| {
+                        if swipe_enabled {
+                            s.bg(c(0x38bdf8))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if swipe_enabled {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if swipe_enabled {
+                        rgb(0x0b0e14)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.focus_viz_tab(tab_idx);
+                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                tab.swipe_enabled = !tab.swipe_enabled;
+                                if !tab.swipe_enabled {
+                                    tab.swipe_blink_b = false;
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("Swipe"),
+            );
+            if swipe_enabled {
+                let short_b: String = swipe_layer_b_label.chars().take(14).collect();
+                right_controls = right_controls
+                    .child(
+                        div()
+                            .id(("v2d-sec-swipe-b", tab_id))
+                            .px(px(6.5))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .border_1()
+                            .border_color(c(0x38bdf8))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_viz_tab(tab_idx);
+                                    let active_id = this.volumes.active_id().0;
+                                    let others: Vec<usize> = this
+                                        .volumes
+                                        .entries()
+                                        .iter()
+                                        .map(|e| e.meta.id.0)
+                                        .filter(|&id| id != active_id)
+                                        .collect();
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        if others.is_empty() {
+                                            tab.swipe_compare_volume_id = None;
+                                        } else {
+                                            let next = match tab.swipe_compare_volume_id {
+                                                None => Some(others[0]),
+                                                Some(cur) => others
+                                                    .iter()
+                                                    .position(|&x| x == cur)
+                                                    .and_then(|pos| others.get(pos + 1).copied()),
+                                            };
+                                            tab.swipe_compare_volume_id = next;
+                                        }
+                                        let tid = tab.id;
+                                        if let Some(c) = this.tab_caches.get_mut(&tid) {
+                                            c.swipe_compare_cache_key = None;
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("vs {short_b}")),
+                    )
+                    .child(
+                        div()
+                            .id(("v2d-sec-blink", tab_id))
+                            .px(px(6.5))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(if swipe_blink_b {
+                                c(0xf59e0b)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(move |s| {
+                                if swipe_blink_b {
+                                    s.bg(c(0xf59e0b))
+                                } else {
+                                    s.bg(c(BG_HOVER))
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .font_weight(if swipe_blink_b {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if swipe_blink_b {
+                                rgb(0x0b0e14)
+                            } else {
+                                c(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_viz_tab(tab_idx);
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        tab.swipe_blink_b = !tab.swipe_blink_b;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if swipe_blink_b { "Blink: B" } else { "Blink (B)" }),
+                    );
+            }
         }
         if is_map {
             let show_c = self.show_horizon_contours;
@@ -724,14 +1011,469 @@ impl SeisWorkstation {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(6.))
             .child(left_controls)
             .child(right_controls);
+
+        // Compact 26px Surface & Cartographic Map Styling Strip (OpendTect / QGIS / GMT controls)
+        let primary_map_h_idx = if is_map {
+            self.resolve_map_horizon_idx(tab_idx)
+        } else {
+            None
+        };
+        let map_style_bar: Option<AnyElement> = if is_map {
+            let surface_lbl = primary_map_h_idx
+                .and_then(|i| self.horizons.get(i))
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| "No Surface".to_string());
+            let sun_dir_lbl = if !map_shaded_relief {
+                "Shade: OFF"
+            } else {
+                let az = map_sun_azimuth_deg.rem_euclid(360.0);
+                if (270.0..360.0).contains(&az) {
+                    "Shade: NW"
+                } else if (0.0..90.0).contains(&az) {
+                    "Shade: NE"
+                } else if (90.0..180.0).contains(&az) {
+                    "Shade: SE"
+                } else {
+                    "Shade: SW"
+                }
+            };
+            let cmap_lbl = match map_colormap {
+                None => format!("Map: {} (Auto)", default_map_colormap(map_mode).short_tag()),
+                Some(cm) => format!("Map: {}", cm.short_tag()),
+            };
+            let interval_lbl = match self.contour_interval {
+                None => "Int: Auto".to_string(),
+                Some(v) => format!("Int: {:.0}", v),
+            };
+            let lbl_mode_lbl = format!("Lbl: {}", self.contour_label_mode.label());
+            let ink_lbl = format!("Ink: {}", map_contour_style.label());
+
+            let pill = |id: (&'static str, usize), active: bool, accent: u32, text: String| {
+                div()
+                    .id(id)
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(4.))
+                    .bg(if active {
+                        rgba((accent << 8) | 0x34)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if active { c(accent) } else { c(BORDER_SUBTLE) })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .text_size(px(9.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active { c(TEXT_PRIMARY) } else { c(TEXT_SECONDARY) })
+                    .child(text)
+            };
+
+            Some(
+                div()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .bg(c(0x0f141e))
+                    .border_b_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                pill(
+                                    ("mbar-surf", tab_id),
+                                    primary_map_h_idx.is_some(),
+                                    ACCENT_HORIZON,
+                                    format!("Surface: {surface_lbl} ▾"),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        let picked: Vec<usize> = (0..this.horizons.len())
+                                            .filter(|&i| this.horizon_cached_stats(i).0 >= 4)
+                                            .collect();
+                                        if !picked.is_empty() {
+                                            let cur = this
+                                                .resolve_map_horizon_idx(tab_idx)
+                                                .and_then(|ci| picked.iter().position(|&x| x == ci))
+                                                .unwrap_or(0);
+                                            let next_h = picked[(cur + 1) % picked.len()];
+                                            let next_name = this.horizons[next_h].name.clone();
+                                            this.active_horizon = next_h;
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                tab.map_horizon_idx = Some(next_h);
+                                                if tab.map_mode.is_surface_mode() {
+                                                    tab.title = format!("2D Surface: {next_name}");
+                                                }
+                                                if next_h >= tab.vis.horizons.len() {
+                                                    tab.vis.horizons.resize(next_h + 1, false);
+                                                }
+                                                tab.vis.horizons[next_h] = true;
+                                            }
+                                            this.map_attr_cache_key = None;
+                                            if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
+                                                c.map_attr_cache_key = None;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-shade", tab_id),
+                                    map_shaded_relief,
+                                    0x38bdf8,
+                                    sun_dir_lbl.to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            if !tab.map_shaded_relief {
+                                                tab.map_shaded_relief = true;
+                                                tab.map_sun_azimuth_deg = 315.0;
+                                            } else {
+                                                let az = tab.map_sun_azimuth_deg.rem_euclid(360.0);
+                                                if (270.0..360.0).contains(&az) {
+                                                    tab.map_sun_azimuth_deg = 45.0;
+                                                } else if (0.0..90.0).contains(&az) {
+                                                    tab.map_sun_azimuth_deg = 135.0;
+                                                } else if (90.0..180.0).contains(&az) {
+                                                    tab.map_sun_azimuth_deg = 225.0;
+                                                } else {
+                                                    tab.map_shaded_relief = false;
+                                                }
+                                            }
+                                        }
+                                        this.map_attr_cache_key = None;
+                                        if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
+                                            c.map_attr_cache_key = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-bands", tab_id),
+                                    map_banded_contours,
+                                    ACCENT_HORIZON,
+                                    "Bands".to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.map_banded_contours = !tab.map_banded_contours;
+                                        }
+                                        this.map_attr_cache_key = None;
+                                        if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
+                                            c.map_attr_cache_key = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-cmap", tab_id),
+                                    map_colormap.is_some(),
+                                    ACCENT_BLUE,
+                                    cmap_lbl,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.map_colormap = match tab.map_colormap {
+                                                None => Some(ColormapPreset::Roma),
+                                                Some(ColormapPreset::Roma) => Some(ColormapPreset::Terrain),
+                                                Some(ColormapPreset::Terrain) => Some(ColormapPreset::Turbo),
+                                                Some(ColormapPreset::Turbo) => Some(ColormapPreset::Viridis),
+                                                Some(ColormapPreset::Viridis) => Some(ColormapPreset::Spectrum),
+                                                Some(ColormapPreset::Spectrum) => Some(ColormapPreset::SeismicRwb),
+                                                Some(ColormapPreset::SeismicRwb) => Some(ColormapPreset::Grayscale),
+                                                Some(_) => None,
+                                            };
+                                        }
+                                        this.map_attr_cache_key = None;
+                                        if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
+                                            c.map_attr_cache_key = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                pill(
+                                    ("mbar-ink", tab_id),
+                                    self.show_horizon_contours,
+                                    ACCENT_HORIZON,
+                                    ink_lbl,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.map_contour_style = tab.map_contour_style.cycle_next();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-int", tab_id),
+                                    self.contour_interval.is_some(),
+                                    ACCENT_HORIZON,
+                                    interval_lbl,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        this.contour_interval = match this.contour_interval {
+                                            None => Some(5.0),
+                                            Some(v) if v < 9.0 => Some(10.0),
+                                            Some(v) if v < 19.0 => Some(20.0),
+                                            Some(v) if v < 49.0 => Some(50.0),
+                                            Some(v) if v < 99.0 => Some(100.0),
+                                            Some(_) => None,
+                                        };
+                                        this.horizon_contours_cache.clear();
+                                        this.map_attr_cache_key = None;
+                                        if let Some(c) = this.tab_caches.get_mut(&(tab_id as u64)) {
+                                            c.map_attr_cache_key = None;
+                                        }
+                                        this.mark_frame_dirty();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-lbl", tab_id),
+                                    self.contour_label_mode != ContourLabelMode::Off,
+                                    ACCENT_BLUE,
+                                    lbl_mode_lbl,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        this.contour_label_mode = match this.contour_label_mode {
+                                            ContourLabelMode::AllContours => ContourLabelMode::MajorOnly,
+                                            ContourLabelMode::MajorOnly => ContourLabelMode::Off,
+                                            ContourLabelMode::Off => ContourLabelMode::AllContours,
+                                        };
+                                        this.mark_frame_dirty();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-aa-line", tab_id),
+                                    self.interaction_mode == InteractionMode::DrawArbitraryLine
+                                        || self.arbitrary_line_waypoints.len() >= 2,
+                                    0x38bdf8,
+                                    if self.interaction_mode == InteractionMode::DrawArbitraryLine {
+                                        "A–A' Drawing…".to_string()
+                                    } else {
+                                        "A–A' Line".to_string()
+                                    },
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if this.interaction_mode == InteractionMode::DrawArbitraryLine {
+                                            this.interaction_mode = InteractionMode::Navigate;
+                                        } else {
+                                            this.arbitrary_line_waypoints.clear();
+                                            this.interaction_mode = InteractionMode::DrawArbitraryLine;
+                                            this.status_msg = "Click start (A) and end (A') on the 2D Map to slice an arbitrary cross-section (Dbl-Click when done)".into();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-closures", tab_id),
+                                    map_show_closures,
+                                    0x38e2f5,
+                                    "Closures".to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.map_show_closures = !tab.map_show_closures;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-grid", tab_id),
+                                    map_show_graticule,
+                                    0x34d399,
+                                    "Grid".to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.map_show_graticule = !tab.map_show_graticule;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill(
+                                    ("mbar-swipe", tab_id),
+                                    swipe_enabled,
+                                    0x38bdf8,
+                                    "Swipe".to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_viz_tab(tab_idx);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            tab.swipe_enabled = !tab.swipe_enabled;
+                                            if !tab.swipe_enabled {
+                                                tab.swipe_blink_b = false;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .when(swipe_enabled, |row| {
+                                let short_b: String = swipe_layer_b_label.chars().take(12).collect();
+                                row.child(
+                                    pill(
+                                        ("mbar-swipe-b", tab_id),
+                                        true,
+                                        ACCENT_BLUE,
+                                        format!("vs {short_b}"),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_viz_tab(tab_idx);
+                                            const CYCLE: [Map2DMode; 8] = [
+                                                Map2DMode::HorizonRms,
+                                                Map2DMode::HorizonAmplitude,
+                                                Map2DMode::HorizonDip,
+                                                Map2DMode::HorizonCurvature,
+                                                Map2DMode::HorizonStructure,
+                                                Map2DMode::Isopach,
+                                                Map2DMode::StratalRgt,
+                                                Map2DMode::ZSlice,
+                                            ];
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                let cur = tab.swipe_compare_map_mode.unwrap_or_else(
+                                                    || default_swipe_map_mode(tab.map_mode),
+                                                );
+                                                let start = CYCLE
+                                                    .iter()
+                                                    .position(|&m| m == cur)
+                                                    .unwrap_or(0);
+                                                let mut next = CYCLE[(start + 1) % CYCLE.len()];
+                                                if next == tab.map_mode {
+                                                    next = CYCLE[(start + 2) % CYCLE.len()];
+                                                }
+                                                tab.swipe_compare_map_mode = Some(next);
+                                                let tid = tab.id;
+                                                if let Some(c) = this.tab_caches.get_mut(&tid) {
+                                                    c.swipe_compare_cache_key = None;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    pill(
+                                        ("mbar-blink", tab_id),
+                                        swipe_blink_b,
+                                        0xf59e0b,
+                                        if swipe_blink_b {
+                                            "Blink: B".to_string()
+                                        } else {
+                                            "Blink (B)".to_string()
+                                        },
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_viz_tab(tab_idx);
+                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                                tab.swipe_blink_b = !tab.swipe_blink_b;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         // Per-pane persistent bounds so two 2D tiles side-by-side each hit-test and align overlays accurately!
         let bounds_cell = self.tab_cache_mut(tab_id as u64).viewport_bounds.clone();
         let bounds_move = bounds_cell.clone();
         let bounds_down = bounds_cell.clone();
-        let show_wiggles = !is_map && axis != SliceAxis::ZSlice && show_wiggles_raw;
+        let show_wiggles = !is_map && !arbitrary_line && axis != SliceAxis::ZSlice && show_wiggles_raw;
 
         let active_slice = match axis {
             SliceAxis::Inline => self.inline_prim.clone(),
@@ -768,62 +1510,120 @@ impl SeisWorkstation {
         };
 
         // Precompute visible horizon polylines (vertical sections), continuous Z-level intersection
-        // curves (Z-Slice), and Marching-Squares elevation contours + labels (2D Horizon Maps!)
+        // curves (Z-Slice), and Marching-Squares elevation contours + labels across ALL 2D Map modes!
         let mut horizon_paths: Vec<(u32, Vec<Option<(f32, f32)>>)> = Vec::new();
         let mut map_z_horizon_curves: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
         let mut map_contour_polylines: Vec<(bool, Vec<(f32, f32)>)> = Vec::new();
-        let mut map_contour_labels: Vec<(f32, f32, bool, String)> = Vec::new();
+        let mut secondary_contour_polylines: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
+        let mut map_contour_raw_labels: Vec<(f32, f32, bool, String)> = Vec::new();
+        let mut map_closures_uv: Vec<(Vec<(f32, f32)>, f32, f32, String)> = Vec::new();
         let contour_opacity = self.contour_opacity.clamp(0.0, 1.0);
         let show_z_horizon_curves =
             !is_map || matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb);
-        let show_map_elev_contours = is_map
-            && self.show_horizon_contours
-            && !matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb);
+        let show_map_elev_contours = is_map && self.show_horizon_contours;
         let max_tear = self.tracker_cfg.max_fault_tear_samples;
         let contour_lbl_mode = self.contour_label_mode;
 
         if show_overlays && !well_composite {
-            if show_map_elev_contours
-                && let Some(cset) = self.ensure_active_horizon_contours()
-            {
-                for pl in &cset.polylines {
-                    let uv_pts: Vec<(f32, f32)> = pl
-                        .points
-                        .iter()
-                        .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
-                        .collect();
-                    if uv_pts.len() >= 2 {
-                        map_contour_polylines.push((pl.is_major, uv_pts));
+            if arbitrary_line && !self.arbitrary_section_trace_coords.is_empty() {
+                let n_trc_m1 = (self.arbitrary_section_trace_coords.len().saturating_sub(1).max(1)) as f32;
+                for (h_i, h) in self.horizons.iter().enumerate() {
+                    let vis = tab_vis
+                        .as_ref()
+                        .and_then(|v| v.horizons.get(h_i).copied())
+                        .unwrap_or(h.visible);
+                    if !vis {
+                        continue;
                     }
+                    let col = rgba_f32_to_hex(h.color);
+                    let mut pts = Vec::with_capacity(self.arbitrary_section_trace_coords.len());
+                    for (ti, &[il_f, xl_f]) in self.arbitrary_section_trace_coords.iter().enumerate() {
+                        let il = (il_f.round().max(0.0) as usize).min(h.n_il.saturating_sub(1));
+                        let xl = (xl_f.round().max(0.0) as usize).min(h.n_xl.saturating_sub(1));
+                        pts.push(h.get(il, xl).map(|z| (ti as f32 / n_trc_m1, z / n_z_m1)));
+                    }
+                    horizon_paths.push((col, pts));
                 }
-                if contour_lbl_mode != crate::state::ContourLabelMode::Off {
-                    let major_only = contour_lbl_mode == crate::state::ContourLabelMode::MajorOnly;
-                    let mut placed_uv: Vec<(f32, f32)> = Vec::new();
-                    for lb in &cset.labels {
-                        if major_only && !lb.is_major {
-                            continue;
+            } else {
+            if show_map_elev_contours
+                && let Some(prim_hi) = primary_map_h_idx
+            {
+                if let Some(cset) = self.ensure_horizon_contours(prim_hi) {
+                    for pl in &cset.polylines {
+                        let uv_pts: Vec<(f32, f32)> = pl
+                            .points
+                            .iter()
+                            .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                            .collect();
+                        if uv_pts.len() >= 2 {
+                            map_contour_polylines.push((pl.is_major, uv_pts));
                         }
-                        if placed_uv.len() >= 48 {
-                            break;
-                        }
-                        let u = lb.grid_pos[1] / n_xl_m1;
-                        let v = lb.grid_pos[0] / n_il_m1;
-                        let min_d = if lb.is_major { 0.085 } else { 0.062 };
-                        if (0.03..=0.95).contains(&u)
-                            && (0.03..=0.95).contains(&v)
-                            && placed_uv
-                                .iter()
-                                .all(|&(pu, pv)| (pu - u).hypot(pv - v) >= min_d)
-                        {
-                            placed_uv.push((u, v));
+                    }
+                    if contour_lbl_mode != ContourLabelMode::Off {
+                        let major_only = contour_lbl_mode == ContourLabelMode::MajorOnly;
+                        for lb in &cset.labels {
+                            if major_only && !lb.is_major {
+                                continue;
+                            }
+                            let u = lb.grid_pos[1] / n_xl_m1;
+                            let v = lb.grid_pos[0] / n_il_m1;
                             let lbl = if lb.is_major {
                                 lb.text_with_unit.clone()
                             } else {
                                 lb.text.clone()
                             };
-                            map_contour_labels.push((u, v, lb.is_major, lbl));
+                            map_contour_raw_labels.push((u, v, lb.is_major, lbl));
                         }
                     }
+                }
+                // Secondary checked horizons overlay their major contours in their horizon color!
+                for h_i in 0..self.horizons.len() {
+                    if h_i == prim_hi {
+                        continue;
+                    }
+                    let vis = tab_vis
+                        .as_ref()
+                        .and_then(|v| v.horizons.get(h_i).copied())
+                        .unwrap_or(self.horizons[h_i].visible);
+                    if !vis || self.horizon_cached_stats(h_i).0 < 4 {
+                        continue;
+                    }
+                    let h_col = rgba_f32_to_hex(self.horizons[h_i].color);
+                    if let Some(cset) = self.ensure_horizon_contours(h_i) {
+                        for pl in &cset.polylines {
+                            if !pl.is_major {
+                                continue;
+                            }
+                            let uv_pts: Vec<(f32, f32)> = pl
+                                .points
+                                .iter()
+                                .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                                .collect();
+                            if uv_pts.len() >= 2 {
+                                secondary_contour_polylines.push((h_col, uv_pts));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_map
+                && map_show_closures
+                && let Some(prim_hi) = primary_map_h_idx
+            {
+                let closures = self.ensure_horizon_closures_cached(prim_hi);
+                for (poly, st) in closures.iter() {
+                    if poly.vertices.len() < 3 {
+                        continue;
+                    }
+                    let ring: Vec<(f32, f32)> = poly
+                        .vertices
+                        .iter()
+                        .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                        .collect();
+                    let cu = st.focus_grid[1] as f32 / n_xl_m1;
+                    let cv = st.focus_grid[0] as f32 / n_il_m1;
+                    map_closures_uv.push((ring, cu, cv, st.name.clone()));
                 }
             }
 
@@ -868,6 +1668,7 @@ impl SeisWorkstation {
                     SliceAxis::ZSlice => {}
                 }
             }
+            }
         }
 
         // Precompute high-visibility 2D fault intersections, picked sticks, control nodes, heave
@@ -876,8 +1677,10 @@ impl SeisWorkstation {
         let mut fault_heave_polys: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
         let mut fault_nodes: Vec<(u32, bool, f32, f32)> = Vec::new();
         let mut fault_labels: Vec<(u32, bool, f32, f32, String)> = Vec::new();
-        if show_overlays && !well_composite {
-            let active_hor = self.horizons.get(self.active_horizon);
+        if show_overlays && !well_composite && !arbitrary_line {
+            let active_hor = primary_map_h_idx
+                .or_else(|| (self.active_horizon < self.horizons.len()).then_some(self.active_horizon))
+                .and_then(|i| self.horizons.get(i));
             let active_fi = self.active_fault;
             for (f_i, flt) in self.faults.iter().enumerate() {
                 let vis = tab_vis
@@ -1268,6 +2071,8 @@ impl SeisWorkstation {
         // Natural data aspect ratio for 1:1 mode
         let natural_aspect = if well_composite {
             (self.well_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
+        } else if arbitrary_line {
+            (self.arbitrary_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
         } else {
             match axis {
                 SliceAxis::Inline => survey.n_xl().max(1) as f32 / survey.n_z().max(1) as f32,
@@ -1321,6 +2126,12 @@ impl SeisWorkstation {
                 "Trace",
                 0.0f32,
                 self.well_section_trace_coords.len().saturating_sub(1) as f32,
+            )
+        } else if arbitrary_line {
+            (
+                "A–A' Trc",
+                0.0f32,
+                self.arbitrary_section_trace_coords.len().saturating_sub(1) as f32,
             )
         } else {
             match axis {
@@ -1401,19 +2212,38 @@ impl SeisWorkstation {
             col
         };
 
-        // Active colorbar legend (matches actual displayed mapper or R/G/B bands!)
+        // Active colorbar legend (matches actual displayed mapper, unit, 5 ticks & optional contour bands!)
         let is_rgb_map = is_map && matches!(map_mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb);
-        let active_cbar_mapper = if is_map
+        let (active_cbar_mapper, active_cbar_unit) = if is_map
             && !is_rgb_map
             && map_mode != Map2DMode::ZSlice
             && let Some(cache) = self.tab_caches.get(&(tab_id as u64))
-            && let Some((_, _, _, ref m, _)) = cache.map_attr_values
+            && let Some((_, _, _, ref m, ref unit)) = cache.map_attr_values
         {
-            m.clone()
+            (m.clone(), unit.clone())
         } else {
-            self.primary_mapper.clone()
+            (self.primary_mapper.clone(), "amp".to_string())
         };
         let (cbar_lo, cbar_hi) = active_cbar_mapper.effective_range();
+        let cbar_band_step = if is_map
+            && map_banded_contours
+            && matches!(map_mode, Map2DMode::HorizonStructure | Map2DMode::Isopach)
+        {
+            let (iv, _, _) = self.effective_contour_params();
+            (iv.is_finite() && iv > 1e-4).then_some(iv)
+        } else {
+            None
+        };
+        let fmt_cbar_tick = |v: f32| -> String {
+            let a = v.abs();
+            if a >= 100.0 || (a >= 10.0 && (v - v.round()).abs() < 0.05) {
+                format!("{:.0}", v)
+            } else if a >= 1.0 {
+                format!("{:.1}", v)
+            } else {
+                format!("{:.2}", v)
+            }
+        };
         let right_cbar = if is_rgb_map {
             let (r_lbl, g_lbl, b_lbl, unit_lbl) =
                 if self.rgb_dialog.source_mode == RgbSourceMode::ExistingVolumes {
@@ -1442,7 +2272,7 @@ impl SeisWorkstation {
                     )
                 };
             div()
-                .w(px(44.))
+                .w(px(52.))
                 .h_full()
                 .py(px(8.))
                 .px(px(3.))
@@ -1460,7 +2290,7 @@ impl SeisWorkstation {
                 .child(div().text_size(px(8.)).text_color(c(TEXT_MUTED)).child(unit_lbl))
         } else {
             let mut strips = div()
-                .flex_1()
+                .h_full()
                 .w(px(12.))
                 .rounded(px(3.))
                 .overflow_hidden()
@@ -1468,31 +2298,70 @@ impl SeisWorkstation {
                 .border_color(c(BORDER_SUBTLE))
                 .flex()
                 .flex_col();
-            for step in 0..24 {
-                let t = 1.0 - (step as f32 / 23.0);
-                let v = cbar_lo + t * (cbar_hi - cbar_lo);
+            for step in 0..48 {
+                let t = 1.0 - (step as f32 / 47.0);
+                let raw_v = cbar_lo + t * (cbar_hi - cbar_lo);
+                let v = if let Some(dz) = cbar_band_step {
+                    (raw_v / dz).floor() * dz + 0.5 * dz
+                } else {
+                    raw_v
+                };
                 let rgba_px = active_cbar_mapper.map_rgba(v);
                 let hex = ((rgba_px[0] as u32) << 16)
                     | ((rgba_px[1] as u32) << 8)
                     | (rgba_px[2] as u32);
                 strips = strips.child(div().flex_1().w_full().bg(rgb(hex)));
             }
+            let mut tick_col = div()
+                .h_full()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .items_start();
+            for ti in 0..5 {
+                let frac = 1.0 - (ti as f32 / 4.0);
+                let tv = cbar_lo + frac * (cbar_hi - cbar_lo);
+                tick_col = tick_col.child(
+                    div()
+                        .text_size(px(8.))
+                        .text_color(if ti == 0 || ti == 4 {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_MUTED)
+                        })
+                        .child(fmt_cbar_tick(tv)),
+                );
+            }
             div()
-                .w(px(44.))
+                .w(px(54.))
                 .h_full()
                 .py(px(5.))
-                .px(px(3.))
+                .px(px(4.))
                 .bg(c(0x0d1119))
                 .border_l_1()
                 .border_color(c(BORDER_SUBTLE))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_between()
-                .gap(px(3.))
-                .child(div().text_size(px(8.5)).text_color(c(TEXT_SECONDARY)).child(format!("{cbar_hi:.2}")))
-                .child(strips)
-                .child(div().text_size(px(8.5)).text_color(c(TEXT_SECONDARY)).child(format!("{cbar_lo:.2}")))
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(8.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(active_cbar_unit),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(px(3.))
+                        .child(strips)
+                        .child(tick_col),
+                )
         };
 
         // Footer probe readout
@@ -1537,6 +2406,32 @@ impl SeisWorkstation {
             None
         };
 
+        let map_arb_line_uv: Vec<(f32, f32)> = if is_map {
+            self.arbitrary_line_waypoints
+                .iter()
+                .map(|&[il_f, xl_f]| (xl_f / n_xl_m1, il_f / n_il_m1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let map_arb_line_endpoints: Vec<(f32, f32, String)> = if map_arb_line_uv.len() >= 2 {
+            vec![
+                (map_arb_line_uv[0].0, map_arb_line_uv[0].1, "A".to_string()),
+                (
+                    map_arb_line_uv.last().unwrap().0,
+                    map_arb_line_uv.last().unwrap().1,
+                    "A'".to_string(),
+                ),
+            ]
+        } else if map_arb_line_uv.len() == 1 {
+            vec![(map_arb_line_uv[0].0, map_arb_line_uv[0].1, "A".to_string())]
+        } else {
+            Vec::new()
+        };
+        let map_closure_badges: Vec<(f32, f32, String)> = map_closures_uv
+            .iter()
+            .map(|(_, cu, cv, name)| (*cu, *cv, name.clone()))
+            .collect();
         let map_well_labels = map_well_pins.clone();
         let bounds_rmb = bounds_pan.clone();
         let mut canvas_host = div()
@@ -1605,7 +2500,7 @@ impl SeisWorkstation {
                             zoom_2d,
                             pan_2d,
                         ) && let Some((il_f, xl_f, z_f)) =
-                            this.uv_to_2d_grid(axis, well_composite, u, v)
+                            this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
                         {
                             let s = this.volume.survey();
                             let pin = format!(
@@ -1658,6 +2553,9 @@ impl SeisWorkstation {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.swipe_dragging_tab.take().is_some() {
+                        cx.notify();
+                    }
                     if this.grid_drag_start.take().is_some() {
                         let r = this.interp_grid;
                         this.status_msg = format!(
@@ -1671,6 +2569,26 @@ impl SeisWorkstation {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                // Interactive 2D Swipe Curtain divider drag (120 FPS zero-copy GPU scissor)
+                if this.swipe_dragging_tab == Some(tab_id as u64) {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let (rx, _, rw, _) = compute_2d_image_rect(
+                            bounds_move.get(),
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_2d,
+                            pan_2d,
+                        );
+                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                            tab.swipe_split =
+                                ((f32::from(ev.position.x) - rx) / rw.max(1.0)).clamp(0.05, 0.95);
+                        }
+                        cx.notify();
+                        return;
+                    } else {
+                        this.swipe_dragging_tab = None;
+                    }
+                }
                 // Handle Right / Middle drag panning when zoomed in
                 if matches!(
                     ev.pressed_button,
@@ -1717,7 +2635,7 @@ impl SeisWorkstation {
                             pan_2d,
                         )
                         && let Some((il1, xl1, z1)) =
-                            this.uv_to_2d_grid(axis, well_composite, u, v)
+                            this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
                     {
                         let s = this.volume.survey();
                         let n_il_m = s.n_il().saturating_sub(1);
@@ -1773,7 +2691,7 @@ impl SeisWorkstation {
                     zoom_2d,
                     pan_2d,
                 ) && let Some((il_f, xl_f, z_f)) =
-                    this.uv_to_2d_grid(axis, well_composite, u, v)
+                    this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
                 {
                     let s = this.volume.survey();
                     let il = (il_f.round() as usize).min(s.n_il().saturating_sub(1));
@@ -1782,13 +2700,17 @@ impl SeisWorkstation {
                     let val = if is_map
                         && map_mode != Map2DMode::ZSlice
                         && !is_rgb_map
-                        && let Some((mn_il, mn_xl, ref mvals, _, _)) = this.map_attr_values
+                        && let Some((mn_il, mn_xl, mvals, _, _)) = this
+                            .tab_caches
+                            .get(&(tab_id as u64))
+                            .and_then(|c| c.map_attr_values.as_ref())
+                            .or(this.map_attr_values.as_ref())
                     {
                         mvals
                             .get(il.min(mn_il.saturating_sub(1)) * mn_xl + xl.min(mn_xl.saturating_sub(1)))
                             .copied()
                             .unwrap_or(0.0)
-                    } else if well_composite {
+                    } else if well_composite || arbitrary_line {
                         this.volume.read_trace(il, xl).get(z).copied().unwrap_or(0.0)
                     } else {
                         let sl = match axis {
@@ -1815,8 +2737,24 @@ impl SeisWorkstation {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.focus_viz_tab(tab_idx);
+                    if swipe_enabled && !swipe_blink_b && !well_composite {
+                        let (rx, _, rw, _) = compute_2d_image_rect(
+                            bounds_down.get(),
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_2d,
+                            pan_2d,
+                        );
+                        let split_x = rx + rw * swipe_split;
+                        if (f32::from(ev.position.x) - split_x).abs() <= 16.0 {
+                            this.swipe_dragging_tab = Some(tab_id as u64);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
                     let Some((u, v)) = screen_to_2d_uv(
                         bounds_down.get(),
                         ev.position,
@@ -1827,10 +2765,43 @@ impl SeisWorkstation {
                     ) else {
                         return;
                     };
-                    let Some((il_f, xl_f, z_f)) = this.uv_to_2d_grid(axis, well_composite, u, v)
+                    let Some((il_f, xl_f, z_f)) =
+                        this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
                     else {
                         return;
                     };
+                    if ev.modifiers.control || this.interaction_mode == InteractionMode::PinToChat {
+                        this.pin_location_to_agent_chat(tab_idx, il_f, xl_f, z_f, window, cx);
+                        if this.interaction_mode == InteractionMode::PinToChat {
+                            this.interaction_mode = InteractionMode::Navigate;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if is_map && this.interaction_mode == InteractionMode::DrawArbitraryLine {
+                        if ev.click_count >= 2 {
+                            this.interaction_mode = InteractionMode::Navigate;
+                            cx.notify();
+                            return;
+                        }
+                        this.arbitrary_line_waypoints.push([il_f, xl_f]);
+                        if this.arbitrary_line_waypoints.len() >= 2 {
+                            let wps = this.arbitrary_line_waypoints.clone();
+                            this.open_arbitrary_line_section(wps, None, true);
+                            // Keep map focused so user can add extra bends or click elsewhere
+                            this.focus_viz_tab(tab_idx);
+                        } else {
+                            this.status_msg = format!(
+                                "Point A set at IL {:.0}, XL {:.0} — click Point A' to open cross-section",
+                                this.volume.survey().inline.start as f32
+                                    + il_f * this.volume.survey().inline.step as f32,
+                                this.volume.survey().crossline.start as f32
+                                    + xl_f * this.volume.survey().crossline.step as f32
+                            );
+                        }
+                        cx.notify();
+                        return;
+                    }
                     // Alt+Click in any pick mode erases the nearest vertex/pick/seed (simple manual tweak!)
                     if ev.modifiers.alt {
                         let erased = match this.interaction_mode {
@@ -2030,7 +3001,88 @@ impl SeisWorkstation {
                             point(px(rx), px(ry)),
                             gpui::size(px(rw), px(rh)),
                         );
-                        if let Some(ri) = img.clone() {
+                        if swipe_enabled && let Some(cmp_ri) = swipe_compare_img.clone() {
+                            if swipe_blink_b {
+                                let _ = window.paint_image(
+                                    img_bounds,
+                                    Corners::all(px(0.)),
+                                    cmp_ri,
+                                    0,
+                                    false,
+                                );
+                            } else {
+                                if let Some(ri) = img.clone() {
+                                    let _ = window.paint_image(
+                                        img_bounds,
+                                        Corners::all(px(0.)),
+                                        ri,
+                                        0,
+                                        false,
+                                    );
+                                }
+                                let split_x = rx + rw * swipe_split;
+                                let right_w = (rx + rw - split_x).max(0.0);
+                                if right_w > 1.0 {
+                                    let right_mask = Bounds::new(
+                                        point(px(split_x), px(ry)),
+                                        gpui::size(px(right_w), px(rh)),
+                                    );
+                                    window.with_content_mask(
+                                        Some(gpui::ContentMask { bounds: right_mask }),
+                                        |window| {
+                                            let _ = window.paint_image(
+                                                img_bounds,
+                                                Corners::all(px(0.)),
+                                                cmp_ri,
+                                                0,
+                                                false,
+                                            );
+                                        },
+                                    );
+                                }
+                                // Crisp glowing vertical Swipe Curtain bar + centered drag handle
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(split_x - 2.0), px(ry)),
+                                        gpui::size(px(4.0), px(rh)),
+                                    ),
+                                    rgba(0x05080ec8),
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(split_x - 1.0), px(ry)),
+                                        gpui::size(px(2.0), px(rh)),
+                                    ),
+                                    rgba(0x38bdf8ff),
+                                ));
+                                let hy = ry + rh * 0.5;
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(split_x - 11.0), px(hy - 15.0)),
+                                        gpui::size(px(22.0), px(30.0)),
+                                    ),
+                                    rgba(0x071524ee),
+                                ));
+                                window.paint_quad(gpui::outline(
+                                    Bounds::new(
+                                        point(px(split_x - 11.0), px(hy - 15.0)),
+                                        gpui::size(px(22.0), px(30.0)),
+                                    ),
+                                    rgba(0x38bdf8ff),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                                // Inner vertical grip ticks on drag handle
+                                for dx in [-4.0f32, 0.0, 4.0] {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(split_x + dx - 0.5), px(hy - 6.0)),
+                                            gpui::size(px(1.5), px(12.0)),
+                                        ),
+                                        rgba(0x7dd3fcff),
+                                    ));
+                                }
+                            }
+                        } else if let Some(ri) = img.clone() {
                             let _ = window.paint_image(
                                 img_bounds,
                                 Corners::all(px(0.)),
@@ -2044,6 +3096,26 @@ impl SeisWorkstation {
                         let oy = ry;
                         let w = rw.max(1.0);
                         let h = rh.max(1.0);
+
+                        // Subtle 5x5 Basemap Coordinate Graticule (aligned 1:1 with top/left IL/XL axis ticks)
+                        if is_map && map_show_graticule {
+                            let gx_col = rgba(0xffffff1c);
+                            for gi in 1..4 {
+                                let frac = gi as f32 / 4.0;
+                                let u_line = axis_u0 + frac * (axis_u1 - axis_u0);
+                                let v_line = axis_v0 + frac * (axis_v1 - axis_v0);
+                                let px_x = ox + u_line * w;
+                                let px_y = oy + v_line * h;
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(px(px_x), px(oy)), gpui::size(px(1.0), px(h))),
+                                    gx_col,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(px(ox), px(px_y)), gpui::size(px(w), px(1.0))),
+                                    gx_col,
+                                ));
+                            }
+                        }
 
                         // Optional seismic wiggle traces drawn over color density
                         if show_wiggles
@@ -2087,7 +3159,7 @@ impl SeisWorkstation {
                             return;
                         }
 
-                        if !well_composite {
+                        if !well_composite && !arbitrary_line {
                             // Intersection crosshairs (where the orthogonal slices cross this 2D window)
                             let cx_x = ox + cross_u.clamp(0.0, 1.0) * w;
                             let cx_y = oy + cross_v.clamp(0.0, 1.0) * h;
@@ -2107,49 +3179,89 @@ impl SeisWorkstation {
                             ));
                         }
 
-                        // 2D Horizon Map Elevation Contours (minor + bold major index contours)
+                        // Secondary checked horizons' major contours (multi-horizon structure comparison!)
+                        if !secondary_contour_polylines.is_empty() && contour_opacity > 0.01 {
+                            let sec_halo = rgba(0x05070cb4);
+                            for (col, seg) in &secondary_contour_polylines {
+                                let mut hpb = PathBuilder::stroke(px(3.0));
+                                let mut pb = PathBuilder::stroke(px(1.5));
+                                for (i, &(u, v)) in seg.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        hpb.move_to(p);
+                                        pb.move_to(p);
+                                    } else {
+                                        hpb.line_to(p);
+                                        pb.line_to(p);
+                                    }
+                                }
+                                if let Ok(path) = hpb.build() {
+                                    window.paint_path(path, sec_halo);
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, rgb(*col));
+                                }
+                            }
+                        }
+
+                        // 2D Horizon Map Elevation Contours (high-contrast dual-stroke halo + core!)
                         if !map_contour_polylines.is_empty() && contour_opacity > 0.01 {
-                            let minor_a = ((contour_opacity * 0.68).clamp(0.10, 0.82) * 255.0).round() as u32;
-                            let major_a = ((contour_opacity * 0.96).clamp(0.25, 0.96) * 255.0).round() as u32;
-                            let halo_a = ((contour_opacity * 0.28).clamp(0.06, 0.36) * 255.0).round() as u32;
-                            let minor_col = rgba(0x070a1000 | minor_a);
-                            let major_col = rgba(0x05070c00 | major_a);
-                            let major_halo = rgba(0xffffff00 | halo_a);
+                            let effective_cmap = map_colormap.unwrap_or_else(|| default_map_colormap(map_mode));
+                            let use_light_ink = match map_contour_style {
+                                MapContourStyle::Light => true,
+                                MapContourStyle::Dark | MapContourStyle::Gold => false,
+                                MapContourStyle::Auto => {
+                                    matches!(
+                                        map_mode,
+                                        Map2DMode::ZSlice
+                                            | Map2DMode::SpectralRgb
+                                            | Map2DMode::HorizonProbeRgb
+                                            | Map2DMode::StratalRgt
+                                    ) || matches!(
+                                        effective_cmap,
+                                        ColormapPreset::Viridis
+                                            | ColormapPreset::Grayscale
+                                            | ColormapPreset::Coherence
+                                    )
+                                }
+                            };
+                            let (minor_rgb, major_rgb, halo_rgb) = match map_contour_style {
+                                MapContourStyle::Gold => (0xfbbf24u32, 0xfde047u32, 0x05070cu32),
+                                _ if use_light_ink => (0xf1f5f9u32, 0xffffffu32, 0x05070cu32),
+                                _ => (0x080b12u32, 0x04060au32, 0xffffffu32),
+                            };
+                            let minor_a = ((contour_opacity * 0.84).clamp(0.18, 0.90) * 255.0).round() as u32;
+                            let major_a = ((contour_opacity * 0.98).clamp(0.35, 0.98) * 255.0).round() as u32;
+                            let minor_halo_a = ((contour_opacity * 0.48).clamp(0.12, 0.62) * 255.0).round() as u32;
+                            let major_halo_a = ((contour_opacity * 0.72).clamp(0.22, 0.80) * 255.0).round() as u32;
+                            let minor_col = rgba((minor_rgb << 8) | minor_a);
+                            let major_col = rgba((major_rgb << 8) | major_a);
+                            let minor_halo = rgba((halo_rgb << 8) | minor_halo_a);
+                            let major_halo = rgba((halo_rgb << 8) | major_halo_a);
 
                             for (is_major, seg) in &map_contour_polylines {
-                                if *is_major {
-                                    // Subtle pale halo + crisp bold dark ink for major index contours
-                                    let mut hpb = PathBuilder::stroke(px(3.2));
-                                    let mut pb = PathBuilder::stroke(px(1.9));
-                                    for (i, &(u, v)) in seg.iter().enumerate() {
-                                        let p = point(px(ox + u * w), px(oy + v * h));
-                                        if i == 0 {
-                                            hpb.move_to(p);
-                                            pb.move_to(p);
-                                        } else {
-                                            hpb.line_to(p);
-                                            pb.line_to(p);
-                                        }
-                                    }
-                                    if let Ok(path) = hpb.build() {
-                                        window.paint_path(path, major_halo);
-                                    }
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, major_col);
-                                    }
+                                let (hw, cw, hc, cc) = if *is_major {
+                                    (4.0, 2.15, major_halo, major_col)
                                 } else {
-                                    let mut pb = PathBuilder::stroke(px(1.05));
-                                    for (i, &(u, v)) in seg.iter().enumerate() {
-                                        let p = point(px(ox + u * w), px(oy + v * h));
-                                        if i == 0 {
-                                            pb.move_to(p);
-                                        } else {
-                                            pb.line_to(p);
-                                        }
+                                    (2.2, 1.15, minor_halo, minor_col)
+                                };
+                                let mut hpb = PathBuilder::stroke(px(hw));
+                                let mut pb = PathBuilder::stroke(px(cw));
+                                for (i, &(u, v)) in seg.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        hpb.move_to(p);
+                                        pb.move_to(p);
+                                    } else {
+                                        hpb.line_to(p);
+                                        pb.line_to(p);
                                     }
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, minor_col);
-                                    }
+                                }
+                                if let Ok(path) = hpb.build() {
+                                    window.paint_path(path, hc);
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, cc);
                                 }
                             }
                         }
@@ -2179,6 +3291,107 @@ impl SeisWorkstation {
                             }
                             if let Ok(path) = pb.build() {
                                 window.paint_path(path, rgb(*col));
+                            }
+                        }
+
+                        // Synchronized Arbitrary A — A' Cross-Section Traverse on 2D Map
+                        if is_map && !map_arb_line_uv.is_empty() {
+                            if map_arb_line_uv.len() >= 2 {
+                                let mut hpb = PathBuilder::stroke(px(4.4));
+                                let mut cpb = PathBuilder::stroke(px(2.4));
+                                for (i, &(u, v)) in map_arb_line_uv.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        hpb.move_to(p);
+                                        cpb.move_to(p);
+                                    } else {
+                                        hpb.line_to(p);
+                                        cpb.line_to(p);
+                                    }
+                                }
+                                if let Ok(path) = hpb.build() {
+                                    window.paint_path(path, rgba(0x05080ee6));
+                                }
+                                if let Ok(path) = cpb.build() {
+                                    window.paint_path(path, rgb(0x38bdf8));
+                                }
+                            }
+                            for &(u, v) in &map_arb_line_uv {
+                                let px_x = ox + u * w;
+                                let px_y = oy + v * h;
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 4.5), px(px_y - 4.5)),
+                                            gpui::size(px(9.), px(9.)),
+                                        ),
+                                        rgba(0x05080ef0),
+                                    )
+                                    .corner_radii(px(4.5)),
+                                );
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 2.8), px(px_y - 2.8)),
+                                            gpui::size(px(5.6), px(5.6)),
+                                        ),
+                                        rgb(0x38bdf8),
+                                    )
+                                    .corner_radii(px(2.8)),
+                                );
+                            }
+                        }
+
+                        // 2D Map Structural Closures (translucent cyan trap fill + dashed spill-point contour + crest diamond)
+                        for (ring, cu, cv, _) in &map_closures_uv {
+                            if ring.len() >= 3 {
+                                let mut fpb = PathBuilder::fill();
+                                for (i, &(u, v)) in ring.iter().enumerate() {
+                                    let p = point(px(ox + u * w), px(oy + v * h));
+                                    if i == 0 {
+                                        fpb.move_to(p);
+                                    } else {
+                                        fpb.line_to(p);
+                                    }
+                                }
+                                fpb.close();
+                                if let Ok(path) = fpb.build() {
+                                    window.paint_path(path, rgba(0x38e2f524));
+                                }
+                                let n = ring.len();
+                                for i in 0..n {
+                                    if i % 2 == 1 {
+                                        continue; // bold dashed spill contour
+                                    }
+                                    let a = ring[i];
+                                    let b = ring[(i + 1) % n];
+                                    let pa = point(px(ox + a.0 * w), px(oy + a.1 * h));
+                                    let pb_pt = point(px(ox + b.0 * w), px(oy + b.1 * h));
+                                    let mut hpb = PathBuilder::stroke(px(3.6));
+                                    hpb.move_to(pa);
+                                    hpb.line_to(pb_pt);
+                                    if let Ok(path) = hpb.build() {
+                                        window.paint_path(path, rgba(0x05080ee0));
+                                    }
+                                    let mut cpb = PathBuilder::stroke(px(2.0));
+                                    cpb.move_to(pa);
+                                    cpb.line_to(pb_pt);
+                                    if let Ok(path) = cpb.build() {
+                                        window.paint_path(path, rgb(0x38e2f5));
+                                    }
+                                }
+                                // Crest diamond marker
+                                let cx_p = ox + cu * w;
+                                let cy_p = oy + cv * h;
+                                let mut dp = PathBuilder::fill();
+                                dp.move_to(point(px(cx_p), px(cy_p - 5.5)));
+                                dp.line_to(point(px(cx_p + 5.5), px(cy_p)));
+                                dp.line_to(point(px(cx_p), px(cy_p + 5.5)));
+                                dp.line_to(point(px(cx_p - 5.5), px(cy_p)));
+                                dp.close();
+                                if let Ok(path) = dp.build() {
+                                    window.paint_path(path, rgb(0x38e2f5));
+                                }
                             }
                         }
 
@@ -2237,6 +3450,42 @@ impl SeisWorkstation {
                             }
                             if let Ok(path) = cpb.build() {
                                 window.paint_path(path, rgb(*col));
+                            }
+                            // Classic structural-map hanging-wall fault throw ticks along 2D map traces
+                            if is_map && seg.len() >= 2 {
+                                let mut accum_px = 11.0f32;
+                                let tick_spacing = 22.0f32;
+                                let tick_len = 5.5f32;
+                                let mut tpb = PathBuilder::stroke(px(1.6));
+                                let mut any_tick = false;
+                                for pair in seg.windows(2) {
+                                    let x0 = ox + pair[0].0 * w;
+                                    let y0 = oy + pair[0].1 * h;
+                                    let x1 = ox + pair[1].0 * w;
+                                    let y1 = oy + pair[1].1 * h;
+                                    let dx = x1 - x0;
+                                    let dy = y1 - y0;
+                                    let seg_len = dx.hypot(dy);
+                                    if seg_len < 1e-3 {
+                                        continue;
+                                    }
+                                    let nx = -dy / seg_len;
+                                    let ny = dx / seg_len;
+                                    let mut d = accum_px;
+                                    while d < seg_len {
+                                        let f = d / seg_len;
+                                        let bx = x0 + dx * f;
+                                        let by = y0 + dy * f;
+                                        tpb.move_to(point(px(bx), px(by)));
+                                        tpb.line_to(point(px(bx + nx * tick_len), px(by + ny * tick_len)));
+                                        any_tick = true;
+                                        d += tick_spacing;
+                                    }
+                                    accum_px = d - seg_len;
+                                }
+                                if any_tick && let Ok(path) = tpb.build() {
+                                    window.paint_path(path, rgb(*col));
+                                }
                             }
                         }
 
@@ -2672,6 +3921,7 @@ impl SeisWorkstation {
                         .child(mode_pill("v2d-pt", InteractionMode::PickPoint, "Point"))
                         .child(mode_pill("v2d-poly", InteractionMode::PickPolygon, "Polygon"))
                         .child(mode_pill("v2d-grid", InteractionMode::SelectInterpGrid, "Grid"))
+                        .child(mode_pill("v2d-pin-chat", InteractionMode::PinToChat, "✦ Pin"))
                         .child(div().w(px(1.)).h(px(12.)).bg(c(BORDER_SUBTLE)).mx(px(2.)))
                         .child(
                             div()
@@ -2706,34 +3956,330 @@ impl SeisWorkstation {
                 .child(self.render_structure_highlight_strip(cx));
         }
 
-        // Floating cartographic contour elevation labels (major + minor) on 2D Horizon Maps
-        if show_overlays && is_map && !map_contour_labels.is_empty() {
-            for (u, v, is_major, clabel) in map_contour_labels {
+        // Zoom-aware screen-space decluttered cartographic contour elevation labels on 2D Maps
+        if show_overlays && is_map && !map_contour_raw_labels.is_empty() {
+            let canvas_w = rect_mapping.map(|m| m.2).unwrap_or(800.0).max(160.0);
+            let canvas_h = rect_mapping.map(|m| m.3).unwrap_or(600.0).max(160.0);
+            let mut placed_px: Vec<(f32, f32, bool)> = Vec::new();
+            let mut accepted_labels: Vec<(f32, f32, bool, String)> = Vec::new();
+            for (u, v, is_major, clabel) in map_contour_raw_labels {
                 let (lu, lv) = map_uv_to_canvas(u, v);
-                if (0.02..=0.95).contains(&lu) && (0.02..=0.95).contains(&lv) {
+                if !(0.03..=0.95).contains(&lu) || !(0.04..=0.94).contains(&lv) {
+                    continue;
+                }
+                let sx = lu * canvas_w;
+                let sy = lv * canvas_h;
+                let (min_dx, min_dy) = if is_major { (56.0f32, 22.0f32) } else { (44.0f32, 18.0f32) };
+                let collides = placed_px.iter().any(|&(px_x, px_y, p_maj)| {
+                    let wx = min_dx.max(if p_maj { 56.0 } else { 44.0 });
+                    let wy = min_dy.max(if p_maj { 22.0 } else { 18.0 });
+                    (px_x - sx).abs() < wx && (px_y - sy).abs() < wy
+                });
+                if !collides {
+                    placed_px.push((sx, sy, is_major));
+                    accepted_labels.push((lu, lv, is_major, clabel));
+                    if accepted_labels.len() >= 72 {
+                        break;
+                    }
+                }
+            }
+            let badge_border = match map_contour_style {
+                MapContourStyle::Gold => rgb(0xfbbf24),
+                _ => rgba(0xffffff38),
+            };
+            let major_txt_col = match map_contour_style {
+                MapContourStyle::Gold => c(0xfde047),
+                _ => c(TEXT_PRIMARY),
+            };
+            for (lu, lv, is_major, clabel) in accepted_labels {
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(gpui::relative(lu))
+                        .top(gpui::relative(lv))
+                        .ml(px(if is_major { -20. } else { -14. }))
+                        .mt(px(-7.5))
+                        .px(px(if is_major { 4.5 } else { 3. }))
+                        .py(px(if is_major { 1. } else { 0.5 }))
+                        .rounded(px(3.5))
+                        .bg(rgba(if is_major { 0x070b12e4 } else { 0x090d14be }))
+                        .border_1()
+                        .border_color(if is_major { badge_border } else { rgba(0x00000000) })
+                        .text_size(px(if is_major { 8.5 } else { 7.5 }))
+                        .font_weight(if is_major {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if is_major {
+                            major_txt_col
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .child(clabel),
+                );
+            }
+        }
+
+        // OpendTect / QGIS / GMT Basemap Cartography: Synchronized Section Line Badges, Rotated North Arrow & Physical Scale Bar
+        if is_map && map_show_graticule {
+            // Synchronized active Inline / Crossline section edge badges
+            if show_overlays {
+                let (cx_lu, cx_lv) = map_uv_to_canvas(cross_u.clamp(0.0, 1.0), cross_v.clamp(0.0, 1.0));
+                if (0.04..=0.92).contains(&cx_lu) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(cx_lu))
+                            .top(px(4.))
+                            .ml(px(4.))
+                            .px(px(4.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(rgba(0x090d14d4))
+                            .border_1()
+                            .border_color(c(ACCENT_CROSSLINE))
+                            .text_size(px(8.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(ACCENT_CROSSLINE))
+                            .child(format!("XL {}", survey.crossline.value_at(self.xl_idx))),
+                    );
+                }
+                if (0.06..=0.90).contains(&cx_lv) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .top(gpui::relative(cx_lv))
+                            .mt(px(-14.))
+                            .px(px(4.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(rgba(0x090d14d4))
+                            .border_1()
+                            .border_color(c(ACCENT_INLINE))
+                            .text_size(px(8.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(ACCENT_INLINE))
+                            .child(format!("IL {}", survey.inline.value_at(self.il_idx))),
+                    );
+                }
+            }
+
+            // Rotated Cartographic North Arrow (top-right below edit pill on 2D Map)
+            let az_rad = (-survey.azimuth_deg).to_radians();
+            canvas_host = canvas_host.child(
+                div()
+                    .absolute()
+                    .right(px(10.))
+                    .top(px(46.))
+                    .w(px(34.))
+                    .h(px(40.))
+                    .rounded(px(6.))
+                    .bg(rgba(0x090d14d8))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("N"),
+                    )
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let cx_a = f32::from(bounds.origin.x)
+                                            + f32::from(bounds.size.width) * 0.5;
+                                        let cy_a = f32::from(bounds.origin.y)
+                                            + f32::from(bounds.size.height) * 0.5;
+                                        let rot = |dx: f32, dy: f32| {
+                                            let rx = dx * az_rad.cos() - dy * az_rad.sin();
+                                            let ry = dx * az_rad.sin() + dy * az_rad.cos();
+                                            point(px(cx_a + rx), px(cy_a + ry))
+                                        };
+                                        let mut north_half = PathBuilder::fill();
+                                        north_half.move_to(rot(0.0, -9.0));
+                                        north_half.line_to(rot(4.2, 7.5));
+                                        north_half.line_to(rot(0.0, 4.0));
+                                        north_half.close();
+                                        if let Ok(path) = north_half.build() {
+                                            window.paint_path(path, rgb(0xf8fafc));
+                                        }
+                                        let mut south_half = PathBuilder::stroke(px(1.2));
+                                        south_half.move_to(rot(0.0, -9.0));
+                                        south_half.line_to(rot(-4.2, 7.5));
+                                        south_half.line_to(rot(0.0, 4.0));
+                                        if let Ok(path) = south_half.build() {
+                                            window.paint_path(path, rgb(0x94a3b8));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    ),
+            );
+
+            // Dynamic Physical Scale Bar (bottom-left corner of 2D Map)
+            if let Some((_, _, _, _, _, _, rw_px, _)) = rect_mapping
+                && rw_px > 40.0
+            {
+                let total_width_m =
+                    (survey.n_xl().saturating_sub(1).max(1) as f32) * survey.crossline_bin_size.abs().max(1.0);
+                let meters_per_px = total_width_m / rw_px;
+                let target_m = meters_per_px * 96.0;
+                let nice_lengths = [
+                    25.0f32, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
+                    20000.0, 50000.0,
+                ];
+                let scale_m = nice_lengths
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (a - target_m).abs().total_cmp(&(b - target_m).abs()))
+                    .unwrap_or(1000.0);
+                let bar_px = (scale_m / meters_per_px).clamp(44.0, 148.0);
+                let scale_lbl = if scale_m >= 1000.0 {
+                    format!("{:.0} km", scale_m / 1000.0)
+                } else {
+                    format!("{:.0} m", scale_m)
+                };
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .bottom(px(10.))
+                        .px(px(7.))
+                        .py(px(4.5))
+                        .rounded(px(5.))
+                        .bg(rgba(0x090d14dc))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.5))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(8.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child("0")
+                                .child(scale_lbl),
+                        )
+                        .child(
+                            div()
+                                .w(px(bar_px))
+                                .h(px(5.))
+                                .rounded(px(1.5))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(0xe2e8f0))
+                                .flex()
+                                .flex_row()
+                                .child(div().flex_1().h_full().bg(rgb(0xf8fafc)))
+                                .child(div().flex_1().h_full().bg(rgb(0x0f172a)))
+                                .child(div().flex_1().h_full().bg(rgb(0xf8fafc)))
+                                .child(div().flex_1().h_full().bg(rgb(0x0f172a))),
+                        ),
+                );
+            }
+        }
+
+        // Floating A — A' endpoint pills on 2D Map + A / A' end labels on 2D Arbitrary Section
+        if is_map && !map_arb_line_endpoints.is_empty() {
+            for (u, v, elbl) in map_arb_line_endpoints {
+                let (lu, lv) = map_uv_to_canvas(u, v);
+                if (0.01..=0.96).contains(&lu) && (0.01..=0.96).contains(&lv) {
                     canvas_host = canvas_host.child(
                         div()
                             .absolute()
                             .left(gpui::relative(lu))
                             .top(gpui::relative(lv))
-                            .ml(px(if is_major { -18. } else { -13. }))
-                            .mt(px(-7.))
-                            .px(px(if is_major { 4. } else { 3. }))
-                            .py(px(0.5))
-                            .rounded(px(3.))
-                            .bg(rgba(if is_major { 0x090d14dc } else { 0x090d14b0 }))
-                            .text_size(px(if is_major { 8.5 } else { 7.5 }))
-                            .font_weight(if is_major {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::MEDIUM
-                            })
-                            .text_color(if is_major {
-                                c(TEXT_PRIMARY)
-                            } else {
-                                c(TEXT_SECONDARY)
-                            })
-                            .child(clabel),
+                            .ml(px(7.))
+                            .mt(px(-14.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x071524ea))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8))
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x7dd3fc))
+                            .child(elbl),
+                    );
+                }
+            }
+        }
+        if arbitrary_line {
+            canvas_host = canvas_host
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(8.))
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .bg(rgba(0x071524e6))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(0x7dd3fc))
+                        .child("A"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(8.))
+                        .top(px(8.))
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .bg(rgba(0x071524e6))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(0x7dd3fc))
+                        .child("A'"),
+                );
+        }
+
+        // Floating structural closure crest labels on 2D Maps
+        if show_overlays && is_map && !map_closure_badges.is_empty() {
+            for (cu, cv, cname) in map_closure_badges {
+                let (lu, lv) = map_uv_to_canvas(cu, cv);
+                if (0.02..=0.94).contains(&lu) && (0.02..=0.95).contains(&lv) {
+                    canvas_host = canvas_host.child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(lu))
+                            .top(gpui::relative(lv))
+                            .ml(px(8.))
+                            .mt(px(-10.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x061018e0))
+                            .border_1()
+                            .border_color(rgb(0x38e2f5))
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x7df3ff))
+                            .child(format!("♦ {cname}")),
                     );
                 }
             }
@@ -2770,6 +4316,86 @@ impl SeisWorkstation {
             }
         }
 
+        // Floating Spatial Pin-to-Chat target reticle on 2D Map & Section
+        if !well_composite
+            && !arbitrary_line
+            && let Some((pil, pxl, pz, ref plbl)) = self.spatial_chat_pin
+            && let Some((pu, pv)) = project_point_to_2d(
+                axis,
+                self.slice_index(axis) as f32,
+                pil,
+                pxl,
+                pz,
+                n_il_m1,
+                n_xl_m1,
+                n_z_m1,
+                if is_map { f32::INFINITY } else { 4.5 },
+            )
+        {
+            let (lu, lv) = map_uv_to_canvas(pu, pv);
+            if (0.01..=0.97).contains(&lu) && (0.01..=0.97).contains(&lv) {
+                let plbl_c = plbl.clone();
+                canvas_host = canvas_host.child(
+                    div()
+                        .id(("v2d-spatial-pin", tab_id))
+                        .absolute()
+                        .left(gpui::relative(lu))
+                        .top(gpui::relative(lv))
+                        .ml(px(-8.))
+                        .mt(px(-8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(px(8.))
+                                .border_2()
+                                .border_color(rgb(0xa78bfa))
+                                .bg(rgba(0xa78bfa38))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().w(px(4.)).h(px(4.)).rounded(px(2.)).bg(rgb(0xffffff))),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgba(0x160f28ea))
+                                .border_1()
+                                .border_color(rgb(0xa78bfa))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xddd6fe))
+                                .child(format!("✦ {plbl_c}"))
+                                .child(
+                                    div()
+                                        .id(("v2d-spatial-pin-clr", tab_id))
+                                        .px(px(2.5))
+                                        .rounded(px(2.))
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.spatial_chat_pin = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+        }
+
         // Floating well name labels on 2D Maps (aligned to exact letterboxed/zoomed image rect)
         if show_overlays && is_map {
             for (col, u, v, wlabel) in map_well_labels {
@@ -2794,6 +4420,63 @@ impl SeisWorkstation {
                             .child(wlabel),
                     );
                 }
+            }
+        }
+
+        // Floating Swipe / Blink comparator Layer A & Layer B badges
+        if swipe_enabled && !well_composite {
+            let top_a = if arbitrary_line { px(34.) } else { px(8.) };
+            if swipe_blink_b {
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .top(top_a)
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(rgba(0x2a1806ea))
+                        .border_1()
+                        .border_color(rgb(0xf59e0b))
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(0xfcd34d))
+                        .child(format!("BLINK B: {swipe_layer_b_label}  (press B)")),
+                );
+            } else {
+                canvas_host = canvas_host
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .top(top_a)
+                            .px(px(7.))
+                            .py(px(2.5))
+                            .rounded(px(5.))
+                            .bg(rgba(0x071524e6))
+                            .border_1()
+                            .border_color(rgb(0x60a5fa))
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xbfdbfe))
+                            .child(format!("◂ A: {swipe_layer_a_label}")),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(10.))
+                            .bottom(px(10.))
+                            .px(px(7.))
+                            .py(px(2.5))
+                            .rounded(px(5.))
+                            .bg(rgba(0x071524e6))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8))
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x7dd3fc))
+                            .child(format!("B: {swipe_layer_b_label} ▸")),
+                    );
             }
         }
 
@@ -2869,7 +4552,7 @@ impl SeisWorkstation {
             );
         }
 
-        div()
+        let mut view_root = div()
             .id(("view-2d-root", tab_id))
             .flex_1()
             .h_full()
@@ -2878,7 +4561,11 @@ impl SeisWorkstation {
             .border_color(c(BORDER_SUBTLE))
             .flex()
             .flex_col()
-            .child(header)
+            .child(header);
+        if let Some(mbar) = map_style_bar {
+            view_root = view_root.child(mbar);
+        }
+        view_root
             .child(top_axis_bar)
             .child(
                 div()
@@ -2911,6 +4598,7 @@ impl SeisWorkstation {
         &self,
         axis: SliceAxis,
         well_composite: bool,
+        arbitrary_line: bool,
         u: f32,
         v: f32,
     ) -> Option<(f32, f32, f32)> {
@@ -2924,6 +4612,12 @@ impl SeisWorkstation {
             let [il_f, xl_f] = self.well_section_trace_coords[col];
             return Some((il_f.clamp(0.0, max_il), xl_f.clamp(0.0, max_xl), v.clamp(0.0, 1.0) * max_z));
         }
+        if arbitrary_line && !self.arbitrary_section_trace_coords.is_empty() {
+            let max_x = self.arbitrary_section_trace_coords.len().saturating_sub(1);
+            let col = ((u.clamp(0.0, 1.0) * max_x as f32).round() as usize).min(max_x);
+            let [il_f, xl_f] = self.arbitrary_section_trace_coords[col];
+            return Some((il_f.clamp(0.0, max_il), xl_f.clamp(0.0, max_xl), v.clamp(0.0, 1.0) * max_z));
+        }
         Some(match axis {
             SliceAxis::Inline => (self.il_idx as f32, u * max_xl, v * max_z),
             SliceAxis::Crossline => (u * max_il, self.xl_idx as f32, v * max_z),
@@ -2931,10 +4625,332 @@ impl SeisWorkstation {
         })
     }
 
-    /// Build/cache a 2D Plan Map image for Horizon Attribute, Isopach, or Stratal RGT slicing
-    /// (scoped per `tab_id` so two tiled 2D Map tabs never overwrite each other's image cache).
+    /// Open or update the synchronized `A — A'` arbitrary seismic cross-section along `[il, xl]`
+    /// waypoints (optionally tiling 2-Up beside the active 2D Surface Map!).
+    pub fn open_arbitrary_line_section(
+        &mut self,
+        waypoints: Vec<[f32; 2]>,
+        label: Option<String>,
+        tile_2up: bool,
+    ) {
+        if waypoints.len() < 2 {
+            return;
+        }
+        let prev_tab = self.active_viz_tab;
+        self.arbitrary_line_waypoints = waypoints;
+        if let Some(lbl) = label {
+            self.arbitrary_line_label = lbl;
+        }
+        self.arbitrary_section_cache_key = None;
+
+        let existing = self
+            .viz_tabs
+            .iter()
+            .position(|t| t.kind == crate::viz_tabs::VizWindowKind::Section2D && t.section_arbitrary_line);
+        let arb_idx = if let Some(idx) = existing {
+            if let Some(t) = self.viz_tabs.get_mut(idx) {
+                t.title = format!("2D {}", self.arbitrary_line_label);
+            }
+            idx
+        } else {
+            self.add_2d_tab(SliceAxis::Inline);
+            let idx = self.active_viz_tab;
+            if let Some(t) = self.viz_tabs.get_mut(idx) {
+                t.section_arbitrary_line = true;
+                t.section_well_composite = false;
+                t.title = format!("2D {}", self.arbitrary_line_label);
+            }
+            idx
+        };
+
+        if tile_2up && prev_tab != arb_idx && prev_tab < self.viz_tabs.len() {
+            self.active_viz_tab = prev_tab;
+            self.secondary_viz_tab = Some(arb_idx);
+            self.tile_split_mode = true;
+        } else {
+            self.active_viz_tab = arb_idx;
+        }
+        self.dirty_section_2d = true;
+        self.status_msg = format!(
+            "Arbitrary cross-section {} updated ({} waypoints)",
+            self.arbitrary_line_label,
+            self.arbitrary_line_waypoints.len()
+        );
+    }
+
+    /// Build/cache the 2D Arbitrary `A — A'` Seismic Cross-Section image along `self.arbitrary_line_waypoints`.
+    fn ensure_arbitrary_line_image(&mut self, window: &mut Window) -> Option<Arc<RenderImage>> {
+        if self.arbitrary_line_waypoints.len() < 2 {
+            return None;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        for &[i, x] in &self.arbitrary_line_waypoints {
+            h ^= i.to_bits() as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            h ^= x.to_bits() as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= self.primary_mapper.preset as u64;
+        h ^= self.primary_mapper.clip_min.to_bits() as u64;
+        h ^= self.primary_mapper.clip_max.to_bits() as u64;
+        let key = (self.volumes.active_id().0, h);
+        if self.arbitrary_section_cache_key == Some(key) && self.arbitrary_section_image.is_some() {
+            return self.arbitrary_section_image.clone();
+        }
+        if let Some(old) = self.arbitrary_section_image.take() {
+            window.drop_image(old).ok();
+        }
+        let sec = extract_random_line(self.volume.as_ref(), &self.arbitrary_line_waypoints);
+        self.arbitrary_section_trace_coords = sec.trace_coords.clone();
+        let width = sec.slice.width.max(1);
+        let height = sec.slice.height.max(1);
+        let mut rgba = RgbaImage::new(width as u32, height as u32);
+        for z in 0..height {
+            for x in 0..width {
+                let v = sec.slice.values[z * width + x];
+                rgba.put_pixel(x as u32, z as u32, image::Rgba(self.primary_mapper.map_rgba(v)));
+            }
+        }
+        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+        self.arbitrary_section_image = Some(ri.clone());
+        self.arbitrary_section_cache_key = Some(key);
+        Some(ri)
+    }
+
+    /// Export the active 2D Surface / Attribute Map tab as a full publication-grade cartographic PNG
+    /// (shaded relief, smoothed contours & labels, fault cutoffs & throw ticks, structural closures,
+    /// wellhead pins, coordinate graticule, rotated North arrow, physical scale bar, 5-tick colorbar & title).
+    pub fn export_map_tab_cartographic_png(
+        &self,
+        tab_idx: usize,
+        out_path: &std::path::Path,
+    ) -> Result<seis_agent::VisualProbeMeta, String> {
+        let tab = self
+            .viz_tabs
+            .get(tab_idx)
+            .ok_or_else(|| "Map tab not found".to_string())?;
+        let survey = self.volume.survey();
+        let max_tear = self.tracker_cfg.max_fault_tear_samples;
+        let target_h_idx = self.resolve_map_horizon_idx(tab_idx);
+        let target_hor = target_h_idx.and_then(|i| self.horizons.get(i));
+
+        let map = match tab.map_mode {
+            Map2DMode::HorizonStructure => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                extract_horizon_structure_map(h, survey)
+            }
+            Map2DMode::HorizonDip => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                extract_horizon_dip_map(h, survey, max_tear)
+            }
+            Map2DMode::HorizonAzimuth => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                extract_horizon_azimuth_map(h, survey, max_tear)
+            }
+            Map2DMode::HorizonCurvature => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                extract_horizon_curvature_map(h, survey, max_tear)
+            }
+            Map2DMode::HorizonRms => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                self.extract_horizon_attribute_streaming(h, HorizonAttrMode::RmsWindow { half_window: 4 })
+            }
+            Map2DMode::HorizonAmplitude => {
+                let h = target_hor.ok_or_else(|| "No picked horizon available".to_string())?;
+                self.extract_horizon_attribute_streaming(h, HorizonAttrMode::Amplitude)
+            }
+            Map2DMode::Isopach => {
+                if self.horizons.len() < 2 {
+                    return Err("Isopach requires at least 2 horizons".into());
+                }
+                compute_isopach(&self.horizons[0], &self.horizons[1], survey).0
+            }
+            _ => return Err("Active map mode is not a scalar surface map".into()),
+        };
+
+        let cmap = tab
+            .map_colormap
+            .unwrap_or_else(|| default_map_colormap(tab.map_mode));
+        let reverse_colormap = tab.map_mode == Map2DMode::HorizonStructure
+            && matches!(
+                cmap,
+                ColormapPreset::Turbo | ColormapPreset::Terrain | ColormapPreset::Spectrum
+            );
+        let light_ink = match tab.map_contour_style {
+            MapContourStyle::Light => true,
+            MapContourStyle::Dark | MapContourStyle::Gold => false,
+            MapContourStyle::Auto => matches!(
+                cmap,
+                ColormapPreset::Viridis | ColormapPreset::Grayscale | ColormapPreset::Coherence
+            ),
+        };
+        let style = seis_agent::CartographicMapStyle {
+            colormap: cmap,
+            reverse_colormap,
+            shaded_relief: tab.map_shaded_relief,
+            sun_azimuth_deg: tab.map_sun_azimuth_deg,
+            sun_elevation_deg: tab.map_sun_elevation_deg,
+            relief_strength: if tab.map_mode == Map2DMode::HorizonStructure {
+                tab.map_relief_strength
+            } else {
+                tab.map_relief_strength * 0.65
+            },
+            show_contours: self.show_horizon_contours,
+            contour_interval_phys: self.contour_interval,
+            banded_contours: tab.map_banded_contours,
+            light_contour_ink: light_ink,
+            show_faults: tab.section_overlays,
+            show_closures: tab.section_overlays && tab.map_show_closures,
+            show_wells: tab.section_overlays,
+            show_graticule: tab.map_show_graticule,
+            max_fault_tear_samples: max_tear,
+            max_dim: 1024,
+            title_override: Some(format!("{} · {}", tab.title, map.name)),
+        };
+
+        seis_agent::render_cartographic_surface_map_png(
+            &map,
+            survey,
+            target_hor,
+            &self.faults,
+            &self.wells,
+            &style,
+            out_path,
+        )
+    }
+
+    /// Resolve the target horizon index for a 2D Map / Surface Viewer tab (honors pinned
+    /// `tab.map_horizon_idx` first, then active/checked picked horizon).
+    pub fn resolve_map_horizon_idx(&self, tab_idx: usize) -> Option<usize> {
+        let tab = self.viz_tabs.get(tab_idx);
+        if let Some(hi) = tab.and_then(|t| t.map_horizon_idx)
+            && hi < self.horizons.len()
+            && self.horizon_cached_stats(hi).0 >= 4
+        {
+            return Some(hi);
+        }
+        let is_checked = |i: usize| {
+            tab.and_then(|t| t.vis.horizons.get(i).copied())
+                .unwrap_or_else(|| self.horizons.get(i).is_some_and(|h| h.visible))
+        };
+        if self.active_horizon < self.horizons.len()
+            && is_checked(self.active_horizon)
+            && self.horizon_cached_stats(self.active_horizon).0 >= 4
+        {
+            return Some(self.active_horizon);
+        }
+        (0..self.horizons.len())
+            .find(|&i| is_checked(i) && self.horizon_cached_stats(i).0 >= 4)
+            .or_else(|| (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4))
+    }
+
+    /// Bounded-RAM `64x64` column-streaming horizon attribute extraction (Amplitude / RMS Window)
+    /// that reads ONLY the narrow Z-band around `horizon` per brick column — safe on 6+ GB `.sbrk` cubes!
+    fn extract_horizon_attribute_streaming(
+        &self,
+        horizon: &seis_interp::Horizon3D,
+        mode: HorizonAttrMode,
+    ) -> HorizonAttributeMap {
+        let survey = self.volume.survey();
+        let n_il = horizon.n_il.min(survey.n_il());
+        let n_xl = horizon.n_xl.min(survey.n_xl());
+        let n_z = survey.n_z().max(1);
+        let hw = match mode {
+            HorizonAttrMode::Amplitude => 1usize,
+            HorizonAttrMode::RmsWindow { half_window }
+            | HorizonAttrMode::MaxAbsWindow { half_window }
+            | HorizonAttrMode::MeanPositive { half_window }
+            | HorizonAttrMode::MaxPositive { half_window }
+            | HorizonAttrMode::MinNegative { half_window }
+            | HorizonAttrMode::ReflectionIntensity { half_window, .. } => half_window,
+        };
+        let mut vals = vec![f32::NAN; n_il * n_xl];
+        let bdim = DEFAULT_BRICK_DIM;
+
+        for il0 in (0..n_il).step_by(bdim) {
+            let il1 = (il0 + bdim).min(n_il);
+            for xl0 in (0..n_xl).step_by(bdim) {
+                let xl1 = (xl0 + bdim).min(n_xl);
+                let mut z_lo = f32::INFINITY;
+                let mut z_hi = f32::NEG_INFINITY;
+                for il in il0..il1 {
+                    for xl in xl0..xl1 {
+                        if let Some(zf) = horizon.get(il, xl) {
+                            z_lo = z_lo.min(zf);
+                            z_hi = z_hi.max(zf);
+                        }
+                    }
+                }
+                if !z_lo.is_finite() {
+                    continue;
+                }
+                let zs = (z_lo.floor().max(0.0) as usize).saturating_sub(hw + 1);
+                let ze = ((z_hi.ceil().max(0.0) as usize) + hw + 2).min(n_z);
+                if ze <= zs {
+                    continue;
+                }
+                let brick = self.volume.read_brick(TrcKeyZSampling {
+                    il_start: il0,
+                    il_end: il1,
+                    xl_start: xl0,
+                    xl_end: xl1,
+                    z_start: zs,
+                    z_end: ze,
+                });
+                let sub_nz = brick.layout.n_z;
+                for li in 0..(il1 - il0) {
+                    let il = il0 + li;
+                    for lx in 0..(xl1 - xl0) {
+                        let xl = xl0 + lx;
+                        let Some(zf) = horizon.get(il, xl) else {
+                            continue;
+                        };
+                        let trc = brick.trace(li, lx);
+                        if trc.is_empty() {
+                            continue;
+                        }
+                        let lz = (zf - zs as f32).clamp(0.0, (sub_nz - 1) as f32);
+                        let out = match mode {
+                            HorizonAttrMode::Amplitude => {
+                                let i0 = lz.floor() as usize;
+                                let i1 = (i0 + 1).min(sub_nz - 1);
+                                let f = lz - i0 as f32;
+                                trc[i0] * (1.0 - f) + trc[i1] * f
+                            }
+                            HorizonAttrMode::RmsWindow { half_window } => {
+                                let zc = lz.round() as usize;
+                                let lo = zc.saturating_sub(half_window);
+                                let hi = (zc + half_window).min(sub_nz - 1);
+                                let mut ss = 0.0f64;
+                                let cnt = (hi - lo + 1).max(1);
+                                for &s in &trc[lo..=hi] {
+                                    ss += (s as f64) * (s as f64);
+                                }
+                                (ss / cnt as f64).sqrt() as f32
+                            }
+                            _ => trc[lz.round() as usize],
+                        };
+                        vals[il * n_xl + xl] = out;
+                    }
+                }
+            }
+        }
+        HorizonAttributeMap::from_grid(
+            format!("{} · {}", horizon.name, mode.label()),
+            "amp",
+            n_il,
+            n_xl,
+            vals,
+            matches!(mode, HorizonAttrMode::Amplitude),
+        )
+    }
+
+    /// Build/cache a 2D Plan Map image for Horizon Structure, Dip, Azimuth, Curvature, Attribute,
+    /// Isopach, or Stratal RGT slicing with directional shaded relief, smooth upsampling, and optional
+    /// hypsometric contour banding (scoped per `tab_id`).
     fn ensure_map_attr_image(
         &mut self,
+        tab_idx: usize,
         tab_id: u64,
         mode: Map2DMode,
         window: &mut Window,
@@ -2948,18 +4964,55 @@ impl SeisWorkstation {
             Map2DMode::SpectralRgb => 5u8,
             Map2DMode::HorizonProbeRgb => 6u8,
             Map2DMode::HorizonStructure => 7u8,
+            Map2DMode::HorizonDip => 8u8,
+            Map2DMode::HorizonAzimuth => 9u8,
+            Map2DMode::HorizonCurvature => 10u8,
+        };
+        let target_h_idx = self
+            .resolve_map_horizon_idx(tab_idx)
+            .unwrap_or(self.active_horizon);
+        let (shaded_relief, sun_az, sun_el, relief_str, banded, custom_cmap) = self
+            .viz_tabs
+            .get(tab_idx)
+            .map(|t| {
+                (
+                    t.map_shaded_relief,
+                    t.map_sun_azimuth_deg,
+                    t.map_sun_elevation_deg,
+                    t.map_relief_strength,
+                    t.map_banded_contours,
+                    t.map_colormap,
+                )
+            })
+            .unwrap_or((true, 315.0, 42.0, 0.78, false, None));
+        let band_iv_bits = if banded {
+            self.effective_contour_params().0.to_bits() as u64
+        } else {
+            0u64
         };
         let hor_rev: u64 = (0..self.horizons.len()).fold(0u64, |acc, i| {
             acc.wrapping_mul(131)
                 .wrapping_add(self.horizon_cached_stats(i).0 as u64)
         });
+        let mut style_hash = hor_rev;
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(shaded_relief as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(sun_az.to_bits() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(sun_el.to_bits() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(relief_str.to_bits() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(band_iv_bits);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(
+            custom_cmap.map(|c| (c as u64) + 1).unwrap_or(0),
+        );
         let extra_hash = if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
-            self.rgb_dialog.render_hash() ^ hor_rev
+            self.rgb_dialog.render_hash() ^ style_hash
         } else {
-            hor_rev
+            style_hash
         };
         let z_dep = match mode {
             Map2DMode::HorizonStructure
+            | Map2DMode::HorizonDip
+            | Map2DMode::HorizonAzimuth
+            | Map2DMode::HorizonCurvature
             | Map2DMode::HorizonRms
             | Map2DMode::HorizonAmplitude
             | Map2DMode::Isopach => 0,
@@ -2967,7 +5020,7 @@ impl SeisWorkstation {
         };
         let key = (
             self.volumes.active_id().0,
-            self.active_horizon,
+            target_h_idx,
             z_dep,
             mode_tag,
             extra_hash,
@@ -3215,11 +5268,12 @@ impl SeisWorkstation {
             return Some(ri);
         }
         let survey = self.volume.survey().clone();
+        let max_tear = self.tracker_cfg.max_fault_tear_samples;
         let mut isopach_summary: Option<String> = None;
         let map = match mode {
             Map2DMode::HorizonStructure => {
-                let Some(h) = self.horizons.get(self.active_horizon) else {
-                    let msg = "Pick a horizon first to view Structure & Elevation Contours".to_string();
+                let Some(h) = self.horizons.get(target_h_idx) else {
+                    let msg = "Pick a horizon first to view 2D Surface Structure & Contours".to_string();
                     self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
                     if is_active_tab {
                         self.map_attr_summary = msg;
@@ -3228,8 +5282,41 @@ impl SeisWorkstation {
                 };
                 extract_horizon_structure_map(h, &survey)
             }
+            Map2DMode::HorizonDip => {
+                let Some(h) = self.horizons.get(target_h_idx) else {
+                    let msg = "Pick a horizon first to view Dip Magnitude".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
+                    return None;
+                };
+                extract_horizon_dip_map(h, &survey, max_tear)
+            }
+            Map2DMode::HorizonAzimuth => {
+                let Some(h) = self.horizons.get(target_h_idx) else {
+                    let msg = "Pick a horizon first to view Dip Azimuth".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
+                    return None;
+                };
+                extract_horizon_azimuth_map(h, &survey, max_tear)
+            }
+            Map2DMode::HorizonCurvature => {
+                let Some(h) = self.horizons.get(target_h_idx) else {
+                    let msg = "Pick a horizon first to view Structural Curvature".to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
+                    return None;
+                };
+                extract_horizon_curvature_map(h, &survey, max_tear)
+            }
             Map2DMode::HorizonRms => {
-                let Some(h) = self.horizons.get(self.active_horizon) else {
+                let Some(h) = self.horizons.get(target_h_idx).cloned() else {
                     let msg = "Pick a horizon first to extract Horizon RMS".to_string();
                     self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
                     if is_active_tab {
@@ -3237,11 +5324,10 @@ impl SeisWorkstation {
                     }
                     return None;
                 };
-                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
-                extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::RmsWindow { half_window: 4 })
+                self.extract_horizon_attribute_streaming(&h, HorizonAttrMode::RmsWindow { half_window: 4 })
             }
             Map2DMode::HorizonAmplitude => {
-                let Some(h) = self.horizons.get(self.active_horizon) else {
+                let Some(h) = self.horizons.get(target_h_idx).cloned() else {
                     let msg = "Pick a horizon first to extract Horizon Amplitude".to_string();
                     self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
                     if is_active_tab {
@@ -3249,8 +5335,7 @@ impl SeisWorkstation {
                     }
                     return None;
                 };
-                let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
-                extract_horizon_attribute(&raw_brick, h, HorizonAttrMode::Amplitude)
+                self.extract_horizon_attribute_streaming(&h, HorizonAttrMode::Amplitude)
             }
             Map2DMode::Isopach => {
                 if self.horizons.len() < 2 {
@@ -3372,40 +5457,86 @@ impl SeisWorkstation {
 
         let summary = isopach_summary.unwrap_or_else(|| {
             format!(
-                "{} · [{:.2} .. {:.2}] ({} pts)",
-                map.name, map.min, map.max, map.valid_count
+                "{} · [{:.1} .. {:.1} {}] ({} pts)",
+                map.name, map.min, map.max, map.unit, map.valid_count
             )
         });
-        let abs_max = map.min.abs().max(map.max.abs()).max(1e-5);
-        let mapper = ColorMapper {
-            preset: if map.symmetric {
-                ColormapPreset::SeismicRwb
-            } else {
-                ColormapPreset::Turbo
-            },
-            clip_min: if map.symmetric { -abs_max } else { map.min },
-            clip_max: if map.symmetric {
-                abs_max
-            } else {
-                map.max.max(map.min + 1e-5)
-            },
-            symmetric: map.symmetric,
-            reverse: mode == Map2DMode::HorizonStructure,
-            opacity: 1.0,
-            gain_softness: if map.symmetric { 0.25 } else { 0.0 },
+        let preset = custom_cmap.unwrap_or_else(|| default_map_colormap(mode));
+        let (clip_min, clip_max) = match mode {
+            Map2DMode::HorizonAzimuth => (0.0f32, 360.0f32),
+            Map2DMode::HorizonStructure => percentile_clip_range(&map.values, 0.005, 0.995, false),
+            Map2DMode::HorizonCurvature => percentile_clip_range(&map.values, 0.03, 0.97, true),
+            _ => percentile_clip_range(&map.values, 0.02, 0.98, map.symmetric),
         };
-        let mut rgba = RgbaImage::new(map.n_xl as u32, map.n_il as u32);
-        for il in 0..map.n_il {
-            for xl in 0..map.n_xl {
-                let v = map.values[il * map.n_xl + xl];
-                let px_rgba = if v.is_finite() {
-                    mapper.map_rgba(v)
-                } else {
-                    [13, 17, 24, 255]
-                };
-                rgba.put_pixel(xl as u32, il as u32, image::Rgba(px_rgba));
-            }
-        }
+        let reverse_map = mode == Map2DMode::HorizonStructure
+            && matches!(preset, ColormapPreset::Turbo | ColormapPreset::Terrain | ColormapPreset::Spectrum);
+        let mapper = ColorMapper {
+            preset,
+            clip_min,
+            clip_max: clip_max.max(clip_min + 1e-5),
+            symmetric: map.symmetric,
+            reverse: reverse_map,
+            opacity: 1.0,
+            gain_softness: if map.symmetric && mode != Map2DMode::HorizonCurvature {
+                0.22
+            } else {
+                0.0
+            },
+        };
+
+        // Optional OpendTect / GMT / QGIS directional shaded relief from the target horizon
+        let hillshade_opt = if shaded_relief
+            && mode != Map2DMode::StratalRgt
+            && let Some(h) = self.horizons.get(target_h_idx)
+            && h.n_il == map.n_il
+            && h.n_xl == map.n_xl
+        {
+            Some(compute_horizon_hillshade(
+                h,
+                &survey,
+                HillshadeConfig {
+                    sun_azimuth_deg: sun_az,
+                    sun_elevation_deg: sun_el,
+                    relief_strength: if mode == Map2DMode::HorizonStructure {
+                        relief_str
+                    } else {
+                        relief_str * 0.65
+                    },
+                    max_fault_tear_samples: max_tear,
+                },
+            ))
+        } else {
+            None
+        };
+
+        let banded_contour_step = if banded
+            && matches!(mode, Map2DMode::HorizonStructure | Map2DMode::Isopach)
+        {
+            let (iv, _, _) = self.effective_contour_params();
+            (iv.is_finite() && iv > 1e-4).then_some(iv)
+        } else {
+            None
+        };
+        let tear_threshold = if mode == Map2DMode::HorizonStructure {
+            (max_tear.max(1.0) * survey.z.step.abs()).max(1e-3)
+        } else if mode == Map2DMode::HorizonAzimuth {
+            90.0
+        } else {
+            ((clip_max - clip_min).abs() * 0.35).max(1e-3)
+        };
+        let (out_w, out_h, rgba_raw) = render_surface_map_rgba(
+            &map,
+            &mapper,
+            hillshade_opt.as_deref(),
+            SurfaceMapRenderOptions {
+                max_dim: 768,
+                banded_contour_step,
+                tear_threshold,
+                bg_rgba: [13, 17, 24, 255],
+            },
+        );
+        let rgba = RgbaImage::from_raw(out_w, out_h, rgba_raw)
+            .unwrap_or_else(|| RgbaImage::new(out_w.max(1), out_h.max(1)));
         let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
         let values_tuple = (map.n_il, map.n_xl, map.values, mapper, map.unit);
         let cache = self.tab_cache_mut(tab_id);
@@ -3514,6 +5645,365 @@ impl SeisWorkstation {
         self.well_section_cache_key = Some(key);
         Some(ri)
     }
+
+    /// Build/cache the Layer B image for the interactive 2D Swipe Curtain & Blink (`B`) comparator.
+    /// - On 2D Maps: compares any second scalar surface/attribute (e.g. Structure vs RMS, Dip, Curvature, Z-Slice).
+    /// - On 2D Sections (Inline, Crossline, Z-Slice, Arbitrary `A — A'`): compares against another loaded
+    ///   volume (e.g. Flattened ↔ Original or Seismic ↔ Coherence), or falls back to instantaneous Envelope
+    ///   so Swipe works even on single-volume projects!
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_swipe_compare_image(
+        &mut self,
+        tab_idx: usize,
+        tab_id: u64,
+        is_map: bool,
+        axis: SliceAxis,
+        arbitrary_line: bool,
+        primary_map_mode: Map2DMode,
+        override_map_mode: Option<Map2DMode>,
+        override_vol_id: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, String)> {
+        let survey = self.volume.survey().clone();
+        if is_map {
+            let cmp_mode = override_map_mode
+                .filter(|&m| m != primary_map_mode)
+                .unwrap_or_else(|| default_swipe_map_mode(primary_map_mode));
+            if cmp_mode == Map2DMode::ZSlice {
+                let ri = self.ensure_section_2d_image_for(SliceAxis::ZSlice, window, cx)?;
+                return Some((ri, "Z-Slice".to_string()));
+            }
+            let target_h_idx = self
+                .resolve_map_horizon_idx(tab_idx)
+                .unwrap_or(self.active_horizon);
+            let (shaded_relief, sun_az, sun_el, relief_str) = self
+                .viz_tabs
+                .get(tab_idx)
+                .map(|t| {
+                    (
+                        t.map_shaded_relief,
+                        t.map_sun_azimuth_deg,
+                        t.map_sun_elevation_deg,
+                        t.map_relief_strength,
+                    )
+                })
+                .unwrap_or((true, 315.0, 42.0, 0.78));
+            let mode_tag = cmp_mode as u64 + 1;
+            let hor_pts = self
+                .horizons
+                .get(target_h_idx)
+                .map(|_| self.horizon_cached_stats(target_h_idx).0 as u64)
+                .unwrap_or(0);
+            let mut h = 0xcbf29ce484222325u64;
+            h = h.wrapping_mul(131).wrapping_add(self.volumes.active_id().0 as u64);
+            h = h.wrapping_mul(131).wrapping_add(target_h_idx as u64);
+            h = h.wrapping_mul(131).wrapping_add(hor_pts);
+            h = h.wrapping_mul(131).wrapping_add(self.z_idx as u64);
+            h = h.wrapping_mul(131).wrapping_add(shaded_relief as u64);
+            h = h.wrapping_mul(131).wrapping_add(sun_az.to_bits() as u64);
+            let key = (mode_tag, h);
+
+            if let Some(cache) = self.tab_caches.get(&tab_id)
+                && cache.swipe_compare_cache_key == Some(key)
+                && let Some(ri) = cache.swipe_compare_image.clone()
+            {
+                return Some((ri, cache.swipe_compare_label.clone()));
+            }
+
+            let max_tear = self.tracker_cfg.max_fault_tear_samples;
+            let map = match cmp_mode {
+                Map2DMode::HorizonStructure => {
+                    let hor = self.horizons.get(target_h_idx)?;
+                    extract_horizon_structure_map(hor, &survey)
+                }
+                Map2DMode::HorizonDip => {
+                    let hor = self.horizons.get(target_h_idx)?;
+                    extract_horizon_dip_map(hor, &survey, max_tear)
+                }
+                Map2DMode::HorizonAzimuth => {
+                    let hor = self.horizons.get(target_h_idx)?;
+                    extract_horizon_azimuth_map(hor, &survey, max_tear)
+                }
+                Map2DMode::HorizonCurvature => {
+                    let hor = self.horizons.get(target_h_idx)?;
+                    extract_horizon_curvature_map(hor, &survey, max_tear)
+                }
+                Map2DMode::HorizonRms => {
+                    let hor = self.horizons.get(target_h_idx)?.clone();
+                    self.extract_horizon_attribute_streaming(
+                        &hor,
+                        HorizonAttrMode::RmsWindow { half_window: 4 },
+                    )
+                }
+                Map2DMode::HorizonAmplitude => {
+                    let hor = self.horizons.get(target_h_idx)?.clone();
+                    self.extract_horizon_attribute_streaming(&hor, HorizonAttrMode::Amplitude)
+                }
+                Map2DMode::Isopach => {
+                    if self.horizons.len() < 2 {
+                        return None;
+                    }
+                    compute_isopach(&self.horizons[0], &self.horizons[1], &survey).0
+                }
+                Map2DMode::StratalRgt => {
+                    if let Some(flat_e) = self.active_flattened_entry().cloned() {
+                        let sl = flat_e.store.read_slice(SliceAxis::ZSlice, self.z_idx);
+                        HorizonAttributeMap::from_grid(
+                            "Stratal",
+                            "amp",
+                            sl.height,
+                            sl.width,
+                            sl.values,
+                            true,
+                        )
+                    } else {
+                        let ri = self.ensure_section_2d_image_for(SliceAxis::ZSlice, window, cx)?;
+                        return Some((ri, "Z-Slice".to_string()));
+                    }
+                }
+                _ => return None,
+            };
+
+            let preset = default_map_colormap(cmp_mode);
+            let (clip_min, clip_max) = match cmp_mode {
+                Map2DMode::HorizonAzimuth => (0.0f32, 360.0f32),
+                Map2DMode::HorizonStructure => {
+                    percentile_clip_range(&map.values, 0.005, 0.995, false)
+                }
+                Map2DMode::HorizonCurvature => {
+                    percentile_clip_range(&map.values, 0.03, 0.97, true)
+                }
+                _ => percentile_clip_range(&map.values, 0.02, 0.98, map.symmetric),
+            };
+            let reverse_map = cmp_mode == Map2DMode::HorizonStructure
+                && matches!(
+                    preset,
+                    ColormapPreset::Turbo | ColormapPreset::Terrain | ColormapPreset::Spectrum
+                );
+            let mapper = ColorMapper {
+                preset,
+                clip_min,
+                clip_max: clip_max.max(clip_min + 1e-5),
+                symmetric: map.symmetric,
+                reverse: reverse_map,
+                opacity: 1.0,
+                gain_softness: if map.symmetric && cmp_mode != Map2DMode::HorizonCurvature {
+                    0.22
+                } else {
+                    0.0
+                },
+            };
+            let hillshade_opt = if shaded_relief
+                && cmp_mode != Map2DMode::StratalRgt
+                && let Some(h) = self.horizons.get(target_h_idx)
+                && h.n_il == map.n_il
+                && h.n_xl == map.n_xl
+            {
+                Some(compute_horizon_hillshade(
+                    h,
+                    &survey,
+                    HillshadeConfig {
+                        sun_azimuth_deg: sun_az,
+                        sun_elevation_deg: sun_el,
+                        relief_strength: if cmp_mode == Map2DMode::HorizonStructure {
+                            relief_str
+                        } else {
+                            relief_str * 0.65
+                        },
+                        max_fault_tear_samples: max_tear,
+                    },
+                ))
+            } else {
+                None
+            };
+            let (rw, rh, pixels) = render_surface_map_rgba(
+                &map,
+                &mapper,
+                hillshade_opt.as_deref(),
+                SurfaceMapRenderOptions {
+                    max_dim: 960,
+                    tear_threshold: if cmp_mode == Map2DMode::HorizonStructure {
+                        max_tear * survey.z.step.abs().max(1e-3)
+                    } else {
+                        f32::INFINITY
+                    },
+                    banded_contour_step: None,
+                    bg_rgba: [10, 14, 21, 255],
+                },
+            );
+            let rgba = RgbaImage::from_raw(rw as u32, rh as u32, pixels)?;
+            let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+            let lbl = cmp_mode.label().to_string();
+            let cache = self.tab_cache_mut(tab_id);
+            if let Some(old) = cache.swipe_compare_image.replace(ri.clone()) {
+                window.drop_image(old).ok();
+            }
+            cache.swipe_compare_cache_key = Some(key);
+            cache.swipe_compare_label = lbl.clone();
+            return Some((ri, lbl));
+        }
+
+        // 2D Section mode: compare active volume against another loaded volume (e.g. Flattened ↔ Original
+        // or Seismic ↔ Coherence/Attribute) or fallback to instantaneous local Envelope on single-volume projects!
+        let active_id = self.volumes.active_id();
+        let active_role = self.volumes.active().meta.role;
+        let cmp_entry = override_vol_id
+            .and_then(|vid| self.volumes.get(seis_io::VolumeId(vid)))
+            .filter(|e| e.meta.id != active_id)
+            .or_else(|| {
+                if matches!(
+                    active_role,
+                    seis_io::VolumeRole::Flattened
+                        | seis_io::VolumeRole::RelativeGeologicTime
+                ) {
+                    let raw = self.volumes.primary_raw();
+                    (raw.meta.id != active_id).then_some(raw)
+                } else {
+                    self.active_flattened_entry()
+                        .filter(|e| e.meta.id != active_id)
+                }
+            })
+            .or_else(|| {
+                self.volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.id != active_id)
+            })
+            .cloned();
+
+        let slice_idx = self.slice_index(axis);
+        let mut h = 0xcbf29ce484222325u64;
+        h = h.wrapping_mul(131).wrapping_add(axis as u64);
+        h = h.wrapping_mul(131).wrapping_add(slice_idx as u64);
+        h = h.wrapping_mul(131).wrapping_add(arbitrary_line as u64);
+        if arbitrary_line {
+            for &[wi, wx] in &self.arbitrary_line_waypoints {
+                h = h.wrapping_mul(131).wrapping_add(wi.to_bits() as u64);
+                h = h.wrapping_mul(131).wrapping_add(wx.to_bits() as u64);
+            }
+        }
+        let target_tag: u64 = cmp_entry
+            .as_ref()
+            .map(|e| (e.meta.id.0 as u64) + 100)
+            .unwrap_or(1);
+        let key = (target_tag, h);
+        if let Some(cache) = self.tab_caches.get(&tab_id)
+            && cache.swipe_compare_cache_key == Some(key)
+            && let Some(ri) = cache.swipe_compare_image.clone()
+        {
+            return Some((ri, cache.swipe_compare_label.clone()));
+        }
+
+        let (slice_data, mapper, lbl) = if let Some(entry) = cmp_entry {
+            let sl = if arbitrary_line && self.arbitrary_line_waypoints.len() >= 2 {
+                extract_random_line(entry.store.as_ref(), &self.arbitrary_line_waypoints).slice
+            } else {
+                entry.store.read_slice(axis, slice_idx)
+            };
+            let is_seismic = matches!(
+                entry.meta.role,
+                seis_io::VolumeRole::SeismicRaw | seis_io::VolumeRole::Flattened
+            );
+            let preset = match entry.meta.role {
+                seis_io::VolumeRole::SeismicRaw | seis_io::VolumeRole::Flattened => {
+                    self.primary_mapper.preset
+                }
+                seis_io::VolumeRole::RelativeGeologicTime => ColormapPreset::Spectrum,
+                seis_io::VolumeRole::StructureCoherence => ColormapPreset::Coherence,
+                seis_io::VolumeRole::Attribute => {
+                    let lname = entry.meta.name.to_ascii_lowercase();
+                    if lname.contains("coher") || lname.contains("sembl") {
+                        ColormapPreset::Coherence
+                    } else if lname.contains("envel") || lname.contains("rms") {
+                        ColormapPreset::Turbo
+                    } else {
+                        ColormapPreset::Viridis
+                    }
+                }
+                _ => ColormapPreset::Viridis,
+            };
+            let (lo, hi) = percentile_clip_range(&sl.values, 0.02, 0.98, is_seismic);
+            let m = ColorMapper {
+                preset,
+                clip_min: lo,
+                clip_max: hi.max(lo + 1e-5),
+                symmetric: is_seismic,
+                reverse: false,
+                opacity: 1.0,
+                gain_softness: if is_seismic { 0.22 } else { 0.0 },
+            };
+            (sl, m, entry.meta.name.clone())
+        } else {
+            // Single-volume project fallback: compute a crisp local RMS / Envelope contrast slice on the fly!
+            let base: seis_core::SliceData =
+                if arbitrary_line && self.arbitrary_line_waypoints.len() >= 2 {
+                    extract_random_line(self.volume.as_ref(), &self.arbitrary_line_waypoints).slice
+                } else {
+                    match axis {
+                        SliceAxis::Inline => (*self.inline_prim).clone(),
+                        SliceAxis::Crossline => (*self.crossline_prim).clone(),
+                        SliceAxis::ZSlice => (*self.zslice_prim).clone(),
+                    }
+                };
+            let w = base.width;
+            let hh = base.height;
+            let mut env = vec![0.0f32; w * hh];
+            for r in 0..hh {
+                let r0 = r.saturating_sub(2);
+                let r1 = (r + 2).min(hh.saturating_sub(1));
+                for c in 0..w {
+                    let mut ss = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for rr in r0..=r1 {
+                        let v = base.values[rr * w + c];
+                        ss += v * v;
+                        cnt += 1.0;
+                    }
+                    env[r * w + c] = (ss / cnt.max(1.0)).sqrt();
+                }
+            }
+            let (lo, hi) = percentile_clip_range(&env, 0.02, 0.98, false);
+            let mut sl = base;
+            sl.values = env;
+            let m = ColorMapper {
+                preset: ColormapPreset::Turbo,
+                clip_min: lo,
+                clip_max: hi.max(lo + 1e-5),
+                symmetric: false,
+                reverse: false,
+                opacity: 1.0,
+                gain_softness: 0.0,
+            };
+            (sl, m, "Local RMS".to_string())
+        };
+
+        let w = slice_data.width.max(1);
+        let hh = slice_data.height.max(1);
+        let mut rgba = RgbaImage::new(w as u32, hh as u32);
+        for y in 0..hh {
+            for x in 0..w {
+                let v = slice_data.values[y * w + x];
+                rgba.put_pixel(x as u32, y as u32, image::Rgba(mapper.map_rgba(v)));
+            }
+        }
+        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+        let cache = self.tab_cache_mut(tab_id);
+        if let Some(old) = cache.swipe_compare_image.replace(ri.clone()) {
+            window.drop_image(old).ok();
+        }
+        cache.swipe_compare_cache_key = Some(key);
+        cache.swipe_compare_label = lbl.clone();
+        Some((ri, lbl))
+    }
+}
+
+fn default_swipe_map_mode(primary: Map2DMode) -> Map2DMode {
+    match primary {
+        Map2DMode::HorizonStructure => Map2DMode::HorizonRms,
+        Map2DMode::ZSlice => Map2DMode::HorizonStructure,
+        _ => Map2DMode::HorizonStructure,
+    }
 }
 
 fn compute_2d_image_rect(
@@ -3593,6 +6083,21 @@ fn project_point_to_2d(
         }
         SliceAxis::ZSlice => {
             ((z_f - slice_idx).abs() <= tol).then_some((xl_f / n_xl_m1, il_f / n_il_m1))
+        }
+    }
+}
+
+fn default_map_colormap(mode: Map2DMode) -> ColormapPreset {
+    match mode {
+        Map2DMode::HorizonStructure => ColormapPreset::Roma,
+        Map2DMode::HorizonDip => ColormapPreset::Viridis,
+        Map2DMode::HorizonAzimuth => ColormapPreset::Spectrum,
+        Map2DMode::HorizonCurvature | Map2DMode::HorizonAmplitude => ColormapPreset::SeismicRwb,
+        Map2DMode::HorizonRms => ColormapPreset::Turbo,
+        Map2DMode::Isopach => ColormapPreset::Terrain,
+        Map2DMode::StratalRgt => ColormapPreset::PetrelRwb,
+        Map2DMode::ZSlice | Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb => {
+            ColormapPreset::PetrelRwb
         }
     }
 }

@@ -1392,6 +1392,9 @@ impl SeisWorkstation {
         if !self.synthesis.summary.trim().is_empty() {
             lines.push(format!("Synthesis='{}'", self.synthesis.summary.trim()));
         }
+        if let Some(mem_block) = self.geology_memory.format_for_prompt(24) {
+            lines.push(mem_block);
+        }
         if !self.recent_canvas_pins.is_empty() {
             lines.push(format!(
                 "RecentCanvasPins=[{}]",
@@ -1410,6 +1413,8 @@ impl SeisWorkstation {
                 let tab = self.active_viz_window();
                 if tab.is_some_and(|t| t.section_well_composite) {
                     self.well_section_image.as_ref()
+                } else if tab.is_some_and(|t| t.section_arbitrary_line) {
+                    self.arbitrary_section_image.as_ref()
                 } else {
                     let ax = tab.map(|t| t.section_axis).unwrap_or(SliceAxis::Inline);
                     self.section_2d_images[ax as usize].as_ref()
@@ -1463,6 +1468,92 @@ impl SeisWorkstation {
         self.agent_chat
             .pending_images
             .push(UiChatImage::from_chat_image(raw));
+    }
+
+    /// Spatial Pin-to-Chat ("Click & Ask"): drops a highlighted marker at `(il_f, xl_f, z_f)`,
+    /// attaches an annotated PNG snapshot (cartographic 2D surface map when in a surface tab, or
+    /// live viewport frame), and inserts exact physical coordinates + local ROI into Agent Chat.
+    pub fn pin_location_to_agent_chat(
+        &mut self,
+        tab_idx: usize,
+        il_f: f32,
+        xl_f: f32,
+        z_f: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.volume.survey().clone();
+        let il_i = (il_f.round().max(0.0) as usize).min(s.n_il().saturating_sub(1));
+        let xl_i = (xl_f.round().max(0.0) as usize).min(s.n_xl().saturating_sub(1));
+        let z_i = (z_f.round().max(0.0) as usize).min(s.n_z().saturating_sub(1));
+        let il_phys = s.inline.start as f32 + il_f * s.inline.step as f32;
+        let xl_phys = s.crossline.start as f32 + xl_f * s.crossline.step as f32;
+        let z_phys = s.z.start + z_f * s.z.step;
+        let unit = s.z_domain.unit_label();
+
+        let il0 = il_i.saturating_sub(16);
+        let il1 = (il_i + 16).min(s.n_il().saturating_sub(1));
+        let xl0 = xl_i.saturating_sub(16);
+        let xl1 = (xl_i + 16).min(s.n_xl().saturating_sub(1));
+        let z0 = z_i.saturating_sub(12);
+        let z1 = (z_i + 12).min(s.n_z().saturating_sub(1));
+
+        let pin_lbl = format!("IL {il_phys:.0} / XL {xl_phys:.0}");
+        self.spatial_chat_pin = Some((il_f, xl_f, z_f, pin_lbl.clone()));
+        self.set_slice_index(SliceAxis::Inline, il_i);
+        self.set_slice_index(SliceAxis::Crossline, xl_i);
+        self.set_slice_index(SliceAxis::ZSlice, z_i);
+
+        let tab_info = self
+            .viz_tabs
+            .get(tab_idx)
+            .map(|t| (t.id, t.kind, t.map_mode, t.title.clone()));
+        let mut attached_carto = false;
+        if let Some((_, VizWindowKind::Map2D, mm, title)) = &tab_info
+            && mm.is_surface_mode()
+            && !matches!(mm, Map2DMode::HorizonProbeRgb)
+        {
+            let tmp_png = std::env::temp_dir().join(format!(
+                "seistect_pin_chat_{}_{}_{}.png",
+                il_i, xl_i, z_i
+            ));
+            if self.export_map_tab_cartographic_png(tab_idx, &tmp_png).is_ok()
+                && let Ok(bytes) = std::fs::read(&tmp_png)
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let raw = ChatImage {
+                    mime_type: "image/png".to_string(),
+                    data_base64: b64,
+                    label: Some(format!("{title} · Pin {pin_lbl}")),
+                    file_path: Some(tmp_png.to_string_lossy().to_string()),
+                };
+                self.agent_chat
+                    .pending_images
+                    .push(UiChatImage::from_chat_image(raw));
+                attached_carto = true;
+            }
+        }
+        if !attached_carto {
+            self.attach_live_viewport_to_chat();
+        }
+
+        let map_val_clause = tab_info
+            .as_ref()
+            .and_then(|(tid, _, _, _)| self.tab_caches.get(tid))
+            .and_then(|c| c.map_attr_values.as_ref())
+            .and_then(|(mn_il, mn_xl, vals, _, u)| {
+                let v = vals
+                    .get(il_i.min(mn_il.saturating_sub(1)) * mn_xl + xl_i.min(mn_xl.saturating_sub(1)))
+                    .copied()?;
+                v.is_finite().then(|| format!(", surface={v:.2} {u}"))
+            })
+            .unwrap_or_default();
+
+        let prompt = format!(
+            "Inspect feature pinned at IL {il_phys:.0}, XL {xl_phys:.0}, Z {z_phys:.1} {unit}{map_val_clause} (grid [{il_i}, {xl_i}, {z_i}], local ROI IL {il0}..{il1}, XL {xl0}..{xl1}, Z {z0}..{z1}): "
+        );
+        self.insert_text_into_chat_composer(&prompt, window, cx);
+        self.status_msg = format!("Pinned {pin_lbl} to Agent Chat with viewport snapshot");
     }
 
     /// Open the Agent Chat dock (if closed), switch to the Chat tab, append/insert `text` into the composer, and focus it.
@@ -2028,6 +2119,180 @@ impl SeisWorkstation {
             }
         }
         body = body.child(synth_card);
+
+        // 1A. Persistent Project Geological Memory (auto-injected into every agent turn & saved across restarts)
+        let mem_count = self.geology_memory.entries.len();
+        let mut mem_card = div()
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(c(0x1f3a4d))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(c(0x38bdf8))
+                                    .child("PROJECT GEOLOGICAL MEMORY"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(c(0x0c2438))
+                                    .text_size(px(8.5))
+                                    .text_color(c(0x7dd3fc))
+                                    .child(format!("{mem_count}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("copilot-add-memory")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x0f2a3f))
+                            .hover(|s| s.bg(c(0x0284c7)))
+                            .border_1()
+                            .border_color(c(0x38bdf8))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xbae6fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    let starter = "Remember in project memory (`seistect_manage_memory`): ";
+                                    this.agent_chat.active_tab = AgentPaneTab::Chat;
+                                    this.agent_chat.input_text = starter.to_string();
+                                    this.agent_chat.composer_input.update(cx, |s, cx| {
+                                        s.set_value(starter, window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ Remember"),
+                    ),
+            );
+        if self.geology_memory.entries.is_empty() {
+            mem_card = mem_card.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("No saved survey conventions yet. Save polarity, verified markers, velocity notes, or rejected false positives so the AI remembers them across sessions."),
+            );
+        } else {
+            for entry in self.geology_memory.entries.iter().rev().take(12) {
+                let eid = entry.id;
+                let (cat_bg, cat_fg) = match entry.category.as_str() {
+                    "polarity" => (0x3b1f47_u32, 0xe879f9_u32),
+                    "stratigraphy" => (0x3b2a0b_u32, 0xfbbf24_u32),
+                    "structure" => (0x14332a_u32, 0x34d399_u32),
+                    "well" => (0x102a45_u32, 0x60a5fa_u32),
+                    "rejected" => (0x3f151b_u32, 0xf87171_u32),
+                    _ => (0x1e293b_u32, 0x94a3b8_u32),
+                };
+                let meta_lbl = if let Some(cf) = entry.confidence {
+                    format!("{} · {:.0}%", entry.source, cf * 100.0)
+                } else {
+                    entry.source.clone()
+                };
+                mem_card = mem_card.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(c(0x0d131e))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(c(cat_bg))
+                                                .text_size(px(8.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(c(cat_fg))
+                                                .child(entry.category.to_ascii_uppercase()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(8.))
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(meta_lbl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(entry.fact.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("copilot-mem-del", eid as usize))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .hover(|s| s.bg(c(0x3f151b)))
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(c(TEXT_MUTED))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.geology_memory.remove(eid) {
+                                            this.has_unsaved_changes = true;
+                                            if !this.project.is_scratch() {
+                                                let _ = crate::project_io::save_geology_memory(
+                                                    &this.project,
+                                                    &this.geology_memory,
+                                                );
+                                            }
+                                            this.status_msg = format!("Removed geological memory #{eid}");
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+        body = body.child(mem_card);
 
         // 1B. Interactive Geological Story Tour (click any Story Beat to fly slices + spotlight!)
         if let Some(story) = self.synthesis.story.clone() {

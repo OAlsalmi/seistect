@@ -338,6 +338,10 @@ impl ProjectWorkspace {
         self.agent_dir().join("chat_history.json")
     }
 
+    pub fn geology_memory_path(&self) -> PathBuf {
+        self.agent_dir().join("geology_memory.json")
+    }
+
     pub fn probes_dir(&self) -> PathBuf {
         self.agent_dir().join("probes")
     }

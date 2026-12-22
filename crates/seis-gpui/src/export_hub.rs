@@ -317,76 +317,193 @@ impl SeisWorkstation {
         }
     }
 
-    /// Export the active 2D section / map / well composite image as PNG (preserving Map/RGB/Composite modes).
+    /// Export the active 2D section / map / arbitrary line / well composite as a publication-grade PNG:
+    /// - Scalar 2D Surface Maps bake shaded relief, smoothed contours & labels, fault cutoffs & throw
+    ///   ticks, structural closures, wellhead pins, coordinate graticule, rotated North arrow, physical
+    ///   scale bar, 5-tick colorbar & title block!
+    /// - Arbitrary `A — A'` sections and Inline / Crossline / Z-Slice sections bake horizons, fault
+    ///   intersections, geobody footprints, polygons, deviated wells, coordinate axes & colorbar!
     pub fn export_2d_tab_png_dialog(&mut self, tab_idx: usize) {
         let tab = self.viz_tabs.get(tab_idx).cloned();
-        let (img_opt, suggested) = if let Some(t) = tab {
-            if t.kind == crate::viz_tabs::VizWindowKind::Map2D && t.map_mode != crate::viz_tabs::Map2DMode::ZSlice {
-                let rgba = self
-                    .map_attr_image
-                    .as_ref()
-                    .and_then(|ri| render_image_to_rgba(ri));
-                (
-                    rgba,
-                    format!(
-                        "seistect_map_{}.png",
-                        sanitize_filename(t.map_mode.label())
-                    ),
+        let suggested = if let Some(ref t) = tab {
+            if t.kind == crate::viz_tabs::VizWindowKind::Map2D
+                && t.map_mode != crate::viz_tabs::Map2DMode::ZSlice
+            {
+                format!(
+                    "seistect_map_{}.png",
+                    sanitize_filename(t.map_mode.label())
                 )
-            } else if t.kind == crate::viz_tabs::VizWindowKind::Section2D && t.section_well_composite {
-                let rgba = self
-                    .well_section_image
-                    .as_ref()
-                    .and_then(|ri| render_image_to_rgba(ri));
-                (rgba, "seistect_well_composite.png".to_string())
+            } else if t.kind == crate::viz_tabs::VizWindowKind::Section2D
+                && t.section_well_composite
+            {
+                "seistect_well_composite.png".to_string()
+            } else if t.kind == crate::viz_tabs::VizWindowKind::Section2D
+                && t.section_arbitrary_line
+            {
+                "seistect_arbitrary_line.png".to_string()
             } else {
                 let ax = if t.kind == crate::viz_tabs::VizWindowKind::Map2D {
                     SliceAxis::ZSlice
                 } else {
                     t.section_axis
                 };
-                let slice = match ax {
-                    SliceAxis::Inline => &self.inline_prim,
-                    SliceAxis::Crossline => &self.crossline_prim,
-                    SliceAxis::ZSlice => &self.zslice_prim,
-                };
-                (
-                    slice_to_rgba_image(slice, &self.primary_mapper),
-                    format!(
-                        "seistect_{}_{}.png",
-                        ax.label().to_lowercase(),
-                        self.slice_index(ax)
-                    ),
+                format!(
+                    "seistect_{}_{}.png",
+                    ax.label().to_lowercase(),
+                    self.slice_index(ax)
                 )
             }
         } else {
-            let slice = match self.section_2d_axis {
-                SliceAxis::Inline => &self.inline_prim,
-                SliceAxis::Crossline => &self.crossline_prim,
-                SliceAxis::ZSlice => &self.zslice_prim,
-            };
-            (
-                slice_to_rgba_image(slice, &self.primary_mapper),
-                format!(
-                    "seistect_{}_{}.png",
-                    self.section_2d_axis.label().to_lowercase(),
-                    self.slice_index(self.section_2d_axis)
-                ),
+            format!(
+                "seistect_{}_{}.png",
+                self.section_2d_axis.label().to_lowercase(),
+                self.slice_index(self.section_2d_axis)
             )
         };
-        let Some(img) = img_opt else {
-            self.status_msg = "2D view image unavailable to export".into();
-            return;
-        };
-        if let Some(path) = rfd::FileDialog::new()
+
+        let Some(path) = rfd::FileDialog::new()
             .set_file_name(&suggested)
             .add_filter("PNG Image", &["png"])
             .save_file()
-        {
-            match img.save(&path) {
-                Ok(()) => self.status_msg = format!("Saved 2D PNG to {}", path.display()),
-                Err(e) => self.status_msg = format!("2D PNG export failed: {e}"),
+        else {
+            return;
+        };
+
+        if let Some(ref t) = tab {
+            // 1. Full Publication-Grade Cartographic 2D Surface / Attribute Map Export
+            if t.kind == crate::viz_tabs::VizWindowKind::Map2D
+                && matches!(
+                    t.map_mode,
+                    crate::viz_tabs::Map2DMode::HorizonStructure
+                        | crate::viz_tabs::Map2DMode::HorizonDip
+                        | crate::viz_tabs::Map2DMode::HorizonAzimuth
+                        | crate::viz_tabs::Map2DMode::HorizonCurvature
+                        | crate::viz_tabs::Map2DMode::HorizonRms
+                        | crate::viz_tabs::Map2DMode::HorizonAmplitude
+                        | crate::viz_tabs::Map2DMode::Isopach
+                )
+            {
+                match self.export_map_tab_cartographic_png(tab_idx, &path) {
+                    Ok(meta) => {
+                        self.status_msg = format!(
+                            "Saved full cartographic 2D Map ({}×{}) to {}",
+                            meta.width_px,
+                            meta.height_px,
+                            path.display()
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Cartographic Map PNG export failed: {e}"),
+                }
+                return;
             }
+
+            // 2. Annotated Arbitrary A — A' Cross-Section Export
+            if t.kind == crate::viz_tabs::VizWindowKind::Section2D
+                && t.section_arbitrary_line
+                && self.arbitrary_line_waypoints.len() >= 2
+            {
+                match seis_agent::render_arbitrary_line_probe_png(
+                    self.volume.as_ref(),
+                    &self.arbitrary_line_waypoints,
+                    &self.horizons,
+                    self.primary_mapper.preset,
+                    self.primary_mapper.symmetric,
+                    &self.arbitrary_line_label,
+                    &path,
+                ) {
+                    Ok(meta) => {
+                        self.status_msg = format!(
+                            "Saved annotated {} PNG ({}×{}) to {}",
+                            self.arbitrary_line_label,
+                            meta.width_px,
+                            meta.height_px,
+                            path.display()
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Arbitrary section PNG export failed: {e}"),
+                }
+                return;
+            }
+
+            // 3. Well Composite or RGB / Stratal raster export
+            if t.kind == crate::viz_tabs::VizWindowKind::Section2D && t.section_well_composite {
+                if let Some(img) = self
+                    .well_section_image
+                    .as_ref()
+                    .and_then(|ri| render_image_to_rgba(ri))
+                {
+                    match img.save(&path) {
+                        Ok(()) => {
+                            self.status_msg =
+                                format!("Saved Well Composite PNG to {}", path.display())
+                        }
+                        Err(e) => self.status_msg = format!("2D PNG export failed: {e}"),
+                    }
+                } else {
+                    self.status_msg = "Well composite image unavailable to export".into();
+                }
+                return;
+            }
+            if t.kind == crate::viz_tabs::VizWindowKind::Map2D
+                && t.map_mode != crate::viz_tabs::Map2DMode::ZSlice
+            {
+                let img_opt = self
+                    .tab_caches
+                    .get(&t.id)
+                    .and_then(|c| c.map_attr_image.as_ref())
+                    .or(self.map_attr_image.as_ref())
+                    .and_then(|ri| render_image_to_rgba(ri));
+                if let Some(img) = img_opt {
+                    match img.save(&path) {
+                        Ok(()) => {
+                            self.status_msg = format!("Saved 2D Map PNG to {}", path.display())
+                        }
+                        Err(e) => self.status_msg = format!("2D PNG export failed: {e}"),
+                    }
+                } else {
+                    self.status_msg = "2D map image unavailable to export".into();
+                }
+                return;
+            }
+        }
+
+        // 4. Annotated 2D Seismic Section / Z-Slice Export (with horizons, faults, geobodies, polygons, wells & colorbar)
+        let ax = tab
+            .as_ref()
+            .map(|t| {
+                if t.kind == crate::viz_tabs::VizWindowKind::Map2D {
+                    SliceAxis::ZSlice
+                } else {
+                    t.section_axis
+                }
+            })
+            .unwrap_or(self.section_2d_axis);
+        let idx = self.slice_index(ax);
+        let title_override = tab.as_ref().map(|t| t.title.as_str());
+        match seis_agent::render_section_probe_annotated_png(
+            self.volume.as_ref(),
+            ax,
+            idx,
+            &self.horizons,
+            &self.faults,
+            &self.geobodies,
+            &self.polygons,
+            &self.wells,
+            self.primary_mapper.preset,
+            self.primary_mapper.symmetric,
+            title_override,
+            &path,
+        ) {
+            Ok(meta) => {
+                self.status_msg = format!(
+                    "Saved annotated 2D {} PNG ({}×{}) to {}",
+                    ax.label(),
+                    meta.width_px,
+                    meta.height_px,
+                    path.display()
+                );
+            }
+            Err(e) => self.status_msg = format!("2D PNG export failed: {e}"),
         }
     }
 

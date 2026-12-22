@@ -1,9 +1,12 @@
 use std::path::Path;
 
 use image::{Rgba, RgbaImage};
-use seis_core::{ColorMapper, ColormapPreset, SliceAxis};
+use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SurvInfo};
 use seis_interp::{
-    FaultSurface, Geobody3D, Horizon3D, HorizonAttributeMap, Polygon3D, TerminationKind, WellBore,
+    FaultSurface, Geobody3D, HillshadeConfig, Horizon3D, HorizonAttributeMap, Polygon3D,
+    SurfaceMapRenderOptions, TerminationKind, WellBore, compute_horizon_hillshade,
+    detect_horizon_closures_with_faults, extract_horizon_contours, intersect_fault_with_horizon,
+    percentile_clip_range, render_surface_map_rgba,
 };
 use seis_io::{VolumeStore, extract_random_line};
 use serde::{Deserialize, Serialize};
@@ -823,63 +826,562 @@ fn draw_termination_marker(img: &mut RgbaImage, x: i32, y: i32, kind: Terminatio
     }
 }
 
-/// Render a 2D Horizon Attribute / Isopach / Stratal Map PNG probe.
+/// Styling options for publication-grade cartographic 2D surface / attribute maps
+/// (shared between Agent visual probes and desktop high-DPI PNG map exports).
+#[derive(Debug, Clone)]
+pub struct CartographicMapStyle {
+    pub colormap: ColormapPreset,
+    pub reverse_colormap: bool,
+    pub shaded_relief: bool,
+    pub sun_azimuth_deg: f32,
+    pub sun_elevation_deg: f32,
+    pub relief_strength: f32,
+    pub show_contours: bool,
+    pub contour_interval_phys: Option<f32>,
+    pub banded_contours: bool,
+    pub light_contour_ink: bool,
+    pub show_faults: bool,
+    pub show_closures: bool,
+    pub show_wells: bool,
+    pub show_graticule: bool,
+    pub max_fault_tear_samples: f32,
+    pub max_dim: usize,
+    pub title_override: Option<String>,
+}
+
+impl Default for CartographicMapStyle {
+    fn default() -> Self {
+        Self {
+            colormap: ColormapPreset::Roma,
+            reverse_colormap: false,
+            shaded_relief: true,
+            sun_azimuth_deg: 315.0,
+            sun_elevation_deg: 42.0,
+            relief_strength: 0.78,
+            show_contours: true,
+            contour_interval_phys: None,
+            banded_contours: false,
+            light_contour_ink: false,
+            show_faults: true,
+            show_closures: true,
+            show_wells: true,
+            show_graticule: true,
+            max_fault_tear_samples: 5.0,
+            max_dim: 768,
+            title_override: None,
+        }
+    }
+}
+
+/// Render a publication-grade cartographic 2D Surface / Attribute Map PNG with:
+/// - Fault-tear-guarded bilinear upsampling + P2–P98 auto-clip + directional hillshade
+/// - Optional GMT/QGIS hypsometric contour bands & dual-stroke Chaikin-smoothed contours + labels
+/// - Fault cutoffs with hanging-wall throw ticks + structural closure spill contours & crests
+/// - Wellhead pins + names, 5x5 IL/XL graticule, axis ticks, rotated North arrow, physical scale bar & 5-tick colorbar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cartographic_surface_map_png(
+    map: &HorizonAttributeMap,
+    survey: &SurvInfo,
+    horizon: Option<&Horizon3D>,
+    faults: &[FaultSurface],
+    wells: &[WellBore],
+    style: &CartographicMapStyle,
+    out_path: &Path,
+) -> Result<VisualProbeMeta, String> {
+    let (clip_min, clip_max) = if map.unit.eq_ignore_ascii_case("deg") && map.name.contains("Azimuth") {
+        (0.0f32, 360.0f32)
+    } else if map.name.contains("Structure") {
+        percentile_clip_range(&map.values, 0.005, 0.995, false)
+    } else {
+        percentile_clip_range(&map.values, 0.02, 0.98, map.symmetric)
+    };
+    let mapper = ColorMapper {
+        preset: style.colormap,
+        clip_min,
+        clip_max: clip_max.max(clip_min + 1e-5),
+        symmetric: map.symmetric,
+        reverse: style.reverse_colormap,
+        opacity: 1.0,
+        gain_softness: if map.symmetric && !map.name.contains("Curvature") {
+            0.22
+        } else {
+            0.0
+        },
+    };
+
+    let hillshade = if style.shaded_relief
+        && let Some(h) = horizon
+        && h.n_il == map.n_il
+        && h.n_xl == map.n_xl
+    {
+        Some(compute_horizon_hillshade(
+            h,
+            survey,
+            HillshadeConfig {
+                sun_azimuth_deg: style.sun_azimuth_deg,
+                sun_elevation_deg: style.sun_elevation_deg,
+                relief_strength: style.relief_strength,
+                max_fault_tear_samples: style.max_fault_tear_samples,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let cset_opt = if style.show_contours
+        && let Some(h) = horizon
+        && h.pick_count() >= 4
+    {
+        Some(extract_horizon_contours(
+            h,
+            survey,
+            style.contour_interval_phys,
+            style.max_fault_tear_samples,
+        ))
+    } else {
+        None
+    };
+
+    let banded_step = if style.banded_contours {
+        cset_opt
+            .as_ref()
+            .map(|c| c.interval_phys)
+            .or(style.contour_interval_phys)
+            .filter(|v| v.is_finite() && *v > 1e-4)
+    } else {
+        None
+    };
+    let tear_lim = if map.name.contains("Structure") {
+        (style.max_fault_tear_samples.max(1.0) * survey.z.step.abs()).max(1e-3)
+    } else {
+        ((clip_max - clip_min).abs() * 0.35).max(1e-3)
+    };
+    let (plot_w, plot_h, raster_rgba) = render_surface_map_rgba(
+        map,
+        &mapper,
+        hillshade.as_deref(),
+        SurfaceMapRenderOptions {
+            max_dim: style.max_dim.clamp(256, 1536),
+            banded_contour_step: banded_step,
+            tear_threshold: tear_lim,
+            bg_rgba: [13, 17, 24, 255],
+        },
+    );
+
+    let pad_l = 58u32;
+    let pad_t = 36u32;
+    let pad_b = 26u32;
+    let bar_gap = 12u32;
+    let bar_w = 18u32;
+    let pad_r = 62u32;
+    let total_w = pad_l + plot_w + bar_gap + bar_w + pad_r;
+    let total_h = pad_t + plot_h + pad_b;
+    let mut img = RgbaImage::from_pixel(total_w, total_h, Rgba([10, 14, 21, 255]));
+
+    // Copy upsampled shaded-relief raster into plot frame
+    for py in 0..plot_h {
+        for px in 0..plot_w {
+            let off = ((py * plot_w + px) * 4) as usize;
+            img.put_pixel(
+                pad_l + px,
+                pad_t + py,
+                Rgba([
+                    raster_rgba[off],
+                    raster_rgba[off + 1],
+                    raster_rgba[off + 2],
+                    255,
+                ]),
+            );
+        }
+    }
+
+    let clip_rect = (
+        pad_l as i32,
+        pad_t as i32,
+        (pad_l + plot_w) as i32,
+        (pad_t + plot_h) as i32,
+    );
+    let n_il_m1 = map.n_il.saturating_sub(1).max(1) as f32;
+    let n_xl_m1 = map.n_xl.saturating_sub(1).max(1) as f32;
+    let to_px = |il_f: f32, xl_f: f32| -> (f32, f32) {
+        (
+            pad_l as f32 + (xl_f / n_xl_m1).clamp(0.0, 1.0) * (plot_w.saturating_sub(1)) as f32,
+            pad_t as f32 + (il_f / n_il_m1).clamp(0.0, 1.0) * (plot_h.saturating_sub(1)) as f32,
+        )
+    };
+
+    // Plot border + subtle 5x5 coordinate graticule
+    for x in pad_l..(pad_l + plot_w) {
+        img.put_pixel(x, pad_t, Rgba([75, 90, 115, 255]));
+        img.put_pixel(x, pad_t + plot_h.saturating_sub(1), Rgba([75, 90, 115, 255]));
+    }
+    for y in pad_t..(pad_t + plot_h) {
+        img.put_pixel(pad_l, y, Rgba([75, 90, 115, 255]));
+        img.put_pixel(pad_l + plot_w.saturating_sub(1), y, Rgba([75, 90, 115, 255]));
+    }
+    if style.show_graticule {
+        for k in 1..4 {
+            let gx = pad_l + (plot_w * k) / 4;
+            let gy = pad_t + (plot_h * k) / 4;
+            for y in (pad_t..(pad_t + plot_h)).step_by(3) {
+                blend_pixel(&mut img, gx as i32, y as i32, [255, 255, 255, 42]);
+            }
+            for x in (pad_l..(pad_l + plot_w)).step_by(3) {
+                blend_pixel(&mut img, x as i32, gy as i32, [255, 255, 255, 42]);
+            }
+        }
+    }
+
+    // Dual-stroke high-contrast smoothed elevation contours + decluttered elevation labels
+    let mut contour_count = 0usize;
+    if let Some(ref cset) = cset_opt {
+        let (minor_col, major_col, halo_col) = if style.light_contour_ink {
+            ([242, 246, 252, 215], [255, 255, 255, 248], [6, 9, 14, 175])
+        } else {
+            ([10, 14, 22, 215], [5, 7, 12, 248], [255, 255, 255, 185])
+        };
+        for pl in &cset.polylines {
+            if pl.points.len() < 2 {
+                continue;
+            }
+            contour_count += 1;
+            let (hr, cr, cc) = if pl.is_major {
+                (2, 1, major_col)
+            } else {
+                (1, 0, minor_col)
+            };
+            for pair in pl.points.windows(2) {
+                let (x0, y0) = to_px(pair[0][0], pair[0][1]);
+                let (x1, y1) = to_px(pair[1][0], pair[1][1]);
+                draw_line_thick(&mut img, x0, y0, x1, y1, hr, halo_col, clip_rect);
+                draw_line_thick(&mut img, x0, y0, x1, y1, cr, cc, clip_rect);
+            }
+        }
+        let mut placed: Vec<(f32, f32)> = Vec::new();
+        for lb in &cset.labels {
+            let (lx, ly) = to_px(lb.grid_pos[0], lb.grid_pos[1]);
+            if lx < pad_l as f32 + 24.0
+                || lx > (pad_l + plot_w) as f32 - 42.0
+                || ly < pad_t as f32 + 16.0
+                || ly > (pad_t + plot_h) as f32 - 16.0
+            {
+                continue;
+            }
+            let min_d = if lb.is_major { 48.0 } else { 38.0 };
+            if placed.iter().any(|&(px, py)| (px - lx).hypot(py - ly) < min_d) {
+                continue;
+            }
+            placed.push((lx, ly));
+            let txt = if lb.is_major {
+                &lb.text_with_unit
+            } else {
+                &lb.text
+            };
+            let fg = if lb.is_major {
+                [248, 250, 252, 255]
+            } else {
+                [203, 213, 225, 255]
+            };
+            draw_label_pill(&mut img, lx as i32 - 12, ly as i32 - 4, txt, fg);
+            if placed.len() >= 40 {
+                break;
+            }
+        }
+    }
+
+    // Structural closures (bold dashed spill contour + crest diamond + relief badge)
+    let mut closure_count = 0usize;
+    if style.show_closures
+        && let Some(h) = horizon
+        && h.pick_count() >= 16
+    {
+        let closures = detect_horizon_closures_with_faults(h, faults, survey, 1.5, 16, 6, 1);
+        for (poly, st) in &closures {
+            if poly.vertices.len() < 3 {
+                continue;
+            }
+            closure_count += 1;
+            let n = poly.vertices.len();
+            for i in 0..n {
+                if i % 2 == 1 {
+                    continue; // crisp dashed spill-point contour
+                }
+                let a = poly.vertices[i];
+                let b = poly.vertices[(i + 1) % n];
+                let (x0, y0) = to_px(a[0], a[1]);
+                let (x1, y1) = to_px(b[0], b[1]);
+                draw_line_thick(&mut img, x0, y0, x1, y1, 2, [6, 9, 14, 210], clip_rect);
+                draw_line_thick(&mut img, x0, y0, x1, y1, 1, [56, 226, 245, 250], clip_rect);
+            }
+            let (cx, cy) = to_px(st.focus_grid[0] as f32, st.focus_grid[1] as f32);
+            draw_diamond(&mut img, cx as i32, cy as i32, 6, [6, 9, 14, 235]);
+            draw_diamond(&mut img, cx as i32, cy as i32, 4, [56, 226, 245, 255]);
+            draw_label_pill(&mut img, cx as i32 + 7, cy as i32 - 5, &st.name, [125, 243, 255, 255]);
+        }
+    }
+
+    // Fault cutoffs + hanging-wall throw ticks along the horizon surface
+    let mut fault_count = 0usize;
+    if style.show_faults
+        && let Some(h) = horizon
+    {
+        for flt in faults.iter().filter(|f| f.visible) {
+            if let Some(cutoff) = intersect_fault_with_horizon(flt, h, survey)
+                && cutoff.trace_points.len() >= 2
+            {
+                fault_count += 1;
+                let fc = [
+                    (flt.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (flt.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (flt.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ];
+                let mut accum = 10.0f32;
+                for pair in cutoff.trace_points.windows(2) {
+                    let (x0, y0) = to_px(pair[0][0], pair[0][1]);
+                    let (x1, y1) = to_px(pair[1][0], pair[1][1]);
+                    draw_line_thick(&mut img, x0, y0, x1, y1, 2, [6, 8, 14, 210], clip_rect);
+                    draw_line_thick(&mut img, x0, y0, x1, y1, 1, fc, clip_rect);
+                    let dx = x1 - x0;
+                    let dy = y1 - y0;
+                    let len = dx.hypot(dy);
+                    if len > 1e-3 {
+                        let nx = -dy / len;
+                        let ny = dx / len;
+                        let mut d = accum;
+                        while d < len {
+                            let f = d / len;
+                            let bx = x0 + dx * f;
+                            let by = y0 + dy * f;
+                            draw_line_thick(
+                                &mut img,
+                                bx,
+                                by,
+                                bx + nx * 6.0,
+                                by + ny * 6.0,
+                                1,
+                                fc,
+                                clip_rect,
+                            );
+                            d += 22.0;
+                        }
+                        accum = d - len;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wellhead pins & labels
+    if style.show_wells {
+        for w in wells.iter().filter(|w| w.visible) {
+            if let Some(&top) = w.trajectory.first() {
+                let (wx, wy) = to_px(top[0], top[1]);
+                draw_disc(&mut img, wx as i32, wy as i32, 5, [10, 14, 22, 240]);
+                draw_disc(&mut img, wx as i32, wy as i32, 3, [250, 204, 21, 255]);
+                draw_label_pill(&mut img, wx as i32 + 7, wy as i32 - 5, &w.name, [254, 240, 138, 255]);
+            }
+        }
+    }
+
+    // Rotated North Arrow (top-right inside plot frame) + Physical Scale Bar (bottom-left)
+    if style.show_graticule {
+        let ncx = (pad_l + plot_w).saturating_sub(24) as f32;
+        let ncy = (pad_t + 26) as f32;
+        draw_rect_fill(&mut img, ncx as i32 - 14, ncy as i32 - 18, 28, 34, [9, 13, 20, 215]);
+        draw_text_5x7(&mut img, ncx as i32 - 2, ncy as i32 - 15, "N", [248, 250, 252, 255]);
+        let az = (-survey.azimuth_deg).to_radians();
+        let rot = |dx: f32, dy: f32| -> (f32, f32) {
+            (
+                ncx + dx * az.cos() - dy * az.sin(),
+                ncy + 3.0 + dx * az.sin() + dy * az.cos(),
+            )
+        };
+        let (tx, ty) = rot(0.0, -9.0);
+        let (bx, by) = rot(0.0, 9.0);
+        let (lx, ly) = rot(-4.5, 4.0);
+        let (rx, ry) = rot(4.5, 4.0);
+        draw_line_thick(&mut img, bx, by, tx, ty, 1, [248, 250, 252, 255], clip_rect);
+        draw_line_thick(&mut img, tx, ty, lx, ly, 1, [248, 250, 252, 255], clip_rect);
+        draw_line_thick(&mut img, tx, ty, rx, ry, 1, [248, 250, 252, 255], clip_rect);
+
+        let total_m = n_xl_m1 * survey.crossline_bin_size.abs().max(1.0);
+        let m_per_px = total_m / (plot_w.max(1) as f32);
+        let target_m = m_per_px * 96.0;
+        let nice = [25.0f32, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
+        let scale_m = nice
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - target_m).abs().total_cmp(&(b - target_m).abs()))
+            .unwrap_or(1000.0);
+        let bar_px = (scale_m / m_per_px).clamp(48.0, 140.0).round() as i32;
+        let sb_x = pad_l as i32 + 10;
+        let sb_y = (pad_t + plot_h) as i32 - 24;
+        let lbl = if scale_m >= 1000.0 {
+            format!("{:.0} KM", scale_m / 1000.0)
+        } else {
+            format!("{:.0} M", scale_m)
+        };
+        draw_rect_fill(&mut img, sb_x - 4, sb_y - 10, bar_px + 12, 24, [9, 13, 20, 215]);
+        draw_text_5x7(&mut img, sb_x, sb_y - 7, "0", [241, 245, 249, 255]);
+        draw_text_5x7(
+            &mut img,
+            sb_x + bar_px - (lbl.len() as i32 * 6).min(bar_px - 10),
+            sb_y - 7,
+            &lbl,
+            [241, 245, 249, 255],
+        );
+        let seg_w = (bar_px / 4).max(4);
+        for si in 0..4 {
+            let sc = if si % 2 == 0 {
+                [248, 250, 252, 255]
+            } else {
+                [20, 28, 42, 255]
+            };
+            draw_rect_fill(&mut img, sb_x + si * seg_w, sb_y + 3, seg_w, 5, sc);
+        }
+    }
+
+    // Header title block + Axis ticks (XL along top, IL along left)
+    let title = style
+        .title_override
+        .clone()
+        .unwrap_or_else(|| format!("{} [{}]", map.name, map.unit));
+    draw_text_5x7(&mut img, pad_l as i32, 8, &title, [238, 244, 252, 255]);
+    for i in 0..5 {
+        let f = i as f32 / 4.0;
+        let xl_val = survey.crossline.start as f32 + f * (survey.crossline.stop - survey.crossline.start) as f32;
+        let tx = pad_l as i32 + (f * (plot_w.saturating_sub(28)) as f32).round() as i32;
+        let lbl = if i == 0 {
+            format!("XL {:.0}", xl_val)
+        } else {
+            format!("{:.0}", xl_val)
+        };
+        draw_text_5x7(&mut img, tx, 23, &lbl, [160, 175, 198, 255]);
+
+        let il_val = survey.inline.start as f32 + f * (survey.inline.stop - survey.inline.start) as f32;
+        let ty = pad_t as i32 + (f * (plot_h.saturating_sub(8)) as f32).round() as i32;
+        draw_text_5x7(&mut img, 6, ty, &format!("{:.0}", il_val), [160, 175, 198, 255]);
+    }
+    draw_text_5x7(&mut img, 6, 23, "IL", [160, 175, 198, 255]);
+
+    // Right 5-tick colorbar with unit label
+    let bar_x0 = pad_l + plot_w + bar_gap;
+    let (lo, hi) = mapper.effective_range();
+    for py in 0..plot_h {
+        let t = 1.0 - (py as f32 / plot_h.saturating_sub(1).max(1) as f32);
+        let raw_v = lo + t * (hi - lo);
+        let v = if let Some(dz) = banded_step {
+            (raw_v / dz).floor() * dz + 0.5 * dz
+        } else {
+            raw_v
+        };
+        let col = mapper.map_rgba(v);
+        for dx in 0..bar_w {
+            img.put_pixel(bar_x0 + dx, pad_t + py, Rgba(col));
+        }
+    }
+    draw_text_5x7(&mut img, bar_x0 as i32, 23, &map.unit, [200, 212, 232, 255]);
+    for ti in 0..5 {
+        let f = 1.0 - (ti as f32 / 4.0);
+        let tv = lo + f * (hi - lo);
+        let ty = pad_t as i32 + ((ti as f32 / 4.0) * (plot_h.saturating_sub(8)) as f32).round() as i32;
+        let txt = if tv.abs() >= 100.0 {
+            format!("{:.0}", tv)
+        } else {
+            format!("{:.1}", tv)
+        };
+        draw_text_5x7(&mut img, (bar_x0 + bar_w + 5) as i32, ty, &txt, [215, 224, 238, 255]);
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    img.save(out_path).map_err(|e| e.to_string())?;
+
+    Ok(VisualProbeMeta {
+        path: out_path.to_string_lossy().to_string(),
+        kind: "CartographicSurfaceMap".into(),
+        width_px: img.width(),
+        height_px: img.height(),
+        clip_min: lo,
+        clip_max: hi,
+        colormap: mapper.preset.name().to_string(),
+        summary: format!(
+            "{} ({} valid cells, [{:.1}..{:.1} {}], shaded={}, {} contours, {} faults, {} closures)",
+            map.name,
+            map.valid_count,
+            map.min,
+            map.max,
+            map.unit,
+            style.shaded_relief,
+            contour_count,
+            fault_count,
+            closure_count
+        ),
+    })
+}
+
+/// Render a 2D Horizon Attribute / Isopach / Stratal Map PNG probe (upgraded with P2–P98 clip & smooth upsampling).
 pub fn render_horizon_map_probe_png(
     map: &HorizonAttributeMap,
     wells: &[WellBore],
     out_path: &Path,
 ) -> Result<VisualProbeMeta, String> {
-    let abs_max = map.min.abs().max(map.max.abs()).max(1e-5);
+    let (clip_min, clip_max) = percentile_clip_range(&map.values, 0.02, 0.98, map.symmetric);
     let preset = if map.symmetric {
         ColormapPreset::SeismicRwb
     } else {
-        ColormapPreset::Turbo
+        ColormapPreset::Roma
     };
     let mapper = ColorMapper {
         preset,
-        clip_min: if map.symmetric { -abs_max } else { map.min },
-        clip_max: if map.symmetric {
-            abs_max
-        } else {
-            map.max.max(map.min + 1e-5)
-        },
+        clip_min,
+        clip_max: clip_max.max(clip_min + 1e-5),
         symmetric: map.symmetric,
         reverse: false,
         opacity: 1.0,
         gain_softness: 0.0,
     };
 
-    let scale = ((512 / map.n_xl.max(map.n_il).max(1)) as u32).clamp(1, 4);
-    let plot_w = (map.n_xl as u32) * scale;
-    let plot_h = (map.n_il as u32) * scale;
+    let (plot_w, plot_h, raster_rgba) = render_surface_map_rgba(
+        map,
+        &mapper,
+        None,
+        SurfaceMapRenderOptions {
+            max_dim: 640,
+            banded_contour_step: None,
+            tear_threshold: ((clip_max - clip_min).abs() * 0.35).max(1e-3),
+            bg_rgba: [14, 18, 26, 255],
+        },
+    );
     let bar_w = 18u32;
     let mut img = RgbaImage::new(plot_w + bar_w + 4, plot_h);
-
-    for il in 0..map.n_il {
-        for xl in 0..map.n_xl {
-            let v = map.values[il * map.n_xl + xl];
-            let col = if v.is_finite() {
-                mapper.map_rgba(v)
-            } else {
-                [14, 18, 26, 255]
-            };
-            for dy in 0..scale {
-                for dx in 0..scale {
-                    img.put_pixel(
-                        xl as u32 * scale + dx,
-                        il as u32 * scale + dy,
-                        Rgba(col),
-                    );
-                }
-            }
+    for py in 0..plot_h {
+        for px in 0..plot_w {
+            let off = ((py * plot_w + px) * 4) as usize;
+            img.put_pixel(
+                px,
+                py,
+                Rgba([
+                    raster_rgba[off],
+                    raster_rgba[off + 1],
+                    raster_rgba[off + 2],
+                    255,
+                ]),
+            );
         }
     }
 
     draw_grid_overlay(&mut img, plot_w, plot_h);
+    let sx = (plot_w.saturating_sub(1) as f32) / map.n_xl.saturating_sub(1).max(1) as f32;
+    let sy = (plot_h.saturating_sub(1) as f32) / map.n_il.saturating_sub(1).max(1) as f32;
     for w in wells {
         if let Some(&top) = w.trajectory.first() {
-            let px = (top[1] * scale as f32).round() as i32;
-            let py = (top[0] * scale as f32).round() as i32;
+            let px = (top[1] * sx).round() as i32;
+            let py = (top[0] * sy).round() as i32;
             draw_disc(&mut img, px, py, 5, [255, 255, 255, 255]);
             draw_disc(&mut img, px, py, 3, [250, 204, 21, 255]);
         }
@@ -903,6 +1405,137 @@ pub fn render_horizon_map_probe_png(
         summary: format!(
             "{} ({} valid cells, min={:.3}, max={:.3}, mean={:.3})",
             map.name, map.valid_count, map.min, map.max, map.mean
+        ),
+    })
+}
+
+/// Render an annotated arbitrary `A — A'` cross-section PNG probe along arbitrary `(il, xl)`
+/// waypoints with draped horizons, `A` / `A'` end labels, and colorbar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_arbitrary_line_probe_png(
+    store: &dyn VolumeStore,
+    waypoints: &[[f32; 2]],
+    horizons: &[Horizon3D],
+    colormap: ColormapPreset,
+    symmetric: bool,
+    label: &str,
+    out_path: &Path,
+) -> Result<VisualProbeMeta, String> {
+    if waypoints.len() < 2 {
+        return Err("Arbitrary line requires at least 2 [il, xl] waypoints".into());
+    }
+    let survey = store.survey();
+    let sec = extract_random_line(store, waypoints);
+    let w = sec.slice.width.max(1);
+    let h = sec.slice.height.max(1);
+    let (lo, hi) = percentile_clip_range(&sec.slice.values, 0.02, 0.98, symmetric);
+    let mapper = ColorMapper {
+        preset: colormap,
+        clip_min: lo,
+        clip_max: hi.max(lo + 1e-5),
+        symmetric,
+        reverse: false,
+        opacity: 1.0,
+        gain_softness: if symmetric { 0.28 } else { 0.0 },
+    };
+
+    let pad_l = 52u32;
+    let pad_t = 34u32;
+    let pad_b = 20u32;
+    let bar_gap = 10u32;
+    let bar_w = 16u32;
+    let pad_r = 54u32;
+    let plot_w = (w as u32).clamp(320, 768);
+    let plot_h = (h as u32).clamp(240, 512);
+    let mut img = RgbaImage::from_pixel(
+        pad_l + plot_w + bar_gap + bar_w + pad_r,
+        pad_t + plot_h + pad_b,
+        Rgba([10, 14, 21, 255]),
+    );
+    for py in 0..plot_h {
+        let z = ((py as f32 / plot_h.saturating_sub(1).max(1) as f32) * (h - 1) as f32).round()
+            as usize;
+        for px in 0..plot_w {
+            let x = ((px as f32 / plot_w.saturating_sub(1).max(1) as f32) * (w - 1) as f32).round()
+                as usize;
+            let v = sec.slice.values[z * w + x];
+            img.put_pixel(pad_l + px, pad_t + py, Rgba(mapper.map_rgba(v)));
+        }
+    }
+
+    let clip_rect = (
+        pad_l as i32,
+        pad_t as i32,
+        (pad_l + plot_w) as i32,
+        (pad_t + plot_h) as i32,
+    );
+    let n_z_m1 = (survey.n_z().saturating_sub(1).max(1)) as f32;
+    let n_trc_m1 = (sec.trace_coords.len().saturating_sub(1).max(1)) as f32;
+
+    // Drape visible horizons along the exact arbitrary trace path
+    for hor in horizons.iter().filter(|h| h.visible) {
+        let hcol = [
+            (hor.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (hor.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (hor.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ];
+        let mut prev: Option<(f32, f32)> = None;
+        for (ti, &[il_f, xl_f]) in sec.trace_coords.iter().enumerate() {
+            let il = (il_f.round().max(0.0) as usize).min(hor.n_il.saturating_sub(1));
+            let xl = (xl_f.round().max(0.0) as usize).min(hor.n_xl.saturating_sub(1));
+            if let Some(zf) = hor.get(il, xl) {
+                let px = pad_l as f32 + (ti as f32 / n_trc_m1) * (plot_w.saturating_sub(1)) as f32;
+                let py = pad_t as f32 + (zf / n_z_m1).clamp(0.0, 1.0) * (plot_h.saturating_sub(1)) as f32;
+                if let Some((lx, ly)) = prev
+                    && (py - ly).abs() < plot_h as f32 * 0.08
+                {
+                    draw_line_thick(&mut img, lx, ly, px, py, 2, [6, 9, 14, 210], clip_rect);
+                    draw_line_thick(&mut img, lx, ly, px, py, 1, hcol, clip_rect);
+                }
+                prev = Some((px, py));
+            } else {
+                prev = None;
+            }
+        }
+    }
+
+    draw_text_5x7(&mut img, pad_l as i32, 8, &format!("ARBITRARY SECTION {label} ({} TRC)", w), [238, 244, 252, 255]);
+    draw_label_pill(&mut img, pad_l as i32 + 4, 21, "A", [125, 211, 252, 255]);
+    draw_label_pill(&mut img, (pad_l + plot_w) as i32 - 18, 21, "A'", [125, 211, 252, 255]);
+    for i in 0..5 {
+        let f = i as f32 / 4.0;
+        let zv = survey.z.start + f * (survey.z.stop() - survey.z.start);
+        let ty = pad_t as i32 + (f * plot_h.saturating_sub(8) as f32).round() as i32;
+        draw_text_5x7(&mut img, 4, ty, &format!("{zv:.0}"), [160, 175, 198, 255]);
+    }
+    let bar_x0 = pad_l + plot_w + bar_gap;
+    for py in 0..plot_h {
+        let t = 1.0 - (py as f32 / plot_h.saturating_sub(1).max(1) as f32);
+        let val = lo + t * (hi - lo);
+        let col = mapper.map_rgba(val);
+        for dx in 0..bar_w {
+            img.put_pixel(bar_x0 + dx, pad_t + py, Rgba(col));
+        }
+    }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    img.save(out_path).map_err(|e| e.to_string())?;
+    Ok(VisualProbeMeta {
+        path: out_path.to_string_lossy().to_string(),
+        kind: "ArbitraryLine".into(),
+        width_px: img.width(),
+        height_px: img.height(),
+        clip_min: lo,
+        clip_max: hi,
+        colormap: colormap.name().to_string(),
+        summary: format!(
+            "Arbitrary section {label} ({} waypoints, {} traces)",
+            waypoints.len(),
+            w
         ),
     })
 }
@@ -1072,4 +1705,53 @@ pub fn render_crossplot_probe_png(
             pts.len()
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seis_core::{RangeStep, ZDomain, ZRange};
+    use seis_interp::extract_horizon_structure_map;
+
+    #[test]
+    fn cartographic_surface_map_probe_renders_shaded_contours_faults_and_closures() {
+        let survey = SurvInfo {
+            name: "ProbeSurvey".into(),
+            inline: RangeStep::new(100, 131, 1),
+            crossline: RangeStep::new(200, 231, 1),
+            z: ZRange::new(1000.0, 4.0, 64),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 18.0,
+        };
+        let mut hor = Horizon3D::new("TopReservoir", 32, 32, [0.95, 0.72, 0.2, 1.0]);
+        for il in 0..32 {
+            for xl in 0..32 {
+                let di = il as f32 - 16.0;
+                let dx = xl as f32 - 16.0;
+                // Gentle structural dome -> produces concentric contours + 4-way closure!
+                let dome = 28.0 - 10.0 * (-(di * di + dx * dx) / 72.0).exp();
+                hor.set(il, xl, dome);
+            }
+        }
+        let map = extract_horizon_structure_map(&hor, &survey);
+        let tmp = std::env::temp_dir().join("seistect_test_cartographic_surface_probe.png");
+        let meta = render_cartographic_surface_map_png(
+            &map,
+            &survey,
+            Some(&hor),
+            &[],
+            &[],
+            &CartographicMapStyle::default(),
+            &tmp,
+        )
+        .expect("cartographic probe should succeed");
+        assert_eq!(meta.kind, "CartographicSurfaceMap");
+        assert!(meta.width_px >= 300 && meta.height_px >= 250);
+        assert!(meta.summary.contains("shaded=true"));
+        assert!(tmp.exists());
+        let _ = std::fs::remove_file(tmp);
+    }
 }

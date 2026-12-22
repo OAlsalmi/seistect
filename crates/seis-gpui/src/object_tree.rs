@@ -2115,6 +2115,8 @@ impl SeisWorkstation {
                         seis_core::ColormapPreset::Viridis => "VIR",
                         seis_core::ColormapPreset::Spectrum => "SPC",
                         seis_core::ColormapPreset::Turbo => "TRB",
+                        seis_core::ColormapPreset::Terrain => "TRN",
+                        seis_core::ColormapPreset::Roma => "RMA",
                     };
 
                     let cb_el: AnyElement = if is_3d {
@@ -2660,17 +2662,45 @@ impl SeisWorkstation {
 
                     let right_el: AnyElement = if hor_sup.is_supported() {
                         div()
-                            .text_size(px(10.))
-                            .text_color(c(ACCENT_HORIZON))
-                            .child(format!("{picks}"))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!("{picks}")),
+                            )
+                            .child(
+                                div()
+                                    .id(("tree-hor-2d-btn", idx))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(c(BG_CONTROL))
+                                    .hover(|st| st.bg(c(ACCENT_HORIZON)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(ACCENT_HORIZON))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.add_surface_map_tab(Some(idx));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("2D"),
+                            )
                             .into_any_element()
                     } else {
                         compat_open_badge(
                             ("open-compat-hor", idx),
                             TreeObjectKind::HorizonSurface.compatible_hint(),
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_compatible_window_for(TreeObjectKind::HorizonSurface);
+                                this.add_surface_map_tab(Some(idx));
                                 cx.notify();
                             }),
                         )
@@ -5182,13 +5212,36 @@ impl SeisWorkstation {
             }
             TreeContextTarget::Horizon(hi) => {
                 items.push(make_item(
+                    "tctx-hor-surface-2d",
+                    "Open Surface in 2D Viewer",
+                    ACCENT_HORIZON,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.add_surface_map_tab(Some(hi));
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
+                    "tctx-hor-dip-2d",
+                    "Open Dip Magnitude Map",
+                    TEXT_PRIMARY,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.tree_context_menu = None;
+                        this.add_surface_map_tab(Some(hi));
+                        if let Some(tab) = this.active_viz_window_mut() {
+                            tab.map_mode = crate::viz_tabs::Map2DMode::HorizonDip;
+                        }
+                        this.map_attr_cache_key = None;
+                        cx.notify();
+                    })),
+                ));
+                items.push(make_item(
                     "tctx-hor-map",
                     "Extract Horizon RMS Map",
                     TEXT_PRIMARY,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         this.tree_context_menu = None;
-                        this.active_horizon = hi;
-                        this.add_map_tab();
+                        this.add_surface_map_tab(Some(hi));
                         if let Some(tab) = this.active_viz_window_mut() {
                             tab.map_mode = crate::viz_tabs::Map2DMode::HorizonRms;
                         }

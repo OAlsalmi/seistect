@@ -18,9 +18,10 @@ use seis_interp::{
     canonical_kind_label, compute_isopach, compute_polygon_roi_stats, compute_well_tie_oracle,
     default_color_for_structure_kind, detect_gas_dhi_anomalies, detect_salt_diapirs,
     evaluate_attribute_qc_stop_gate, extract_fault_surfaces, extract_geobodies,
-    extract_horizon_attribute, extract_horizon_rgb_probe, extract_stratal_rgb_probe,
-    generate_synthetic_pointsets, generate_synthetic_wells, grid_horizon_seismic_guided,
-    intersect_fault_with_horizon, run_autonomous_discovery_scan,
+    extract_horizon_attribute, extract_horizon_azimuth_map, extract_horizon_curvature_map,
+    extract_horizon_dip_map, extract_horizon_rgb_probe, extract_horizon_structure_map,
+    extract_stratal_rgb_probe, generate_synthetic_pointsets, generate_synthetic_wells,
+    grid_horizon_seismic_guided, intersect_fault_with_horizon, run_autonomous_discovery_scan,
     run_frequency_sweep_forward_model, seismic_structure_scan, verify_horizon_oracle,
     verify_rgt_oracle, verify_slice_parameter_stability,
 };
@@ -33,12 +34,151 @@ use serde_json::json;
 
 use crate::datasets::try_load_f3_dataset_from;
 use crate::probes::{
-    render_crossplot_probe_png, render_horizon_map_probe_png, render_section_probe_annotated_png,
+    CartographicMapStyle, render_arbitrary_line_probe_png, render_cartographic_surface_map_png,
+    render_crossplot_probe_png, render_section_probe_annotated_png,
     render_well_composite_probe_png,
 };
 use crate::undo::{WorkspaceSnapshot, WorkspaceUndoStack};
 
 pub use seis_ops::SafetyTier;
+
+/// Persistent project-scoped geological fact/convention remembered across sessions
+/// and automatically injected into the AI copilot's live context summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeologicalMemoryEntry {
+    pub id: u64,
+    /// Category tag: `"polarity"`, `"stratigraphy"`, `"structure"`, `"well"`, `"convention"`, `"rejected"`, or `"note"`.
+    pub category: String,
+    /// Concise, durable geological fact or convention.
+    pub fact: String,
+    /// Origin (`"user"` or `"agent"`).
+    #[serde(default = "default_memory_source")]
+    pub source: String,
+    /// Optional confidence in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub created_unix_ms: u64,
+}
+
+fn default_memory_source() -> String {
+    "agent".to_string()
+}
+
+/// Durable project-scoped geological memory persisted to `agent/geology_memory.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProjectGeologicalMemory {
+    #[serde(default)]
+    pub next_id: u64,
+    #[serde(default)]
+    pub entries: Vec<GeologicalMemoryEntry>,
+}
+
+impl ProjectGeologicalMemory {
+    pub fn add(
+        &mut self,
+        category: impl Into<String>,
+        fact: impl Into<String>,
+        source: impl Into<String>,
+        confidence: Option<f32>,
+    ) -> GeologicalMemoryEntry {
+        let cat = {
+            let raw = category.into();
+            let t = raw.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                "note".to_string()
+            } else {
+                t
+            }
+        };
+        let fact_clean = fact.into().trim().to_string();
+        let src = {
+            let s = source.into();
+            let t = s.trim();
+            if t.is_empty() {
+                "agent".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let conf = confidence.map(|c| c.clamp(0.0, 1.0));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        // Deduplicate exact (case-insensitive) facts by updating category/confidence/timestamp in place
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.fact.eq_ignore_ascii_case(&fact_clean))
+        {
+            existing.category = cat;
+            existing.fact = fact_clean;
+            existing.source = src;
+            if conf.is_some() {
+                existing.confidence = conf;
+            }
+            existing.created_unix_ms = now;
+            return existing.clone();
+        }
+
+        let max_existing = self.entries.iter().map(|e| e.id).max().unwrap_or(0);
+        if self.next_id <= max_existing {
+            self.next_id = max_existing + 1;
+        }
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let entry = GeologicalMemoryEntry {
+            id,
+            category: cat,
+            fact: fact_clean,
+            source: src,
+            confidence: conf,
+            created_unix_ms: now,
+        };
+        self.entries.push(entry.clone());
+        entry
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() < before
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        n
+    }
+
+    /// Format a compact, token-efficient summary block for automatic injection into agent prompts.
+    pub fn format_for_prompt(&self, max_entries: usize) -> Option<String> {
+        if self.entries.is_empty() || max_entries == 0 {
+            return None;
+        }
+        let mut out = String::from("ProjectGeologicalMemory (durable across sessions):");
+        for e in self.entries.iter().rev().take(max_entries).rev() {
+            if let Some(c) = e.confidence {
+                out.push_str(&format!(
+                    "\n- [#{} {}] {} ({}, {:.0}%)",
+                    e.id,
+                    e.category,
+                    e.fact,
+                    e.source,
+                    c * 100.0
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n- [#{} {}] {} ({})",
+                    e.id, e.category, e.fact, e.source
+                ));
+            }
+        }
+        Some(out)
+    }
+}
 
 /// Replayable provenance entry recording every human or autonomous-agent action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +313,33 @@ pub enum AgentCommand {
         tile_2up: Option<bool>,
         axis: Option<String>,
         map_mode: Option<String>,
+        #[serde(default)]
+        horizon_name: Option<String>,
+        #[serde(default)]
+        shaded_relief: Option<bool>,
+        #[serde(default)]
+        sun_azimuth_deg: Option<f32>,
+        #[serde(default)]
+        banded_contours: Option<bool>,
+        #[serde(default)]
+        map_colormap: Option<String>,
+        #[serde(default)]
+        contour_style: Option<String>,
+        #[serde(default)]
+        show_graticule: Option<bool>,
+        #[serde(default)]
+        show_closures: Option<bool>,
+    },
+    /// Open or update an arbitrary `A — A'` seismic cross-section along `[il, xl]` waypoints
+    /// synchronized with the 2D Surface Map (and optionally render an annotated PNG probe).
+    OpenArbitraryLine {
+        waypoints: Vec<[f32; 2]>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        tile_2up: Option<bool>,
+        #[serde(default)]
+        output_path: Option<String>,
     },
     SelectVolume {
         volume_id: usize,
@@ -257,6 +424,34 @@ pub enum AgentCommand {
         cloud_crop_xl: Option<[f32; 2]>,
         #[serde(default)]
         cloud_crop_z: Option<[f32; 2]>,
+        #[serde(default)]
+        show_contours: Option<bool>,
+        #[serde(default)]
+        contour_interval: Option<f32>,
+        #[serde(default)]
+        shaded_relief: Option<bool>,
+        #[serde(default)]
+        sun_azimuth_deg: Option<f32>,
+        #[serde(default)]
+        banded_contours: Option<bool>,
+        #[serde(default)]
+        map_colormap: Option<String>,
+        #[serde(default)]
+        contour_style: Option<String>,
+        #[serde(default)]
+        show_graticule: Option<bool>,
+        #[serde(default)]
+        show_closures: Option<bool>,
+        #[serde(default)]
+        swipe_enabled: Option<bool>,
+        #[serde(default)]
+        swipe_split: Option<f32>,
+        #[serde(default)]
+        swipe_blink_b: Option<bool>,
+        #[serde(default)]
+        swipe_compare_mode: Option<String>,
+        #[serde(default)]
+        swipe_compare_volume_id: Option<usize>,
     },
     SetObjectVisibility {
         show_inline: Option<bool>,
@@ -394,6 +589,21 @@ pub enum AgentCommand {
     GetLiveUiState,
     SaveProject {
         directory: Option<String>,
+    },
+    /// Manage durable project-scoped geological memory (polarity, verified markers, conventions,
+    /// rejected false positives) persisted in `agent/geology_memory.json` and auto-injected into chat.
+    ManageMemory {
+        action: String,
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        fact: Option<String>,
+        #[serde(default)]
+        confidence: Option<f32>,
+        #[serde(default)]
+        source: Option<String>,
     },
     /// Create, update, link geometries, review, delete, or synthesize ANY geological structure
     /// (fault, salt diapir, gas show, horizon, channel, closure, reef, custom tag) on one canvas.
@@ -619,6 +829,7 @@ impl AgentCommand {
             Self::FocusGrid { .. }
             | Self::SetCamera { .. }
             | Self::OpenVizWindow { .. }
+            | Self::OpenArbitraryLine { .. }
             | Self::SelectVolume { .. }
             | Self::ConfigureRgbBlend { .. }
             | Self::ManageTabs { .. }
@@ -652,6 +863,10 @@ impl AgentCommand {
             },
             Self::ManageStory { action, .. } => match action.to_ascii_lowercase().as_str() {
                 "get" | "list" => SafetyTier::ReadOnly,
+                _ => SafetyTier::InterpretationEdit,
+            },
+            Self::ManageMemory { action, .. } => match action.to_ascii_lowercase().as_str() {
+                "list" | "get" => SafetyTier::ReadOnly,
                 _ => SafetyTier::InterpretationEdit,
             },
             Self::UndoTurn { action, .. } => {
@@ -734,6 +949,7 @@ impl AgentCommand {
             Self::FocusGrid { .. } => "focus_grid",
             Self::SetCamera { .. } => "set_camera",
             Self::OpenVizWindow { .. } => "open_viz_window",
+            Self::OpenArbitraryLine { .. } => "open_arbitrary_line",
             Self::SelectVolume { .. } => "select_volume",
             Self::ComputeAttributeVolume { .. } => "compute_attribute",
             Self::ConfigureRgbBlend { .. } => "configure_rgb_blend",
@@ -754,6 +970,7 @@ impl AgentCommand {
             Self::CaptureLiveViewport { .. } => "capture_live_viewport",
             Self::GetLiveUiState => "get_live_ui_state",
             Self::SaveProject { .. } => "save_project",
+            Self::ManageMemory { .. } => "manage_memory",
             Self::ManageStructures { .. } => "manage_structures",
             Self::ManageStory { .. } => "manage_story",
             Self::VerifyFramework => "verify_framework",
@@ -784,6 +1001,7 @@ pub struct MutationFlags {
     pub hypotheses_changed: bool,
     pub structures_changed: bool,
     pub highlight_changed: bool,
+    pub memory_changed: bool,
 }
 
 /// Borrowed mutable view over the core geophysical workspace state shared by both
@@ -803,6 +1021,7 @@ pub struct DomainViewMut<'a> {
     pub highlight: &'a mut HighlightState,
     pub undo: &'a mut WorkspaceUndoStack,
     pub provenance: &'a mut Vec<ProvenanceEntry>,
+    pub geology_memory: &'a mut ProjectGeologicalMemory,
     pub next_seq: &'a mut u64,
 }
 
@@ -823,6 +1042,7 @@ pub struct WorkspaceKernel {
     pub highlight: HighlightState,
     pub undo: WorkspaceUndoStack,
     pub provenance: Vec<ProvenanceEntry>,
+    pub geology_memory: ProjectGeologicalMemory,
     next_seq: u64,
 }
 
@@ -889,6 +1109,7 @@ impl WorkspaceKernel {
             highlight: HighlightState::default(),
             undo: WorkspaceUndoStack::new(32),
             provenance: Vec::new(),
+            geology_memory: ProjectGeologicalMemory::default(),
             next_seq: 1,
         }
     }
@@ -922,6 +1143,7 @@ impl WorkspaceKernel {
             highlight: HighlightState::default(),
             undo: WorkspaceUndoStack::new(32),
             provenance: Vec::new(),
+            geology_memory: ProjectGeologicalMemory::default(),
             next_seq: 1,
         }
     }
@@ -954,6 +1176,7 @@ impl WorkspaceKernel {
                 highlight: HighlightState::default(),
                 undo: WorkspaceUndoStack::new(32),
                 provenance: Vec::new(),
+                geology_memory: ProjectGeologicalMemory::default(),
                 next_seq: 1,
             };
         }
@@ -977,6 +1200,7 @@ impl WorkspaceKernel {
             highlight: &mut self.highlight,
             undo: &mut self.undo,
             provenance: &mut self.provenance,
+            geology_memory: &mut self.geology_memory,
             next_seq: &mut self.next_seq,
         };
         let (val, _) = view.execute(actor, cmd, "headless")?;
@@ -1932,25 +2156,130 @@ impl<'a> DomainViewMut<'a> {
                         None,
                         out_p,
                     )?,
-                    "horizon_rms" => {
-                        let h = if let Some(hn) = horizon_name {
-                            self.horizons
-                                .iter()
-                                .find(|h| h.name.eq_ignore_ascii_case(&hn))
-                                .ok_or_else(|| format!("Horizon '{hn}' not found"))?
-                        } else {
-                            self.horizons
-                                .first()
-                                .ok_or_else(|| "No horizons available".to_string())?
-                        };
+                    "horizon_structure" | "structure" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
                         let s = entry.store.survey();
-                        let brick = entry.store.read_brick(TrcKeyZSampling::full(s));
-                        let map = extract_horizon_attribute(
-                            &brick,
+                        let map = extract_horizon_structure_map(h, s);
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(h),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: seis_core::ColormapPreset::Roma,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
+                    }
+                    "horizon_dip" | "dip" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
+                        let s = entry.store.survey();
+                        let map = extract_horizon_dip_map(h, s, 5.0);
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(h),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: seis_core::ColormapPreset::Viridis,
+                                light_contour_ink: true,
+                                relief_strength: 0.50,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
+                    }
+                    "horizon_azimuth" | "azimuth" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
+                        let s = entry.store.survey();
+                        let map = extract_horizon_azimuth_map(h, s, 5.0);
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(h),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: seis_core::ColormapPreset::Spectrum,
+                                relief_strength: 0.45,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
+                    }
+                    "horizon_curvature" | "curvature" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
+                        let s = entry.store.survey();
+                        let map = extract_horizon_curvature_map(h, s, 5.0);
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(h),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: seis_core::ColormapPreset::SeismicRwb,
+                                relief_strength: 0.50,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
+                    }
+                    "horizon_rms" | "horizon_amp" | "horizon_amplitude" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
+                        let s = entry.store.survey();
+                        let is_amp = kind.eq_ignore_ascii_case("horizon_amp")
+                            || kind.eq_ignore_ascii_case("horizon_amplitude");
+                        let mode = if is_amp {
+                            HorizonAttrMode::Amplitude
+                        } else {
+                            HorizonAttrMode::RmsWindow { half_window: 4 }
+                        };
+                        let map = extract_horizon_attribute_streaming_store(
+                            entry.store.as_ref(),
                             h,
-                            HorizonAttrMode::RmsWindow { half_window: 4 },
+                            mode,
                         );
-                        render_horizon_map_probe_png(&map, self.wells, out_p)?
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(h),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: if is_amp {
+                                    seis_core::ColormapPreset::SeismicRwb
+                                } else {
+                                    seis_core::ColormapPreset::Turbo
+                                },
+                                relief_strength: 0.52,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
+                    }
+                    "isopach" => {
+                        if self.horizons.len() < 2 {
+                            return Err("Isopach probe requires at least 2 horizons".to_string());
+                        }
+                        let s = entry.store.survey();
+                        let (map, _) = compute_isopach(&self.horizons[0], &self.horizons[1], s);
+                        render_cartographic_surface_map_png(
+                            &map,
+                            s,
+                            Some(&self.horizons[0]),
+                            self.faults,
+                            self.wells,
+                            &CartographicMapStyle {
+                                colormap: seis_core::ColormapPreset::Terrain,
+                                relief_strength: 0.55,
+                                ..CartographicMapStyle::default()
+                            },
+                            out_p,
+                        )?
                     }
                     "well_composite" => {
                         render_well_composite_probe_png(entry.store.as_ref(), self.wells, out_p)?
@@ -3168,6 +3497,7 @@ impl<'a> DomainViewMut<'a> {
                 tile_2up,
                 axis,
                 map_mode,
+                ..
             } => json!({
                 "execution_mode": execution_mode,
                 "applied_to_gui": false,
@@ -3177,6 +3507,37 @@ impl<'a> DomainViewMut<'a> {
                 "map_mode": map_mode,
                 "note": "No live desktop window attached."
             }),
+
+            AgentCommand::OpenArbitraryLine {
+                waypoints,
+                label,
+                tile_2up,
+                output_path,
+            } => {
+                let lbl = label.unwrap_or_else(|| "A - A'".to_string());
+                if let Some(out) = output_path {
+                    let entry = self.volumes.active().clone();
+                    let meta = render_arbitrary_line_probe_png(
+                        entry.store.as_ref(),
+                        &waypoints,
+                        self.horizons,
+                        entry.meta.role.default_colormap(),
+                        entry.meta.role.is_symmetric(),
+                        &lbl,
+                        Path::new(&out),
+                    )?;
+                    serde_json::to_value(&meta).map_err(|e| e.to_string())?
+                } else {
+                    json!({
+                        "execution_mode": execution_mode,
+                        "applied_to_gui": false,
+                        "label": lbl,
+                        "waypoints": waypoints,
+                        "tile_2up": tile_2up,
+                        "note": "No live desktop window attached; pass output_path to render a headless PNG probe."
+                    })
+                }
+            }
 
             AgentCommand::ManageSlices { action, .. } => json!({
                 "execution_mode": execution_mode,
@@ -3605,6 +3966,94 @@ impl<'a> DomainViewMut<'a> {
                     other => {
                         return Err(format!(
                             "Unknown manage_structures action '{other}'. Use: list, create, update, attach_geometry, review, delete, set_synthesis"
+                        ));
+                    }
+                }
+            }
+
+            AgentCommand::ManageMemory {
+                action,
+                id,
+                category,
+                fact,
+                confidence,
+                source,
+            } => {
+                let act = action.trim().to_ascii_lowercase();
+                match act.as_str() {
+                    "list" | "get" => json!({
+                        "execution_mode": execution_mode,
+                        "count": self.geology_memory.entries.len(),
+                        "entries": self.geology_memory.entries,
+                        "prompt_summary": self.geology_memory.format_for_prompt(32),
+                    }),
+                    "add" | "upsert" => {
+                        let txt = fact.unwrap_or_default();
+                        if txt.trim().is_empty() {
+                            return Err(
+                                "manage_memory action 'add' requires a non-empty `fact`".into()
+                            );
+                        }
+                        let cat = category.unwrap_or_else(|| "note".to_string());
+                        let src = source.unwrap_or_else(|| "agent".to_string());
+                        let entry = self.geology_memory.add(cat, txt, src, confidence);
+                        flags.memory_changed = true;
+                        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.record_provenance(
+                            actor,
+                            "manage_memory",
+                            format!("Remembered #{} [{}]: {}", entry.id, entry.category, entry.fact),
+                            ms,
+                        );
+                        json!({
+                            "execution_mode": execution_mode,
+                            "entry": entry,
+                            "total_entries": self.geology_memory.entries.len(),
+                        })
+                    }
+                    "remove" | "delete" => {
+                        let target_id = id.ok_or_else(|| {
+                            "manage_memory action 'remove' requires integer `id`".to_string()
+                        })?;
+                        let removed = self.geology_memory.remove(target_id);
+                        if removed {
+                            flags.memory_changed = true;
+                            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            self.record_provenance(
+                                actor,
+                                "manage_memory",
+                                format!("Removed memory entry #{target_id}"),
+                                ms,
+                            );
+                        }
+                        json!({
+                            "execution_mode": execution_mode,
+                            "removed": removed,
+                            "id": target_id,
+                            "total_entries": self.geology_memory.entries.len(),
+                        })
+                    }
+                    "clear" => {
+                        let cleared = self.geology_memory.clear();
+                        if cleared > 0 {
+                            flags.memory_changed = true;
+                            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            self.record_provenance(
+                                actor,
+                                "manage_memory",
+                                format!("Cleared {cleared} geological memory entries"),
+                                ms,
+                            );
+                        }
+                        json!({
+                            "execution_mode": execution_mode,
+                            "cleared": cleared,
+                            "total_entries": 0,
+                        })
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown manage_memory action '{other}'. Use: list, add, remove, clear"
                         ));
                     }
                 }
@@ -5386,4 +5835,169 @@ pub fn build_operator_request_from_json(
         }
     }
     Ok(req)
+}
+
+fn resolve_probe_horizon<'a>(
+    horizons: &'a [Horizon3D],
+    horizon_name: Option<&str>,
+) -> Result<&'a Horizon3D, String> {
+    if let Some(hn) = horizon_name {
+        horizons
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(hn))
+            .ok_or_else(|| format!("Horizon '{hn}' not found"))
+    } else {
+        horizons
+            .iter()
+            .find(|h| h.visible && h.pick_count() >= 4)
+            .or_else(|| horizons.iter().find(|h| h.pick_count() >= 4))
+            .or_else(|| horizons.first())
+            .ok_or_else(|| "No horizons available".to_string())
+    }
+}
+
+/// Bounded-RAM `64x64` column-streaming horizon attribute extractor (safe on multi-GB `.sbrk` cubes).
+fn extract_horizon_attribute_streaming_store(
+    store: &dyn VolumeStore,
+    horizon: &Horizon3D,
+    mode: HorizonAttrMode,
+) -> seis_interp::HorizonAttributeMap {
+    let s = store.survey();
+    let n_il = horizon.n_il.min(s.n_il());
+    let n_xl = horizon.n_xl.min(s.n_xl());
+    let n_z = s.n_z().max(1);
+    let hw = match mode {
+        HorizonAttrMode::Amplitude => 1usize,
+        HorizonAttrMode::RmsWindow { half_window }
+        | HorizonAttrMode::MaxAbsWindow { half_window }
+        | HorizonAttrMode::MeanPositive { half_window }
+        | HorizonAttrMode::MaxPositive { half_window }
+        | HorizonAttrMode::MinNegative { half_window }
+        | HorizonAttrMode::ReflectionIntensity { half_window, .. } => half_window,
+    };
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+    let bdim = seis_io::DEFAULT_BRICK_DIM;
+
+    for il0 in (0..n_il).step_by(bdim) {
+        let il1 = (il0 + bdim).min(n_il);
+        for xl0 in (0..n_xl).step_by(bdim) {
+            let xl1 = (xl0 + bdim).min(n_xl);
+            let mut z_lo = f32::INFINITY;
+            let mut z_hi = f32::NEG_INFINITY;
+            for il in il0..il1 {
+                for xl in xl0..xl1 {
+                    if let Some(zf) = horizon.get(il, xl) {
+                        z_lo = z_lo.min(zf);
+                        z_hi = z_hi.max(zf);
+                    }
+                }
+            }
+            if !z_lo.is_finite() {
+                continue;
+            }
+            let zs = (z_lo.floor().max(0.0) as usize).saturating_sub(hw + 1);
+            let ze = ((z_hi.ceil().max(0.0) as usize) + hw + 2).min(n_z);
+            if ze <= zs {
+                continue;
+            }
+            let brick = store.read_brick(TrcKeyZSampling {
+                il_start: il0,
+                il_end: il1,
+                xl_start: xl0,
+                xl_end: xl1,
+                z_start: zs,
+                z_end: ze,
+            });
+            let sub_nz = brick.layout.n_z;
+            for li in 0..(il1 - il0) {
+                let il = il0 + li;
+                for lx in 0..(xl1 - xl0) {
+                    let xl = xl0 + lx;
+                    let Some(zf) = horizon.get(il, xl) else {
+                        continue;
+                    };
+                    let trc = brick.trace(li, lx);
+                    if trc.is_empty() {
+                        continue;
+                    }
+                    let lz = (zf - zs as f32).clamp(0.0, (sub_nz - 1) as f32);
+                    let out = match mode {
+                        HorizonAttrMode::Amplitude => {
+                            let i0 = lz.floor() as usize;
+                            let i1 = (i0 + 1).min(sub_nz - 1);
+                            let f = lz - i0 as f32;
+                            trc[i0] * (1.0 - f) + trc[i1] * f
+                        }
+                        HorizonAttrMode::RmsWindow { half_window } => {
+                            let zc = lz.round() as usize;
+                            let lo = zc.saturating_sub(half_window);
+                            let hi = (zc + half_window).min(sub_nz - 1);
+                            let mut ss = 0.0f64;
+                            let cnt = (hi - lo + 1).max(1);
+                            for &v in &trc[lo..=hi] {
+                                ss += (v as f64) * (v as f64);
+                            }
+                            (ss / cnt as f64).sqrt() as f32
+                        }
+                        _ => trc[lz.round() as usize],
+                    };
+                    vals[il * n_xl + xl] = out;
+                }
+            }
+        }
+    }
+    seis_interp::HorizonAttributeMap::from_grid(
+        format!("{} · {}", horizon.name, mode.label()),
+        "amp",
+        n_il,
+        n_xl,
+        vals,
+        matches!(mode, HorizonAttrMode::Amplitude),
+    )
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn project_geological_memory_roundtrips_dedupes_and_formats_prompt() {
+        let mut mem = ProjectGeologicalMemory::default();
+        let e1 = mem.add(
+            "polarity",
+            "SEG normal polarity: soft gas sand top is a strong trough",
+            "user",
+            Some(0.98),
+        );
+        let e2 = mem.add(
+            "stratigraphy",
+            "Top Chalk verified at ~1180 ms TWT in F02-1",
+            "agent",
+            Some(0.92),
+        );
+        // Case-insensitive duplicate updates existing entry instead of duplicating
+        let e1_dup = mem.add(
+            "polarity",
+            "seg normal polarity: soft gas sand top is a strong trough",
+            "user",
+            Some(1.0),
+        );
+        assert_eq!(e1.id, e1_dup.id);
+        assert_eq!(mem.entries.len(), 2);
+
+        let json_str = serde_json::to_string_pretty(&mem).expect("serialize memory");
+        let parsed: ProjectGeologicalMemory =
+            serde_json::from_str(&json_str).expect("deserialize memory");
+        assert_eq!(parsed, mem);
+
+        let block = parsed.format_for_prompt(16).expect("prompt block");
+        assert!(block.contains("ProjectGeologicalMemory"));
+        assert!(block.contains("[#1 polarity]"));
+        assert!(block.contains("Top Chalk verified"));
+
+        assert!(mem.remove(e2.id));
+        assert_eq!(mem.entries.len(), 1);
+        assert_eq!(mem.clear(), 1);
+        assert!(mem.format_for_prompt(16).is_none());
+    }
 }

@@ -434,6 +434,17 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
     Ok(out)
 }
 
+pub fn save_geology_memory(
+    ws: &ProjectWorkspace,
+    memory: &seis_agent::ProjectGeologicalMemory,
+) -> Result<(), String> {
+    write_json_atomic(&ws.geology_memory_path(), memory).map_err(|e| e.to_string())
+}
+
+pub fn load_geology_memory(ws: &ProjectWorkspace) -> seis_agent::ProjectGeologicalMemory {
+    read_json_or_default(&ws.geology_memory_path())
+}
+
 pub fn save_chat_history(ws: &ProjectWorkspace, messages: &[UiChatMessage]) -> Result<(), String> {
     let saved_msgs: Vec<SavedChatMessage> = messages
         .iter()
@@ -1079,8 +1090,9 @@ impl SeisWorkstation {
                 .map_err(|e| e.to_string())?;
         }
 
-        // 3. Write Agent Chat history + provenance log
+        // 3. Write Agent Chat history + geological memory + provenance log
         save_chat_history(&self.project, &self.agent_chat.messages)?;
+        save_geology_memory(&self.project, &self.geology_memory)?;
         save_provenance_jsonl(&self.project, &self.agent_provenance)?;
 
         // 4. Write UI/window layout + project manifest atomically
@@ -1292,8 +1304,9 @@ impl SeisWorkstation {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok());
 
-        // 4. Load Agent Chat history & provenance
+        // 4. Load Agent Chat history, durable geological memory & provenance
         let chat_messages = load_chat_history(&ws);
+        let geology_memory = load_geology_memory(&ws);
         let provenance = load_provenance_jsonl(&ws);
         let has_autosave = ws.autosave_path().is_file();
 
@@ -1412,6 +1425,7 @@ impl SeisWorkstation {
         self.hypotheses = hypotheses;
         self.structures = structures;
         self.synthesis = synthesis;
+        self.geology_memory = geology_memory;
         self.highlight.clear();
         self.undo_stack.clear();
         self.active_horizon = manifest
@@ -1631,6 +1645,7 @@ impl SeisWorkstation {
         };
         let _ = write_json_atomic(&self.project.autosave_path(), &snap);
         let _ = save_chat_history(&self.project, &self.agent_chat.messages);
+        let _ = save_geology_memory(&self.project, &self.geology_memory);
         let _ = save_provenance_jsonl(&self.project, &self.agent_provenance);
         self.last_autosave_at = Some(std::time::Instant::now());
     }
@@ -1761,6 +1776,7 @@ impl SeisWorkstation {
         self.hypotheses.clear();
         self.structures.clear();
         self.synthesis = GeologicalSynthesis::default();
+        self.geology_memory = seis_agent::ProjectGeologicalMemory::default();
         self.highlight.clear();
         self.undo_stack.clear();
         self.pick_undo_stack.clear();
@@ -2140,6 +2156,17 @@ mod tests {
         save_chat_history(&ws, &msgs).unwrap();
         let reloaded_msgs = load_chat_history(&ws);
         assert_eq!(reloaded_msgs.len(), 2);
+
+        let mut mem = seis_agent::ProjectGeologicalMemory::default();
+        mem.add(
+            "polarity",
+            "SEG normal polarity: soft gas top = trough",
+            "user",
+            Some(1.0),
+        );
+        save_geology_memory(&ws, &mem).unwrap();
+        let reloaded_mem = load_geology_memory(&ws);
+        assert_eq!(reloaded_mem, mem);
         match &reloaded_msgs[0] {
             UiChatMessage::User { text, .. } => assert_eq!(text, "Summarize the bright spot"),
             _ => panic!("expected user message"),

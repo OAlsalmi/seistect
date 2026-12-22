@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div, px, relative, rgb, rgba,
 };
-use seis_core::SliceAxis;
+use seis_core::{ColormapPreset, SliceAxis};
 use seis_render::OrbitCamera;
 use serde::{Deserialize, Serialize};
 
@@ -54,11 +54,15 @@ impl DisplaySupport {
     }
 }
 
-/// Display mode for a horizontal `Map2D` window (Z-Slice, Horizon Structure, Spectral RGB, Horizon Attribute, Isopach, or Stratal).
+/// Display mode for a horizontal `Map2D` window (Z-Slice, Horizon Structure, Dip, Azimuth, Curvature,
+/// Spectral RGB, Horizon Attribute, Isopach, or Stratal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Map2DMode {
     ZSlice,
     HorizonStructure,
+    HorizonDip,
+    HorizonAzimuth,
+    HorizonCurvature,
     SpectralRgb,
     HorizonProbeRgb,
     HorizonRms,
@@ -72,12 +76,63 @@ impl Map2DMode {
         match self {
             Self::ZSlice => "Z-Slice",
             Self::HorizonStructure => "Structure",
+            Self::HorizonDip => "Dip",
+            Self::HorizonAzimuth => "Azimuth",
+            Self::HorizonCurvature => "Curvature",
             Self::SpectralRgb => "GSD RGB",
             Self::HorizonProbeRgb => "Probe RGB",
             Self::HorizonRms => "Hor RMS",
             Self::HorizonAmplitude => "Hor Amp",
             Self::Isopach => "Isopach",
             Self::StratalRgt => "Stratal",
+        }
+    }
+
+    pub fn is_surface_mode(self) -> bool {
+        matches!(
+            self,
+            Self::HorizonStructure
+                | Self::HorizonDip
+                | Self::HorizonAzimuth
+                | Self::HorizonCurvature
+                | Self::HorizonRms
+                | Self::HorizonAmplitude
+                | Self::Isopach
+                | Self::HorizonProbeRgb
+        )
+    }
+}
+
+/// High-contrast contour ink theme for 2D Surface & Basemap displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MapContourStyle {
+    /// Automatically adapts ink + halo polarity to the active map background/colormap.
+    #[default]
+    Auto,
+    /// Bright crisp white contours with dark charcoal halo (ideal on dark/RGB/seismic maps).
+    Light,
+    /// Deep charcoal contours with bright white halo (classic QGIS/GMT/Petrel topographic look).
+    Dark,
+    /// Warm amber-gold contours with dark halo (classic OpendTect Basemap structural highlight).
+    Gold,
+}
+
+impl MapContourStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::Gold => "Gold",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Auto => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Gold,
+            Self::Gold => Self::Auto,
         }
     }
 }
@@ -486,7 +541,55 @@ pub struct VizWindow {
     pub section_wiggles: bool,
     pub section_overlays: bool,
     pub section_well_composite: bool,
+    /// Show the synchronized `A — A'` arbitrary cross-section traverse inside this `Section2D` tab.
+    #[serde(default)]
+    pub section_arbitrary_line: bool,
     pub map_mode: Map2DMode,
+    /// Optional pinned horizon index for this 2D Surface / Map window (`None` = follow active/first visible).
+    #[serde(default)]
+    pub map_horizon_idx: Option<usize>,
+    /// Enable directional shaded relief (OpendTect / GMT / QGIS hillshade) on 2D surface maps.
+    #[serde(default = "default_true")]
+    pub map_shaded_relief: bool,
+    /// Sun illumination azimuth in degrees (`315°` = classic NW cartographic light).
+    #[serde(default = "default_sun_az")]
+    pub map_sun_azimuth_deg: f32,
+    /// Sun elevation above horizon in degrees (`42°` default).
+    #[serde(default = "default_sun_el")]
+    pub map_sun_elevation_deg: f32,
+    /// Shaded relief strength `[0.0, 1.0]`.
+    #[serde(default = "default_relief_strength")]
+    pub map_relief_strength: f32,
+    /// Quantize structure/isopach color fill into discrete hypsometric contour bands (GMT/QGIS style).
+    #[serde(default)]
+    pub map_banded_contours: bool,
+    /// Optional per-map colormap override (`None` = smart mode default, e.g. `Roma` for Structure).
+    #[serde(default)]
+    pub map_colormap: Option<ColormapPreset>,
+    /// High-contrast contour stroke polarity (`Auto`, `Light`, `Dark`, `Gold`).
+    #[serde(default)]
+    pub map_contour_style: MapContourStyle,
+    /// Show subtle IL/XL coordinate graticule, physical scale bar, and rotated North arrow on 2D Maps.
+    #[serde(default = "default_true")]
+    pub map_show_graticule: bool,
+    /// Show detected 4-way & fault-bounded structural closures (spill-point contour + crest) on 2D Maps.
+    #[serde(default)]
+    pub map_show_closures: bool,
+    /// Enable interactive Before/After Swipe Curtain & Blink (`B`) comparator on this 2D tab.
+    #[serde(default)]
+    pub swipe_enabled: bool,
+    /// Normalized curtain divider position `[0.05..0.95]` (`0.5` = center).
+    #[serde(default = "default_half")]
+    pub swipe_split: f32,
+    /// When `true` (toggled via `B` key or Blink button), show full-frame Layer B instead of split curtain.
+    #[serde(default)]
+    pub swipe_blink_b: bool,
+    /// Optional Layer B `Map2DMode` override for 2D Map swipe comparator (`None` = smart default).
+    #[serde(default)]
+    pub swipe_compare_map_mode: Option<Map2DMode>,
+    /// Optional Layer B volume ID override for 2D Section swipe comparator (`None` = smart default).
+    #[serde(default)]
+    pub swipe_compare_volume_id: Option<usize>,
     pub active_well: usize,
     pub log_fixed_scale: bool,
     pub zoom_2d: f32,
@@ -505,17 +608,53 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_half() -> f32 {
+    0.5
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sun_az() -> f32 {
+    315.0
+}
+
+fn default_sun_el() -> f32 {
+    42.0
+}
+
+fn default_relief_strength() -> f32 {
+    0.78
+}
+
 impl VizWindow {
-    pub fn new_3d(id: u64, seq: usize, vis: WindowVisibility) -> Self {
+    fn base(id: u64, kind: VizWindowKind, title: String, vis: WindowVisibility) -> Self {
         Self {
             id,
-            kind: VizWindowKind::Scene3D,
-            title: format!("3D Window {seq}"),
+            kind,
+            title,
             section_axis: SliceAxis::Inline,
             section_wiggles: false,
             section_overlays: true,
             section_well_composite: false,
+            section_arbitrary_line: false,
             map_mode: Map2DMode::ZSlice,
+            map_horizon_idx: None,
+            map_shaded_relief: true,
+            map_sun_azimuth_deg: 315.0,
+            map_sun_elevation_deg: 42.0,
+            map_relief_strength: 0.78,
+            map_banded_contours: false,
+            map_colormap: None,
+            map_contour_style: MapContourStyle::Auto,
+            map_show_graticule: true,
+            map_show_closures: false,
+            swipe_enabled: false,
+            swipe_split: 0.5,
+            swipe_blink_b: false,
+            swipe_compare_map_mode: None,
+            swipe_compare_volume_id: None,
             active_well: 0,
             log_fixed_scale: true,
             zoom_2d: 1.0,
@@ -526,6 +665,10 @@ impl VizWindow {
             camera: None,
             vis,
         }
+    }
+
+    pub fn new_3d(id: u64, seq: usize, vis: WindowVisibility) -> Self {
+        Self::base(id, VizWindowKind::Scene3D, format!("3D Window {seq}"), vis)
     }
 
     pub fn new_2d(id: u64, seq: usize, axis: SliceAxis, vis: WindowVisibility) -> Self {
@@ -537,118 +680,54 @@ impl VizWindow {
             SliceAxis::Crossline => format!("2D Crossline #{seq}"),
             _ => format!("2D Inline #{seq}"),
         };
-        Self {
-            id,
-            kind: VizWindowKind::Section2D,
-            title,
-            section_axis: vert_axis,
-            section_wiggles: false,
-            section_overlays: true,
-            section_well_composite: false,
-            map_mode: Map2DMode::ZSlice,
-            active_well: 0,
-            log_fixed_scale: true,
-            zoom_2d: 1.0,
-            pan_2d: [0.0, 0.0],
-            fit_aspect_2d: false,
-            log_z_zoom: 1.0,
-            log_z_pan: 0.0,
-            camera: None,
-            vis,
-        }
+        let mut w = Self::base(id, VizWindowKind::Section2D, title, vis);
+        w.section_axis = vert_axis;
+        w
     }
 
     pub fn new_map(id: u64, seq: usize, vis: WindowVisibility) -> Self {
-        Self {
-            id,
-            kind: VizWindowKind::Map2D,
-            title: format!("2D Map #{seq}"),
-            section_axis: SliceAxis::ZSlice,
-            section_wiggles: false,
-            section_overlays: true,
-            section_well_composite: false,
-            map_mode: Map2DMode::ZSlice,
-            active_well: 0,
-            log_fixed_scale: true,
-            zoom_2d: 1.0,
-            pan_2d: [0.0, 0.0],
-            fit_aspect_2d: true,
-            log_z_zoom: 1.0,
-            log_z_pan: 0.0,
-            camera: None,
-            vis,
-        }
+        let mut w = Self::base(id, VizWindowKind::Map2D, format!("2D Map #{seq}"), vis);
+        w.section_axis = SliceAxis::ZSlice;
+        w.fit_aspect_2d = true;
+        w
+    }
+
+    pub fn new_surface_map(
+        id: u64,
+        seq: usize,
+        horizon_idx: Option<usize>,
+        horizon_name: Option<&str>,
+        vis: WindowVisibility,
+    ) -> Self {
+        let title = match horizon_name {
+            Some(name) if !name.trim().is_empty() => format!("2D Surface: {}", name.trim()),
+            _ => format!("2D Surface #{seq}"),
+        };
+        let mut w = Self::base(id, VizWindowKind::Map2D, title, vis);
+        w.section_axis = SliceAxis::ZSlice;
+        w.map_mode = Map2DMode::HorizonStructure;
+        w.map_horizon_idx = horizon_idx;
+        w.map_show_closures = true;
+        w.fit_aspect_2d = true;
+        w
     }
 
     pub fn new_logs(id: u64, seq: usize, title: impl Into<String>, vis: WindowVisibility) -> Self {
         let t = title.into();
-        Self {
-            id,
-            kind: VizWindowKind::WellLogs,
-            title: if t.is_empty() {
-                format!("Well Logs #{seq}")
-            } else {
-                t
-            },
-            section_axis: SliceAxis::Inline,
-            section_wiggles: false,
-            section_overlays: true,
-            section_well_composite: false,
-            map_mode: Map2DMode::ZSlice,
-            active_well: 0,
-            log_fixed_scale: true,
-            zoom_2d: 1.0,
-            pan_2d: [0.0, 0.0],
-            fit_aspect_2d: false,
-            log_z_zoom: 1.0,
-            log_z_pan: 0.0,
-            camera: None,
-            vis,
-        }
+        let title = if t.is_empty() {
+            format!("Well Logs #{seq}")
+        } else {
+            t
+        };
+        Self::base(id, VizWindowKind::WellLogs, title, vis)
     }
 
     pub fn new_wheeler(id: u64, seq: usize, vis: WindowVisibility) -> Self {
-        Self {
-            id,
-            kind: VizWindowKind::Wheeler,
-            title: format!("Wheeler #{seq}"),
-            section_axis: SliceAxis::Inline,
-            section_wiggles: false,
-            section_overlays: true,
-            section_well_composite: false,
-            map_mode: Map2DMode::ZSlice,
-            active_well: 0,
-            log_fixed_scale: true,
-            zoom_2d: 1.0,
-            pan_2d: [0.0, 0.0],
-            fit_aspect_2d: false,
-            log_z_zoom: 1.0,
-            log_z_pan: 0.0,
-            camera: None,
-            vis,
-        }
+        Self::base(id, VizWindowKind::Wheeler, format!("Wheeler #{seq}"), vis)
     }
 
     pub fn new_crossplot(id: u64, seq: usize, vis: WindowVisibility) -> Self {
-        Self {
-            id,
-            kind: VizWindowKind::Crossplot,
-            title: format!("Crossplot #{seq}"),
-            section_axis: SliceAxis::Inline,
-            section_wiggles: false,
-            section_overlays: true,
-            section_well_composite: false,
-            map_mode: Map2DMode::ZSlice,
-            active_well: 0,
-            log_fixed_scale: true,
-            zoom_2d: 1.0,
-            pan_2d: [0.0, 0.0],
-            fit_aspect_2d: false,
-            log_z_zoom: 1.0,
-            log_z_pan: 0.0,
-            camera: None,
-            vis,
-        }
+        Self::base(id, VizWindowKind::Crossplot, format!("Crossplot #{seq}"), vis)
     }
 }
 
@@ -1041,6 +1120,57 @@ impl SeisWorkstation {
         self.apply_tab_to_runtime(self.active_viz_tab);
         self.dirty_section_2d = true;
         self.status_msg = format!("Opened new {name}");
+    }
+
+    /// Open a dedicated 2D Surface Viewer (shaded-relief structural map + high-contrast contours)
+    /// focused on `horizon_idx` (or the active/first picked horizon).
+    pub fn add_surface_map_tab(&mut self, horizon_idx: Option<usize>) {
+        self.sync_runtime_into_active_tab();
+        let resolved_idx = horizon_idx
+            .filter(|&i| i < self.horizons.len())
+            .or_else(|| {
+                (self.active_horizon < self.horizons.len()
+                    && self.horizon_cached_stats(self.active_horizon).0 >= 4)
+                    .then_some(self.active_horizon)
+            })
+            .or_else(|| {
+                (0..self.horizons.len())
+                    .find(|&i| self.horizons[i].visible && self.horizon_cached_stats(i).0 >= 4)
+            })
+            .or_else(|| {
+                (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4)
+            })
+            .or_else(|| (!self.horizons.is_empty()).then_some(0));
+
+        if let Some(hi) = resolved_idx {
+            self.active_horizon = hi;
+        }
+        let h_name = resolved_idx
+            .and_then(|i| self.horizons.get(i))
+            .map(|h| h.name.clone());
+
+        let id = self.next_viz_tab_id;
+        self.next_viz_tab_id += 1;
+        let seq = id as usize;
+        let mut vis = self.make_default_window_vis();
+        if let Some(hi) = resolved_idx {
+            if hi >= vis.horizons.len() {
+                vis.horizons.resize(hi + 1, false);
+            }
+            vis.horizons[hi] = true;
+        }
+        let tab = VizWindow::new_surface_map(id, seq, resolved_idx, h_name.as_deref(), vis);
+        let name = tab.title.clone();
+        if !self.viz_tabs.is_empty() {
+            self.secondary_viz_tab = Some(self.active_viz_tab);
+        }
+        self.viz_tabs.push(tab);
+        self.active_viz_tab = self.viz_tabs.len() - 1;
+        self.show_horizon_contours = true;
+        self.apply_tab_to_runtime(self.active_viz_tab);
+        self.map_attr_cache_key = None;
+        self.dirty_section_2d = true;
+        self.status_msg = format!("Opened {name} (Shaded Relief + Contours)");
     }
 
     /// Focus an already-open tab compatible with `obj`, or open the preferred window type for it.
@@ -1865,6 +1995,17 @@ impl SeisWorkstation {
                                     }),
                                 ))
                                 .child(icon_action_button(
+                                    "empty-add-surface",
+                                    Icon::Horizon,
+                                    ACCENT_HORIZON,
+                                    "2D Surface Viewer",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_surface_map_tab(None);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(icon_action_button(
                                     "empty-add-map",
                                     Icon::Map2D,
                                     ACCENT_HORIZON,
@@ -2267,6 +2408,18 @@ impl SeisWorkstation {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.new_window_menu_open = false;
                             this.add_2d_tab(SliceAxis::Inline);
+                            cx.notify();
+                        })),
+                    ))
+                    .child(item(
+                        "nw-surface-map",
+                        Icon::Horizon,
+                        ACCENT_HORIZON,
+                        "2D Surface Viewer",
+                        "Shaded-Relief Structure · Contours · Dip · Azimuth · Curvature · Faults",
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.new_window_menu_open = false;
+                            this.add_surface_map_tab(None);
                             cx.notify();
                         })),
                     ))

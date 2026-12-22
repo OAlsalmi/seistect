@@ -79,13 +79,13 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_capture_live_viewport"
         | "seistect_render_visual_probe"
         | "seistect_open_window"
+        | "seistect_manage_memory"
         | "seistect_manage_structures"
         | "seistect_manage_story"
         | "seistect_verify_framework"
         | "seistect_highlight_structures"
         | "seistect_query_seismic"
         | "seistect_undo_turn"
-        | "seistect_list_hypotheses"
         | "seistect_list_operators"
         | "seistect_run_operator" => ToolCategory::Core,
 
@@ -124,7 +124,8 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_manage_tabs"
         | "seistect_set_display"
         | "seistect_set_object_visibility"
-        | "seistect_manage_slices" => ToolCategory::Visualization,
+        | "seistect_manage_slices"
+        | "seistect_open_arbitrary_line" => ToolCategory::Visualization,
 
         "seistect_extract_geobodies"
         | "seistect_seismic_structure_scan"
@@ -133,6 +134,7 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_detect_salt_and_dhi"
         | "seistect_interpret_full_survey"
         | "seistect_run_discovery_scan"
+        | "seistect_list_hypotheses"
         | "seistect_review_hypothesis"
         | "seistect_provenance_log" => ToolCategory::Discovery,
 

@@ -1677,12 +1677,21 @@ impl SeisWorkstation {
                 tile_2up,
                 axis,
                 map_mode,
+                horizon_name,
+                shaded_relief,
+                sun_azimuth_deg,
+                banded_contours,
+                map_colormap,
+                contour_style,
+                show_graticule,
+                show_closures,
             } => {
                 let kind_lc = kind.to_ascii_lowercase();
+                let is_surface_alias = matches!(kind_lc.as_str(), "surface" | "surface_map" | "2d_surface");
                 let target_kind = match kind_lc.as_str() {
                     "3d" | "scene3d" => VizWindowKind::Scene3D,
                     "2d" | "section2d" => VizWindowKind::Section2D,
-                    "map" | "map2d" => VizWindowKind::Map2D,
+                    "map" | "map2d" | "surface" | "surface_map" | "2d_surface" => VizWindowKind::Map2D,
                     "log" | "logs" | "welllogs" => VizWindowKind::WellLogs,
                     "wheeler" => VizWindowKind::Wheeler,
                     "crossplot" | "xplot" => VizWindowKind::Crossplot,
@@ -1693,6 +1702,27 @@ impl SeisWorkstation {
                         ));
                         return;
                     }
+                };
+
+                let parse_map_cmap = |s: &str| match s.to_ascii_lowercase().as_str() {
+                    "petrel" | "petrel_rwb" => Some(ColormapPreset::PetrelRwb),
+                    "rwb" | "seismic_rwb" => Some(ColormapPreset::SeismicRwb),
+                    "bwr" | "seismic_bwr" => Some(ColormapPreset::SeismicBwr),
+                    "gray" | "grayscale" => Some(ColormapPreset::Grayscale),
+                    "spectrum" | "rainbow" => Some(ColormapPreset::Spectrum),
+                    "viridis" => Some(ColormapPreset::Viridis),
+                    "turbo" => Some(ColormapPreset::Turbo),
+                    "coherence" | "coh" => Some(ColormapPreset::Coherence),
+                    "terrain" | "hypsometric" => Some(ColormapPreset::Terrain),
+                    "roma" => Some(ColormapPreset::Roma),
+                    _ => None,
+                };
+                let parse_cstyle = |s: &str| match s.to_ascii_lowercase().as_str() {
+                    "light" | "white" => Some(crate::viz_tabs::MapContourStyle::Light),
+                    "dark" | "black" => Some(crate::viz_tabs::MapContourStyle::Dark),
+                    "gold" | "amber" => Some(crate::viz_tabs::MapContourStyle::Gold),
+                    "auto" => Some(crate::viz_tabs::MapContourStyle::Auto),
+                    _ => None,
                 };
 
                 match target_kind {
@@ -1712,24 +1742,65 @@ impl SeisWorkstation {
                         }
                     }
                     VizWindowKind::Map2D => {
-                        self.add_map_tab();
-                        if let Some(mm) = map_mode.as_deref()
-                            && let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
+                        let requested_hi = horizon_name.as_deref().and_then(|hn| {
+                            self.horizons
+                                .iter()
+                                .position(|h| h.name.eq_ignore_ascii_case(hn))
+                        });
+                        if is_surface_alias
+                            || requested_hi.is_some()
+                            || map_mode.as_deref().is_some_and(|m| {
+                                matches!(
+                                    m.to_ascii_lowercase().as_str(),
+                                    "structure" | "horizon_structure" | "dip" | "azimuth" | "curvature"
+                                )
+                            })
                         {
-                            tab.map_mode = match mm.to_ascii_lowercase().as_str() {
-                                "structure" | "horizon_structure" | "elevation" | "twt" | "depth" => {
-                                    Map2DMode::HorizonStructure
-                                }
-                                "spectral_rgb" | "rgb" | "gsd_rgb" => Map2DMode::SpectralRgb,
-                                "probe_rgb" | "horizon_probe_rgb" | "stratal_rgb" => {
-                                    Map2DMode::HorizonProbeRgb
-                                }
-                                "horizon_rms" => Map2DMode::HorizonRms,
-                                "horizon_amp" => Map2DMode::HorizonAmplitude,
-                                "isopach" => Map2DMode::Isopach,
-                                "stratal" | "stratal_rgt" => Map2DMode::StratalRgt,
-                                _ => Map2DMode::ZSlice,
-                            };
+                            self.add_surface_map_tab(requested_hi);
+                        } else {
+                            self.add_map_tab();
+                        }
+                        if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab) {
+                            if let Some(mm) = map_mode.as_deref() {
+                                tab.map_mode = match mm.to_ascii_lowercase().as_str() {
+                                    "structure" | "horizon_structure" | "elevation" | "twt" | "depth" => {
+                                        Map2DMode::HorizonStructure
+                                    }
+                                    "dip" | "horizon_dip" => Map2DMode::HorizonDip,
+                                    "azimuth" | "horizon_azimuth" => Map2DMode::HorizonAzimuth,
+                                    "curvature" | "horizon_curvature" => Map2DMode::HorizonCurvature,
+                                    "spectral_rgb" | "rgb" | "gsd_rgb" => Map2DMode::SpectralRgb,
+                                    "probe_rgb" | "horizon_probe_rgb" | "stratal_rgb" => {
+                                        Map2DMode::HorizonProbeRgb
+                                    }
+                                    "horizon_rms" => Map2DMode::HorizonRms,
+                                    "horizon_amp" => Map2DMode::HorizonAmplitude,
+                                    "isopach" => Map2DMode::Isopach,
+                                    "stratal" | "stratal_rgt" => Map2DMode::StratalRgt,
+                                    _ => Map2DMode::ZSlice,
+                                };
+                            }
+                            if let Some(sr) = shaded_relief {
+                                tab.map_shaded_relief = sr;
+                            }
+                            if let Some(az) = sun_azimuth_deg {
+                                tab.map_sun_azimuth_deg = az.rem_euclid(360.0);
+                            }
+                            if let Some(bc) = banded_contours {
+                                tab.map_banded_contours = bc;
+                            }
+                            if let Some(cm) = map_colormap.as_deref().and_then(parse_map_cmap) {
+                                tab.map_colormap = Some(cm);
+                            }
+                            if let Some(cs) = contour_style.as_deref().and_then(parse_cstyle) {
+                                tab.map_contour_style = cs;
+                            }
+                            if let Some(gr) = show_graticule {
+                                tab.map_show_graticule = gr;
+                            }
+                            if let Some(cl) = show_closures {
+                                tab.map_show_closures = cl;
+                            }
                             self.map_attr_cache_key = None;
                         }
                     }
@@ -1768,6 +1839,65 @@ impl SeisWorkstation {
                     }),
                     MutationFlags::default(),
                 ))
+            }
+
+            AgentCommand::OpenArbitraryLine {
+                waypoints,
+                label,
+                tile_2up,
+                output_path,
+            } => {
+                if waypoints.len() < 2 {
+                    Err("OpenArbitraryLine requires at least 2 [il, xl] waypoints".into())
+                } else {
+                    let lbl = label.clone().unwrap_or_else(|| "A — A'".to_string());
+                    self.open_arbitrary_line_section(
+                        waypoints.clone(),
+                        Some(lbl.clone()),
+                        tile_2up.unwrap_or(true),
+                    );
+                    let probe_meta = if let Some(out) = output_path {
+                        let out_path = {
+                            let p = Path::new(&out);
+                            if p.is_relative() {
+                                self.project.probes_dir().join(p)
+                            } else {
+                                p.to_path_buf()
+                            }
+                        };
+                        let entry = self.volumes.active().clone();
+                        seis_agent::render_arbitrary_line_probe_png(
+                            entry.store.as_ref(),
+                            &waypoints,
+                            &self.horizons,
+                            self.primary_mapper.preset,
+                            self.primary_mapper.symmetric,
+                            &lbl,
+                            &out_path,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.push_agent_provenance(
+                        &actor,
+                        "open_arbitrary_line",
+                        format!("Opened arbitrary line '{}' ({} pts)", lbl, waypoints.len()),
+                        ms,
+                    );
+                    Ok((
+                        json!({
+                            "execution_mode": "live_desktop",
+                            "applied_to_gui": true,
+                            "label": lbl,
+                            "waypoints": waypoints,
+                            "tile_split_mode": self.tile_split_mode,
+                            "probe": probe_meta,
+                        }),
+                        MutationFlags::default(),
+                    ))
+                }
             }
 
             AgentCommand::SelectVolume { volume_id } => {
@@ -2021,6 +2151,20 @@ impl SeisWorkstation {
                 cloud_crop_il,
                 cloud_crop_xl,
                 cloud_crop_z,
+                show_contours,
+                contour_interval,
+                shaded_relief,
+                sun_azimuth_deg,
+                banded_contours,
+                map_colormap,
+                contour_style,
+                show_graticule,
+                show_closures,
+                swipe_enabled,
+                swipe_split,
+                swipe_blink_b,
+                swipe_compare_mode,
+                swipe_compare_volume_id,
             } => {
                 let parse_cmap = |s: &str| -> Option<ColormapPreset> {
                     match s.to_ascii_lowercase().as_str() {
@@ -2032,6 +2176,8 @@ impl SeisWorkstation {
                         "viridis" => Some(ColormapPreset::Viridis),
                         "turbo" => Some(ColormapPreset::Turbo),
                         "coherence" | "coh" => Some(ColormapPreset::Coherence),
+                        "terrain" | "hypsometric" => Some(ColormapPreset::Terrain),
+                        "roma" => Some(ColormapPreset::Roma),
                         _ => None,
                     }
                 };
@@ -2117,6 +2263,116 @@ impl SeisWorkstation {
                     self.vol_uploaded_crop = None;
                     self.vol_pool_resident.clear();
                     self.vol_pool_needs_reset = true;
+                }
+                if let Some(sc) = show_contours {
+                    self.show_horizon_contours = sc;
+                }
+                if let Some(iv) = contour_interval {
+                    self.contour_interval = if iv > 0.0 { Some(iv) } else { None };
+                    self.horizon_contours_cache.clear();
+                    self.map_attr_cache_key = None;
+                }
+                if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
+                    && tab.kind == VizWindowKind::Map2D
+                {
+                    let mut map_dirty = false;
+                    if let Some(sr) = shaded_relief {
+                        tab.map_shaded_relief = sr;
+                        map_dirty = true;
+                    }
+                    if let Some(az) = sun_azimuth_deg {
+                        tab.map_sun_azimuth_deg = az.rem_euclid(360.0);
+                        map_dirty = true;
+                    }
+                    if let Some(bc) = banded_contours {
+                        tab.map_banded_contours = bc;
+                        map_dirty = true;
+                    }
+                    if let Some(cm_str) = map_colormap.as_deref() {
+                        tab.map_colormap = if cm_str.eq_ignore_ascii_case("auto") {
+                            None
+                        } else {
+                            parse_cmap(cm_str)
+                        };
+                        map_dirty = true;
+                    }
+                    if let Some(cs_str) = contour_style.as_deref() {
+                        tab.map_contour_style = match cs_str.to_ascii_lowercase().as_str() {
+                            "light" | "white" => crate::viz_tabs::MapContourStyle::Light,
+                            "dark" | "black" => crate::viz_tabs::MapContourStyle::Dark,
+                            "gold" | "amber" => crate::viz_tabs::MapContourStyle::Gold,
+                            _ => crate::viz_tabs::MapContourStyle::Auto,
+                        };
+                    }
+                    if let Some(gr) = show_graticule {
+                        tab.map_show_graticule = gr;
+                    }
+                    if let Some(cl) = show_closures {
+                        tab.map_show_closures = cl;
+                    }
+                    if map_dirty {
+                        let tid = tab.id;
+                        self.map_attr_cache_key = None;
+                        if let Some(c) = self.tab_caches.get_mut(&tid) {
+                            c.map_attr_cache_key = None;
+                        }
+                    }
+                }
+                if let Some(tab) = self.viz_tabs.get_mut(self.active_viz_tab)
+                    && matches!(tab.kind, VizWindowKind::Map2D | VizWindowKind::Section2D)
+                {
+                    let mut swipe_dirty = false;
+                    if let Some(se) = swipe_enabled {
+                        tab.swipe_enabled = se;
+                        if !se {
+                            tab.swipe_blink_b = false;
+                        }
+                    }
+                    if let Some(sp) = swipe_split {
+                        tab.swipe_split = sp.clamp(0.05, 0.95);
+                    }
+                    if let Some(bb) = swipe_blink_b {
+                        tab.swipe_blink_b = bb;
+                        if bb {
+                            tab.swipe_enabled = true;
+                        }
+                    }
+                    if let Some(cm) = swipe_compare_mode.as_deref() {
+                        tab.swipe_compare_map_mode = match cm.to_ascii_lowercase().as_str() {
+                            "auto" => None,
+                            "structure" | "horizon_structure" | "z" => {
+                                Some(crate::viz_tabs::Map2DMode::HorizonStructure)
+                            }
+                            "dip" | "horizon_dip" => Some(crate::viz_tabs::Map2DMode::HorizonDip),
+                            "azimuth" | "horizon_azimuth" => {
+                                Some(crate::viz_tabs::Map2DMode::HorizonAzimuth)
+                            }
+                            "curvature" | "horizon_curvature" => {
+                                Some(crate::viz_tabs::Map2DMode::HorizonCurvature)
+                            }
+                            "rms" | "horizon_rms" => Some(crate::viz_tabs::Map2DMode::HorizonRms),
+                            "amp" | "amplitude" | "horizon_amp" => {
+                                Some(crate::viz_tabs::Map2DMode::HorizonAmplitude)
+                            }
+                            "isopach" => Some(crate::viz_tabs::Map2DMode::Isopach),
+                            "stratal" | "rgt" => Some(crate::viz_tabs::Map2DMode::StratalRgt),
+                            "zslice" | "z_slice" => Some(crate::viz_tabs::Map2DMode::ZSlice),
+                            _ => tab.swipe_compare_map_mode,
+                        };
+                        tab.swipe_enabled = true;
+                        swipe_dirty = true;
+                    }
+                    if let Some(vid) = swipe_compare_volume_id {
+                        tab.swipe_compare_volume_id = Some(vid);
+                        tab.swipe_enabled = true;
+                        swipe_dirty = true;
+                    }
+                    if swipe_dirty {
+                        let tid = tab.id;
+                        if let Some(c) = self.tab_caches.get_mut(&tid) {
+                            c.swipe_compare_cache_key = None;
+                        }
+                    }
                 }
                 self.dirty_luts = true;
                 self.dirty_section_2d = true;
@@ -2407,6 +2663,8 @@ impl SeisWorkstation {
                     "viridis" => Some(seis_core::ColormapPreset::Viridis),
                     "spectrum" | "rainbow" => Some(seis_core::ColormapPreset::Spectrum),
                     "turbo" => Some(seis_core::ColormapPreset::Turbo),
+                    "terrain" | "hypsometric" => Some(seis_core::ColormapPreset::Terrain),
+                    "roma" => Some(seis_core::ColormapPreset::Roma),
                     _ => None,
                 };
                 let parse_attr = |s: Option<&str>| match s.unwrap_or("raw").to_ascii_lowercase().as_str() {
@@ -2582,7 +2840,30 @@ impl SeisWorkstation {
                     None
                 };
 
-                let res: Result<serde_json::Value, String> = if let Some(rgba) = fresh_rgba {
+                // If the active window is a 2D Surface Map, export the full cartographic composite
+                // (shaded relief + smoothed contours + fault throw ticks + closures + North arrow + scale bar)!
+                let carto_map_meta = if active_kind == VizWindowKind::Map2D
+                    && self
+                        .active_viz_window()
+                        .is_some_and(|t| t.map_mode.is_surface_mode() && !matches!(t.map_mode, Map2DMode::HorizonProbeRgb))
+                {
+                    self.export_map_tab_cartographic_png(self.active_viz_tab, out_p).ok()
+                } else {
+                    None
+                };
+
+                let res: Result<serde_json::Value, String> = if let Some(meta) = carto_map_meta {
+                    Ok(json!({
+                        "execution_mode": "live_desktop",
+                        "live_gui_capture": true,
+                        "cartographic_surface_map": true,
+                        "window_kind": active_kind.badge(),
+                        "path": meta.path,
+                        "width_px": meta.width_px,
+                        "height_px": meta.height_px,
+                        "summary": meta.summary,
+                    }))
+                } else if let Some(rgba) = fresh_rgba {
                     let (w, h) = (rgba.width(), rgba.height());
                     rgba.save(out_p).map_err(|e| e.to_string()).map(|()| {
                         json!({
@@ -3084,6 +3365,7 @@ impl SeisWorkstation {
             highlight: &mut self.highlight,
             undo: &mut self.undo_stack,
             provenance: &mut self.agent_provenance,
+            geology_memory: &mut self.geology_memory,
             next_seq: &mut self.agent_next_seq,
         }
     }
@@ -3157,6 +3439,15 @@ impl SeisWorkstation {
             self.dirty_section_2d = true;
             self.section_2d_dirty_axes = [true, true, true];
             self.mark_frame_dirty();
+        }
+        if flags.memory_changed {
+            self.has_unsaved_changes = true;
+            if !self.project.is_scratch() {
+                let _ = crate::project_io::save_geology_memory(
+                    &self.project,
+                    &self.geology_memory,
+                );
+            }
         }
         if flags.geobodies_changed {
             self.has_unsaved_changes = true;

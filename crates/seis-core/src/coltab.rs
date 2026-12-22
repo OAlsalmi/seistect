@@ -19,10 +19,14 @@ pub enum ColormapPreset {
     Turbo,
     /// Coherence / Similarity highlight (black discontinuities -> white/transparent background).
     Coherence,
+    /// GMT / QGIS-style hypsometric structural terrain ramp (deep basin -> shelf -> warm ridge crest).
+    Terrain,
+    /// Fabio Crameri's perceptually uniform scientific Roma colormap (zero rainbow artifacts, crisp contours).
+    Roma,
 }
 
 impl ColormapPreset {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::PetrelRwb,
         Self::SeismicRwb,
         Self::SeismicBwr,
@@ -31,6 +35,8 @@ impl ColormapPreset {
         Self::Viridis,
         Self::Turbo,
         Self::Coherence,
+        Self::Terrain,
+        Self::Roma,
     ];
 
     pub fn name(self) -> &'static str {
@@ -43,6 +49,23 @@ impl ColormapPreset {
             Self::Viridis => "Viridis",
             Self::Turbo => "Turbo",
             Self::Coherence => "Coherence (Faults)",
+            Self::Terrain => "Terrain (Hypsometric)",
+            Self::Roma => "Roma (Scientific)",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::PetrelRwb => "Petrel",
+            Self::SeismicRwb => "RWB",
+            Self::SeismicBwr => "BWR",
+            Self::Grayscale => "Gray",
+            Self::Spectrum => "Spectrum",
+            Self::Viridis => "Viridis",
+            Self::Turbo => "Turbo",
+            Self::Coherence => "Coherence",
+            Self::Terrain => "Terrain",
+            Self::Roma => "Roma",
         }
     }
 
@@ -116,6 +139,26 @@ impl ColormapPreset {
                 (0.65, [0.85, 0.65, 0.25, 0.45]),
                 (0.82, [0.95, 0.95, 0.95, 0.08]),
                 (1.00, [1.00, 1.00, 1.00, 0.00]),
+            ],
+            Self::Terrain => &[
+                // Classic GMT / QGIS structural elevation hypsometric ramp (deep blue lows -> sunlit ivory highs)
+                (0.00, [0.10, 0.19, 0.42, 1.0]),
+                (0.18, [0.14, 0.40, 0.62, 1.0]),
+                (0.36, [0.22, 0.63, 0.59, 1.0]),
+                (0.54, [0.56, 0.77, 0.44, 1.0]),
+                (0.72, [0.89, 0.79, 0.44, 1.0]),
+                (0.88, [0.80, 0.50, 0.30, 1.0]),
+                (1.00, [0.95, 0.92, 0.87, 1.0]),
+            ],
+            Self::Roma => &[
+                // Crameri Roma (scientific geoscience standard: deep terracotta -> ochre -> sage -> teal -> cobalt)
+                (0.00, [0.49, 0.09, 0.05, 1.0]),
+                (0.15, [0.74, 0.29, 0.10, 1.0]),
+                (0.32, [0.88, 0.63, 0.26, 1.0]),
+                (0.50, [0.83, 0.87, 0.63, 1.0]),
+                (0.68, [0.44, 0.77, 0.69, 1.0]),
+                (0.84, [0.22, 0.52, 0.74, 1.0]),
+                (1.00, [0.10, 0.20, 0.60, 1.0]),
             ],
         };
 
@@ -246,5 +289,24 @@ impl ColorMapper {
         let mut rgba = self.preset.sample_rgba(t);
         rgba[3] = ((rgba[3] as f32) * self.opacity.clamp(0.0, 1.0)).round() as u8;
         rgba
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_and_roma_colormaps_sample_smoothly_across_unit_range() {
+        for preset in [ColormapPreset::Terrain, ColormapPreset::Roma] {
+            let c0 = preset.sample_rgba(0.0);
+            let cm = preset.sample_rgba(0.5);
+            let c1 = preset.sample_rgba(1.0);
+            assert_eq!(c0[3], 255);
+            assert_eq!(cm[3], 255);
+            assert_eq!(c1[3], 255);
+            assert_ne!(c0, c1, "{preset:?} endpoints must be visually distinct");
+            assert!(!preset.short_tag().is_empty());
+        }
     }
 }

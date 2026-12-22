@@ -88,6 +88,10 @@ pub enum InteractionMode {
     PickPoint,
     PickPolygon,
     SelectInterpGrid,
+    /// Click 2+ points on a 2D Map to draw an `A — A'` arbitrary cross-section line.
+    DrawArbitraryLine,
+    /// Click any feature on a 2D Map/Section to drop a spatial pin & attach its ROI + PNG to Agent Chat.
+    PinToChat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +312,9 @@ pub struct TabRenderCache {
     pub map_attr_cache_key: Option<(usize, usize, usize, u8, u64)>,
     pub map_attr_summary: String,
     pub map_attr_values: Option<(usize, usize, Vec<f32>, ColorMapper, String)>,
+    pub swipe_compare_image: Option<Arc<RenderImage>>,
+    pub swipe_compare_cache_key: Option<(u64, u64)>,
+    pub swipe_compare_label: String,
     pub wheeler_image: Option<Arc<RenderImage>>,
     pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize, u8)>,
     pub wheeler_values: Option<(usize, usize, Vec<f32>, f32, f32)>,
@@ -329,6 +336,9 @@ impl Default for TabRenderCache {
             map_attr_cache_key: None,
             map_attr_summary: String::new(),
             map_attr_values: None,
+            swipe_compare_image: None,
+            swipe_compare_cache_key: None,
+            swipe_compare_label: String::new(),
             wheeler_image: None,
             wheeler_cache_key: None,
             wheeler_values: None,
@@ -398,6 +408,9 @@ pub struct SeisWorkstation {
             Arc<seis_interp::HorizonContourSet>,
         ),
     >,
+    /// Per-horizon cached structural closures (spill-point polygons + crest metadata) for 0 ms 2D Map repaints.
+    pub horizon_closures_cache:
+        HashMap<usize, (u64, Arc<Vec<(Polygon3D, GeologicalStructure)>>)>,
     /// Monotonic revision bumped whenever `dirty_interp` flushes, invalidating O(1) horizon stats cache.
     pub interp_version: u64,
     /// Per-horizon O(1) cached `(sig, pick_count, z_bounds)` so 60 FPS repaints never rescan `z_grid`.
@@ -482,6 +495,8 @@ pub struct SeisWorkstation {
     /// channels, closures, or any custom geological tag) rendered & spotlighted on one canvas.
     pub structures: Vec<GeologicalStructure>,
     pub synthesis: GeologicalSynthesis,
+    /// Persistent project-scoped geological memory (`agent/geology_memory.json`) auto-injected into chat.
+    pub geology_memory: seis_agent::ProjectGeologicalMemory,
     pub highlight: HighlightState,
     /// Unified transaction undo/redo stack covering both manual canvas edits and AI agent turns.
     pub undo_stack: WorkspaceUndoStack,
@@ -567,6 +582,17 @@ pub struct SeisWorkstation {
     pub dirty_random_section: bool,
     pub random_image: Option<Arc<RenderImage>>,
     pub dirty_random_img: bool,
+
+    // Interactive Arbitrary A — A' Cross-Section (drawn on 2D Map or created by Agent via MCP)
+    pub arbitrary_line_waypoints: Vec<[f32; 2]>,
+    pub arbitrary_line_label: String,
+    pub arbitrary_section_image: Option<Arc<RenderImage>>,
+    pub arbitrary_section_cache_key: Option<(usize, u64)>,
+    pub arbitrary_section_trace_coords: Vec<[f32; 2]>,
+    /// Last spatial Pin-to-Chat marker dropped on a 2D Map/Section `(il_f, xl_f, z_f, label)`.
+    pub spatial_chat_pin: Option<(f32, f32, f32, String)>,
+    /// Active 2D Swipe Curtain divider drag (`Some(tab_id)` while dragging).
+    pub swipe_dragging_tab: Option<u64>,
 
     // Layout & UI state (Agent-First Top Bar + Left Layers Rail + Object-Centric Inspector + Agent Co-Pilot)
     pub ribbon_tab: RibbonTab,
@@ -908,6 +934,7 @@ impl SeisWorkstation {
             contour_interval: None,
             contour_label_mode: ContourLabelMode::AllContours,
             horizon_contours_cache: HashMap::new(),
+            horizon_closures_cache: HashMap::new(),
             interp_version: 0,
             horizon_stats_cache: RefCell::new(HashMap::new()),
             show_slice_intersections: true,
@@ -972,6 +999,7 @@ impl SeisWorkstation {
             hypotheses: Vec::new(),
             structures,
             synthesis,
+            geology_memory: seis_agent::ProjectGeologicalMemory::default(),
             highlight: HighlightState::default(),
             undo_stack: WorkspaceUndoStack::new(32),
             recent_canvas_pins: Vec::new(),
@@ -1046,6 +1074,13 @@ impl SeisWorkstation {
             dirty_random_section: true,
             random_image: None,
             dirty_random_img: true,
+            arbitrary_line_waypoints: Vec::new(),
+            arbitrary_line_label: "A — A'".to_string(),
+            arbitrary_section_image: None,
+            arbitrary_section_cache_key: None,
+            arbitrary_section_trace_coords: Vec::new(),
+            spatial_chat_pin: None,
+            swipe_dragging_tab: None,
             ribbon_tab: RibbonTab::Home,
             inspector_view: InspectorView::Object,
             ribbon_collapsed: false,
@@ -1384,19 +1419,58 @@ impl SeisWorkstation {
         }
     }
 
-    /// Return cached fault-tear-respecting Marching-Squares elevation contours for the active
-    /// (or first visible) horizon for fast 2D Map rendering.
-    pub fn ensure_active_horizon_contours(&mut self) -> Option<Arc<seis_interp::HorizonContourSet>> {
-        let h_idx = if self.horizon_cached_stats(self.active_horizon).0 >= 4 {
-            self.active_horizon
-        } else {
-            (0..self.horizons.len())
-                .find(|&i| self.horizons[i].visible && self.horizon_cached_stats(i).0 >= 4)
-                .or_else(|| {
-                    (0..self.horizons.len()).find(|&i| self.horizon_cached_stats(i).0 >= 4)
-                })?
+    /// Return cached fault-bounded & 4-way dip closures for horizon `h_idx` (recomputed only when
+    /// horizon picks or fault geometry change).
+    pub fn ensure_horizon_closures_cached(
+        &mut self,
+        h_idx: usize,
+    ) -> Arc<Vec<(Polygon3D, GeologicalStructure)>> {
+        let (picks, bounds) = self.horizon_cached_stats(h_idx);
+        if picks < 16 {
+            return Arc::new(Vec::new());
+        }
+        let Some(h) = self.horizons.get(h_idx) else {
+            return Arc::new(Vec::new());
         };
-        self.ensure_horizon_contours(h_idx)
+        let mut sig = 0xcbf29ce484222325u64;
+        #[inline]
+        fn mix(hash: &mut u64, v: u64) {
+            *hash ^= v;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+        mix(&mut sig, picks as u64);
+        if let Some((lo, hi)) = bounds {
+            mix(&mut sig, lo.to_bits() as u64);
+            mix(&mut sig, hi.to_bits() as u64);
+        }
+        mix(&mut sig, self.faults.len() as u64);
+        for f in &self.faults {
+            mix(&mut sig, f.visible as u64);
+            mix(&mut sig, f.total_points() as u64);
+        }
+        let step = (h.z_grid.len() / 32).max(1);
+        for &v in h.z_grid.iter().step_by(step) {
+            mix(&mut sig, if v.is_finite() { v.to_bits() as u64 } else { 0x7fc0_0000 });
+        }
+        if let Some((prev_sig, cached)) = self.horizon_closures_cache.get(&h_idx)
+            && *prev_sig == sig
+        {
+            return cached.clone();
+        }
+        let survey = self.volume.survey().clone();
+        let vis_faults: Vec<FaultSurface> =
+            self.faults.iter().filter(|f| f.visible).cloned().collect();
+        let closures = Arc::new(seis_interp::detect_horizon_closures_with_faults(
+            h,
+            &vis_faults,
+            &survey,
+            1.5,
+            16,
+            8,
+            1,
+        ));
+        self.horizon_closures_cache.insert(h_idx, (sig, closures.clone()));
+        closures
     }
 
     pub fn push_toast(&mut self, level: ToastLevel, msg: impl Into<String>) {

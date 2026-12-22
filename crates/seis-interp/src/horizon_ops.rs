@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use seis_core::{SliceAxis, SurvInfo, VolumeBrick};
+use seis_core::{ColorMapper, SliceAxis, SurvInfo, VolumeBrick, ZDomain};
 use serde::{Deserialize, Serialize};
 
 use crate::horizon::Horizon3D;
@@ -867,11 +867,12 @@ pub fn extract_horizon_contours(
             continue;
         }
         for pts in chain_contour_segments_fast(&segs) {
-            if pts.len() >= 2 {
+            let smooth_pts = smooth_contour_polyline_chaikin(&pts, 1);
+            if smooth_pts.len() >= 2 {
                 polylines.push(ContourPolyline {
                     level_phys: level,
                     is_major,
-                    points: pts,
+                    points: smooth_pts,
                 });
             }
         }
@@ -1150,6 +1151,478 @@ pub fn extract_horizon_level_contours(
         max_tear,
     );
     chain_contour_segments_fast(&segs)
+        .into_iter()
+        .map(|pts| smooth_contour_polyline_chaikin(&pts, 1))
+        .collect()
+}
+
+/// 1-or-more passes of Chaikin corner-cutting smoothing for Marching-Squares contour polylines.
+/// Preserves exact open endpoints (cleanly meeting fault tears & survey boundaries) and wraps
+/// smoothly across closed contour loops without kinks.
+pub fn smooth_contour_polyline_chaikin(pts: &[[f32; 2]], passes: usize) -> Vec<[f32; 2]> {
+    if pts.len() < 3 || passes == 0 {
+        return pts.to_vec();
+    }
+    let first = pts[0];
+    let last = *pts.last().unwrap();
+    let is_closed = (last[0] - first[0]).hypot(last[1] - first[1]) < 1e-2 && pts.len() >= 4;
+
+    let mut cur = if is_closed {
+        pts[..pts.len() - 1].to_vec()
+    } else {
+        pts.to_vec()
+    };
+
+    for _ in 0..passes {
+        let n = cur.len();
+        if n < 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(n * 2);
+        if is_closed {
+            for i in 0..n {
+                let p0 = cur[i];
+                let p1 = cur[(i + 1) % n];
+                next.push([0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]]);
+                next.push([0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]]);
+            }
+        } else {
+            next.push(cur[0]);
+            for i in 0..(n - 1) {
+                let p0 = cur[i];
+                let p1 = cur[i + 1];
+                next.push([0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]]);
+                next.push([0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]]);
+            }
+            next.push(cur[n - 1]);
+        }
+        cur = next;
+    }
+
+    if is_closed && !cur.is_empty() {
+        cur.push(cur[0]);
+    }
+    cur
+}
+
+/// Fault-tear-aware 2D physical surface derivatives `(dz_dxl, dz_dil, smoothed_z_phys)` for
+/// structural dip, azimuth, curvature, and directional shaded-relief maps.
+fn compute_horizon_physical_gradients(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    max_fault_tear_samples: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let n = n_il * n_xl;
+    let mut raw_phys = vec![f32::NAN; n];
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            if let Some(zf) = horizon.get(il, xl) {
+                raw_phys[il * n_xl + xl] = survey.z.start + zf * survey.z.step;
+            }
+        }
+    }
+    let max_tear_phys = (max_fault_tear_samples.max(1.0) * survey.z.step.abs()).max(1e-3);
+    let smooth = smooth_contour_grid_tear_safe(&raw_phys, n_il, n_xl, max_tear_phys);
+    let dx_m = survey.crossline_bin_size.abs().max(1.0);
+    let dy_m = survey.inline_bin_size.abs().max(1.0);
+
+    let mut dz_dx = vec![f32::NAN; n];
+    let mut dz_dy = vec![f32::NAN; n];
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let idx = il * n_xl + xl;
+            let zc = smooth[idx];
+            if !zc.is_finite() {
+                continue;
+            }
+            let sample_ok = |i: usize, x: usize| -> Option<f32> {
+                let v = smooth[i * n_xl + x];
+                if v.is_finite() && (v - zc).abs() <= max_tear_phys {
+                    Some(v)
+                } else {
+                    None
+                }
+            };
+
+            let gx = match (
+                (xl > 0).then(|| sample_ok(il, xl - 1)).flatten(),
+                (xl + 1 < n_xl).then(|| sample_ok(il, xl + 1)).flatten(),
+            ) {
+                (Some(zl), Some(zr)) => (zr - zl) / (2.0 * dx_m),
+                (Some(zl), None) => (zc - zl) / dx_m,
+                (None, Some(zr)) => (zr - zc) / dx_m,
+                (None, None) => 0.0,
+            };
+            let gy = match (
+                (il > 0).then(|| sample_ok(il - 1, xl)).flatten(),
+                (il + 1 < n_il).then(|| sample_ok(il + 1, xl)).flatten(),
+            ) {
+                (Some(zu), Some(zd)) => (zd - zu) / (2.0 * dy_m),
+                (Some(zu), None) => (zc - zu) / dy_m,
+                (None, Some(zd)) => (zd - zc) / dy_m,
+                (None, None) => 0.0,
+            };
+            dz_dx[idx] = gx;
+            dz_dy[idx] = gy;
+        }
+    }
+    (dz_dx, dz_dy, smooth)
+}
+
+/// Extract a fault-tear-safe 2D Structural Dip Magnitude map (`deg` in depth surveys, `ms/km` in time surveys).
+pub fn extract_horizon_dip_map(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    max_fault_tear_samples: f32,
+) -> HorizonAttributeMap {
+    let (dz_dx, dz_dy, _) =
+        compute_horizon_physical_gradients(horizon, survey, max_fault_tear_samples);
+    let is_depth = matches!(survey.z_domain, ZDomain::DepthMeters | ZDomain::DepthFeet);
+    let z_to_m = if survey.z_domain == ZDomain::DepthFeet {
+        0.3048f32
+    } else {
+        1.0f32
+    };
+    let mut vals = vec![f32::NAN; dz_dx.len()];
+    for i in 0..dz_dx.len() {
+        let (gx, gy) = (dz_dx[i], dz_dy[i]);
+        if gx.is_finite() && gy.is_finite() {
+            let g = gx.hypot(gy);
+            vals[i] = if is_depth {
+                (g * z_to_m).atan().to_degrees()
+            } else {
+                g * 1000.0
+            };
+        }
+    }
+    let unit = if is_depth { "deg" } else { "ms/km" };
+    HorizonAttributeMap::from_grid(
+        format!("{} · Dip Magnitude", horizon.name),
+        unit,
+        horizon.n_il,
+        horizon.n_xl,
+        vals,
+        false,
+    )
+}
+
+/// Extract a fault-tear-safe 2D Structural Dip Azimuth map (`[0°, 360°)`, `0° = North`, adjusted for `survey.azimuth_deg`).
+pub fn extract_horizon_azimuth_map(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    max_fault_tear_samples: f32,
+) -> HorizonAttributeMap {
+    let (dz_dx, dz_dy, _) =
+        compute_horizon_physical_gradients(horizon, survey, max_fault_tear_samples);
+    let mut vals = vec![f32::NAN; dz_dx.len()];
+    for i in 0..dz_dx.len() {
+        let (gx, gy) = (dz_dx[i], dz_dy[i]);
+        if gx.is_finite() && gy.is_finite() {
+            // Down-dip vector in survey (xl=East-like, -il=North-like) rotated by survey azimuth
+            let az = (gx.atan2(-gy).to_degrees() + survey.azimuth_deg).rem_euclid(360.0);
+            vals[i] = az;
+        }
+    }
+    HorizonAttributeMap::from_grid(
+        format!("{} · Dip Azimuth", horizon.name),
+        "deg",
+        horizon.n_il,
+        horizon.n_xl,
+        vals,
+        false,
+    )
+}
+
+/// Extract a fault-tear-safe 2D Mean Structural Curvature map (`+` = anticline crest/ridge, `-` = syncline/channel).
+pub fn extract_horizon_curvature_map(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    max_fault_tear_samples: f32,
+) -> HorizonAttributeMap {
+    let (dz_dx, dz_dy, smooth) =
+        compute_horizon_physical_gradients(horizon, survey, max_fault_tear_samples);
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let dx_km = (survey.crossline_bin_size.abs().max(1.0)) * 1e-3;
+    let dy_km = (survey.inline_bin_size.abs().max(1.0)) * 1e-3;
+    let max_tear_phys = (max_fault_tear_samples.max(1.0) * survey.z.step.abs()).max(1e-3);
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let idx = il * n_xl + xl;
+            let zc = smooth[idx];
+            if !zc.is_finite() {
+                continue;
+            }
+            let ok = |i: usize, x: usize| -> bool {
+                let v = smooth[i * n_xl + x];
+                v.is_finite() && (v - zc).abs() <= max_tear_phys
+            };
+            let d2x = if xl > 0 && xl + 1 < n_xl && ok(il, xl - 1) && ok(il, xl + 1) {
+                (dz_dx[il * n_xl + (xl + 1)] - dz_dx[il * n_xl + (xl - 1)]) / (2.0 * dx_km)
+            } else {
+                0.0
+            };
+            let d2y = if il > 0 && il + 1 < n_il && ok(il - 1, xl) && ok(il + 1, xl) {
+                (dz_dy[(il + 1) * n_xl + xl] - dz_dy[(il - 1) * n_xl + xl]) / (2.0 * dy_km)
+            } else {
+                0.0
+            };
+            // In depth/time-downward coordinates, an anticline (shallower crest) has d²z > 0 -> positive curvature
+            vals[idx] = 0.5 * (d2x + d2y);
+        }
+    }
+    HorizonAttributeMap::from_grid(
+        format!("{} · Structural Curvature", horizon.name),
+        "1/km",
+        n_il,
+        n_xl,
+        vals,
+        true,
+    )
+}
+
+/// Parameters for OpendTect / GMT / QGIS-style directional shaded relief (hillshade).
+#[derive(Debug, Clone, Copy)]
+pub struct HillshadeConfig {
+    /// Compass sun azimuth in degrees (`315°` = classic NW cartographic illumination).
+    pub sun_azimuth_deg: f32,
+    /// Sun elevation above horizon in degrees (`42°` default).
+    pub sun_elevation_deg: f32,
+    /// Shaded-relief modulation strength in `[0.0, 1.0]`.
+    pub relief_strength: f32,
+    /// Fault-tear jump guard (in Z samples) so faults cast crisp scarps without smearing.
+    pub max_fault_tear_samples: f32,
+}
+
+impl Default for HillshadeConfig {
+    fn default() -> Self {
+        Self {
+            sun_azimuth_deg: 315.0,
+            sun_elevation_deg: 42.0,
+            relief_strength: 0.78,
+            max_fault_tear_samples: 5.0,
+        }
+    }
+}
+
+/// Compute a GMT/QGIS-normalized directional shaded-relief illumination grid (`shade ∈ [0.42, 1.28]`)
+/// from a 3D horizon surface, preserving razor-sharp fault scarps.
+pub fn compute_horizon_hillshade(
+    horizon: &Horizon3D,
+    survey: &SurvInfo,
+    cfg: HillshadeConfig,
+) -> Vec<f32> {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let n = n_il * n_xl;
+    if n == 0 || cfg.relief_strength <= 0.005 {
+        return vec![1.0f32; n];
+    }
+
+    let (dz_dx, dz_dy, _) =
+        compute_horizon_physical_gradients(horizon, survey, cfg.max_fault_tear_samples);
+
+    // GMT `grdgradient -Nt`-style robust slope normalization using P90 gradient magnitude so
+    // gentle continental shelves AND steep salt-flank domes both render with balanced 3D relief.
+    let mut slopes: Vec<f32> = dz_dx
+        .iter()
+        .zip(dz_dy.iter())
+        .filter_map(|(&gx, &gy)| (gx.is_finite() && gy.is_finite()).then(|| gx.hypot(gy)))
+        .collect();
+    let slope_scale = if slopes.is_empty() {
+        1.0
+    } else {
+        let k = ((slopes.len() - 1) as f32 * 0.90) as usize;
+        let (_, nth, _) = slopes.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+        (*nth).max(1e-5)
+    };
+
+    let az = cfg.sun_azimuth_deg.to_radians();
+    let el = cfg.sun_elevation_deg.clamp(5.0, 85.0).to_radians();
+    // Map-plane light vector: +X = East (crossline+), +Y = South (inline+), +Z = Up (shallower!)
+    let lx = el.cos() * az.sin();
+    let ly = -el.cos() * az.cos();
+    let lz = el.sin();
+    let k_relief = cfg.relief_strength.clamp(0.0, 1.0);
+    let vert_exag = 1.65 / slope_scale;
+
+    let mut shade = vec![f32::NAN; n];
+    for i in 0..n {
+        let (gx, gy) = (dz_dx[i], dz_dy[i]);
+        if !gx.is_finite() || !gy.is_finite() {
+            continue;
+        }
+        // Surface height h = -z (shallower = higher), so upward normal n = normalize(dz/dx, dz/dy, 1)
+        let nx = (gx * vert_exag).clamp(-4.0, 4.0);
+        let ny = (gy * vert_exag).clamp(-4.0, 4.0);
+        let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+        let ndotl = ((nx * lx + ny * ly + lz) * inv_len).clamp(0.0, 1.0);
+        // Smooth nonlinear relief curve centered at 1.0 on flat terrain (lz)
+        let flat_ndotl = lz.max(0.15);
+        let delta = (ndotl - flat_ndotl) / flat_ndotl;
+        let factor = (1.0 + k_relief * (delta * 0.52).clamp(-0.56, 0.30)).clamp(0.42, 1.28);
+        shade[i] = factor;
+    }
+    shade
+}
+
+/// Robust percentile clip bounds `[lo, hi]` for scientific 2D surface & attribute maps so isolated
+/// outlier spikes never wash out structural or stratigraphic color contrast.
+pub fn percentile_clip_range(
+    values: &[f32],
+    lo_pct: f32,
+    hi_pct: f32,
+    symmetric: bool,
+) -> (f32, f32) {
+    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return if symmetric { (-1.0, 1.0) } else { (0.0, 1.0) };
+    }
+    let last = finite.len() - 1;
+    if symmetric {
+        for v in &mut finite {
+            *v = v.abs();
+        }
+        let k = ((last as f32) * hi_pct.clamp(0.5, 0.999)).round() as usize;
+        let (_, bound, _) = finite.select_nth_unstable_by(k.min(last), |a, b| a.total_cmp(b));
+        let b = (*bound).max(1e-5);
+        (-b, b)
+    } else {
+        let k_lo = ((last as f32) * lo_pct.clamp(0.0, 0.49)).round() as usize;
+        let (_, lo_ref, _) = finite.select_nth_unstable_by(k_lo.min(last), |a, b| a.total_cmp(b));
+        let lo = *lo_ref;
+        let k_hi = ((last as f32) * hi_pct.clamp(0.51, 1.0)).round() as usize;
+        let (_, hi_ref, _) = finite.select_nth_unstable_by(k_hi.min(last), |a, b| a.total_cmp(b));
+        let hi = (*hi_ref).max(lo + 1e-5);
+        (lo, hi)
+    }
+}
+
+/// Rendering options for high-resolution upsampled 2D surface & attribute maps.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceMapRenderOptions {
+    /// Target maximum dimension in pixels (upsamples coarse grids smoothly up to this size).
+    pub max_dim: usize,
+    /// Optional physical contour interval for GMT/QGIS-style filled hypsometric color bands.
+    pub banded_contour_step: Option<f32>,
+    /// Jump threshold above which bilinear upsampling switches to nearest (preserves sharp fault tears).
+    pub tear_threshold: f32,
+    /// Background color for unpicked / `NaN` cells.
+    pub bg_rgba: [u8; 4],
+}
+
+impl Default for SurfaceMapRenderOptions {
+    fn default() -> Self {
+        Self {
+            max_dim: 768,
+            banded_contour_step: None,
+            tear_threshold: f32::INFINITY,
+            bg_rgba: [13, 17, 24, 255],
+        }
+    }
+}
+
+/// Render a [`HorizonAttributeMap`] to a smooth, fault-tear-safe RGBA image with optional
+/// hypsometric contour color banding and directional shaded-relief modulation.
+pub fn render_surface_map_rgba(
+    map: &HorizonAttributeMap,
+    mapper: &ColorMapper,
+    hillshade: Option<&[f32]>,
+    opts: SurfaceMapRenderOptions,
+) -> (u32, u32, Vec<u8>) {
+    let n_il = map.n_il.max(1);
+    let n_xl = map.n_xl.max(1);
+    let max_src = n_il.max(n_xl);
+    let target_max = opts.max_dim.clamp(64, 1536);
+    // Upsample small/medium grids smoothly (up to 12x, capped at target_max); downsample huge grids cleanly
+    let scale = if max_src < target_max {
+        (target_max as f32 / max_src as f32).min(12.0)
+    } else {
+        target_max as f32 / max_src as f32
+    };
+    let out_w = ((n_xl as f32 * scale).round() as usize).clamp(1, target_max);
+    let out_h = ((n_il as f32 * scale).round() as usize).clamp(1, target_max);
+
+    let has_hs = hillshade.is_some_and(|hs| hs.len() == n_il * n_xl);
+    let hs_slice = hillshade.filter(|hs| hs.len() == n_il * n_xl);
+    let tear_lim = opts.tear_threshold.abs();
+    let band_step = opts.banded_contour_step.filter(|v| v.is_finite() && *v > 1e-5);
+
+    let sample_bilinear_guarded = |grid: &[f32], fi: f32, fx: f32, guard: f32| -> f32 {
+        let i0 = (fi.floor() as isize).clamp(0, (n_il - 1) as isize) as usize;
+        let x0 = (fx.floor() as isize).clamp(0, (n_xl - 1) as isize) as usize;
+        let i1 = (i0 + 1).min(n_il - 1);
+        let x1 = (x0 + 1).min(n_xl - 1);
+        let ti = (fi - i0 as f32).clamp(0.0, 1.0);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+        let v00 = grid[i0 * n_xl + x0];
+        let v01 = grid[i0 * n_xl + x1];
+        let v10 = grid[i1 * n_xl + x0];
+        let v11 = grid[i1 * n_xl + x1];
+
+        if v00.is_finite() && v01.is_finite() && v10.is_finite() && v11.is_finite() {
+            let vmin = v00.min(v01).min(v10).min(v11);
+            let vmax = v00.max(v01).max(v10).max(v11);
+            if (vmax - vmin) <= guard {
+                let top = v00 * (1.0 - tx) + v01 * tx;
+                let bot = v10 * (1.0 - tx) + v11 * tx;
+                return top * (1.0 - ti) + bot * ti;
+            }
+        }
+        // Fault tear or edge of picked region -> pick nearest valid corner cleanly
+        let ni = if ti < 0.5 { i0 } else { i1 };
+        let nx = if tx < 0.5 { x0 } else { x1 };
+        grid[ni * n_xl + nx]
+    };
+
+    let mut rgba = vec![0u8; out_w * out_h * 4];
+    let inv_h = if out_h > 1 {
+        (n_il.saturating_sub(1)) as f32 / (out_h - 1) as f32
+    } else {
+        0.0
+    };
+    let inv_w = if out_w > 1 {
+        (n_xl.saturating_sub(1)) as f32 / (out_w - 1) as f32
+    } else {
+        0.0
+    };
+
+    for py in 0..out_h {
+        let fi = py as f32 * inv_h;
+        for px in 0..out_w {
+            let fx = px as f32 * inv_w;
+            let raw_v = sample_bilinear_guarded(&map.values, fi, fx, tear_lim);
+            let off = (py * out_w + px) * 4;
+            if !raw_v.is_finite() {
+                rgba[off..off + 4].copy_from_slice(&opts.bg_rgba);
+                continue;
+            }
+            let mapped_v = if let Some(dz) = band_step {
+                (raw_v / dz).floor() * dz + 0.5 * dz
+            } else {
+                raw_v
+            };
+            let mut col = mapper.map_rgba(mapped_v);
+            if has_hs && let Some(hs) = hs_slice {
+                let s = sample_bilinear_guarded(hs, fi, fx, 0.45);
+                if s.is_finite() {
+                    let lift = if s > 1.0 { (s - 1.0) * 34.0 } else { 0.0 };
+                    col[0] = ((col[0] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
+                    col[1] = ((col[1] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
+                    col[2] = ((col[2] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
+                }
+            }
+            col[3] = 255;
+            rgba[off..off + 4].copy_from_slice(&col);
+        }
+    }
+    (out_w as u32, out_h as u32, rgba)
 }
 
 fn smooth_contour_grid_tear_safe(
@@ -1478,5 +1951,47 @@ mod tests {
 
         let z_level = extract_horizon_level_contours(&h1, 10.0, 5.0);
         assert!(!z_level.is_empty(), "expected horizon Z-slice intersection contour");
+
+        let dip_map = extract_horizon_dip_map(&h1, &survey, 5.0);
+        assert_eq!(dip_map.valid_count, 64);
+        assert!(dip_map.mean > 1.0 && dip_map.mean < 20.0);
+
+        let az_map = extract_horizon_azimuth_map(&h1, &survey, 5.0);
+        assert_eq!(az_map.valid_count, 64);
+        assert!(az_map.min >= 0.0 && az_map.max <= 360.0);
+
+        let curv_map = extract_horizon_curvature_map(&h1, &survey, 5.0);
+        assert_eq!(curv_map.valid_count, 64);
+        assert!(curv_map.mean.abs() < 1e-3, "planar horizon must have ~0 curvature");
+
+        let hs = compute_horizon_hillshade(&h1, &survey, HillshadeConfig::default());
+        assert_eq!(hs.len(), 64);
+        assert!(hs.iter().all(|v| v.is_finite() && *v >= 0.4 && *v <= 1.3));
+
+        let (lo, hi) = percentile_clip_range(&struct_map.values, 0.02, 0.98, false);
+        assert!(hi > lo);
+        let mapper = ColorMapper {
+            preset: seis_core::ColormapPreset::Roma,
+            clip_min: lo,
+            clip_max: hi,
+            symmetric: false,
+            reverse: false,
+            opacity: 1.0,
+            gain_softness: 0.0,
+        };
+        let (ow, oh, rgba) = render_surface_map_rgba(
+            &struct_map,
+            &mapper,
+            Some(&hs),
+            SurfaceMapRenderOptions {
+                max_dim: 64,
+                banded_contour_step: Some(4.0),
+                tear_threshold: 20.0,
+                bg_rgba: [13, 17, 24, 255],
+            },
+        );
+        assert_eq!(ow, 64);
+        assert_eq!(oh, 64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
     }
 }

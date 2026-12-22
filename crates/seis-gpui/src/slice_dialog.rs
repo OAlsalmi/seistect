@@ -357,7 +357,9 @@ impl SeisWorkstation {
                 ColormapPreset::Coherence => ColormapPreset::Viridis,
                 ColormapPreset::Viridis => ColormapPreset::Spectrum,
                 ColormapPreset::Spectrum => ColormapPreset::Turbo,
-                ColormapPreset::Turbo => ColormapPreset::PetrelRwb,
+                ColormapPreset::Turbo => ColormapPreset::Terrain,
+                ColormapPreset::Terrain => ColormapPreset::Roma,
+                ColormapPreset::Roma => ColormapPreset::PetrelRwb,
             };
             self.dirty_extra_slices = true;
             self.dirty_frame = true;
