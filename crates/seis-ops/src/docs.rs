@@ -502,10 +502,19 @@ pub fn builtin_algorithm_doc(op_id: &str) -> Option<AlgorithmDoc> {
             "Populates the human-in-the-loop staging queue where interpreters accept or reject proposed leads.",
             &["SeisTect Autonomous Discovery Engine."],
         ),
+        "seis.detect.extract_channels" => doc(
+            "Falsification-gated 3D fluvial/submarine channel & incised-valley detector combining per-Z-normalized Sweetness, Most-Negative Curvature, and Coherence bank contrast with 2D PCA elongation & thalweg sinuosity oracles.",
+            "S_chan(il,xl,z) = 0.72·z_Sweet(z) + 0.28·z_kneg(z) + edge_Coh;   Sinuosity = L_thalweg / L_straight;   Aspect = √(λ₁ / λ₂) ≥ 1.8",
+            "Automatically extracts thin, elongated channel geobodies and ordered 3D thalweg centerlines while rejecting flat regional sheet reflectors, vertical faults, and circular blobs.",
+            &[
+                "Hart, B. S. (2008). Channel detection in 3-D seismic data using sweetness. AAPG Bulletin, 92(6), 733–742.",
+                "Chopra, S., & Marfurt, K. J. (2007). Seismic Attributes for Prospect Identification and Reservoir Characterization. SEG.",
+            ],
+        ),
         "seis.detect.full_survey_pipeline" => doc(
-            "End-to-end staged basin interpretation: Spectrum QC → GST Dip/Coherence → 3D Faults → Salt Diapirs → Gas DHIs → Horizon Closures → Synthesis.",
-            "Staged DAG executing 6 coupled structural, spectral, and DHI modules under one unified progress/Undo transaction.",
-            "Best starting point on a freshly imported 3D survey to rapidly map major structural and fluid elements.",
+            "End-to-end whole-volume autonomous interpretation: Spectrum QC → Attributes (GST Dip/Coherence, Sweetness, Curvature, Fault Likelihood) → 3D Faults → Stratigraphic Surfaces & Unconformities → 3D Channels → Salt/Gas DHIs → Closures → Well-Top Auto-Tie → Synthesis & Story.",
+            "Adaptive multi-stage DAG reusing existing workspace attributes/horizons/faults/wells under one unified cancellable Job & Undo checkpoint.",
+            "Best 1-click starting point on any 3D survey — run all domains together or toggle specific targets (Attributes, Surfaces, Faults, Channels, Closures, Salt/DHI).",
             &["Chopra, S., & Marfurt, K. J. (2007). Seismic Attributes for Prospect Identification and Reservoir Characterization. SEG."],
         ),
         "seis.ml.pca" => doc(

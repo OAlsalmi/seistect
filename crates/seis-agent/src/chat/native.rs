@@ -19,13 +19,13 @@ use crate::chat::tools::{
     ProgressiveToolRegistry, ToolSpec, extract_image_from_tool_output, summarize_tool_result,
 };
 use crate::chat::{
-    AgentBackend, ChatEvent, ChatImage, LocalCommandExecutor, PermissionDecision,
+    AgentBackend, ChatEvent, ChatImage, LocalCommandExecutor, PermissionDecision, PlanItem,
     SEISTECT_GEOSCIENCE_PLAYBOOK, UserPrompt,
 };
 use crate::kernel::SafetyTier;
 use crate::mcp::McpServer;
 
-const MAX_TOOL_ROUNDS: usize = 28;
+const MAX_TOOL_ROUNDS: usize = 40;
 
 const SEISTECT_SYSTEM_PROMPT: &str = SEISTECT_GEOSCIENCE_PLAYBOOK;
 
@@ -461,7 +461,9 @@ async fn run_native_worker(
                             break;
                         }
 
-                        let source = if tc.name == "seistect_discover_tools" {
+                        let is_meta_tool = tc.name == "seistect_discover_tools"
+                            || tc.name == "seistect_update_plan";
+                        let source = if is_meta_tool {
                             "meta".to_string()
                         } else if let Some(ext) = registry.find_external(&tc.name) {
                             ext.source.clone()
@@ -506,14 +508,12 @@ async fn run_native_worker(
 
                         // Parse once and classify with 4-tier SafetyTier (ReadOnly & UiNavigation
                         // never prompt; DestructiveOrDisk always prompts unless session-approved).
-                        let parsed_seistect = if tc.name != "seistect_discover_tools"
-                            && !source.starts_with("mcp:")
-                        {
+                        let parsed_seistect = if !is_meta_tool && !source.starts_with("mcp:") {
                             Some(McpServer::parse_tool_command(&tc.name, &tc.arguments))
                         } else {
                             None
                         };
-                        let needs_perm = if tc.name == "seistect_discover_tools" {
+                        let needs_perm = if is_meta_tool {
                             false
                         } else if source.starts_with("mcp:") {
                             !session_auto_approve
@@ -579,6 +579,54 @@ async fn run_native_worker(
                         let (ok, output_val, image): (bool, Value, Option<ChatImage>) =
                             if tc.name == "seistect_discover_tools" {
                                 (true, registry.execute_discover(&tc.arguments), None)
+                            } else if tc.name == "seistect_update_plan" {
+                                let items: Vec<PlanItem> = tc
+                                    .arguments
+                                    .get("steps")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|it| {
+                                                let content = it
+                                                    .get("content")
+                                                    .and_then(|v| v.as_str())?
+                                                    .trim()
+                                                    .to_string();
+                                                if content.is_empty() {
+                                                    return None;
+                                                }
+                                                let status = it
+                                                    .get("status")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("pending")
+                                                    .to_string();
+                                                let priority = it
+                                                    .get("priority")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(ToOwned::to_owned);
+                                                Some(PlanItem {
+                                                    content,
+                                                    status,
+                                                    priority,
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let n_done =
+                                    items.iter().filter(|i| i.status == "completed").count();
+                                let n_total = items.len();
+                                let _ = event_tx.send(ChatEvent::PlanUpdated(items)).await;
+                                (
+                                    true,
+                                    json!({
+                                        "updated": true,
+                                        "step_count": n_total,
+                                        "completed": n_done,
+                                        "summary": format!("Plan updated ({n_done}/{n_total} completed)")
+                                    }),
+                                    None,
+                                )
                             } else if let Some(ext) = registry.find_external(&tc.name).cloned() {
                                 let remote = ext.remote_name.unwrap_or_else(|| tc.name.clone());
                                 match mcp_pool

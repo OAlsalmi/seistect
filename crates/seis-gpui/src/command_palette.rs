@@ -69,6 +69,12 @@ enum PaletteAction {
     ToggleGpuCompute,
     ClearSpotlight,
     InterpretFullSurvey,
+    InterpretSurfacesOnly,
+    InterpretFaultsOnly,
+    InterpretChannelsOnly,
+    InterpretAttributesSuite,
+    InterpretRgtWheeler,
+    InterpretOfflineDeterministic,
     MakeHorizonSurface,
     DipHorizonSurface,
     CycleHorizonColorMode,
@@ -101,7 +107,13 @@ impl PaletteAction {
         match self {
             Self::RunCatalogOperator(id) => Some(id.clone()),
             Self::StreamAttribute(key) => Some((*key).to_string()),
-            Self::InterpretFullSurvey => Some("seis.detect.full_survey_pipeline".into()),
+            Self::InterpretFullSurvey
+            | Self::InterpretSurfacesOnly
+            | Self::InterpretFaultsOnly
+            | Self::InterpretAttributesSuite
+            | Self::InterpretOfflineDeterministic => Some("seis.detect.full_survey_pipeline".into()),
+            Self::InterpretChannelsOnly => Some("seis.detect.extract_channels".into()),
+            Self::InterpretRgtWheeler => Some("seis.rgt.multi_horizon_rgt".into()),
             Self::MakeHorizonSurface => Some("seis.interp.make_surface".into()),
             Self::FindClosures => Some("seis.detect.horizon_closures".into()),
             Self::RunOracles => Some("seis.qc.verify_horizon".into()),
@@ -114,14 +126,62 @@ impl PaletteAction {
 
 fn all_palette_commands() -> Vec<PaletteCommand> {
     let statics: Vec<StaticPaletteCommand> = vec![
-        // 1. Agent-First Seismic Structure Interpretation
+        // 1. Agent-First Whole-Volume Seismic Interpretation
         StaticPaletteCommand {
             id: "cmd-auto-full-survey",
             category: "AI INTERPRETATION",
-            title: "Run Autonomous Full-Survey Pipeline (Faults, Salt, Gas, Closures)",
-            subtitle: "Runs Spectrum QC -> GST Dip/Coherence -> 3D Faults -> Salt -> Gas DHIs -> Closures -> Synthesis",
-            accent: 0x34d399,
+            title: "✦ 1-Click AI Whole-Volume Interpretation (Agent-First)",
+            subtitle: "AI inspects seismic visually, picks tailored attributes, interprets surfaces/faults/channels/traps & verifies",
+            accent: 0xa78bfa,
             action: PaletteAction::InterpretFullSurvey,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-channels",
+            category: "AI INTERPRETATION",
+            title: "〰 AI 3D Channels & Geomorphology (Sweetness + Curvature + RGB)",
+            subtitle: "AI audits spectrum, picks channel attributes, extracts 3D channels & thalwegs, and verifies visually",
+            accent: 0x22d3ee,
+            action: PaletteAction::InterpretChannelsOnly,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-surfaces",
+            category: "AI INTERPRETATION",
+            title: "◫ AI Surfaces, Unconformities & Well Ties",
+            subtitle: "AI inspects reflectors & wells, tracks/grids horizons, checks oracles & opens a 2D Surface Map",
+            accent: ACCENT_HORIZON,
+            action: PaletteAction::InterpretSurfacesOnly,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-faults",
+            category: "AI INTERPRETATION",
+            title: "⚡ AI 3D Fault Framework & Cutoffs",
+            subtitle: "AI inspects structural style, computes fault attributes, extracts & oracle-verifies 3D fault planes",
+            accent: ACCENT_FAULT,
+            action: PaletteAction::InterpretFaultsOnly,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-attrs",
+            category: "AI INTERPRETATION",
+            title: "◈ AI Adaptive Attribute Strategy & Screening",
+            subtitle: "AI audits SNR & spectrum, chooses non-redundant attributes & spectral RGB to illuminate targets",
+            accent: ACCENT_BLUE,
+            action: PaletteAction::InterpretAttributesSuite,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-rgt",
+            category: "AI INTERPRETATION",
+            title: "▤ AI Flattening, RGT & Wheeler Chronostratigraphy",
+            subtitle: "AI builds verified RGT/flattened volumes & maps stratigraphic wedges and stratal geomorphology",
+            accent: 0x34d399,
+            action: PaletteAction::InterpretRgtWheeler,
+        },
+        StaticPaletteCommand {
+            id: "cmd-auto-offline",
+            category: "AI INTERPRETATION",
+            title: "⚙ Run Offline Deterministic Full-Survey Engine (No LLM)",
+            subtitle: "Fast local Rust/Mojo pipeline without calling an LLM (Attributes + Surfaces + Faults + Channels + Traps)",
+            accent: 0x64748b,
+            action: PaletteAction::InterpretOfflineDeterministic,
         },
         StaticPaletteCommand {
             id: "cmd-make-surface",
@@ -710,6 +770,7 @@ impl SeisWorkstation {
             self.cmd_palette_selected = 0;
             self.project_menu_open = false;
             self.display_menu_open = false;
+            self.auto_interp_menu_open = false;
             self.palette_menu_open = false;
             self.new_window_menu_open = false;
         }
@@ -823,7 +884,53 @@ impl SeisWorkstation {
                 self.spotlight_category(None);
             }
             PaletteAction::InterpretFullSurvey => {
-                self.run_full_survey_interpretation_async(window, cx);
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::WholeVolumeAll,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretSurfacesOnly => {
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::SurfacesOnly,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretFaultsOnly => {
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::FaultsOnly,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretChannelsOnly => {
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::ChannelsOnly,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretAttributesSuite => {
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::AttributesSuiteOnly,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretRgtWheeler => {
+                self.launch_agent_interpret_mission(
+                    crate::state::AutoInterpretPreset::RgtWheelerOnly,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::InterpretOfflineDeterministic => {
+                self.run_deterministic_pipeline_preset(
+                    crate::state::AutoInterpretPreset::WholeVolumeAll,
+                    window,
+                    cx,
+                );
             }
             PaletteAction::MakeHorizonSurface => {
                 self.make_active_horizon_surface(cx);
@@ -1614,6 +1721,429 @@ impl SeisWorkstation {
                             t.cycle_volume_opacity_mode();
                         }),
                     )),
+            )
+            .into_any_element()
+    }
+
+    /// Agent-First 1-Click Autonomous Interpretation Popover Menu anchored below the top header bar.
+    /// Every primary mission launches the AI Geoscience Agent as lead orchestrator (visual recon ->
+    /// live adaptive plan -> tailored attribute & operator execution -> visual/oracle self-correction);
+    /// also provides custom scope toggles and an explicit Offline Deterministic Engine fallback.
+    pub fn render_auto_interpret_menu_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::state::AutoInterpretPreset;
+
+        let n_vols = self.volumes.len();
+        let n_attrs = self
+            .volumes
+            .entries()
+            .iter()
+            .filter(|e| e.meta.role != seis_io::VolumeRole::SeismicRaw)
+            .count();
+        let n_wells = self.wells.len();
+        let n_hor = self.horizons.len();
+        let n_flt = self.faults.len();
+        let inventory_lbl = if !self.has_loaded_volume {
+            "No seismic volume loaded — import SEG-Y or load F3 first".to_string()
+        } else {
+            format!(
+                "Agent sees: {n_vols} vol ({n_attrs} derived) · {n_wells} wells · {n_hor} hor · {n_flt} faults · {} mem",
+                self.geology_memory.entries.len()
+            )
+        };
+        let backend_lbl = match self.agent_chat.config.active_backend {
+            seis_agent::chat::BackendKind::NativeRust => {
+                format!("AI: {}", self.agent_chat.config.model)
+            }
+            seis_agent::chat::BackendKind::AcpHarness => self
+                .agent_chat
+                .agent_display_name
+                .clone()
+                .unwrap_or_else(|| self.agent_chat.config.acp_preset.label().to_string()),
+        };
+
+        let preset_row = |id: &'static str,
+                          badge: &'static str,
+                          accent: u32,
+                          title: &'static str,
+                          sub: &'static str,
+                          preset: AutoInterpretPreset| {
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .bg(c(0x0f1522))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .border_1()
+                .border_color(rgba((accent << 8) | 0x44))
+                .cursor_pointer()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.auto_interp_menu_open = false;
+                        this.launch_agent_interpret_mission(preset, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .mt(px(1.))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .bg(rgba((accent << 8) | 0x26))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(c(accent))
+                        .child(badge),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.8))
+                                .text_color(c(TEXT_MUTED))
+                                .child(sub),
+                        ),
+                )
+        };
+
+        let cfg = &self.auto_interp_cfg;
+        let toggle_chip = |id: &'static str,
+                           label: &'static str,
+                           on: bool,
+                           accent: u32,
+                           on_click: Box<dyn Fn(&mut SeisWorkstation)>| {
+            div()
+                .id(id)
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .bg(if on {
+                    rgba((accent << 8) | 0x2a)
+                } else {
+                    c(BG_CONTROL)
+                })
+                .border_1()
+                .border_color(if on { c(accent) } else { c(BORDER_SUBTLE) })
+                .cursor_pointer()
+                .text_size(px(9.))
+                .font_weight(if on {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if on { c(TEXT_PRIMARY) } else { c(TEXT_MUTED) })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        on_click(this);
+                        cx.notify();
+                    }),
+                )
+                .child(format!("{} {label}", if on { "☑" } else { "☐" }))
+        };
+
+        div()
+            .id("auto-interp-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.auto_interp_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("auto-interp-menu-card")
+                    .absolute()
+                    .top(px(40.))
+                    .left(px(260.))
+                    .w(px(370.))
+                    .p(px(8.))
+                    .rounded(px(9.))
+                    .bg(c(BG_CARD))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(c(0xc4b5fd))
+                                    .child("AGENT-FIRST AI INTERPRETATION"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(c(0x1f163b))
+                                    .text_size(px(8.5))
+                                    .text_color(c(0xddd6fe))
+                                    .child(backend_lbl),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(c(0x0c1320))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .text_size(px(8.8))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(inventory_lbl),
+                    )
+                    .child(preset_row(
+                        "ai-preset-all",
+                        "✦",
+                        0xa78bfa,
+                        "Whole-Volume Autonomous AI Interpretation",
+                        "Visual recon → adaptive plan & attributes → surfaces, faults, channels & traps → visual/oracle critique → Story & 2D Map",
+                        AutoInterpretPreset::WholeVolumeAll,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-surf",
+                                "◫",
+                                ACCENT_HORIZON,
+                                "AI Surfaces & Wells",
+                                "Unconformities, horizons, well ties",
+                                AutoInterpretPreset::SurfacesOnly,
+                            )))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-flt",
+                                "⚡",
+                                ACCENT_FAULT,
+                                "AI 3D Faults",
+                                "Adaptive fault attrs & cutoffs",
+                                AutoInterpretPreset::FaultsOnly,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-chan",
+                                "〰",
+                                0x22d3ee,
+                                "AI 3D Channels",
+                                "Sweetness, k_neg, RGB & thalwegs",
+                                AutoInterpretPreset::ChannelsOnly,
+                            )))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-attr",
+                                "◈",
+                                ACCENT_BLUE,
+                                "AI Attribute Strategy",
+                                "QC-gated attrs & spectral RGB",
+                                AutoInterpretPreset::AttributesSuiteOnly,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-traps",
+                                "◎",
+                                0xf59e0b,
+                                "AI Traps & DHIs",
+                                "Closures, salt & DHI falsification",
+                                AutoInterpretPreset::TrapsAndDhiOnly,
+                            )))
+                            .child(div().flex_1().child(preset_row(
+                                "ai-preset-rgt",
+                                "▤",
+                                0x34d399,
+                                "AI RGT & Wheeler",
+                                "Flattening & stratal slices",
+                                AutoInterpretPreset::RgtWheelerOnly,
+                            ))),
+                    )
+                    .child(div().h(px(1.)).my(px(2.)).bg(c(BORDER_SUBTLE)))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(TEXT_MUTED))
+                            .child("CUSTOM AI MISSION SCOPE"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .child(toggle_chip(
+                                "ai-tog-attrs",
+                                "Attributes",
+                                cfg.include_attributes,
+                                ACCENT_BLUE,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_attributes =
+                                        !t.auto_interp_cfg.include_attributes
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-surf",
+                                "Surfaces",
+                                cfg.include_surfaces,
+                                ACCENT_HORIZON,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_surfaces =
+                                        !t.auto_interp_cfg.include_surfaces
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-flt",
+                                "Faults",
+                                cfg.include_faults,
+                                ACCENT_FAULT,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_faults =
+                                        !t.auto_interp_cfg.include_faults
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-chan",
+                                "Channels",
+                                cfg.include_channels,
+                                0x22d3ee,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_channels =
+                                        !t.auto_interp_cfg.include_channels
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-clos",
+                                "Closures",
+                                cfg.include_closures,
+                                0xf59e0b,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_closures =
+                                        !t.auto_interp_cfg.include_closures
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-dhi",
+                                "Salt/DHI",
+                                cfg.include_salt_dhi,
+                                0xec4899,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_salt_dhi =
+                                        !t.auto_interp_cfg.include_salt_dhi
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "ai-tog-rgt",
+                                "RGT/Flatten",
+                                cfg.include_rgt_flatten,
+                                0x34d399,
+                                Box::new(|t| {
+                                    t.auto_interp_cfg.include_rgt_flatten =
+                                        !t.auto_interp_cfg.include_rgt_flatten
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("ai-run-custom-btn")
+                            .mt(px(2.))
+                            .py(px(5.5))
+                            .rounded(px(5.))
+                            .bg(c(0x7c3aed))
+                            .hover(|s| s.bg(c(0x8b5cf6)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.auto_interp_menu_open = false;
+                                    this.launch_agent_interpret_mission(
+                                        AutoInterpretPreset::Custom,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✦ Launch Custom AI Mission"),
+                    )
+                    .child(div().h(px(1.)).my(px(2.)).bg(c(BORDER_SUBTLE)))
+                    .child(
+                        div()
+                            .id("ai-offline-fallback-btn")
+                            .px(px(7.))
+                            .py(px(4.5))
+                            .rounded(px(5.))
+                            .bg(c(0x0c1320))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(9.))
+                            .text_color(c(TEXT_MUTED))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.auto_interp_menu_open = false;
+                                    this.run_deterministic_pipeline_preset(
+                                        AutoInterpretPreset::Custom,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child("⚙ Offline Deterministic Engine (No LLM)")
+                            .child("Fast Batch →"),
+                    ),
             )
             .into_any_element()
     }

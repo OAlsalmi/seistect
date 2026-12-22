@@ -74,7 +74,6 @@ impl ToolCategory {
 pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
     match name {
         "seistect_list_workspace"
-        | "seistect_get_ui_state"
         | "seistect_focus_grid"
         | "seistect_capture_live_viewport"
         | "seistect_render_visual_probe"
@@ -119,7 +118,8 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         | "seistect_verify_rgt"
         | "seistect_transform_rgt_domain" => ToolCategory::Rgt,
 
-        "seistect_set_camera"
+        "seistect_get_ui_state"
+        | "seistect_set_camera"
         | "seistect_select_volume"
         | "seistect_manage_tabs"
         | "seistect_set_display"
@@ -130,6 +130,7 @@ pub fn categorize_seistect_tool(name: &str) -> ToolCategory {
         "seistect_extract_geobodies"
         | "seistect_seismic_structure_scan"
         | "seistect_extract_faults"
+        | "seistect_detect_channels"
         | "seistect_find_closures"
         | "seistect_detect_salt_and_dhi"
         | "seistect_interpret_full_survey"
@@ -239,9 +240,38 @@ impl ProgressiveToolRegistry {
         }
     }
 
+    pub fn update_plan_tool_spec() -> ToolSpec {
+        ToolSpec {
+            name: "seistect_update_plan".to_string(),
+            description: "Publish or update your live multi-step geological interpretation plan shown in the user's Agent Co-Pilot UI. Call this after initial reconnaissance and update step statuses (`pending`, `in_progress`, `completed`) as you inspect data, select attributes, interpret structures, and visually verify results.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of interpretation workflow steps",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string", "description": "Short clear geological step description" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                "priority": { "type": "string", "enum": ["high", "medium", "low"] }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }),
+            source: "meta".to_string(),
+            remote_name: None,
+        }
+    }
+
     /// Return the currently active tool definitions to include in the next LLM API call.
     pub fn active_tools(&self) -> Vec<ToolSpec> {
         let mut out = Vec::new();
+        out.push(Self::update_plan_tool_spec());
         if !self.load_all {
             out.push(Self::discover_tool_spec());
         }
@@ -426,6 +456,7 @@ mod tests {
         let initial = reg.active_tools();
         assert!(initial.len() <= 16, "expected compact core set, got {}", initial.len());
         assert!(initial.iter().any(|t| t.name == "seistect_discover_tools"));
+        assert!(initial.iter().any(|t| t.name == "seistect_update_plan"));
         assert!(!initial.iter().any(|t| t.name == "seistect_launch_app"));
         assert!(!initial.iter().any(|t| t.name == "seistect_compute_attribute"));
 

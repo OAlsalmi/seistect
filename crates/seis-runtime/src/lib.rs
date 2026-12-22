@@ -12,9 +12,9 @@ pub use builtin_ops::{
 };
 pub use extra_ops::{
     DetectGasDhiOperator, DetectHorizonClosuresOperator, DetectSaltDiapirsOperator,
-    ExtractFaultSurfacesOperator, ExtractGeobodiesOperator, FrequencyForwardModelOperator,
-    FullSurveyAutoPipelineOperator, HorizonAttributeMapOperator, HorizonIsopachOperator,
-    MakeHorizonSurfaceOperator, SpectrumQcOperator, StructureScanOperator,
+    ExtractChannelsOperator, ExtractFaultSurfacesOperator, ExtractGeobodiesOperator,
+    FrequencyForwardModelOperator, FullSurveyAutoPipelineOperator, HorizonAttributeMapOperator,
+    HorizonIsopachOperator, MakeHorizonSurfaceOperator, SpectrumQcOperator, StructureScanOperator,
     VerifyHorizonOracleOperator, VerifyRgtOracleOperator, VerifyWellTieOracleOperator,
     register_extra_operators,
 };
@@ -1716,6 +1716,134 @@ mod tests {
         assert_eq!(
             auto_delta.report_json["rgt_volume_id"].as_u64(),
             Some(wh_rgt_id.0 as u64)
+        );
+    }
+
+    #[test]
+    fn whole_volume_pipeline_scopes_attributes_channels_and_well_ties() {
+        let catalog = build_default_catalog(None);
+        let survey = seis_core::SurvInfo {
+            name: "ChannelWellSynth".into(),
+            inline: seis_core::RangeStep::new(100, 131, 1),
+            crossline: seis_core::RangeStep::new(200, 231, 1),
+            z: seis_core::ZRange::new(400.0, 4.0, 48),
+            z_domain: seis_core::ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut brick = seis_core::VolumeBrick::zeros(32, 32, 48);
+        for il in 0..32 {
+            for xl in 0..32 {
+                let xl_ch = 16.0 + 4.5 * ((il as f32 - 3.0) * 0.24).sin();
+                for z in 0..48 {
+                    let zf = z as f32;
+                    let ricker = |dz: f32| -> f32 {
+                        let u = dz / 2.2;
+                        (1.0 - 2.0 * u * u) * (-(u * u)).exp()
+                    };
+                    let mut v = 0.85 * ricker(zf - 12.0) + 0.9 * ricker(zf - 36.0);
+                    // Carve a strong low-frequency meandering channel sand at Z = 23..26 across IL 3..29
+                    if (3..29).contains(&il) && (xl as f32 - xl_ch).abs() <= 1.7 {
+                        let u = (zf - 24.5) / 2.8;
+                        v += -3.8 * (1.0 - 2.0 * u * u) * (-(u * u)).exp();
+                    }
+                    brick.set(il, xl, z, v);
+                }
+            }
+        }
+        let vol: Arc<dyn VolumeStore> = Arc::new(seis_io::InMemoryVolume::new(survey.clone(), brick));
+        let reg = VolumeRegistry::new("ChannelWellSynth", VolumeRole::SeismicRaw, "RAM", "test", vol);
+        let well = seis_interp::WellBore {
+            name: "EXP-1".into(),
+            color: [0.2, 0.9, 0.4, 1.0],
+            visible: true,
+            trajectory: (0..48).map(|z| [16.0, 16.0, z as f32]).collect(),
+            z_values: (0..48).map(|z| 400.0 + z as f32 * 4.0).collect(),
+            logs: Vec::new(),
+            markers: vec![
+                seis_interp::WellMarker {
+                    name: "Top Marker".into(),
+                    z_value: 400.0 + 12.0 * 4.0,
+                    color: [1.0, 0.8, 0.2, 1.0],
+                },
+                seis_interp::WellMarker {
+                    name: "Base Marker".into(),
+                    z_value: 400.0 + 36.0 * 4.0,
+                    color: [0.3, 0.9, 0.7, 1.0],
+                },
+            ],
+        };
+        let ws = WorkspaceReadView::from_registry_and_interp(
+            &reg,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![well],
+            Vec::new(),
+            0,
+            0,
+        );
+        let ctx = seis_ops::ExecContext::default();
+
+        // 1. Standalone `seis.detect.extract_channels` extracts the meandering channel & saves Sweetness
+        let ch_op = catalog
+            .resolve_operator("seis.detect.extract_channels", seis_ops::BackendPolicy::AutoFastest)
+            .expect("resolve extract_channels");
+        let ch_delta = ch_op
+            .execute(&OperatorRequest::new("seis.detect.extract_channels"), &ws, &ctx)
+            .expect("extract_channels succeeds");
+        assert!(
+            ch_delta.report_json["channel_count"].as_u64().unwrap_or(0) >= 1,
+            "expected >=1 channel extracted: {}",
+            ch_delta.report_json
+        );
+        assert!(
+            ch_delta.upsert_volumes.iter().any(|v| v.name == "Sweetness"),
+            "extract_channels should persist Sweetness volume"
+        );
+
+        // 2. Scoped `seis.detect.full_survey_pipeline` with channels-only skips surfaces & faults
+        let full_op = catalog
+            .resolve_operator("seis.detect.full_survey_pipeline", seis_ops::BackendPolicy::AutoFastest)
+            .expect("resolve full_survey_pipeline");
+        let scoped_params = ParamMap::new()
+            .with("include_attributes", ParamValue::Bool(true))
+            .with("include_surfaces", ParamValue::Bool(false))
+            .with("include_faults", ParamValue::Bool(false))
+            .with("include_channels", ParamValue::Bool(true))
+            .with("include_salt_dhi", ParamValue::Bool(false))
+            .with("include_closures", ParamValue::Bool(false));
+        let scoped = full_op
+            .execute(
+                &OperatorRequest::new("seis.detect.full_survey_pipeline").with_params(scoped_params),
+                &ws,
+                &ctx,
+            )
+            .expect("scoped channels-only pipeline succeeds");
+        assert_eq!(scoped.upsert_horizons.len(), 0);
+        assert_eq!(scoped.upsert_faults.len(), 0);
+        assert!(
+            scoped.report_json["channel_count"].as_u64().unwrap_or(0) >= 1,
+            "scoped channels run must detect channel: {}",
+            scoped.report_json
+        );
+
+        // 3. Full whole-volume run computes attributes + horizons + channels + auto well-top ties!
+        let full = full_op
+            .execute(&OperatorRequest::new("seis.detect.full_survey_pipeline"), &ws, &ctx)
+            .expect("full whole-volume pipeline succeeds");
+        assert!(
+            full.upsert_volumes.len() >= 5,
+            "whole-volume pipeline should persist GST + Sweetness + Curvature + FaultLikelihood attrs"
+        );
+        assert!(full.upsert_horizons.len() >= 1);
+        assert!(full.report_json["channel_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(
+            full.report_json["well_tie_count"].as_u64().unwrap_or(0) >= 1,
+            "expected auto well-top tie with EXP-1 markers: {}",
+            full.report_json
         );
     }
 }

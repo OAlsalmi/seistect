@@ -1224,8 +1224,23 @@ impl McpServer {
                 min_voxels: args.get("min_voxels").and_then(|v| v.as_u64()).map(|v| v as usize),
                 max_bodies: args.get("max_bodies").and_then(|v| v.as_u64()).map(|v| v as usize),
             },
+            "seistect_detect_channels" => AgentCommand::DetectChannels {
+                sigma_threshold: args.get("sigma_threshold").and_then(|v| v.as_f64()).map(|v| v as f32),
+                min_voxels: args.get("min_voxels").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_channels: args.get("max_channels").and_then(|v| v.as_u64()).map(|v| v as usize),
+                min_aspect_ratio: args.get("min_aspect_ratio").and_then(|v| v.as_f64()).map(|v| v as f32),
+                persist_attributes: args.get("persist_attributes").and_then(|v| v.as_bool()),
+            },
             "seistect_interpret_full_survey" => AgentCommand::InterpretFullSurvey {
+                include_attributes: args.get("include_attributes").and_then(|v| v.as_bool()),
+                include_surfaces: args.get("include_surfaces").and_then(|v| v.as_bool()),
+                include_faults: args.get("include_faults").and_then(|v| v.as_bool()),
+                include_channels: args.get("include_channels").and_then(|v| v.as_bool()),
+                include_salt_dhi: args.get("include_salt_dhi").and_then(|v| v.as_bool()),
+                include_closures: args.get("include_closures").and_then(|v| v.as_bool()),
                 max_faults: args.get("max_faults").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_horizons: args.get("max_horizons").and_then(|v| v.as_u64()).map(|v| v as usize),
+                max_channels: args.get("max_channels").and_then(|v| v.as_u64()).map(|v| v as usize),
                 max_bodies: args.get("max_bodies").and_then(|v| v.as_u64()).map(|v| v as usize),
                 max_closures: args.get("max_closures").and_then(|v| v.as_u64()).map(|v| v as usize),
             },
@@ -2220,12 +2235,34 @@ impl McpServer {
                 }
             }),
             json!({
-                "name": "seistect_interpret_full_survey",
-                "description": "Run the complete autonomous seismic-only survey interpretation pipeline: Spectrum QC -> GST Dip/Coherence -> 3D Fault Extraction -> Salt Diapir Detection -> Gas DHI Detection -> Horizon Closure Mapping -> Executive Geological Synthesis (all under one atomic Undo checkpoint).",
+                "name": "seistect_detect_channels",
+                "description": "Detect 3D fluvial / submarine channels and incised valleys from per-Z-normalized Sweetness, Most-Negative Curvature, and Coherence bank contrast. Enforces thin elongated morphometric oracles (rejecting flat sheet beds and circular blobs) and emits 3D Geobodies, ordered 3D thalweg centerlines, sinuosity, width, paleoflow azimuth, and GRV.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sigma_threshold": { "type": "number", "description": "Lateral per-Z z-score threshold (default 1.65)" },
+                        "min_voxels": { "type": "integer", "description": "Minimum connected 3D voxels (default 24)" },
+                        "max_channels": { "type": "integer", "description": "Max channel systems to emit (default 4)" },
+                        "min_aspect_ratio": { "type": "number", "description": "Min 2D PCA elongation ratio (default 1.8)" },
+                        "persist_attributes": { "type": "boolean", "description": "Save derived Sweetness volume into project (default true)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_interpret_full_survey",
+                "description": "Run the 1-click whole-volume autonomous seismic interpretation pipeline (reusing existing workspace attributes, wells, horizons, and faults): Spectrum QC -> Attributes (GST Dip/Coherence, Sweetness, Most-Neg Curvature, Fault Likelihood) -> 3D Faults -> Stratigraphic Surfaces & Unconformities -> 3D Channels -> Salt/Gas DHIs -> Closures -> Well-Top Auto-Tie -> Executive Synthesis & 5-Chapter Story. Use boolean `include_*` flags to run all or target specific domains (surfaces, faults, channels, attributes, closures, salt_dhi).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "include_attributes": { "type": "boolean", "description": "Compute & save derived attributes (default true)" },
+                        "include_surfaces": { "type": "boolean", "description": "Auto-interpret unconformities & horizons (default true)" },
+                        "include_faults": { "type": "boolean", "description": "Extract bedding-separated 3D fault surfaces (default true)" },
+                        "include_channels": { "type": "boolean", "description": "Extract 3D fluvial/submarine channels & thalwegs (default true)" },
+                        "include_salt_dhi": { "type": "boolean", "description": "Run falsification-gated Salt & Gas DHI checks (default true)" },
+                        "include_closures": { "type": "boolean", "description": "Map fault-aware structural closures (default true)" },
                         "max_faults": { "type": "integer" },
+                        "max_horizons": { "type": "integer" },
+                        "max_channels": { "type": "integer" },
                         "max_bodies": { "type": "integer" },
                         "max_closures": { "type": "integer" }
                     }

@@ -328,6 +328,7 @@ pub struct AgentChatState {
     pub active_tab: AgentPaneTab,
     pub auto_vision: bool,
     pub mention_menu_open: bool,
+    pub missions_strip_open: bool,
     pub next_turn_id: u64,
     pub active_turn_id: Option<u64>,
     pub config: ChatConfig,
@@ -563,6 +564,7 @@ impl AgentChatState {
             active_tab: AgentPaneTab::Chat,
             auto_vision: false,
             mention_menu_open: false,
+            missions_strip_open: false,
             next_turn_id: 1,
             active_turn_id: None,
             config,
@@ -1586,6 +1588,291 @@ impl SeisWorkstation {
         cx.notify();
     }
 
+    /// Handle post-job automation hooks (e.g., posting structured 1-click whole-volume run
+    /// summaries directly into Agent Chat and optionally chaining an AI visual critique turn).
+    pub fn handle_post_job_action(
+        &mut self,
+        action: crate::state::PostJobAction,
+        report: &Value,
+        summary_line: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::state::PostJobAction::SummarizeInChat {
+                preset_label,
+                chain_ai_review,
+            } => {
+                let n_attrs = report["attributes_saved_count"].as_u64().unwrap_or(0);
+                let n_flt = report["fault_count"].as_u64().unwrap_or(0);
+                let n_rej = report["rejected_fault_candidates"].as_u64().unwrap_or(0);
+                let n_hor = report["horizon_count"].as_u64().unwrap_or(0);
+                let n_unc = report["unconformity_count"].as_u64().unwrap_or(0);
+                let n_chan = report["channel_count"].as_u64().unwrap_or(0);
+                let n_clos = report["closure_count"].as_u64().unwrap_or(0);
+                let n_salt = report["salt_count"].as_u64().unwrap_or(0);
+                let n_gas = report["gas_dhi_count"].as_u64().unwrap_or(0);
+                let n_ties = report["well_tie_count"].as_u64().unwrap_or(0);
+                let oracle_pct = report["framework_oracle"]["score"]
+                    .as_f64()
+                    .map(|s| s * 100.0)
+                    .unwrap_or(0.0);
+                let oracle_ok = report["framework_oracle"]["passed"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let elapsed_s = report["elapsed_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+                let computed_list: Vec<&str> = report["attributes_computed"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let reused_list: Vec<&str> = report["attributes_reused"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+
+                let mut md = format!(
+                    "### ✦ {preset_label} Complete ({elapsed_s:.1}s)\n\
+                    - **Attributes:** {n_attrs} saved ({}{})\n\
+                    - **Surfaces:** {n_hor} horizon(s) ({n_unc} unconformity)\n\
+                    - **3D Faults:** {n_flt} verified ({n_rej} non-fault candidate(s) rejected)\n\
+                    - **3D Channels:** {n_chan} channel system(s) & thalweg centerline(s)\n\
+                    - **Traps & Fluids:** {n_clos} closure(s) · {n_salt} salt · {n_gas} soft-kick DHI(s)\n",
+                    if computed_list.is_empty() {
+                        "none newly computed".to_string()
+                    } else {
+                        format!("computed: {}", computed_list.join(", "))
+                    },
+                    if reused_list.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; reused: {}", reused_list.join(", "))
+                    },
+                );
+                if n_ties > 0 {
+                    md.push_str(&format!("- **Well-Top Auto-Ties:** {n_ties} marker match(es)\n"));
+                }
+                md.push_str(&format!(
+                    "- **Framework Oracle:** {:.0}% ({})\n\n{}",
+                    oracle_pct,
+                    if oracle_ok { "PASSED ✓" } else { "NEEDS REVIEW ⚠" },
+                    summary_line
+                ));
+
+                self.agent_chat.messages.push(UiChatMessage::Assistant {
+                    backend: "SeisTect Auto-Pipeline".to_string(),
+                    text: md,
+                    thinking: String::new(),
+                    show_thinking: false,
+                    plan: Vec::new(),
+                    tool_calls: Vec::new(),
+                    images: Vec::new(),
+                    error: None,
+                    turn_id: None,
+                });
+                self.agent_chat.status_line = "Ready".to_string();
+                self.agent_chat.feed_scroll.scroll_to_bottom();
+
+                if chain_ai_review && !self.agent_chat.is_streaming {
+                    let review_prompt = format!(
+                        "The 1-click '{preset_label}' whole-volume pipeline just finished ({n_attrs} derived attrs, {n_hor} horizons, {n_flt} faults, {n_chan} channels, {n_clos} closures, {n_ties} well ties, Framework Oracle {oracle_pct:.0}%). Please:\n\
+                        1. Run `seistect_verify_framework` and render annotated visual probes (`seistect_render_visual_probe`) across the most important horizon/fault/channel intersections.\n\
+                        2. Cross-check results against any loaded wells and Project Geological Memory, archiving any false/weak structures and promoting verified ones to `Confirmed`.\n\
+                        3. Save key durable findings (verified horizons, channel trends, structural style) in `seistect_manage_memory`, refine the 5-chapter `GeologicalStory`, and open a 2D Surface Map (`seistect_open_window`) on the primary gridded horizon if available."
+                    );
+                    self.submit_agent_chat_prompt(review_prompt, window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Execute built-in universal SeisTect geoscience slash commands (`/interpret`, `/channels`,
+    /// `/surfaces`, `/faults`, `/attributes`, `/verify`, `/story`, `/memory`, `/report`, `/clear`).
+    /// Returns `true` if handled directly (skipping raw LLM submission).
+    fn try_handle_builtin_slash_command(
+        &mut self,
+        trimmed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::state::AutoInterpretPreset;
+
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return false;
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd.as_str() {
+            "interpret" | "auto" => {
+                let a = arg.to_ascii_lowercase();
+                let preset = if a.is_empty() || a == "all" || a == "full" {
+                    AutoInterpretPreset::WholeVolumeAll
+                } else if a.starts_with("surf") || a.starts_with("hor") {
+                    AutoInterpretPreset::SurfacesOnly
+                } else if a.starts_with("fault") || a.starts_with("flt") {
+                    AutoInterpretPreset::FaultsOnly
+                } else if a.starts_with("chan") {
+                    AutoInterpretPreset::ChannelsOnly
+                } else if a.starts_with("attr") {
+                    AutoInterpretPreset::AttributesSuiteOnly
+                } else if a.starts_with("trap") || a.starts_with("clos") || a.starts_with("dhi") {
+                    AutoInterpretPreset::TrapsAndDhiOnly
+                } else if a.starts_with("rgt") || a.starts_with("flat") || a.starts_with("wheel") {
+                    AutoInterpretPreset::RgtWheelerOnly
+                } else {
+                    AutoInterpretPreset::WholeVolumeAll
+                };
+                self.launch_agent_interpret_mission(preset, window, cx);
+                true
+            }
+            "fast" | "offline" => {
+                let a = arg.to_ascii_lowercase();
+                let preset = if a.is_empty() || a == "all" || a == "full" {
+                    AutoInterpretPreset::WholeVolumeAll
+                } else if a.starts_with("surf") || a.starts_with("hor") {
+                    AutoInterpretPreset::SurfacesOnly
+                } else if a.starts_with("fault") || a.starts_with("flt") {
+                    AutoInterpretPreset::FaultsOnly
+                } else if a.starts_with("chan") {
+                    AutoInterpretPreset::ChannelsOnly
+                } else if a.starts_with("attr") {
+                    AutoInterpretPreset::AttributesSuiteOnly
+                } else if a.starts_with("trap") || a.starts_with("clos") || a.starts_with("dhi") {
+                    AutoInterpretPreset::TrapsAndDhiOnly
+                } else {
+                    AutoInterpretPreset::WholeVolumeAll
+                };
+                self.run_deterministic_pipeline_preset(preset, window, cx);
+                true
+            }
+            "surfaces" | "horizons" => {
+                self.launch_agent_interpret_mission(AutoInterpretPreset::SurfacesOnly, window, cx);
+                true
+            }
+            "faults" => {
+                self.launch_agent_interpret_mission(AutoInterpretPreset::FaultsOnly, window, cx);
+                true
+            }
+            "channels" => {
+                self.launch_agent_interpret_mission(AutoInterpretPreset::ChannelsOnly, window, cx);
+                true
+            }
+            "attributes" | "attrs" => {
+                self.launch_agent_interpret_mission(
+                    AutoInterpretPreset::AttributesSuiteOnly,
+                    window,
+                    cx,
+                );
+                true
+            }
+            "rgt" | "flatten" | "wheeler" => {
+                self.launch_agent_interpret_mission(AutoInterpretPreset::RgtWheelerOnly, window, cx);
+                true
+            }
+            "report" => {
+                self.export_geological_report_dialog();
+                true
+            }
+            "memory" => {
+                if arg.is_empty() {
+                    let list = if self.geology_memory.entries.is_empty() {
+                        "Project Geological Memory is currently empty. Use `/memory <fact>` to save survey polarity, verified markers, velocity notes, or rejected false positives.".to_string()
+                    } else {
+                        let mut s = format!(
+                            "### Project Geological Memory ({} entries)\n",
+                            self.geology_memory.entries.len()
+                        );
+                        for e in &self.geology_memory.entries {
+                            s.push_str(&format!("- **[#{} {}]** {}\n", e.id, e.category, e.fact));
+                        }
+                        s
+                    };
+                    self.agent_chat.messages.push(UiChatMessage::Assistant {
+                        backend: "SeisTect Memory".into(),
+                        text: list,
+                        thinking: String::new(),
+                        show_thinking: false,
+                        plan: Vec::new(),
+                        tool_calls: Vec::new(),
+                        images: Vec::new(),
+                        error: None,
+                        turn_id: None,
+                    });
+                    self.agent_chat.feed_scroll.scroll_to_bottom();
+                } else {
+                    let entry = self
+                        .geology_memory
+                        .add("convention", arg, "user", None);
+                    self.has_unsaved_changes = true;
+                    if !self.project.is_scratch() {
+                        let _ = crate::project_io::save_geology_memory(
+                            &self.project,
+                            &self.geology_memory,
+                        );
+                    }
+                    self.agent_chat.messages.push(UiChatMessage::Assistant {
+                        backend: "SeisTect Memory".into(),
+                        text: format!(
+                            "Saved to Project Geological Memory (**#{}**): _{}_",
+                            entry.id, entry.fact
+                        ),
+                        thinking: String::new(),
+                        show_thinking: false,
+                        plan: Vec::new(),
+                        tool_calls: Vec::new(),
+                        images: Vec::new(),
+                        error: None,
+                        turn_id: None,
+                    });
+                    self.agent_chat.feed_scroll.scroll_to_bottom();
+                }
+                cx.notify();
+                true
+            }
+            "verify" => {
+                self.submit_agent_chat_prompt(
+                    "Run `seistect_verify_framework` and render annotated visual probes (`seistect_render_visual_probe`) across key inline, crossline, and Z-slice intersections. Critique every interpreted fault, horizon, channel, and DHI anomaly, archive weak ones, and promote verified structures with grounded evidence.".to_string(),
+                    window,
+                    cx,
+                );
+                true
+            }
+            "story" => {
+                self.submit_agent_chat_prompt(
+                    "Review all interpreted structures, horizons, faults, channels, and well ties, then author or update the 5-chapter interactive GeologicalStory via `seistect_manage_story` with navigable Story Beats pointing to exact [il, xl, z] coordinates.".to_string(),
+                    window,
+                    cx,
+                );
+                true
+            }
+            "clear" => {
+                for msg in self.agent_chat.messages.drain(..) {
+                    let imgs = match msg {
+                        UiChatMessage::User { images, .. }
+                        | UiChatMessage::Assistant { images, .. } => images,
+                    };
+                    for img in imgs {
+                        if let Some(ri) = img.render_image {
+                            cx.drop_image(ri, Some(window));
+                        }
+                    }
+                }
+                self.agent_chat.session_gen = self.agent_chat.session_gen.wrapping_add(1);
+                self.agent_chat.pending_permission = None;
+                self.agent_chat.is_streaming = false;
+                self.agent_chat.stopping = false;
+                if let Some(b) = &self.agent_chat.backend {
+                    b.clear_history();
+                }
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Submit a prompt (either from the composer or from a quick starter pill / slash command).
     pub fn submit_agent_chat_prompt(
         &mut self,
@@ -1597,12 +1884,15 @@ impl SeisWorkstation {
         if trimmed.is_empty() && self.agent_chat.pending_images.is_empty() {
             return;
         }
-        if self.agent_chat.is_streaming {
-            return;
-        }
         self.agent_chat.slash_menu_open = false;
         self.agent_chat.mention_menu_open = false;
         self.agent_chat.active_tab = AgentPaneTab::Chat;
+        if trimmed.starts_with('/') && self.try_handle_builtin_slash_command(&trimmed, window, cx) {
+            return;
+        }
+        if self.agent_chat.is_streaming {
+            return;
+        }
         if self.agent_chat.auto_vision
             && self.agent_chat.pending_images.is_empty()
             && !trimmed.starts_with('/')
@@ -1909,6 +2199,271 @@ impl SeisWorkstation {
         }
         root = root.child(tab_bar);
 
+        // Live Background Compute / Interpretation Stage Progress Strip (with 1-click Cancel)
+        if let Some((rec, queued)) = self.job_manager.footer_summary() {
+            let job_id = rec.id;
+            let pct = rec.percent_u32();
+            let frac = rec.fraction().unwrap_or(0.35).clamp(0.05, 1.0);
+            let elapsed = rec.elapsed_secs();
+            let stage_txt = if !rec.stage.is_empty() {
+                rec.stage.clone()
+            } else {
+                rec.label.clone()
+            };
+            let pct_lbl = match pct {
+                Some(p) => format!("{p}% · {elapsed:.1}s"),
+                None => format!("{elapsed:.1}s"),
+            };
+            let q_badge = if queued > 0 {
+                format!(" (+{queued} queued)")
+            } else {
+                String::new()
+            };
+            root = root.child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(6.))
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(c(0x0b221c))
+                    .border_1()
+                    .border_color(c(0x1f6b53))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0x6ee7b7))
+                                    .child(format!("◐ {}{q_badge}", rec.label)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(c(0xa7f3d0))
+                                            .child(pct_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("copilot-cancel-job")
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(c(0x3f151b))
+                                            .hover(|s| s.bg(c(0x991b1b)))
+                                            .cursor_pointer()
+                                            .text_size(px(8.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(0xfca5a5))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.job_manager.cancel(job_id);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(stage_txt),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(c(0x091613))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(frac))
+                                    .bg(c(0x34d399)),
+                            ),
+                    ),
+            );
+        }
+
+        // Actionable Launch Guard Banner when an Agent-First mission awaits Live Edit or AI Settings
+        if let Some(pending_preset) = self.pending_agent_mission {
+            let needs_unlock = self.agent_read_only;
+            let needs_backend = !self.agent_backend_is_ready();
+            let reason = match (needs_unlock, needs_backend) {
+                (true, true) => format!(
+                    "\"{}\" needs Live Edit mode and an AI backend (API key, local Ollama, or ACP harness).",
+                    pending_preset.label()
+                ),
+                (true, false) => format!(
+                    "\"{}\" is paused because Ask (Read-Only) Lock is active. Unlock Live Edit to let the AI compute attributes & interpret.",
+                    pending_preset.label()
+                ),
+                (false, true) => format!(
+                    "\"{}\" requires an AI backend — open Settings to add an API key, connect Ollama, or choose an ACP harness (OpenCode/Pi/Claude/Codex).",
+                    pending_preset.label()
+                ),
+                (false, false) => format!(
+                    "Ready to launch \"{}\".",
+                    pending_preset.label()
+                ),
+            };
+            let mut action_row = div().flex().flex_wrap().gap(px(4.));
+            if !needs_unlock && !needs_backend {
+                action_row = action_row.child(
+                    div()
+                        .id("copilot-guard-launch-ready")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(c(0x7c3aed))
+                        .hover(|s| s.bg(c(0x8b5cf6)))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.launch_agent_interpret_mission(pending_preset, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("✦ Launch AI Mission"),
+                );
+            }
+            if needs_unlock && !needs_backend {
+                action_row = action_row.child(
+                    div()
+                        .id("copilot-guard-unlock-run")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(c(0x7c3aed))
+                        .hover(|s| s.bg(c(0x8b5cf6)))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_agent_read_only(false);
+                                this.launch_agent_interpret_mission(pending_preset, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("🔓 Unlock Live Edit & Launch AI"),
+                );
+            }
+            if needs_backend {
+                action_row = action_row.child(
+                    div()
+                        .id("copilot-guard-settings")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(c(ACCENT_BLUE))
+                        .hover(|s| s.bg(c(0x3b82f6)))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.agent_chat.settings_open = true;
+                                this.refresh_acp_probe_cache();
+                                cx.notify();
+                            }),
+                        )
+                        .child("⚙ Configure AI Backend"),
+                );
+            }
+            action_row = action_row
+                .child(
+                    div()
+                        .id("copilot-guard-offline")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(c(BG_CONTROL))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .text_color(c(TEXT_SECONDARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.run_deterministic_pipeline_preset(pending_preset, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("⚙ Offline Engine (No LLM)"),
+                )
+                .child(
+                    div()
+                        .id("copilot-guard-dismiss")
+                        .px(px(5.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(c(BG_HOVER)))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .text_color(c(TEXT_MUTED))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.pending_agent_mission = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("✕"),
+                );
+
+            root = root.child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(6.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(c(0x241936))
+                    .border_1()
+                    .border_color(c(0x7c3aed))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xe9d5ff))
+                            .child(reason),
+                    )
+                    .child(action_row),
+            );
+        }
+
         if self.agent_chat.settings_open {
             root = root.child(self.render_chat_settings_panel(cx));
         }
@@ -2028,7 +2583,7 @@ impl SeisWorkstation {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("▶ Full Survey"),
+                                    .child("✦ AI Interpret"),
                             )
                             .child(
                                 div()
@@ -3324,11 +3879,9 @@ impl SeisWorkstation {
         Some(bar.into_any_element())
     }
 
-    /// Render the interactive Slash Command autocomplete bar above the composer.
+    /// Render the interactive Slash Command autocomplete bar above the composer, merging
+    /// SeisTect's built-in 1-click geoscience slash commands with any ACP harness commands.
     fn render_slash_commands_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.agent_chat.available_commands.is_empty() {
-            return None;
-        }
         let typing_slash = self.agent_chat.input_text.starts_with('/');
         if !self.agent_chat.slash_menu_open && !typing_slash {
             return None;
@@ -3341,16 +3894,25 @@ impl SeisWorkstation {
             .trim()
             .to_ascii_lowercase();
 
-        let matches: Vec<&SlashCommandInfo> = self
-            .agent_chat
-            .available_commands
-            .iter()
+        let mut all_cmds = builtin_geoscience_slash_commands();
+        for acp_cmd in &self.agent_chat.available_commands {
+            let acp_clean = acp_cmd.name.trim_start_matches('/');
+            if !all_cmds
+                .iter()
+                .any(|b| b.name.eq_ignore_ascii_case(acp_clean))
+            {
+                all_cmds.push(acp_cmd.clone());
+            }
+        }
+
+        let matches: Vec<SlashCommandInfo> = all_cmds
+            .into_iter()
             .filter(|c| {
                 query.is_empty()
                     || c.name.to_ascii_lowercase().contains(&query)
                     || c.description.to_ascii_lowercase().contains(&query)
             })
-            .take(6)
+            .take(8)
             .collect();
 
         if matches.is_empty() {
@@ -3372,7 +3934,11 @@ impl SeisWorkstation {
         for (ci, cmd_info) in matches.into_iter().enumerate() {
             let name_clean = cmd_info.name.trim_start_matches('/').to_string();
             let has_hint = cmd_info.input_hint.is_some();
-            let label_cmd = format!("/{name_clean}");
+            let label_cmd = if let Some(ref hint) = cmd_info.input_hint {
+                format!("/{name_clean} {hint}")
+            } else {
+                format!("/{name_clean}")
+            };
             let desc = cmd_info.description.clone();
 
             box_el = box_el.child(
@@ -3410,7 +3976,8 @@ impl SeisWorkstation {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(ACCENT_ZSLICE))
                             .child(label_cmd),
@@ -3419,7 +3986,7 @@ impl SeisWorkstation {
                         div()
                             .flex_1()
                             .overflow_hidden()
-                            .text_size(px(9.5))
+                            .text_size(px(9.0))
                             .text_color(c(TEXT_MUTED))
                             .child(desc),
                     ),
@@ -3430,25 +3997,66 @@ impl SeisWorkstation {
     }
 
     fn render_chat_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
-        let starters: [(&'static str, &'static str); 3] = [
-            (
-                "chat-start-0",
-                "Inspect the active workspace and summarize the survey, volumes, horizons, and wells.",
-            ),
-            (
-                "chat-start-1",
-                "Run spectrum QC on the active volume and recommend non-harmonic RGB frequencies.",
-            ),
-            (
-                "chat-start-2",
-                "Run an autonomous discovery scan and summarize the highest-confidence anomalies.",
-            ),
-        ];
+        use crate::state::AutoInterpretPreset;
 
-        let api_ready = self.agent_chat.config.active_backend == BackendKind::AcpHarness
-            || !self.agent_chat.config.resolved_api_key().is_empty()
-            || self.agent_chat.config.base_url.contains("localhost")
-            || self.agent_chat.config.base_url.contains("127.0.0.1");
+        let api_ready = self.agent_backend_is_ready();
+
+        let n_vols = self.volumes.len();
+        let n_wells = self.wells.len();
+        let n_hor = self.horizons.len();
+        let n_flt = self.faults.len();
+        let data_badge = if self.has_loaded_volume {
+            format!(
+                "Workspace ready · {n_vols} vol · {n_wells} well(s) · {n_hor} hor · {n_flt} fault(s)"
+            )
+        } else {
+            "Load or import a 3D seismic volume to activate autonomous AI missions".to_string()
+        };
+
+        let target_btn = |id: &'static str,
+                          sym: &'static str,
+                          title: &'static str,
+                          sub: &'static str,
+                          accent: u32,
+                          preset: AutoInterpretPreset| {
+            div()
+                .id(id)
+                .flex_1()
+                .p(px(7.))
+                .rounded(px(6.))
+                .bg(c(0x0f1522))
+                .hover(|s| s.bg(c(BG_HOVER)))
+                .border_1()
+                .border_color(rgba((accent << 8) | 0x4d))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.launch_agent_interpret_mission(preset, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(accent))
+                        .child(sym)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(c(TEXT_MUTED))
+                        .child(sub),
+                )
+        };
 
         let mut box_el = div()
             .p(px(10.))
@@ -3464,26 +4072,20 @@ impl SeisWorkstation {
                     .text_size(px(11.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_PRIMARY))
-                    .child("SeisTect Embedded Geoscience Copilot"),
+                    .child("SeisTect Agent-First Geoscience Copilot"),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(9.5))
                     .text_color(c(TEXT_SECONDARY))
                     .child(format!(
-                        "Backend: {} · {} external MCP servers configured.",
+                        "{data_badge}\nBackend: {}",
                         match self.agent_chat.config.active_backend {
                             BackendKind::NativeRust =>
                                 format!("Native Rust ({})", self.agent_chat.config.model),
                             BackendKind::AcpHarness =>
                                 format!("ACP ({})", self.agent_chat.config.acp_preset.label()),
                         },
-                        self.agent_chat
-                            .config
-                            .mcp_servers
-                            .iter()
-                            .filter(|s| s.enabled)
-                            .count()
                     )),
             );
 
@@ -3498,7 +4100,7 @@ impl SeisWorkstation {
                     .border_1()
                     .border_color(c(0xf59e0b))
                     .cursor_pointer()
-                    .text_size(px(10.))
+                    .text_size(px(9.5))
                     .text_color(c(0xfbbf24))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3508,33 +4110,155 @@ impl SeisWorkstation {
                             cx.notify();
                         }),
                     )
-                    .child("No API key detected — click Settings to enter a key, point at Ollama, or switch to OpenCode / Pi ACP."),
+                    .child("Configure AI Backend (API key, Ollama, or OpenCode/Pi/Claude ACP) in Settings — or use the offline fallback below."),
             );
         }
 
-        for (id, prompt) in starters {
-            box_el = box_el.child(
+        box_el = box_el
+            .child(
                 div()
-                    .id(id)
+                    .text_size(px(8.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(0xc4b5fd))
+                    .child("1-CLICK AUTONOMOUS AI MISSIONS (VISUAL RECON → ADAPTIVE PLAN → VERIFY)"),
+            )
+            .child(
+                div()
+                    .id("chat-mission-whole-vol")
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(c(0x1f163b))
+                    .hover(|s| s.bg(c(0x2d1f57)))
+                    .border_1()
+                    .border_color(c(0x8b5cf6))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.launch_agent_interpret_mission(
+                                AutoInterpretPreset::WholeVolumeAll,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(c(0xe9d5ff))
+                            .child("✦ 1-Click AI Whole-Volume Interpretation"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.8))
+                            .text_color(c(0xc4b5fd))
+                            .child("Agent visually inspects seismic & wells, selects tailored attributes, interprets surfaces/faults/channels/traps, critiques visually & builds Story + 2D Map"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(target_btn(
+                        "chat-mission-surf",
+                        "◫",
+                        "AI Surfaces",
+                        "Horizons, unconf & well ties",
+                        ACCENT_HORIZON,
+                        AutoInterpretPreset::SurfacesOnly,
+                    ))
+                    .child(target_btn(
+                        "chat-mission-flt",
+                        "⚡",
+                        "AI 3D Faults",
+                        "Adaptive fault attrs & cutoffs",
+                        ACCENT_FAULT,
+                        AutoInterpretPreset::FaultsOnly,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(target_btn(
+                        "chat-mission-chan",
+                        "〰",
+                        "AI Channels",
+                        "Sweetness, k_neg, RGB & thalweg",
+                        0x22d3ee,
+                        AutoInterpretPreset::ChannelsOnly,
+                    ))
+                    .child(target_btn(
+                        "chat-mission-attrs",
+                        "◈",
+                        "AI Attributes",
+                        "QC-gated attrs & spectral RGB",
+                        ACCENT_BLUE,
+                        AutoInterpretPreset::AttributesSuiteOnly,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(target_btn(
+                        "chat-mission-traps",
+                        "◎",
+                        "AI Traps/DHI",
+                        "Closures & DHI falsification",
+                        0xf59e0b,
+                        AutoInterpretPreset::TrapsAndDhiOnly,
+                    ))
+                    .child(target_btn(
+                        "chat-mission-rgt",
+                        "▤",
+                        "AI RGT/Wheeler",
+                        "Flattening & stratal slices",
+                        0x34d399,
+                        AutoInterpretPreset::RgtWheelerOnly,
+                    )),
+            )
+            .child(
+                div()
+                    .id("chat-offline-fallback")
                     .px(px(8.))
-                    .py(px(6.))
+                    .py(px(5.))
                     .rounded(px(6.))
-                    .bg(c(BG_CONTROL))
+                    .bg(c(0x0c1320))
                     .hover(|s| s.bg(c(BG_HOVER)))
                     .border_1()
                     .border_color(c(BORDER_SUBTLE))
                     .cursor_pointer()
-                    .text_size(px(10.5))
-                    .text_color(c(TEXT_PRIMARY))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(9.))
+                    .text_color(c(TEXT_MUTED))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.submit_agent_chat_prompt(prompt.to_string(), window, cx);
+                        cx.listener(|this, _, window, cx| {
+                            this.run_deterministic_pipeline_preset(
+                                AutoInterpretPreset::WholeVolumeAll,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
                         }),
                     )
-                    .child(format!("▸ {prompt}")),
+                    .child("⚙ Offline Deterministic Pipeline (No LLM)")
+                    .child("Fast Batch →"),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("Tip: Type / for AI commands (/interpret, /channels, /faults, /surfaces, /rgt, /verify, /memory, /fast) or Ctrl+Click any 2D view to pin coordinates."),
             );
-        }
 
         box_el.into_any_element()
     }
@@ -4539,7 +5263,6 @@ impl SeisWorkstation {
     fn render_chat_composer(&self, cx: &mut Context<Self>) -> AnyElement {
         let streaming = self.agent_chat.is_streaming;
         let read_only = self.agent_read_only;
-        let has_slash_cmds = !self.agent_chat.available_commands.is_empty();
         let ctx_chip = format!(
             "{} · IL {} XL {} Z {}",
             self.volumes.active().meta.name, self.il_idx, self.xl_idx, self.z_idx
@@ -4584,8 +5307,44 @@ impl SeisWorkstation {
         }
 
         let mut controls = div().flex().items_center().gap(px(4.));
-        if has_slash_cmds {
-            controls = controls.child(
+        controls = controls
+            .child(
+                div()
+                    .id("chat-missions-toggle")
+                    .px(px(5.5))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if self.agent_chat.missions_strip_open {
+                        c(0x3b1f6b)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if self.agent_chat.missions_strip_open {
+                        c(0xa78bfa)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if self.agent_chat.missions_strip_open {
+                        c(0xe9d5ff)
+                    } else {
+                        c(0xc4b5fd)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.agent_chat.missions_strip_open =
+                                !this.agent_chat.missions_strip_open;
+                            cx.notify();
+                        }),
+                    )
+                    .child("✦ Missions"),
+            )
+            .child(
                 div()
                     .id("chat-slash-toggle")
                     .px(px(5.))
@@ -4614,7 +5373,6 @@ impl SeisWorkstation {
                     )
                     .child("/"),
             );
-        }
         controls = controls
             .child(
                 div()
@@ -4842,69 +5600,303 @@ impl SeisWorkstation {
             composer = composer.child(mrow);
         }
 
-        // Dynamic Context-Aware Quick-Action Chips adapting to live canvas state
-        if !streaming {
-            let mut quick_chips: Vec<(String, String)> = Vec::new();
-            if let Some(poly) = self.polygons.get(self.active_polygon)
-                && poly.vertices.len() >= 3
-            {
-                quick_chips.push((
-                    format!("✦ Extend '{}'", poly.name),
-                    format!(
-                        "Use polygon \"{}\" (index={}) as ROI mask: run seismic_structure_scan to extract its 3D body, register it as a geological structure, and spotlight it on the canvas.",
-                        poly.name, self.active_polygon
-                    ),
-                ));
-                quick_chips.push((
-                    format!("✦ Horizon in '{}'", poly.name),
-                    format!(
-                        "Interpret the primary horizon inside polygon \"{}\" (index={}) using grid interpolation and verify continuity.",
-                        poly.name, self.active_polygon
-                    ),
-                ));
-            } else if !self.structures.is_empty() {
-                quick_chips.push((
-                    "✦ Synthesize Structures".into(),
-                    "Synthesize all interpreted geological structures from seismic, highlight key trap/DHI relationships on the canvas, and summarize conclusions.".into(),
-                ));
-                quick_chips.push((
-                    "✦ Scan Bright Spots / Salt".into(),
-                    "Compute coherence/envelope if needed and run seismic_structure_scan for unmapped salt diapirs, faults, or gas shows, registering & spotlighting new structures.".into(),
-                ));
-            } else {
-                quick_chips.push((
-                    "✦ Interpret Seismic Structures".into(),
-                    "Interpret faults, salt diapirs, gas shows, and horizons directly from the seismic volume, register them as GeologicalStructures, and spotlight them on the canvas.".into(),
-                ));
-                quick_chips.push((
-                    "✦ Spectrum QC & RGB".into(),
-                    "Run spectrum QC on the active seismic volume and configure a balanced GSD RGB blend.".into(),
-                ));
-            }
-
-            let mut chip_row = div().flex().flex_wrap().gap(px(4.));
-            for (qi, (lbl, prompt)) in quick_chips.into_iter().enumerate() {
-                chip_row = chip_row.child(
+        // Always-available collapsible Agent-First 1-Click AI Missions Strip
+        if self.agent_chat.missions_strip_open {
+            use crate::state::AutoInterpretPreset;
+            let presets: [(&'static str, &'static str, u32, AutoInterpretPreset); 7] = [
+                ("cm-all", "✦ AI Whole Vol", 0xa78bfa, AutoInterpretPreset::WholeVolumeAll),
+                ("cm-surf", "◫ AI Surfaces", ACCENT_HORIZON, AutoInterpretPreset::SurfacesOnly),
+                ("cm-flt", "⚡ AI Faults", ACCENT_FAULT, AutoInterpretPreset::FaultsOnly),
+                ("cm-chan", "〰 AI Channels", 0x22d3ee, AutoInterpretPreset::ChannelsOnly),
+                ("cm-attr", "◈ AI Attrs", ACCENT_BLUE, AutoInterpretPreset::AttributesSuiteOnly),
+                ("cm-trap", "◎ AI Traps/DHI", 0xf59e0b, AutoInterpretPreset::TrapsAndDhiOnly),
+                ("cm-rgt", "▤ AI RGT", 0x34d399, AutoInterpretPreset::RgtWheelerOnly),
+            ];
+            let mut mstrip = div()
+                .p(px(5.))
+                .rounded(px(6.))
+                .bg(c(0x120f24))
+                .border_1()
+                .border_color(c(0x5b21b6))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.));
+            for (id, lbl, accent, preset) in presets {
+                mstrip = mstrip.child(
                     div()
-                        .id(("chat-ctx-chip", qi))
+                        .id(id)
                         .px(px(6.))
-                        .py(px(2.))
+                        .py(px(2.5))
                         .rounded(px(4.))
-                        .bg(c(0x131b29))
-                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                        .bg(rgba((accent << 8) | 0x22))
+                        .hover(|s| s.bg(c(BG_HOVER)))
                         .border_1()
-                        .border_color(c(0x26354d))
+                        .border_color(rgba((accent << 8) | 0x77))
                         .cursor_pointer()
-                        .text_size(px(8.5))
-                        .text_color(c(0x93c5fd))
+                        .text_size(px(8.8))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
-                                this.submit_agent_chat_prompt(prompt.clone(), window, cx);
+                                this.agent_chat.missions_strip_open = false;
+                                this.launch_agent_interpret_mission(preset, window, cx);
+                                cx.notify();
                             }),
                         )
                         .child(lbl),
                 );
+            }
+            composer = composer.child(mstrip);
+        }
+
+        // Dynamic Context-Aware Quick-Action Chips adapting to live canvas state
+        if !streaming {
+            let mut chip_row = div().flex().flex_wrap().gap(px(4.));
+            let first_gridded_hor = self
+                .horizons
+                .iter()
+                .position(|h| h.is_gridded_surface());
+            let has_channels = self
+                .structures
+                .iter()
+                .any(|s| s.kind.eq_ignore_ascii_case("Channel"));
+
+            if let Some(poly) = self.polygons.get(self.active_polygon)
+                && poly.vertices.len() >= 3
+            {
+                let p_name = poly.name.clone();
+                let p_idx = self.active_polygon;
+                let prompt_ext = format!(
+                    "Use polygon \"{p_name}\" (index={p_idx}) as ROI mask: run seismic_structure_scan to extract its 3D body, register it as a geological structure, and spotlight it on the canvas."
+                );
+                let prompt_hor = format!(
+                    "Interpret the primary horizon inside polygon \"{p_name}\" (index={p_idx}) using grid interpolation and verify continuity."
+                );
+                chip_row = chip_row
+                    .child(
+                        div()
+                            .id("chat-ctx-chip-0")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x131b29))
+                            .hover(|s| s.bg(c(ACCENT_BLUE)))
+                            .border_1()
+                            .border_color(c(0x26354d))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0x93c5fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.submit_agent_chat_prompt(prompt_ext.clone(), window, cx);
+                                }),
+                            )
+                            .child(format!("✦ Extend '{p_name}'")),
+                    )
+                    .child(
+                        div()
+                            .id("chat-ctx-chip-1")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x131b29))
+                            .hover(|s| s.bg(c(ACCENT_BLUE)))
+                            .border_1()
+                            .border_color(c(0x26354d))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0x93c5fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.submit_agent_chat_prompt(prompt_hor.clone(), window, cx);
+                                }),
+                            )
+                            .child(format!("✦ Horizon in '{p_name}'")),
+                    );
+            } else if !self.structures.is_empty() {
+                chip_row = chip_row.child(
+                    div()
+                        .id("chat-ctx-chip-critique")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(c(0x1b1530))
+                        .hover(|s| s.bg(c(0x7c3aed)))
+                        .border_1()
+                        .border_color(c(0x5b21b6))
+                        .cursor_pointer()
+                        .text_size(px(8.5))
+                        .text_color(c(0xddd6fe))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.submit_agent_chat_prompt(
+                                    "Run `seistect_verify_framework` and render visual probes (`seistect_render_visual_probe`) across our interpreted structures. Critique faults, horizons, channels, and DHIs, confirm verified ones, and update the 5-chapter GeologicalStory.".into(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child("✦ AI Critique & Story"),
+                );
+                if let Some(h_idx) = first_gridded_hor {
+                    chip_row = chip_row.child(
+                        div()
+                            .id("chat-ctx-chip-2dmap")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x0f2537))
+                            .hover(|s| s.bg(c(0x0284c7)))
+                            .border_1()
+                            .border_color(c(0x38bdf8))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0xbae6fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.add_surface_map_tab(Some(h_idx));
+                                    cx.notify();
+                                }),
+                            )
+                            .child("◫ Open 2D Surface Map"),
+                    );
+                }
+                if has_channels {
+                    chip_row = chip_row.child(
+                        div()
+                            .id("chat-ctx-chip-chan-spot")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x0d2b30))
+                            .hover(|s| s.bg(c(0x0891b2)))
+                            .border_1()
+                            .border_color(c(0x22d3ee))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0xa5f3fc))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spotlight_category(Some("Channel".to_string()));
+                                    cx.notify();
+                                }),
+                            )
+                            .child("〰 Spotlight Channels"),
+                    );
+                } else {
+                    chip_row = chip_row.child(
+                        div()
+                            .id("chat-ctx-chip-run-chan")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x0d2b30))
+                            .hover(|s| s.bg(c(0x0891b2)))
+                            .border_1()
+                            .border_color(c(0x22d3ee))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0xa5f3fc))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.launch_agent_interpret_mission(
+                                        crate::state::AutoInterpretPreset::ChannelsOnly,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child("〰 AI 3D Channels"),
+                    );
+                }
+            } else {
+                chip_row = chip_row
+                    .child(
+                        div()
+                            .id("chat-ctx-chip-whole")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x1f163b))
+                            .hover(|s| s.bg(c(0x7c3aed)))
+                            .border_1()
+                            .border_color(c(0x8b5cf6))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(0xe9d5ff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.launch_agent_interpret_mission(
+                                        crate::state::AutoInterpretPreset::WholeVolumeAll,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✦ 1-Click AI Whole Volume"),
+                    )
+                    .child(
+                        div()
+                            .id("chat-ctx-chip-chan")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x0d2b30))
+                            .hover(|s| s.bg(c(0x0891b2)))
+                            .border_1()
+                            .border_color(c(0x22d3ee))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0xa5f3fc))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.launch_agent_interpret_mission(
+                                        crate::state::AutoInterpretPreset::ChannelsOnly,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child("〰 AI 3D Channels"),
+                    )
+                    .child(
+                        div()
+                            .id("chat-ctx-chip-rgb")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(c(0x131b29))
+                            .hover(|s| s.bg(c(ACCENT_BLUE)))
+                            .border_1()
+                            .border_color(c(0x26354d))
+                            .cursor_pointer()
+                            .text_size(px(8.5))
+                            .text_color(c(0x93c5fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_agent_chat_prompt(
+                                        "Run spectrum QC on the active seismic volume and configure a balanced GSD RGB blend.".into(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("✦ Spectrum QC & RGB"),
+                    );
             }
             composer = composer.child(chip_row);
         }
@@ -5028,6 +6020,71 @@ impl SeisWorkstation {
 
         composer.into_any_element()
     }
+}
+
+fn builtin_geoscience_slash_commands() -> Vec<SlashCommandInfo> {
+    vec![
+        SlashCommandInfo {
+            name: "interpret".into(),
+            description: "Agent-first autonomous AI interpretation (all|surfaces|faults|channels|attrs|traps|rgt)".into(),
+            input_hint: Some("[all|surfaces|faults|channels|attrs|traps|rgt]".into()),
+        },
+        SlashCommandInfo {
+            name: "channels".into(),
+            description: "AI 3D channel & geomorphology mission (spectrum, Sweetness, k_neg, RGB, thalwegs)".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "surfaces".into(),
+            description: "AI stratigraphic surfaces, unconformities, well ties & 2D Surface Map".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "faults".into(),
+            description: "AI 3D fault framework, adaptive fault attributes & heave cutoffs".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "attributes".into(),
+            description: "AI adaptive attribute strategy, QC gating & non-harmonic spectral RGB".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "rgt".into(),
+            description: "AI 3D flattening, Multi-Horizon RGT & Wheeler chronostratigraphy".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "verify".into(),
+            description: "AI visual probe & Framework Oracle critique across interpreted structures".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "story".into(),
+            description: "Author or refine the 5-chapter interactive Geological Story Tour".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "memory".into(),
+            description: "List or save a durable project geological memory fact".into(),
+            input_hint: Some("<fact>".into()),
+        },
+        SlashCommandInfo {
+            name: "fast".into(),
+            description: "Offline deterministic Rust/Mojo pipeline without LLM (all|surfaces|faults|channels|attrs)".into(),
+            input_hint: Some("[all|surfaces|faults|channels|attrs]".into()),
+        },
+        SlashCommandInfo {
+            name: "report".into(),
+            description: "Export HTML + Markdown Geological Report with screenshots".into(),
+            input_hint: None,
+        },
+        SlashCommandInfo {
+            name: "clear".into(),
+            description: "Start a fresh Agent Chat conversation".into(),
+            input_hint: None,
+        },
+    ]
 }
 
 fn tool_kind_badge(kind: Option<&str>, source: &str) -> (&'static str, u32) {

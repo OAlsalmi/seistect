@@ -1397,8 +1397,76 @@ impl SeisWorkstation {
                 cx.notify();
                 return;
             }
+            AgentCommand::DetectChannels {
+                sigma_threshold,
+                min_voxels,
+                max_channels,
+                min_aspect_ratio,
+                persist_attributes,
+            } => {
+                let s = self.volume.survey().clone();
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        s.n_il().saturating_sub(1),
+                        s.n_xl().saturating_sub(1),
+                        s.n_z().saturating_sub(1),
+                    ],
+                );
+                self.set_agent_canvas_activity(
+                    "detect_channels",
+                    format!("{actor} · Extracting 3D channels (Sweetness + Curvature)…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let mut params = seis_ops::ParamMap::new();
+                if let Some(v) = sigma_threshold {
+                    params.insert("sigma_threshold", seis_ops::ParamValue::Float(*v));
+                }
+                if let Some(v) = min_voxels {
+                    params.insert("min_voxels", seis_ops::ParamValue::Int(*v as i64));
+                }
+                if let Some(v) = max_channels {
+                    params.insert("max_channels", seis_ops::ParamValue::Int(*v as i64));
+                }
+                if let Some(v) = min_aspect_ratio {
+                    params.insert("min_aspect_ratio", seis_ops::ParamValue::Float(*v));
+                }
+                if let Some(v) = persist_attributes {
+                    params.insert("persist_attributes", seis_ops::ParamValue::Bool(*v));
+                }
+                let req = seis_runtime::OperatorRequest::new("seis.detect.extract_channels")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "detect_channels".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Extract 3D Channels")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("Channel extraction rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
             AgentCommand::InterpretFullSurvey {
+                include_attributes,
+                include_surfaces,
+                include_faults,
+                include_channels,
+                include_salt_dhi,
+                include_closures,
                 max_faults,
+                max_horizons,
+                max_channels,
                 max_bodies,
                 max_closures,
             } => {
@@ -1413,14 +1481,38 @@ impl SeisWorkstation {
                 );
                 self.set_agent_canvas_activity(
                     "interpret_full_survey",
-                    format!("{actor} · Running Oracle-Gated Full Survey Interpretation…"),
+                    format!("{actor} · Running Whole-Volume Interpretation Pipeline…"),
                     None,
                     Some(full_roi),
                     true,
                 );
                 let mut params = seis_ops::ParamMap::new();
+                if let Some(v) = include_attributes {
+                    params.insert("include_attributes", seis_ops::ParamValue::Bool(*v));
+                }
+                if let Some(v) = include_surfaces {
+                    params.insert("include_surfaces", seis_ops::ParamValue::Bool(*v));
+                }
+                if let Some(v) = include_faults {
+                    params.insert("include_faults", seis_ops::ParamValue::Bool(*v));
+                }
+                if let Some(v) = include_channels {
+                    params.insert("include_channels", seis_ops::ParamValue::Bool(*v));
+                }
+                if let Some(v) = include_salt_dhi {
+                    params.insert("include_salt_dhi", seis_ops::ParamValue::Bool(*v));
+                }
+                if let Some(v) = include_closures {
+                    params.insert("include_closures", seis_ops::ParamValue::Bool(*v));
+                }
                 if let Some(mf) = max_faults {
                     params.insert("max_faults", seis_ops::ParamValue::Int(*mf as i64));
+                }
+                if let Some(mh) = max_horizons {
+                    params.insert("max_horizons", seis_ops::ParamValue::Int(*mh as i64));
+                }
+                if let Some(mch) = max_channels {
+                    params.insert("max_channels", seis_ops::ParamValue::Int(*mch as i64));
                 }
                 if let Some(mb) = max_bodies {
                     params.insert("max_salts", seis_ops::ParamValue::Int(*mb as i64));
@@ -1441,7 +1533,7 @@ impl SeisWorkstation {
                     req,
                     origin,
                     Some((req_id, call.reply_tx)),
-                    Some(format!("[{actor}] Full Survey Interpretation")),
+                    Some(format!("[{actor}] Whole-Volume Interpretation")),
                     cx,
                 ) {
                     self.agent_activity = None;

@@ -743,10 +743,41 @@ pub enum AgentCommand {
         min_voxels: Option<usize>,
         max_bodies: Option<usize>,
     },
-    /// Autonomous end-to-end "Interpret Full Survey" pipeline (Spectrum QC -> GST Dip/Coherence ->
-    /// Faults + Salt Diapirs + Gas DHIs + Horizon Closures -> Geological Synthesis).
+    /// Falsification-gated 3D fluvial / submarine channel & incised-valley detector (Sweetness +
+    /// Most-Negative Curvature + Coherence) emitting 3D geobodies, thalweg centerlines, sinuosity & GRV.
+    DetectChannels {
+        #[serde(default)]
+        sigma_threshold: Option<f32>,
+        #[serde(default)]
+        min_voxels: Option<usize>,
+        #[serde(default)]
+        max_channels: Option<usize>,
+        #[serde(default)]
+        min_aspect_ratio: Option<f32>,
+        #[serde(default)]
+        persist_attributes: Option<bool>,
+    },
+    /// Autonomous end-to-end "Interpret Full Survey" pipeline (Spectrum QC -> Attributes ->
+    /// Faults + Stratigraphic Surfaces + 3D Channels + Salt Diapirs + Gas DHIs + Closures +
+    /// Well-Top Auto-Tie -> Geological Synthesis & Story).
     InterpretFullSurvey {
+        #[serde(default)]
+        include_attributes: Option<bool>,
+        #[serde(default)]
+        include_surfaces: Option<bool>,
+        #[serde(default)]
+        include_faults: Option<bool>,
+        #[serde(default)]
+        include_channels: Option<bool>,
+        #[serde(default)]
+        include_salt_dhi: Option<bool>,
+        #[serde(default)]
+        include_closures: Option<bool>,
         max_faults: Option<usize>,
+        #[serde(default)]
+        max_horizons: Option<usize>,
+        #[serde(default)]
+        max_channels: Option<usize>,
         max_bodies: Option<usize>,
         max_closures: Option<usize>,
     },
@@ -909,6 +940,7 @@ impl AgentCommand {
             | Self::ExtractFaults { .. }
             | Self::FindClosures { .. }
             | Self::DetectSaltAndDhi { .. }
+            | Self::DetectChannels { .. }
             | Self::InterpretFullSurvey { .. }
             | Self::RunOperator { .. } => SafetyTier::InterpretationEdit,
         }
@@ -981,6 +1013,7 @@ impl AgentCommand {
             Self::ExtractFaults { .. } => "extract_faults",
             Self::FindClosures { .. } => "find_closures",
             Self::DetectSaltAndDhi { .. } => "detect_salt_and_dhi",
+            Self::DetectChannels { .. } => "detect_channels",
             Self::InterpretFullSurvey { .. } => "interpret_full_survey",
             Self::GridHorizon { .. } => "grid_horizon",
             Self::ComputeFaultHorizonCutoffs { .. } => "fault_horizon_cutoffs",
@@ -5038,8 +5071,127 @@ impl<'a> DomainViewMut<'a> {
                 })
             }
 
+            AgentCommand::DetectChannels {
+                sigma_threshold,
+                min_voxels,
+                max_channels,
+                min_aspect_ratio,
+                persist_attributes,
+            } => {
+                let catalog = seis_runtime::build_default_catalog(None);
+                let mut params_json = serde_json::Map::new();
+                if let Some(v) = sigma_threshold {
+                    params_json.insert("sigma_threshold".into(), json!(v));
+                }
+                if let Some(v) = min_voxels {
+                    params_json.insert("min_voxels".into(), json!(v));
+                }
+                if let Some(v) = max_channels {
+                    params_json.insert("max_channels".into(), json!(v));
+                }
+                if let Some(v) = min_aspect_ratio {
+                    params_json.insert("min_aspect_ratio".into(), json!(v));
+                }
+                if let Some(v) = persist_attributes {
+                    params_json.insert("persist_attributes".into(), json!(v));
+                }
+                let params_val = serde_json::Value::Object(params_json);
+                let req = build_operator_request_from_json(
+                    &catalog,
+                    "seis.detect.extract_channels",
+                    None,
+                    Some(&params_val),
+                    None,
+                    false,
+                    None,
+                )?;
+                let op = catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                )
+                .with_structures(self.structures.clone())
+                .with_point_sets(self.point_sets.clone());
+                op.validate(&req, &ws).map_err(|e| e.to_string())?;
+                let ctx = seis_ops::ExecContext::default();
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+
+                let before = self.snapshot();
+                for out in delta.upsert_volumes.drain(..) {
+                    self.volumes.upsert(
+                        out.name,
+                        out.role,
+                        out.storage_label,
+                        out.provenance,
+                        out.store,
+                    );
+                    flags.volumes_changed = true;
+                }
+                for poly in delta.upsert_polygons.drain(..) {
+                    if let Some(slot) = self
+                        .polygons
+                        .iter_mut()
+                        .find(|p| p.name.eq_ignore_ascii_case(&poly.name))
+                    {
+                        *slot = poly;
+                    } else {
+                        self.polygons.push(poly);
+                    }
+                    flags.interp_changed = true;
+                }
+                for gb in delta.upsert_geobodies.drain(..) {
+                    if let Some(slot) = self
+                        .geobodies
+                        .iter_mut()
+                        .find(|g| g.name.eq_ignore_ascii_case(&gb.name))
+                    {
+                        *slot = gb;
+                    } else {
+                        self.geobodies.push(gb);
+                    }
+                    flags.geobodies_changed = true;
+                }
+                for st in delta.upsert_structures.drain(..) {
+                    if let Some(slot) = self
+                        .structures
+                        .iter_mut()
+                        .find(|s| s.id == st.id || s.name.eq_ignore_ascii_case(&st.name))
+                    {
+                        *slot = st;
+                    } else {
+                        self.structures.push(st);
+                    }
+                    flags.structures_changed = true;
+                }
+                self.undo.push("Extract 3D Channels", None, before);
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.record_provenance(
+                    actor,
+                    "detect_channels",
+                    delta.provenance_summary.clone(),
+                    ms,
+                );
+                delta.report_json
+            }
+
             AgentCommand::InterpretFullSurvey {
+                include_attributes,
+                include_surfaces,
+                include_faults,
+                include_channels,
+                include_salt_dhi,
+                include_closures,
                 max_faults,
+                max_horizons,
+                max_channels,
                 max_bodies,
                 max_closures,
             } => {
@@ -5048,8 +5200,32 @@ impl<'a> DomainViewMut<'a> {
                 // Desktop UI share one consistent geological interpretation engine.
                 let catalog = seis_runtime::build_default_catalog(None);
                 let mut params_json = serde_json::Map::new();
+                if let Some(v) = include_attributes {
+                    params_json.insert("include_attributes".into(), json!(v));
+                }
+                if let Some(v) = include_surfaces {
+                    params_json.insert("include_surfaces".into(), json!(v));
+                }
+                if let Some(v) = include_faults {
+                    params_json.insert("include_faults".into(), json!(v));
+                }
+                if let Some(v) = include_channels {
+                    params_json.insert("include_channels".into(), json!(v));
+                }
+                if let Some(v) = include_salt_dhi {
+                    params_json.insert("include_salt_dhi".into(), json!(v));
+                }
+                if let Some(v) = include_closures {
+                    params_json.insert("include_closures".into(), json!(v));
+                }
                 if let Some(mf) = max_faults {
                     params_json.insert("max_faults".into(), json!(mf));
+                }
+                if let Some(mh) = max_horizons {
+                    params_json.insert("max_horizons".into(), json!(mh));
+                }
+                if let Some(mch) = max_channels {
+                    params_json.insert("max_channels".into(), json!(mch));
                 }
                 if let Some(mb) = max_bodies {
                     params_json.insert("max_salts".into(), json!(mb));

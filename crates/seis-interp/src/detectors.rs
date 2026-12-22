@@ -2497,6 +2497,694 @@ pub fn detect_gas_dhi_anomalies_gated(
     results
 }
 
+/// Configuration for falsification-gated 3D seismic Channel & Incised-Valley detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelDetectParams {
+    /// Lateral per-Z-slice z-score threshold on the composite Sweetness / Curvature channel score.
+    pub sigma_threshold: f32,
+    /// Minimum 6-connected 3D voxel count for a candidate channel geobody.
+    pub min_voxels: usize,
+    /// Maximum number of ranked channel systems to emit.
+    pub max_channels: usize,
+    /// Minimum 2D planform PCA major/minor axis ratio (rejects equant blobs / bright spots).
+    pub min_aspect_ratio: f32,
+    /// Maximum planform survey area fraction (rejects regional stratigraphic sheet reflectors).
+    pub max_area_fraction: f32,
+    /// Maximum vertical span fraction of the survey (rejects steep vertical faults/chimneys).
+    pub max_z_fraction: f32,
+    /// Minimum ratio of horizontal length (bins) to vertical thickness (samples).
+    pub min_lateral_to_z_ratio: f32,
+    pub start_geobody_id: usize,
+    pub start_structure_id: usize,
+}
+
+impl Default for ChannelDetectParams {
+    fn default() -> Self {
+        Self {
+            sigma_threshold: 1.65,
+            min_voxels: 24,
+            max_channels: 4,
+            min_aspect_ratio: 1.8,
+            max_area_fraction: 0.35,
+            max_z_fraction: 0.32,
+            min_lateral_to_z_ratio: 1.5,
+            start_geobody_id: 0,
+            start_structure_id: 1,
+        }
+    }
+}
+
+/// Multi-attribute inputs for 3D fluvial / submarine channel & incised-valley detection.
+#[derive(Clone, Copy)]
+pub struct ChannelDetectInputs<'a> {
+    /// Raw or conditioned 3D seismic amplitude volume (required for mute gating & fallback envelope).
+    pub seismic: &'a VolumeBrick,
+    /// Optional Sweetness cube (`Envelope / sqrt(|InstFreq|)`; Hart 2008 classic channel attribute).
+    pub sweetness: Option<&'a VolumeBrick>,
+    /// Optional Structure-Tensor Coherence cube (`0..1`, enhances channel-margin contrast).
+    pub coherence: Option<&'a VolumeBrick>,
+    /// Optional Most-Negative 3D Principal Curvature (`k_neg`, negative in concave channel thalwegs).
+    pub curvature_neg: Option<&'a VolumeBrick>,
+    /// Existing 3D geobodies (e.g. Salt Diapirs) to exclude from channel extraction.
+    pub exclude_geobodies: &'a [Geobody3D],
+}
+
+impl<'a> ChannelDetectInputs<'a> {
+    pub fn new(seismic: &'a VolumeBrick) -> Self {
+        Self {
+            seismic,
+            sweetness: None,
+            coherence: None,
+            curvature_neg: None,
+            exclude_geobodies: &[],
+        }
+    }
+}
+
+/// Falsification-gated 3D **Channel & Incised-Valley** detector combining:
+/// 1. Per-Z-level laterally normalized Sweetness (or local RMS envelope) to highlight sand-filled
+///    channels while rejecting regional flat sheet reflectors and vertical attenuation bias,
+/// 2. Optional Most-Negative 3D Curvature (`k_neg < 0`) to reinforce concave channel thalwegs,
+/// 3. Optional Coherence margin contrast along channel banks, and
+/// 4. Strict morphometric falsification gates (thin stratigraphic Z profile, elongated 2D PCA
+///    planform, localized survey footprint) plus ordered 3D thalweg centerline & sinuosity extraction.
+///
+/// Returns `(Geobody3D, centerline Polygon3D, GeologicalStructure)` per verified channel system.
+pub fn detect_channels(
+    inputs: &ChannelDetectInputs<'_>,
+    survey: &SurvInfo,
+    params: &ChannelDetectParams,
+) -> Vec<(Geobody3D, Polygon3D, GeologicalStructure)> {
+    let raw = inputs.seismic;
+    let (n_il, n_xl, n_z) = (raw.layout.n_il, raw.layout.n_xl, raw.layout.n_z);
+    let total = n_il * n_xl * n_z;
+    if total == 0 || params.max_channels == 0 || n_il < 4 || n_xl < 4 || n_z < 4 {
+        return Vec::new();
+    }
+    let idx3 = |i: usize, x: usize, z: usize| -> usize { (i * n_xl + x) * n_z + z };
+
+    // 1. Live RMS & dead/mute guard (prevents water-column / bottom-mute edges masquerading as channels)
+    let mut ss = 0.0f64;
+    let mut live_cnt = 0usize;
+    for &v in &raw.data {
+        if v.is_finite() && v.abs() > 1e-6 {
+            ss += (v as f64) * (v as f64);
+            live_cnt += 1;
+        }
+    }
+    if live_cnt == 0 {
+        return Vec::new();
+    }
+    let rms = (ss / live_cnt as f64).sqrt().max(1e-5) as f32;
+    let mute_floor = 0.03 * rms;
+
+    let has_sweet = inputs
+        .sweetness
+        .is_some_and(|b| b.layout.n_il == n_il && b.layout.n_xl == n_xl && b.layout.n_z == n_z);
+    let has_coh = inputs
+        .coherence
+        .is_some_and(|b| b.layout.n_il == n_il && b.layout.n_xl == n_xl && b.layout.n_z == n_z);
+    let has_kneg = inputs
+        .curvature_neg
+        .is_some_and(|b| b.layout.n_il == n_il && b.layout.n_xl == n_xl && b.layout.n_z == n_z);
+
+    let mut energy = vec![0.0f32; total];
+    let mut raw_mute = vec![false; total];
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                let z0 = z.saturating_sub(2);
+                let z1 = (z + 2).min(n_z - 1);
+                let mut sq = 0.0f32;
+                let mut c = 0.0f32;
+                for nz in z0..=z1 {
+                    let v = raw.data[idx3(il, xl, nz)];
+                    if v.is_finite() {
+                        sq += v * v;
+                        c += 1.0;
+                    }
+                }
+                let loc_env = (sq / c.max(1.0)).sqrt();
+                let id = idx3(il, xl, z);
+                if loc_env < mute_floor {
+                    raw_mute[id] = true;
+                }
+                energy[id] = if let Some(sw) = inputs.sweetness
+                    && has_sweet
+                {
+                    let sv = sw.data[id];
+                    if sv.is_finite() { sv.max(0.0) } else { 0.0 }
+                } else {
+                    loc_env
+                };
+            }
+        }
+    }
+
+    // Dilate mute mask vertically (±3) and mask out excluded geobodies (e.g. Salt Diapirs)
+    let mut masked = raw_mute.clone();
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in 0..n_z {
+                if raw_mute[idx3(il, xl, z)] {
+                    let z0 = z.saturating_sub(3);
+                    let z1 = (z + 3).min(n_z - 1);
+                    for nz in z0..=z1 {
+                        masked[idx3(il, xl, nz)] = true;
+                    }
+                }
+            }
+        }
+    }
+    for gb in inputs.exclude_geobodies {
+        for &[gi, gx, gz] in &gb.voxels {
+            let (gi, gx, gz) = (gi as usize, gx as usize, gz as usize);
+            if gi < n_il && gx < n_xl && gz < n_z {
+                masked[idx3(gi, gx, gz)] = true;
+            }
+        }
+    }
+
+    // 2. Per-Z-level lateral z-score normalization (eliminates depth gain & flat regional sheets!)
+    let mut score = vec![0.0f32; total];
+    let mut slice_bg_mean = vec![0.0f32; n_z];
+    let mut slice_bg_std = vec![1.0f32; n_z];
+
+    for z in 0..n_z {
+        let mut s_e = 0.0f64;
+        let mut s_k = 0.0f64;
+        let mut cnt = 0usize;
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let id = idx3(il, xl, z);
+                if masked[id] {
+                    continue;
+                }
+                s_e += energy[id] as f64;
+                if let Some(kn) = inputs.curvature_neg
+                    && has_kneg
+                {
+                    let kv = kn.data[id];
+                    if kv.is_finite() {
+                        s_k += (-kv).max(0.0) as f64;
+                    }
+                }
+                cnt += 1;
+            }
+        }
+        if cnt < 16 {
+            continue;
+        }
+        let mean_e = (s_e / cnt as f64) as f32;
+        let mean_k = (s_k / cnt as f64) as f32;
+        let mut var_e = 0.0f64;
+        let mut var_k = 0.0f64;
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let id = idx3(il, xl, z);
+                if masked[id] {
+                    continue;
+                }
+                let de = energy[id] - mean_e;
+                var_e += (de as f64) * (de as f64);
+                if let Some(kn) = inputs.curvature_neg
+                    && has_kneg
+                {
+                    let kv = kn.data[id];
+                    if kv.is_finite() {
+                        let dk = (-kv).max(0.0) - mean_k;
+                        var_k += (dk as f64) * (dk as f64);
+                    }
+                }
+            }
+        }
+        let std_e = (var_e / cnt as f64).sqrt() as f32;
+        let std_k = (var_k / cnt as f64).sqrt() as f32;
+        slice_bg_mean[z] = mean_e;
+        slice_bg_std[z] = std_e.max(1e-5);
+
+        // If a Z slice is laterally uniform (regional flat bed!), std_e is tiny relative to mean_e
+        // -> zero lateral anomaly score so flat regional reflectors NEVER trigger as channels!
+        let min_meaningful_std = (mean_e * 0.08).max(1e-4);
+        let valid_energy_contrast = std_e >= min_meaningful_std;
+        let valid_curv_contrast = has_kneg && std_k >= 1e-4;
+        if !valid_energy_contrast && !valid_curv_contrast {
+            continue;
+        }
+
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let id = idx3(il, xl, z);
+                if masked[id] {
+                    continue;
+                }
+                let ze = if valid_energy_contrast {
+                    ((energy[id] - mean_e) / std_e).max(0.0)
+                } else {
+                    0.0
+                };
+                let zk = if valid_curv_contrast
+                    && let Some(kn) = inputs.curvature_neg
+                {
+                    let kv = kn.data[id];
+                    if kv.is_finite() {
+                        (((-kv).max(0.0) - mean_k) / std_k).max(0.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                // Subtle lateral coherence margin contrast bonus when coherence is available
+                let coh_edge = if let Some(coh) = inputs.coherence
+                    && has_coh
+                {
+                    let c_here = coh.data[id].clamp(0.0, 1.0);
+                    let mut min_nb = c_here;
+                    for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                        let ni = il as isize + di;
+                        let nx = xl as isize + dx;
+                        if ni >= 0 && ni < n_il as isize && nx >= 0 && nx < n_xl as isize {
+                            min_nb = min_nb.min(coh.data[idx3(ni as usize, nx as usize, z)].clamp(0.0, 1.0));
+                        }
+                    }
+                    // High internal contrast near low-coherence channel bank
+                    ((1.0 - min_nb) * 0.35).clamp(0.0, 0.35)
+                } else {
+                    0.0
+                };
+
+                let base = if valid_energy_contrast && valid_curv_contrast {
+                    (0.72 * ze + 0.28 * zk).max(0.88 * ze)
+                } else if valid_energy_contrast {
+                    ze
+                } else {
+                    zk * 0.85
+                };
+                score[id] = if base > 0.5 { base + coh_edge } else { base };
+            }
+        }
+    }
+
+    // 3. Extract 6-connected 3D components above sigma_threshold and apply channel morphometric oracles
+    let thr = params.sigma_threshold.max(1.1);
+    let min_vox = params.min_voxels.max(12);
+    let min_z_guard = if n_z > 20 { 2 } else { 1 };
+    let area_total = (n_il * n_xl) as f32;
+    let bin_il = survey.inline_bin_size.max(1.0);
+    let bin_xl = survey.crossline_bin_size.max(1.0);
+    let dz_m = match survey.z_domain {
+        ZDomain::DepthMeters => survey.z.step as f64,
+        ZDomain::DepthFeet => (survey.z.step as f64) * 0.3048,
+        ZDomain::TimeMs => survey.z.step as f64,
+    };
+    let voxel_vol_m3 = (bin_il as f64) * (bin_xl as f64) * dz_m;
+
+    let mut visited = vec![false; total];
+    let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+
+    struct ChannelCandidate {
+        voxels: Vec<[u32; 3]>,
+        bbox_min: [usize; 3],
+        bbox_max: [usize; 3],
+        centroid: [f32; 3],
+        peak_score: f32,
+        mean_score: f32,
+        snr: f32,
+        grv_m3: f64,
+        centerline: Vec<[f32; 3]>,
+        aspect_ratio: f32,
+        sinuosity: f32,
+        length_m: f32,
+        width_m: f32,
+        thickness_phys: f32,
+        azimuth_deg: f32,
+        rank_score: f32,
+    }
+    let mut candidates: Vec<ChannelCandidate> = Vec::new();
+
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            for z in min_z_guard..n_z.saturating_sub(min_z_guard) {
+                let sid = idx3(il, xl, z);
+                if visited[sid] || masked[sid] || score[sid] < thr {
+                    continue;
+                }
+                visited[sid] = true;
+                queue.clear();
+                queue.push_back((il, xl, z));
+
+                let mut voxels: Vec<[u32; 3]> = Vec::new();
+                let mut bmin = [il, xl, z];
+                let mut bmax = [il, xl, z];
+                let mut sum_i = 0.0f64;
+                let mut sum_x = 0.0f64;
+                let mut sum_z = 0.0f64;
+                let mut sum_sc = 0.0f64;
+                let mut sum_snr = 0.0f64;
+                let mut peak_sc = 0.0f32;
+
+                while let Some((ci, cx, cz)) = queue.pop_front() {
+                    let cid = idx3(ci, cx, cz);
+                    let sc = score[cid];
+                    voxels.push([ci as u32, cx as u32, cz as u32]);
+                    bmin[0] = bmin[0].min(ci);
+                    bmin[1] = bmin[1].min(cx);
+                    bmin[2] = bmin[2].min(cz);
+                    bmax[0] = bmax[0].max(ci);
+                    bmax[1] = bmax[1].max(cx);
+                    bmax[2] = bmax[2].max(cz);
+                    sum_i += ci as f64;
+                    sum_x += cx as f64;
+                    sum_z += cz as f64;
+                    sum_sc += sc as f64;
+                    let bg = slice_bg_mean[cz].max(1e-5);
+                    sum_snr += (energy[cid] / bg) as f64;
+                    if sc > peak_sc {
+                        peak_sc = sc;
+                    }
+
+                    for (di, dx, dz) in [
+                        (-1isize, 0isize, 0isize),
+                        (1, 0, 0),
+                        (0, -1, 0),
+                        (0, 1, 0),
+                        (0, 0, -1),
+                        (0, 0, 1),
+                    ] {
+                        let ni = ci as isize + di;
+                        let nx = cx as isize + dx;
+                        let nz = cz as isize + dz;
+                        if ni >= 0
+                            && ni < n_il as isize
+                            && nx >= 0
+                            && nx < n_xl as isize
+                            && nz >= min_z_guard as isize
+                            && nz < (n_z.saturating_sub(min_z_guard)) as isize
+                        {
+                            let nid = idx3(ni as usize, nx as usize, nz as usize);
+                            if !visited[nid] && !masked[nid] && score[nid] >= thr {
+                                visited[nid] = true;
+                                queue.push_back((ni as usize, nx as usize, nz as usize));
+                            }
+                        }
+                    }
+                }
+
+                if voxels.len() < min_vox {
+                    continue;
+                }
+
+                // Gate A: Vertical thickness (reject deep vertical chimneys, diapirs, or fault planes)
+                let z_span = bmax[2] - bmin[2] + 1;
+                let max_z_allowed = ((n_z as f32) * params.max_z_fraction).max(8.0);
+                if (z_span as f32) > max_z_allowed {
+                    continue;
+                }
+
+                // Aggregate 2D planform footprint cells `(il, xl)` with score-weighted mean Z
+                let mut cell_map: std::collections::HashMap<(usize, usize), (f64, f64)> =
+                    std::collections::HashMap::new();
+                for &[vi, vx, vz] in &voxels {
+                    let w = score[idx3(vi as usize, vx as usize, vz as usize)].max(0.1) as f64;
+                    let entry = cell_map.entry((vi as usize, vx as usize)).or_insert((0.0, 0.0));
+                    entry.0 += (vz as f64) * w;
+                    entry.1 += w;
+                }
+                let footprint_cnt = cell_map.len();
+                if footprint_cnt < 10 {
+                    continue;
+                }
+
+                // Gate B: Localized footprint (reject survey-wide sheet beds!)
+                let area_frac = footprint_cnt as f32 / area_total.max(1.0);
+                if area_frac > params.max_area_fraction {
+                    continue;
+                }
+
+                // Gate C: 2D PCA elongation on physical planform `(x_m, y_m)`
+                let mut mx = 0.0f64;
+                let mut my = 0.0f64;
+                for &(ci, cx) in cell_map.keys() {
+                    mx += (ci as f64) * (bin_il as f64);
+                    my += (cx as f64) * (bin_xl as f64);
+                }
+                mx /= footprint_cnt as f64;
+                my /= footprint_cnt as f64;
+
+                let mut cxx = 0.0f64;
+                let mut cxy = 0.0f64;
+                let mut cyy = 0.0f64;
+                for &(ci, cx) in cell_map.keys() {
+                    let dx = (ci as f64) * (bin_il as f64) - mx;
+                    let dy = (cx as f64) * (bin_xl as f64) - my;
+                    cxx += dx * dx;
+                    cxy += dx * dy;
+                    cyy += dy * dy;
+                }
+                cxx /= footprint_cnt as f64;
+                cxy /= footprint_cnt as f64;
+                cyy /= footprint_cnt as f64;
+
+                let trace = cxx + cyy;
+                let disc = ((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy).sqrt();
+                let lam1 = (0.5 * (trace + disc)).max(1e-4);
+                let lam2 = (0.5 * (trace - disc)).max(1e-4);
+                let aspect_ratio = (lam1 / lam2).sqrt() as f32;
+                if aspect_ratio < params.min_aspect_ratio {
+                    continue;
+                }
+
+                // Principal axis unit vector `(vx, vy)` in physical meters
+                let (ev_x, ev_y) = if cxy.abs() > 1e-8 {
+                    let vx = lam1 - cyy;
+                    let vy = cxy;
+                    let norm = (vx * vx + vy * vy).sqrt().max(1e-8);
+                    (vx / norm, vy / norm)
+                } else if cxx >= cyy {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                };
+
+                // Project footprint onto principal axis `u` to measure span & trace meandering centerline
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut projected: Vec<(f64, usize, usize, f32, f64)> =
+                    Vec::with_capacity(footprint_cnt);
+                for (&(ci, cx), &(z_sum_w, w_sum)) in &cell_map {
+                    let px_m = (ci as f64) * (bin_il as f64) - mx;
+                    let py_m = (cx as f64) * (bin_xl as f64) - my;
+                    let u = px_m * ev_x + py_m * ev_y;
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    let z_mean = (z_sum_w / w_sum.max(1e-6)) as f32;
+                    projected.push((u, ci, cx, z_mean, w_sum));
+                }
+                let major_span_m = (u_max - u_min) as f32;
+                let avg_bin_m = 0.5 * (bin_il + bin_xl);
+                let major_span_bins = major_span_m / avg_bin_m.max(1.0);
+                // Gate D: Thin stratigraphic ribbon vs vertical thickness
+                if major_span_bins / (z_span as f32) < params.min_lateral_to_z_ratio {
+                    continue;
+                }
+
+                // Trace ordered 3D thalweg centerline by binning along `u`
+                let n_bins = ((major_span_bins / 1.5).round() as usize).clamp(5, 36);
+                let bin_w = ((u_max - u_min) / (n_bins as f64)).max(1e-5);
+                let mut bins: Vec<(f64, f64, f64, f64)> = vec![(0.0, 0.0, 0.0, 0.0); n_bins];
+                for &(u, ci, cx, zm, w) in &projected {
+                    let b = (((u - u_min) / bin_w).floor() as usize).min(n_bins - 1);
+                    bins[b].0 += (ci as f64) * w;
+                    bins[b].1 += (cx as f64) * w;
+                    bins[b].2 += (zm as f64) * w;
+                    bins[b].3 += w;
+                }
+                let centerline: Vec<[f32; 3]> = bins
+                    .into_iter()
+                    .filter(|b| b.3 > 0.0)
+                    .map(|(si, sx, sz, sw)| [(si / sw) as f32, (sx / sw) as f32, (sz / sw) as f32])
+                    .collect();
+                if centerline.len() < 3 {
+                    continue;
+                }
+
+                let mut path_len_m = 0.0f32;
+                for w in centerline.windows(2) {
+                    let di = (w[1][0] - w[0][0]) * bin_il;
+                    let dx = (w[1][1] - w[0][1]) * bin_xl;
+                    path_len_m += (di * di + dx * dx).sqrt();
+                }
+                let p_first = centerline[0];
+                let p_last = *centerline.last().unwrap();
+                let straight_len_m = (((p_last[0] - p_first[0]) * bin_il).powi(2)
+                    + ((p_last[1] - p_first[1]) * bin_xl).powi(2))
+                .sqrt()
+                .max(avg_bin_m);
+                let sinuosity = (path_len_m / straight_len_m).clamp(1.0, 4.0);
+                let area_m2 = (footprint_cnt as f32) * bin_il * bin_xl;
+                let width_m = (area_m2 / path_len_m.max(avg_bin_m)).max(avg_bin_m);
+                let thickness_phys = (z_span as f32) * survey.z.step;
+                let mut azimuth_deg = (ev_y.atan2(ev_x).to_degrees() as f32).rem_euclid(180.0);
+                if !azimuth_deg.is_finite() {
+                    azimuth_deg = 0.0;
+                }
+
+                let cnt_f = voxels.len() as f64;
+                let mean_sc = (sum_sc / cnt_f) as f32;
+                let mean_snr = (sum_snr / cnt_f) as f32;
+                let rank_score = (aspect_ratio.min(8.0) * 0.35
+                    + mean_sc.min(6.0) * 0.40
+                    + (sinuosity - 1.0).min(1.5) * 0.25)
+                    * (voxels.len() as f32).ln().max(1.0);
+
+                candidates.push(ChannelCandidate {
+                    grv_m3: cnt_f * voxel_vol_m3,
+                    centroid: [
+                        (sum_i / cnt_f) as f32,
+                        (sum_x / cnt_f) as f32,
+                        (sum_z / cnt_f) as f32,
+                    ],
+                    voxels,
+                    bbox_min: bmin,
+                    bbox_max: bmax,
+                    peak_score: peak_sc,
+                    mean_score: mean_sc,
+                    snr: mean_snr,
+                    centerline,
+                    aspect_ratio,
+                    sinuosity,
+                    length_m: path_len_m.max(straight_len_m),
+                    width_m,
+                    thickness_phys,
+                    azimuth_deg,
+                    rank_score,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+    candidates.truncate(params.max_channels);
+
+    let chan_palette: [[f32; 4]; 4] = [
+        [0.04, 0.78, 0.88, 0.90], // bright cyan
+        [0.16, 0.86, 0.68, 0.90], // teal emerald
+        [0.24, 0.64, 0.98, 0.90], // sky azure
+        [0.45, 0.88, 0.42, 0.90], // channel green
+    ];
+    let z_unit = survey.z_domain.unit_label();
+    let basis_lbl = match (has_sweet, has_kneg) {
+        (true, true) => "Sweetness + Most-Neg Curvature",
+        (true, false) => "Sweetness",
+        (false, true) => "RMS Envelope + Most-Neg Curvature",
+        (false, false) => "RMS Envelope",
+    };
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for (ci, c) in candidates.into_iter().enumerate() {
+        let col = chan_palette[ci % chan_palette.len()];
+        let gb_id = params.start_geobody_id + ci;
+        let st_id = params.start_structure_id + ci;
+        let ch_name = format!("Channel-{}", ci + 1);
+        let gb_name = format!("{ch_name} Body");
+        let poly_name = format!("{ch_name} Thalweg");
+
+        let gb = Geobody3D {
+            id: gb_id,
+            name: gb_name.clone(),
+            color: col,
+            visible: true,
+            voxels: c.voxels,
+            bbox_min: c.bbox_min,
+            bbox_max: c.bbox_max,
+            centroid_grid: c.centroid,
+            peak_value: c.peak_score,
+            mean_value: c.mean_score,
+            snr: c.snr,
+            gross_rock_volume_m3: c.grv_m3,
+            provenance: "detect_channels".into(),
+        };
+
+        let mut poly = Polygon3D::new(poly_name.clone(), "Channel", col);
+        poly.closed = false;
+        poly.filled = false;
+        poly.vertices = c.centerline;
+
+        let focus = [
+            c.centroid[0].round().max(0.0) as usize,
+            c.centroid[1].round().max(0.0) as usize,
+            c.centroid[2].round().max(0.0) as usize,
+        ];
+        let z_phys = survey.z.start + c.centroid[2] * survey.z.step;
+        let geom_class = if c.sinuosity >= 1.25 {
+            "Meandering fluvial/turbidite channel"
+        } else if c.aspect_ratio >= 3.2 {
+            "Elongated straight-to-low-sinuosity channel / incised valley"
+        } else {
+            "Channelized depositional belt"
+        };
+
+        let mut st = GeologicalStructure::new(st_id, ch_name, "Channel", focus);
+        st.color = col;
+        st.status = StructureStatus::Proposed;
+        st.render_mode = StructureRenderMode::Solid;
+        st.confidence = (0.50
+            + (c.aspect_ratio - 1.5).clamp(0.0, 3.0) * 0.08
+            + (c.mean_score - 1.5).clamp(0.0, 3.0) * 0.06
+            + (c.sinuosity - 1.0).clamp(0.0, 0.8) * 0.08)
+            .clamp(0.45, 0.92);
+        st.summary = format!(
+            "{geom_class} at Z≈{z_phys:.0} {z_unit}: length {:.0} m, width {:.0} m, thickness {:.1} {z_unit}, sinuosity {:.2}, PCA aspect {:.1}:1, trend {:.0}°, GRV {:.2}M m³ ({basis_lbl}).",
+            c.length_m,
+            c.width_m,
+            c.thickness_phys,
+            c.sinuosity,
+            c.aspect_ratio,
+            c.azimuth_deg,
+            c.grv_m3 / 1e6
+        );
+        st.conclusion = format!(
+            "Localized thin elongated anomaly passing channel morphometry oracle (aspect {:.1}:1, sinuosity {:.2}, peak {:.1}σ); verify on stratal/horizon slices and spectral RGB blend.",
+            c.aspect_ratio, c.sinuosity, c.peak_score
+        );
+        st.members = vec![
+            GeometryRef::Geobody(gb_name),
+            GeometryRef::Polygon(poly_name),
+            GeometryRef::RoiBox {
+                min: c.bbox_min,
+                max: c.bbox_max,
+            },
+        ];
+        st.evidence = vec![
+            EvidenceItem::oracle(
+                "Channel Morphometry Oracle",
+                format!(
+                    "Length {:.0} m · Width {:.0} m · Sinuosity {:.2} · Aspect {:.1}:1 · Z-thickness {:.1} {z_unit}",
+                    c.length_m, c.width_m, c.sinuosity, c.aspect_ratio, c.thickness_phys
+                ),
+                Some(c.aspect_ratio),
+                true,
+            ),
+            EvidenceItem::detector(
+                basis_lbl,
+                format!(
+                    "Mean lateral z-score {:.2}σ (peak {:.2}σ), contrast {:.2}x slice background, {} voxels",
+                    c.mean_score,
+                    c.peak_score,
+                    c.snr,
+                    gb.voxels.len()
+                ),
+                Some(c.mean_score),
+            ),
+        ];
+        st.provenance = "detect_channels".into();
+        out.push((gb, poly, st));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2694,6 +3382,67 @@ mod tests {
             res[0].1.summary.contains("ms·km²"),
             "TimeMs closure must report honest time-volume units: {}",
             res[0].1.summary
+        );
+    }
+
+    #[test]
+    fn detect_channels_recovers_meandering_sand_channel_and_rejects_flat_sheet_bed() {
+        let survey = test_survey(36, 36, 36);
+        let mut raw = VolumeBrick::zeros(36, 36, 36);
+        let mut sweet = VolumeBrick::zeros(36, 36, 36);
+        // Layered background + strong survey-wide flat sheet at z = 8..9 (MUST be rejected!)
+        for il in 0..36 {
+            for xl in 0..36 {
+                for z in 0..36 {
+                    let mut v = (z as f32 * 0.65).sin() * 0.4;
+                    let mut sw = 0.35 + 0.05 * ((il + xl) % 3) as f32;
+                    if z == 8 || z == 9 {
+                        v += 2.8;
+                        sw = 3.2; // uniform sheet across whole survey!
+                    }
+                    raw.set(il, xl, z, v);
+                    sweet.set(il, xl, z, sw);
+                }
+            }
+        }
+        // Carve a meandering sand channel across IL 3..33 at Z = 20..22
+        for il in 3..33 {
+            let xl_center = 18.0 + 5.0 * ((il as f32 - 3.0) * 0.22).sin();
+            for xl in 0..36 {
+                if (xl as f32 - xl_center).abs() <= 1.6 {
+                    for z in 20..=22 {
+                        raw.set(il, xl, z, -2.5);
+                        sweet.set(il, xl, z, 4.5);
+                    }
+                }
+            }
+        }
+        // Also inject a tiny equant circular blob at IL 6..9, XL 6..9, Z 14..15 (aspect ~1.0, rejected!)
+        for il in 6..=9 {
+            for xl in 6..=9 {
+                for z in 14..=15 {
+                    sweet.set(il, xl, z, 4.2);
+                }
+            }
+        }
+
+        let mut inputs = ChannelDetectInputs::new(&raw);
+        inputs.sweetness = Some(&sweet);
+        let found = detect_channels(&inputs, &survey, &ChannelDetectParams::default());
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly 1 meandering channel (sheet bed & equant blob rejected), got {:?}",
+            found.iter().map(|(_, _, s)| &s.summary).collect::<Vec<_>>()
+        );
+        let (gb, poly, st) = &found[0];
+        assert_eq!(st.kind, "Channel");
+        assert!(gb.voxels.len() >= 40);
+        assert!(poly.vertices.len() >= 6 && !poly.closed);
+        assert!(
+            st.focus_grid[2] >= 19 && st.focus_grid[2] <= 23,
+            "channel centroid should be at Z~21, got {:?}",
+            st.focus_grid
         );
     }
 }

@@ -526,6 +526,7 @@ impl Render for SeisWorkstation {
                     || this.new_window_menu_open
                     || this.project_menu_open
                     || this.display_menu_open
+                    || this.auto_interp_menu_open
                 {
                     if key == "escape" {
                         if this.tree_context_menu.is_some() {
@@ -540,6 +541,8 @@ impl Render for SeisWorkstation {
                             this.project_menu_open = false;
                         } else if this.display_menu_open {
                             this.display_menu_open = false;
+                        } else if this.auto_interp_menu_open {
+                            this.auto_interp_menu_open = false;
                         }
                         cx.notify();
                     }
@@ -830,6 +833,9 @@ impl Render for SeisWorkstation {
             }
             if self.project_menu_open {
                 root = root.child(self.render_project_menu_popover(cx));
+            }
+            if self.auto_interp_menu_open {
+                root = root.child(self.render_auto_interpret_menu_popover(cx));
             }
             if self.display_menu_open {
                 root = root.child(self.render_display_menu_popover(cx));

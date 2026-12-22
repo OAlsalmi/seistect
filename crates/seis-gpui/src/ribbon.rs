@@ -139,6 +139,7 @@ impl SeisWorkstation {
                     cx.stop_propagation();
                     this.project_menu_open = !this.project_menu_open;
                     this.display_menu_open = false;
+                    this.auto_interp_menu_open = false;
                     this.new_window_menu_open = false;
                     this.palette_menu_open = false;
                     cx.notify();
@@ -284,10 +285,117 @@ impl SeisWorkstation {
             .into_any_element()
         };
 
+        // Prominent Agent-First 1-Click Whole-Volume AI Interpret split button (`✦ AI Interpret | ▾`)
+        let running_interp = self
+            .job_manager
+            .footer_summary()
+            .filter(|(rec, _)| rec.operator_id.as_str() == "seis.detect.full_survey_pipeline");
+        let ai_busy = self.agent_chat.is_streaming;
+        let interp_lbl = if ai_busy {
+            "AI Working…".to_string()
+        } else if let Some((ref rec, _)) = running_interp {
+            if let Some(pct) = rec.percent_u32() {
+                format!("Engine {pct}%")
+            } else {
+                "Engine…".to_string()
+            }
+        } else {
+            "AI Interpret".to_string()
+        };
+        let auto_interp_split = div()
+            .h(px(26.))
+            .rounded(px(6.))
+            .flex_shrink_0()
+            .bg(if ai_busy {
+                c(0x2e1065)
+            } else if running_interp.is_some() {
+                c(0x064e3b)
+            } else if self.has_loaded_volume {
+                c(0x1f163b)
+            } else {
+                c(BG_CONTROL)
+            })
+            .border_1()
+            .border_color(if self.auto_interp_menu_open || ai_busy {
+                c(0xa78bfa)
+            } else if running_interp.is_some() {
+                c(0x34d399)
+            } else if self.has_loaded_volume {
+                c(0x6d28d9)
+            } else {
+                c(BORDER_SUBTLE)
+            })
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("hdr-auto-interp-go")
+                    .h_full()
+                    .px(px(8.))
+                    .hover(|st| st.bg(c(0x4c1d95)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if self.has_loaded_volume {
+                        c(0xe9d5ff)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.launch_agent_interpret_mission(
+                                crate::state::AutoInterpretPreset::WholeVolumeAll,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child("✦")
+                    .child(interp_lbl),
+            )
+            .child(div().w(px(1.)).h(px(14.)).bg(c(0x5b21b6)))
+            .child(
+                div()
+                    .id("hdr-auto-interp-menu")
+                    .h_full()
+                    .px(px(6.))
+                    .hover(|st| st.bg(c(0x4c1d95)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(px(9.5))
+                    .text_color(if self.has_loaded_volume {
+                        c(0xe9d5ff)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.auto_interp_menu_open = !this.auto_interp_menu_open;
+                            this.project_menu_open = false;
+                            this.display_menu_open = false;
+                            this.new_window_menu_open = false;
+                            this.palette_menu_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child("▾"),
+            );
+
         let center = div()
             .flex()
             .items_center()
             .gap(px(5.))
+            .child(auto_interp_split)
             .child(
                 div()
                     .id("hdr-cmd-palette")
@@ -382,6 +490,7 @@ impl SeisWorkstation {
                     cx.stop_propagation();
                     this.display_menu_open = !this.display_menu_open;
                     this.project_menu_open = false;
+                    this.auto_interp_menu_open = false;
                     cx.notify();
                 })),
             ))

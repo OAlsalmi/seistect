@@ -16,10 +16,10 @@ pub mod structure;
 pub mod well;
 
 pub use detectors::{
-    DhiDetectContext, FaultExtractParams, OrientedFaultExtractResult, OrientedFaultInputs,
-    detect_gas_dhi_anomalies, detect_gas_dhi_anomalies_gated, detect_horizon_closures,
-    detect_horizon_closures_with_faults, detect_salt_diapirs, extract_fault_surfaces,
-    extract_fault_surfaces_oriented,
+    ChannelDetectInputs, ChannelDetectParams, DhiDetectContext, FaultExtractParams,
+    OrientedFaultExtractResult, OrientedFaultInputs, detect_channels, detect_gas_dhi_anomalies,
+    detect_gas_dhi_anomalies_gated, detect_horizon_closures, detect_horizon_closures_with_faults,
+    detect_salt_diapirs, extract_fault_surfaces, extract_fault_surfaces_oriented,
 };
 pub use fault::{
     DynamicFaultBarrier3D, FaultBarrierField, FaultGridMesh, FaultHorizonCutoff, FaultStick,

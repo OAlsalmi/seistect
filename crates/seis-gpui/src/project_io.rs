@@ -1835,6 +1835,7 @@ impl SeisWorkstation {
             self.agent_chat.open = false;
             self.project_menu_open = false;
             self.display_menu_open = false;
+            self.auto_interp_menu_open = false;
             self.new_window_menu_open = false;
             self.palette_menu_open = false;
             self.cmd_palette_open = false;

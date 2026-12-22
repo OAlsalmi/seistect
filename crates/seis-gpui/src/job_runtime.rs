@@ -122,7 +122,7 @@ impl SeisWorkstation {
     pub fn handle_job_event(
         &mut self,
         event: JobEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -158,14 +158,27 @@ impl SeisWorkstation {
             JobEvent::Finished { id, origin, result } => {
                 match result {
                     Ok(delta) => {
+                        let report_snapshot = delta.report_json.clone();
+                        let summary_snapshot = delta.provenance_summary.clone();
                         self.commit_workspace_delta(delta, origin, id);
+                        if let Some(action) = self.pending_post_job_actions.remove(&id) {
+                            self.handle_post_job_action(
+                                action,
+                                &report_snapshot,
+                                &summary_snapshot,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                     Err(OpError::Cancelled) => {
+                        self.pending_post_job_actions.remove(&id);
                         if matches!(origin, JobOrigin::Agent { .. }) || self.agent_activity.is_some() {
                             self.agent_activity = None;
                             self.dirty_interp = true;
                             self.mark_frame_dirty();
                         }
+                        self.agent_chat.status_line = "Cancelled".to_string();
                         self.push_toast(ToastLevel::Warning, "Background job cancelled");
                         if let Some((req_id, reply_tx)) = self.pending_agent_replies.remove(&id) {
                             let _ = reply_tx
@@ -173,12 +186,14 @@ impl SeisWorkstation {
                         }
                     }
                     Err(err) => {
+                        self.pending_post_job_actions.remove(&id);
                         let msg = err.to_string();
                         if matches!(origin, JobOrigin::Agent { .. }) || self.agent_activity.is_some() {
                             self.agent_activity = None;
                             self.dirty_interp = true;
                             self.mark_frame_dirty();
                         }
+                        self.agent_chat.status_line = "Job failed".to_string();
                         self.push_toast(ToastLevel::Error, format!("Job failed: {msg}"));
                         if let Some((req_id, reply_tx)) = self.pending_agent_replies.remove(&id) {
                             let _ = reply_tx.send(LiveBridgeResponse::err(req_id, msg));
@@ -477,7 +492,11 @@ impl SeisWorkstation {
             self.normalize_all_window_vis();
             if delta.ui_hints.reveal_new_interp_objects
                 && let Some(tab) = self.active_viz_window_mut()
+                && !tab.is_surface_viewer()
             {
+                for v in &mut tab.vis.horizons {
+                    *v = true;
+                }
                 for v in &mut tab.vis.geobodies {
                     *v = true;
                 }

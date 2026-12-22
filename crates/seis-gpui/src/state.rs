@@ -198,6 +198,68 @@ pub enum TreeSearchTarget {
     Group(TreeGroup),
 }
 
+#[derive(Clone, Debug)]
+pub struct AutoInterpretConfig {
+    pub include_attributes: bool,
+    pub include_surfaces: bool,
+    pub include_faults: bool,
+    pub include_channels: bool,
+    pub include_salt_dhi: bool,
+    pub include_closures: bool,
+    pub include_rgt_flatten: bool,
+}
+
+impl Default for AutoInterpretConfig {
+    fn default() -> Self {
+        Self {
+            include_attributes: true,
+            include_surfaces: true,
+            include_faults: true,
+            include_channels: true,
+            include_salt_dhi: true,
+            include_closures: true,
+            include_rgt_flatten: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoInterpretPreset {
+    WholeVolumeAll,
+    SurfacesOnly,
+    FaultsOnly,
+    ChannelsOnly,
+    AttributesSuiteOnly,
+    TrapsAndDhiOnly,
+    RgtWheelerOnly,
+    Custom,
+}
+
+impl AutoInterpretPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WholeVolumeAll => "Whole-Volume AI Interpretation",
+            Self::SurfacesOnly => "AI Surfaces, Unconformities & Well Ties",
+            Self::FaultsOnly => "AI 3D Fault Framework",
+            Self::ChannelsOnly => "AI 3D Channels & Geomorphology",
+            Self::AttributesSuiteOnly => "AI Adaptive Attribute Screening",
+            Self::TrapsAndDhiOnly => "AI Closures, Salt & DHI Audit",
+            Self::RgtWheelerOnly => "AI Flattening, RGT & Wheeler Stratigraphy",
+            Self::Custom => "Custom AI Interpretation Mission",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PostJobAction {
+    /// Post a structured run summary into the Agent Co-Pilot feed and optionally trigger
+    /// an automated AI visual inspection & critique turn immediately after the pipeline finishes.
+    SummarizeInChat {
+        preset_label: String,
+        chain_ai_review: bool,
+    },
+}
+
 /// Compact object-centric Inspector sub-views (replaces the 7 legacy ribbon modules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorView {
@@ -659,6 +721,11 @@ pub struct SeisWorkstation {
     pub cmd_palette_selected: usize,
     pub project_menu_open: bool,
     pub display_menu_open: bool,
+    pub auto_interp_menu_open: bool,
+    pub auto_interp_cfg: AutoInterpretConfig,
+    /// When the user triggers an Agent-First 1-click mission while Read-Only Lock is active or
+    /// no LLM/ACP backend is configured, remember the chosen mission for 1-click resume/fallback.
+    pub pending_agent_mission: Option<AutoInterpretPreset>,
     pub new_window_menu_open: bool,
     pub palette_menu_open: bool,
     pub pick_undo_stack: Vec<PickUndoEntry>,
@@ -694,6 +761,7 @@ pub struct SeisWorkstation {
         seis_runtime::JobId,
         (u64, std::sync::mpsc::SyncSender<seis_agent::LiveBridgeResponse>),
     >,
+    pub pending_post_job_actions: std::collections::HashMap<seis_runtime::JobId, PostJobAction>,
     pub jobs_popover_open: bool,
     /// Optional operator ID currently displayed in the non-intrusive "Learn more (Math & Ref)" popover.
     pub algo_doc_modal_op_id: Option<String>,
@@ -1138,6 +1206,9 @@ impl SeisWorkstation {
             cmd_palette_selected: 0,
             project_menu_open: false,
             display_menu_open: false,
+            auto_interp_menu_open: false,
+            auto_interp_cfg: AutoInterpretConfig::default(),
+            pending_agent_mission: None,
             new_window_menu_open: false,
             palette_menu_open: false,
             pick_undo_stack: Vec::new(),
@@ -1165,6 +1236,7 @@ impl SeisWorkstation {
             op_catalog,
             job_manager,
             pending_agent_replies: std::collections::HashMap::new(),
+            pending_post_job_actions: std::collections::HashMap::new(),
             jobs_popover_open: false,
             algo_doc_modal_op_id: None,
             op_backend_policy: seis_ops::BackendPolicy::AutoFastest,
@@ -4791,17 +4863,298 @@ impl SeisWorkstation {
         }
     }
 
-    /// One-click autonomous "Interpret Full Survey" background pipeline routed through
-    /// `seis.detect.full_survey_pipeline` on the unified [`seis_runtime::JobManager`].
-    pub fn run_full_survey_interpretation_async(
+    /// Returns `true` when an AI Agent backend (ACP harness, configured API key, or local Ollama)
+    /// is ready to orchestrate an Agent-First interpretation mission.
+    pub fn agent_backend_is_ready(&self) -> bool {
+        self.agent_chat.config.active_backend == seis_agent::chat::BackendKind::AcpHarness
+            || !self.agent_chat.config.resolved_api_key().is_empty()
+            || self.agent_chat.config.base_url.contains("localhost")
+            || self.agent_chat.config.base_url.contains("127.0.0.1")
+    }
+
+    /// Build a rich, workspace-grounded **Agent-First Autonomous Mission Brief** so the AI agent
+    /// acts as lead interpreter: inspecting the actual seismic data visually first, forming a
+    /// survey-specific hypothesis and live plan, choosing tailored attributes and operators (never
+    /// blindly firing a fixed recipe), verifying visually + with oracles, and delivering maps/story.
+    pub fn build_agent_interpret_mission_prompt(&self, preset: AutoInterpretPreset) -> String {
+        let s = self.volume.survey();
+        let vol_list: Vec<String> = self
+            .volumes
+            .entries()
+            .iter()
+            .map(|e| format!("{} [{}]", e.meta.name, e.meta.role.short_badge()))
+            .collect();
+        let well_list: Vec<String> = self
+            .wells
+            .iter()
+            .map(|w| {
+                let markers: Vec<&str> = w.markers.iter().map(|m| m.name.as_str()).take(6).collect();
+                if markers.is_empty() {
+                    format!("{} ({} logs)", w.name, w.logs.len())
+                } else {
+                    format!("{} (tops: {})", w.name, markers.join(", "))
+                }
+            })
+            .collect();
+        let hor_list: Vec<&str> = self.horizons.iter().map(|h| h.name.as_str()).take(8).collect();
+        let flt_list: Vec<&str> = self.faults.iter().map(|f| f.name.as_str()).take(8).collect();
+        let poly_list: Vec<&str> = self.polygons.iter().map(|p| p.name.as_str()).take(6).collect();
+        let n_mem = self.geology_memory.entries.len();
+
+        let inventory = format!(
+            "Workspace Data Dossier:\n\
+            - Survey: '{}' ({} IL × {} XL × {} Z, domain: {}, Z {:.1}..{:.1} {})\n\
+            - Volumes ({}): {}\n\
+            - Wells ({}): {}\n\
+            - Existing Horizons ({}): {}\n\
+            - Existing Faults ({}): {}\n\
+            - Existing Polygons ({}): {} · Geobodies: {} · Structures: {} · Geological Memory: {} entries",
+            s.name,
+            s.n_il(),
+            s.n_xl(),
+            s.n_z(),
+            s.z_domain.unit_label(),
+            s.z.start,
+            s.z.stop(),
+            s.z_domain.unit_label(),
+            self.volumes.len(),
+            vol_list.join(", "),
+            self.wells.len(),
+            if well_list.is_empty() { "none".to_string() } else { well_list.join("; ") },
+            self.horizons.len(),
+            if hor_list.is_empty() { "none".to_string() } else { hor_list.join(", ") },
+            self.faults.len(),
+            if flt_list.is_empty() { "none".to_string() } else { flt_list.join(", ") },
+            self.polygons.len(),
+            if poly_list.is_empty() { "none".to_string() } else { poly_list.join(", ") },
+            self.geobodies.len(),
+            self.structures.len(),
+            n_mem
+        );
+
+        let mission_goal = match preset {
+            AutoInterpretPreset::WholeVolumeAll => {
+                "MISSION: Full-Volume Autonomous Geological Interpretation (Attributes, Surfaces, 3D Faults, 3D Channels & Geomorphology, Traps/Closures, Salt/DHI Check, and Well Ties).\n\
+                Analyze ALL available data in the volume, visually inspect the seismic first, choose the exact attributes that illuminate the geology you observe, and interpret every genuine feature (surfaces/unconformities, cross-cutting faults, sinuous channels, closures, and only falsification-verified salt/DHI anomalies)."
+                    .to_string()
+            }
+            AutoInterpretPreset::SurfacesOnly => {
+                "MISSION: Autonomous Stratigraphic Surfaces, Unconformities & Well-Tie Interpretation.\n\
+                Inspect reflector continuity, angular discordances, and any loaded wells/markers first. Compute only the steering/dip/coherence attributes needed (reusing existing ones), detect unconformities first, track & fault-aware grid continuous stratigraphic horizons, verify continuity/crossings (`seistect_verify_horizon` / `seistect_verify_framework`), tie every loaded well (`seistect_verify_well_tie`), and open a styled 2D Surface Map on the primary gridded horizon."
+                    .to_string()
+            }
+            AutoInterpretPreset::FaultsOnly => {
+                "MISSION: Autonomous 3D Structural & Fault Framework Interpretation.\n\
+                Visually inspect seismic dip, noise, and structural offsets first. Decide whether noise conditioning (dip-steered median / SOF) is warranted, compute GST Dip/Coherence and Fault Likelihood (or Ant-Tracking if subtle fractures dominate), extract bedding-separated 3D fault planes (`seistect_extract_faults`), verify every fault cuts bedding (`seistect_verify_framework` + visual probes), compute fault-horizon cutoffs if horizons exist, and archive any false/dipping-bed artifacts."
+                    .to_string()
+            }
+            AutoInterpretPreset::ChannelsOnly => {
+                "MISSION: Autonomous 3D Channel & Seismic Geomorphology Interpretation.\n\
+                Audit the amplitude spectrum (`seistect_run_spectrum_qc`) and inspect Z-slices / stratal slices visually first to identify depositional intervals. Select and compute geomorphology attributes suited to the measured bandwidth (Sweetness, Most-Negative Curvature, Coherence, and non-harmonic GSD Spectral RGB tuned strictly inside the usable frequency band). Extract 3D channels & thalweg centerlines (`seistect_detect_channels`), verify morphometry & sinuosity visually on Z-slice/stratal probes (rejecting flat sheet beds or acquisition footprint), and open an Arbitrary Cross-Section (`seistect_open_arbitrary_line`) or 2D Map across the strongest channel."
+                    .to_string()
+            }
+            AutoInterpretPreset::AttributesSuiteOnly => {
+                "MISSION: Autonomous Adaptive Attribute Strategy & Multi-Attribute Screening.\n\
+                Audit signal bandwidth (`seistect_run_spectrum_qc`) and visually inspect Inline/Crossline/Z-slice probes first. Based on what geological features and SNR you actually observe, select a non-redundant suite of attributes (check redundancy/stability via `seistect_check_attribute_qc_gate`), reuse already-computed volumes, compute only high-value complementary attributes (e.g. conditioning if noisy, GST Dip/Coherence, Sweetness, Curvature, Fault Likelihood, or spectrum-tuned GSD Spectral RGB), visually compare them on probes, and explain which attribute best illuminates each geological element."
+                    .to_string()
+            }
+            AutoInterpretPreset::TrapsAndDhiOnly => {
+                "MISSION: Autonomous Prospect Screening — Structural Closures, Salt & Adversarial DHI Audit.\n\
+                Inspect existing horizons, faults, and amplitudes visually first (auto-interpreting key horizons/faults first ONLY if none exist). Map fault-bounded 3-way/4-way structural closures (`seistect_find_closures`), run falsification-gated Salt & Gas DHI checks (`seistect_detect_salt_and_dhi`), test amplitude conformance to structural contours and flat-spot bedding cross-cutting visually, explicitly state alternative lithologic/tuning hypotheses, and archive any weak/unconfirmed anomalies."
+                    .to_string()
+            }
+            AutoInterpretPreset::RgtWheelerOnly => {
+                "MISSION: Autonomous 3D Flattening, Relative Geologic Time (RGT) & Wheeler Chronostratigraphy.\n\
+                Inspect stratigraphic dipping structure and existing horizons/faults first. Ensure clean key horizons or dip volumes are ready, build Multi-Horizon RGT / Wu & Hale Flattened volumes (`seis.rgt.multi_horizon_rgt` or `seistect_build_horizon_rgt`), verify RGT monotonicity (`seistect_verify_rgt`), inspect Wheeler stratal slices visually to map stratigraphic wedges, onlaps, truncations, and paleogeographic channels, and summarize the depositional history."
+                    .to_string()
+            }
+            AutoInterpretPreset::Custom => {
+                let c = &self.auto_interp_cfg;
+                let mut targets = Vec::new();
+                if c.include_attributes {
+                    targets.push("Adaptive Seismic Attributes & Spectral RGB");
+                }
+                if c.include_surfaces {
+                    targets.push("Stratigraphic Surfaces, Unconformities & Well Ties");
+                }
+                if c.include_faults {
+                    targets.push("Bedding-Separated 3D Faults & Cutoffs");
+                }
+                if c.include_channels {
+                    targets.push("3D Channels, Sweetness/Curvature & Thalwegs");
+                }
+                if c.include_closures {
+                    targets.push("Fault-Aware Structural Closures");
+                }
+                if c.include_salt_dhi {
+                    targets.push("Falsification-Gated Salt & Gas DHI Audit");
+                }
+                if c.include_rgt_flatten {
+                    targets.push("3D Flattening, Multi-Horizon RGT & Wheeler Stratigraphy");
+                }
+                if targets.is_empty() {
+                    targets.push("Workspace Geological Audit & Visual Reconnaissance");
+                }
+                format!(
+                    "MISSION: Custom Agent-First Interpretation focused on: {}.\n\
+                    Inspect the seismic data visually first, reuse existing workspace objects, dynamically select the exact attributes and operators for these target domains, and verify every result visually + with oracles.",
+                    targets.join(" + ")
+                )
+            }
+        };
+
+        format!(
+            "{mission_goal}\n\n\
+            {inventory}\n\n\
+            AGENT-FIRST EXECUTION PROTOCOL (MANDATORY — DO NOT RUN A BLIND FIXED RECIPE):\n\
+            1. **Recon & Visual Inspection First**: Call `seistect_list_workspace`, discover needed tool categories (`seistect_discover_tools`), run `seistect_run_spectrum_qc`, and render initial visual probes (`seistect_render_visual_probe` on mid Inline, Crossline, and Z-slice) so you SEE the actual seismic character, SNR, structural style, and depositional features before choosing algorithms.\n\
+            2. **Publish Live Adaptive Plan**: Call `seistect_update_plan` (or update your plan) with concrete steps tailored to THIS survey — explicitly stating what geology you observed, which existing attributes/horizons/faults/wells you are reusing, and WHY you chose each attribute/parameter.\n\
+            3. **Execute Targeted Attributes & Interpretation**: Run the specific operators & tools suited to the observed geology (reusing already-valid volumes rather than recomputing). Keep all steps quantitative (IL/XL/Z units, Hz, dip/strike, throw, sinuosity, GRV, correlation r).\n\
+            4. **Closed-Loop Visual & Oracle Self-Correction**: After interpreting, run `seistect_verify_framework` / `seistect_verify_horizon` / `seistect_verify_well_tie` AND render annotated visual probes across key features. Critically inspect your own work — fix cycle-skips, refine thresholds, or archive false/ambiguous candidates before confirming.\n\
+            5. **Deliver Interactive Workspace Views, Memory & Story**: Spotlight verified structures (`seistect_highlight_structures`), open a styled 2D Surface Map (`seistect_open_window`) or Arbitrary Cross-Section (`seistect_open_arbitrary_line`) across the key finding, record durable survey conventions/markers/rejections via `seistect_manage_memory`, and update the 5-chapter navigable `GeologicalStory` (`seistect_manage_story`)."
+        )
+    }
+
+    /// Primary **Agent-First 1-Click Interpretation Launcher**: dispatches the embedded AI
+    /// Geoscience Copilot (Native Rust or ACP Harness) as lead orchestrator with live visual recon,
+    /// adaptive attribute selection, closed-loop oracle/visual verification, and interactive plan.
+    ///
+    /// If Read-Only Lock is active or no LLM/ACP backend is configured, opens an actionable guard
+    /// banner inside Agent Chat offering 1-click Unlock / Settings / Offline Deterministic fallback.
+    pub fn launch_agent_interpret_mission(
         &mut self,
+        preset: AutoInterpretPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_loaded_volume {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Import or load a 3D seismic volume before launching AI Interpretation",
+            );
+            return;
+        }
+        self.auto_interp_menu_open = false;
+        self.agent_chat.open = true;
+        self.agent_chat.active_tab = crate::agent_chat::AgentPaneTab::Chat;
+
+        if self.agent_chat.is_streaming {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Agent is already working on a turn — wait for completion or click Stop",
+            );
+            cx.notify();
+            return;
+        }
+
+        if self.agent_read_only || !self.agent_backend_is_ready() {
+            self.pending_agent_mission = Some(preset);
+            if self.agent_read_only {
+                self.push_toast(
+                    ToastLevel::Warning,
+                    "Ask (Read-Only) Lock is active — unlock Live Edit in Agent Chat to launch AI Interpretation",
+                );
+            } else {
+                self.push_toast(
+                    ToastLevel::Warning,
+                    "No AI backend configured — open Settings or run the Offline Deterministic Engine",
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        self.pending_agent_mission = None;
+        if self.agent_chat.pending_images.is_empty() {
+            self.attach_live_viewport_to_chat();
+        }
+        let prompt = self.build_agent_interpret_mission_prompt(preset);
+        self.submit_agent_chat_prompt(prompt, window, cx);
+    }
+
+    /// Secondary **Offline / Deterministic Fast Engine** fallback (zero LLM tokens / works offline):
+    /// runs `seis.detect.full_survey_pipeline` directly on the unified [`seis_runtime::JobManager`].
+    pub fn run_deterministic_pipeline_preset(
+        &mut self,
+        preset: AutoInterpretPreset,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_loaded_volume {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Import or load a 3D seismic volume before running the Offline Engine",
+            );
+            return;
+        }
+        self.auto_interp_menu_open = false;
+        self.pending_agent_mission = None;
+
+        let cfg = match preset {
+            AutoInterpretPreset::WholeVolumeAll | AutoInterpretPreset::RgtWheelerOnly => {
+                AutoInterpretConfig {
+                    include_attributes: true,
+                    include_surfaces: true,
+                    include_faults: true,
+                    include_channels: true,
+                    include_salt_dhi: true,
+                    include_closures: true,
+                    include_rgt_flatten: false,
+                }
+            }
+            AutoInterpretPreset::SurfacesOnly => AutoInterpretConfig {
+                include_attributes: true,
+                include_surfaces: true,
+                include_faults: false,
+                include_channels: false,
+                include_salt_dhi: false,
+                include_closures: false,
+                include_rgt_flatten: false,
+            },
+            AutoInterpretPreset::FaultsOnly => AutoInterpretConfig {
+                include_attributes: true,
+                include_surfaces: false,
+                include_faults: true,
+                include_channels: false,
+                include_salt_dhi: false,
+                include_closures: false,
+                include_rgt_flatten: false,
+            },
+            AutoInterpretPreset::ChannelsOnly => AutoInterpretConfig {
+                include_attributes: true,
+                include_surfaces: false,
+                include_faults: false,
+                include_channels: true,
+                include_salt_dhi: false,
+                include_closures: false,
+                include_rgt_flatten: false,
+            },
+            AutoInterpretPreset::AttributesSuiteOnly => AutoInterpretConfig {
+                include_attributes: true,
+                include_surfaces: false,
+                include_faults: false,
+                include_channels: false,
+                include_salt_dhi: false,
+                include_closures: false,
+                include_rgt_flatten: false,
+            },
+            AutoInterpretPreset::TrapsAndDhiOnly => AutoInterpretConfig {
+                include_attributes: false,
+                include_surfaces: false,
+                include_faults: false,
+                include_channels: false,
+                include_salt_dhi: true,
+                include_closures: true,
+                include_rgt_flatten: false,
+            },
+            AutoInterpretPreset::Custom => self.auto_interp_cfg.clone(),
+        };
+
         let survey = self.volumes.primary_raw().store.survey().clone();
+        let label = format!("Offline Engine · {}", preset.label());
         self.set_agent_canvas_activity(
             "interpret_full_survey",
-            "Auto-interpreting faults, salt, gas DHIs & closures…",
+            format!("Running {label}…"),
             None,
             Some((
                 [0, 0, 0],
@@ -4813,21 +5166,75 @@ impl SeisWorkstation {
             )),
             true,
         );
+        let params = seis_ops::ParamMap::new()
+            .with(
+                "include_attributes",
+                seis_ops::ParamValue::Bool(cfg.include_attributes),
+            )
+            .with(
+                "include_surfaces",
+                seis_ops::ParamValue::Bool(cfg.include_surfaces),
+            )
+            .with(
+                "include_faults",
+                seis_ops::ParamValue::Bool(cfg.include_faults),
+            )
+            .with(
+                "include_channels",
+                seis_ops::ParamValue::Bool(cfg.include_channels),
+            )
+            .with(
+                "include_salt_dhi",
+                seis_ops::ParamValue::Bool(cfg.include_salt_dhi),
+            )
+            .with(
+                "include_closures",
+                seis_ops::ParamValue::Bool(cfg.include_closures),
+            );
         let req = seis_runtime::OperatorRequest::new("seis.detect.full_survey_pipeline")
+            .with_params(params)
             .with_backend_policy(self.op_backend_policy);
-        if let Err(err) = self.submit_operator_job(
+        match self.submit_operator_job(
             req,
             seis_runtime::JobOrigin::UserUi,
             None,
-            Some("Interpret Full Survey (Faults, Salt, Gas, Closures)".into()),
+            Some(label.clone()),
             cx,
         ) {
-            self.agent_activity = None;
-            self.push_toast(
-                ToastLevel::Error,
-                format!("Full-survey interpretation failed: {err}"),
-            );
+            Ok(job_id) => {
+                self.pending_post_job_actions.insert(
+                    job_id,
+                    PostJobAction::SummarizeInChat {
+                        preset_label: label.clone(),
+                        chain_ai_review: false,
+                    },
+                );
+                if !self.agent_chat.open {
+                    self.agent_chat.open = true;
+                }
+                self.agent_chat.status_line = format!("Running {label}…");
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!("Started {label} in background…"),
+                );
+            }
+            Err(err) => {
+                self.agent_activity = None;
+                self.push_toast(
+                    ToastLevel::Error,
+                    format!("Offline engine failed to start: {err}"),
+                );
+            }
         }
+    }
+
+    /// One-click Agent-First whole-volume interpretation launcher.
+    pub fn run_full_survey_interpretation_async(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch_agent_interpret_mission(AutoInterpretPreset::WholeVolumeAll, window, cx);
     }
 
     /// Run structural closure & spill-point detection on all visible horizons via

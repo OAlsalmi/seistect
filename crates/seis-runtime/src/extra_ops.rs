@@ -2,19 +2,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use seis_attrib::{
-    DipConfig, FaultLikelihoodKernel, compute_amplitude_spectrum, compute_structure_tensor_dip,
+    AttributeKind, ComputeBackend, DipConfig, FaultLikelihoodKernel, RustCpuBackend,
+    compute_amplitude_spectrum, compute_curvature_3d, compute_structure_tensor_dip,
 };
 use seis_core::{ColormapPreset, RangeStep, SurvInfo, TrcKeyZSampling, VolumeBrick, ZDomain, ZRange};
 use seis_interp::{
-    AutoStratigraphyConfig, DhiDetectContext, FaultExtractParams, FaultSurface,
-    Geobody3D, GeologicalStructure, GeologicalSynthesis, GeometryRef, Horizon3D, HorizonAttrMode,
-    HorizonTracker, OrientedFaultInputs, PickProvenance, Polygon3D, SeedPoint, StratigraphyInputs,
-    StructureScanMode, StructureScanParams, TrackerConfig, auto_interpret_stratigraphy,
-    compute_isopach, compute_well_tie_oracle, detect_gas_dhi_anomalies_gated,
-    detect_horizon_closures_with_faults, detect_salt_diapirs, extract_fault_surfaces_oriented,
-    extract_geobodies, extract_horizon_attribute, intersect_fault_with_horizon,
-    run_frequency_sweep_forward_model, seismic_structure_scan, verify_horizon_oracle,
-    verify_rgt_oracle_store, verify_stratigraphic_framework_oracle,
+    AutoStratigraphyConfig, ChannelDetectInputs, ChannelDetectParams, DhiDetectContext,
+    FaultExtractParams, FaultSurface, Geobody3D, GeologicalStructure, GeologicalSynthesis,
+    GeometryRef, Horizon3D, HorizonAttrMode, HorizonTracker, OrientedFaultInputs, PickProvenance,
+    Polygon3D, SeedPoint, StratigraphyInputs, StructureScanMode, StructureScanParams,
+    TrackerConfig, auto_interpret_stratigraphy, compute_isopach, compute_well_tie_oracle,
+    detect_channels, detect_gas_dhi_anomalies_gated, detect_horizon_closures_with_faults,
+    detect_salt_diapirs, extract_fault_surfaces_oriented, extract_geobodies,
+    extract_horizon_attribute, intersect_fault_with_horizon, run_frequency_sweep_forward_model,
+    seismic_structure_scan, verify_horizon_oracle, verify_rgt_oracle_store,
+    verify_stratigraphic_framework_oracle,
 };
 use seis_io::{InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
 use seis_ops::{
@@ -2192,6 +2194,210 @@ impl Operator for StructureScanOperator {
 }
 
 // =================================================================================================
+// 14B. 3D Channel & Incised-Valley Detector (`seis.detect.extract_channels`)
+// =================================================================================================
+
+fn compute_sweetness_brick(brick: &VolumeBrick, dt_ms: f32) -> VolumeBrick {
+    RustCpuBackend.compute_brick(brick, &AttributeKind::Sweetness, dt_ms)
+}
+
+fn find_volume_by_name_contains<'a>(
+    ws: &'a WorkspaceReadView,
+    needle: &str,
+) -> Option<&'a seis_io::VolumeEntry> {
+    let n = needle.to_ascii_lowercase();
+    ws.volumes
+        .iter()
+        .rev()
+        .find(|e| e.meta.name.to_ascii_lowercase().contains(&n))
+}
+
+pub struct ExtractChannelsOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl ExtractChannelsOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.detect.extract_channels"),
+                version: 1,
+                name: "Extract 3D Channels & Incised Valleys".into(),
+                category: OperatorCategory::Detection,
+                description: "Detects thin, elongated fluvial/submarine channels from Sweetness, Most-Negative Curvature & Coherence, emitting 3D geobodies, thalweg centerlines, sinuosity & GRV.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
+                outputs: vec![PortSpec {
+                    key: "geobodies".into(),
+                    label: "3D Channels".into(),
+                    kind: PortKind::Geobodies,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::float("sigma_threshold", "Channel Z-Score", 1.65, 1.1, 4.5),
+                    ParamSpec::int("min_voxels", "Min Voxels", 24, 12, 5000),
+                    ParamSpec::int("max_channels", "Max Channels", 4, 1, 16),
+                    ParamSpec::float("min_aspect_ratio", "Min Elongation Ratio", 1.8, 1.2, 6.0),
+                    ParamSpec::bool("persist_attributes", "Save Sweetness Volume", true),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec!["extract_channels".into(), "detect_channels".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for ExtractChannelsOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for ExtractChannelsOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let full_survey = ws.survey.clone();
+
+        let s0 = ctx.scope(0.0, 0.25, "Reading volume & resolving channel attributes");
+        let recon = read_recon_volume(raw.store.as_ref(), &full_survey, 4_200_000, ctx)?;
+        let reuse_full = recon.strides == [1, 1, 1];
+        ctx.check_cancelled()?;
+        s0.finish();
+
+        let s1 = ctx.scope(0.25, 0.65, "Computing Sweetness & curvature channel attributes");
+        let existing_sweet = if reuse_full {
+            find_volume_by_name_contains(ws, "sweetness")
+        } else {
+            None
+        };
+        let (sweet_brick, created_sweet) = if let Some(sv) = existing_sweet {
+            (sv.store.read_brick(TrcKeyZSampling::full(&full_survey)), false)
+        } else {
+            (
+                compute_sweetness_brick(&recon.brick, recon.survey.z.step.max(1.0)),
+                true,
+            )
+        };
+        ctx.check_cancelled()?;
+
+        let coh_brick = if reuse_full {
+            ws.volume_by_role(VolumeRole::StructureCoherence)
+                .map(|e| e.store.read_brick(TrcKeyZSampling::full(&full_survey)))
+        } else {
+            None
+        };
+        let kneg_brick = if reuse_full {
+            if let Some(kv) = find_volume_by_name_contains(ws, "most neg") {
+                Some(kv.store.read_brick(TrcKeyZSampling::full(&full_survey)))
+            } else if let (Some(di), Some(dx)) = (
+                ws.volume_by_role(VolumeRole::DipInline),
+                ws.volume_by_role(VolumeRole::DipCrossline),
+            ) {
+                let samp = TrcKeyZSampling::full(&full_survey);
+                let di_b = di.store.read_brick(samp);
+                let dx_b = dx.store.read_brick(samp);
+                Some(compute_curvature_3d(&di_b, &dx_b, 1, 1).most_negative)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        ctx.check_cancelled()?;
+        s1.finish();
+
+        let s2 = ctx.scope(0.65, 1.0, "Extracting 3D channels & thalweg centerlines");
+        let params = ChannelDetectParams {
+            sigma_threshold: p.get_f32("sigma_threshold", 1.65),
+            min_voxels: p.get_usize("min_voxels", 24),
+            max_channels: p.get_usize("max_channels", 4),
+            min_aspect_ratio: p.get_f32("min_aspect_ratio", 1.8),
+            start_geobody_id: ws.next_geobody_id(),
+            start_structure_id: ws.next_structure_id(),
+            ..Default::default()
+        };
+        let inputs = ChannelDetectInputs {
+            seismic: &recon.brick,
+            sweetness: Some(&sweet_brick),
+            coherence: coh_brick.as_ref(),
+            curvature_neg: kneg_brick.as_ref(),
+            exclude_geobodies: &[],
+        };
+        let found = detect_channels(&inputs, &recon.survey, &params);
+        ctx.check_cancelled()?;
+        s2.finish();
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let n = found.len();
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        if p.get_bool("persist_attributes", true) && reuse_full && created_sweet {
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: "sweetness".into(),
+                name: "Sweetness".into(),
+                role: VolumeRole::Attribute,
+                storage_label: "RAM Attr".into(),
+                provenance: "Channel Extraction".into(),
+                store: Arc::new(InMemoryVolume::new(full_survey.clone(), sweet_brick)),
+                sbrk_path: None,
+                default_colormap: ColormapPreset::Turbo,
+                symmetric: false,
+            });
+        }
+        let mut channel_names = Vec::with_capacity(n);
+        let mut first_focus = None;
+        for (mut gb, mut poly, mut st) in found {
+            lift_geobody_to_full(&mut gb, recon.strides, &full_survey);
+            lift_polygon_to_full(&mut poly, recon.strides, &full_survey);
+            lift_structure_to_full(&mut st, recon.strides, &full_survey);
+            if first_focus.is_none() {
+                first_focus = Some(st.focus_grid);
+            }
+            channel_names.push(st.name.clone());
+            delta.upsert_geobodies.push(gb);
+            delta.upsert_polygons.push(poly);
+            delta.upsert_structures.push(st);
+        }
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!("Extracted {n} 3D channel system(s) ({ms:.0} ms)");
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!("{n} 3D channel(s) extracted")),
+            focus_grid: first_focus,
+            reveal_new_interp_objects: true,
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "channel_count": n,
+            "channel_names": channel_names,
+            "recon_strides": recon.strides,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
 // 15. Full-Survey Autonomous Interpretation Pipeline (`seis.detect.full_survey_pipeline`)
 // =================================================================================================
 
@@ -2204,10 +2410,10 @@ impl FullSurveyAutoPipelineOperator {
         Self {
             descriptor: OperatorDescriptor {
                 id: OperatorId::new("seis.detect.full_survey_pipeline"),
-                version: 1,
+                version: 2,
                 name: "Interpret Full Survey (Auto Pipeline)".into(),
                 category: OperatorCategory::Detection,
-                description: "End-to-end staged pipeline: Spectrum QC -> GST Dip/Coherence -> 3D Fault Surfaces -> Salt Diapirs -> Gas DHIs -> Horizon Closures -> Basin Synthesis.".into(),
+                description: "End-to-end whole-volume pipeline: Spectrum QC -> Attributes (GST Dip/Coherence, Sweetness, Curvature, Fault Likelihood) -> 3D Faults -> Stratigraphic Surfaces -> 3D Channels -> Salt/Gas DHIs -> Closures -> Well Ties -> Basin Synthesis & Story.".into(),
                 safety_tier: SafetyTier::InterpretationEdit,
                 job_class: JobClass::ComputeHeavy,
                 inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
@@ -2221,11 +2427,18 @@ impl FullSurveyAutoPipelineOperator {
                     symmetric: None,
                 }],
                 params: vec![
-                    ParamSpec::int("max_faults", "Max Faults", 6, 1, 20),
-                    ParamSpec::int("max_horizons", "Max Stratigraphic Horizons", 5, 1, 16),
+                    ParamSpec::bool("include_attributes", "Compute & Save Attributes", true),
+                    ParamSpec::bool("include_surfaces", "Interpret Surfaces & Horizons", true),
+                    ParamSpec::bool("include_faults", "Extract 3D Faults", true),
+                    ParamSpec::bool("include_channels", "Extract 3D Channels", true),
+                    ParamSpec::bool("include_salt_dhi", "Check Salt & Gas DHIs", true),
+                    ParamSpec::bool("include_closures", "Map Structural Closures", true),
+                    ParamSpec::int("max_faults", "Max Faults", 6, 0, 20),
+                    ParamSpec::int("max_horizons", "Max Stratigraphic Horizons", 5, 0, 16),
+                    ParamSpec::int("max_channels", "Max 3D Channels", 4, 0, 12),
                     ParamSpec::int("max_salts", "Max Salt Diapirs", 3, 0, 10),
                     ParamSpec::int("max_gas", "Max Gas DHIs", 4, 0, 16),
-                    ParamSpec::int("max_closures", "Max Closures / Horizon", 3, 1, 10),
+                    ParamSpec::int("max_closures", "Max Closures / Horizon", 3, 0, 10),
                 ],
                 execution: ExecutionHint::GlobalVolume,
                 display: DisplayHints::default(),
@@ -2258,20 +2471,37 @@ impl Operator for FullSurveyAutoPipelineOperator {
         let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
         let full_survey = ws.survey.clone();
 
-        // Stage 0: Adaptive Out-of-Core Reconnaissance + Signal & Domain Audit
-        let s0 = ctx.scope(0.0, 0.12, "Stage 0: Signal & Domain Audit");
+        let inc_attrs = p.get_bool("include_attributes", true);
+        let inc_surfaces = p.get_bool("include_surfaces", true);
+        let inc_faults = p.get_bool("include_faults", true);
+        let inc_channels = p.get_bool("include_channels", true);
+        let inc_salt_dhi = p.get_bool("include_salt_dhi", true);
+        let inc_closures = p.get_bool("include_closures", true);
+
+        let max_faults = if inc_faults { p.get_usize("max_faults", 6) } else { 0 };
+        let max_horizons = if inc_surfaces { p.get_usize("max_horizons", 5) } else { 0 };
+        let max_channels = if inc_channels { p.get_usize("max_channels", 4) } else { 0 };
+        let max_salts = if inc_salt_dhi { p.get_usize("max_salts", 3) } else { 0 };
+        let max_gas = if inc_salt_dhi { p.get_usize("max_gas", 4) } else { 0 };
+        let max_closures = if inc_closures { p.get_usize("max_closures", 3) } else { 0 };
+
+        // Stage 0: Adaptive Out-of-Core Reconnaissance + Signal & Data Inventory Audit
+        let s0 = ctx.scope(0.0, 0.10, "Stage 0: Signal & Workspace Data Audit");
         let recon = read_recon_volume(raw.store.as_ref(), &full_survey, 4_200_000, ctx)?;
         let spec = compute_amplitude_spectrum(&recon.brick, recon.survey.z.step.max(1.0));
         ctx.check_cancelled()?;
         s0.finish();
 
-        // Stage 1: Multi-Attribute Structural & Stratigraphic Foundation
-        let s1 = ctx.scope(
-            0.12,
-            0.36,
-            "Stage 1: GST Dip, Coherence, FaultLikelihood & Convergence",
-        );
         let reuse_full = recon.strides == [1, 1, 1];
+        let mut reused_attrs: Vec<String> = Vec::new();
+        let mut computed_attrs: Vec<String> = Vec::new();
+
+        // Stage 1: Multi-Attribute Structural, Stratigraphic & Channel Foundation (Smart Workspace Reuse!)
+        let s1 = ctx.scope(
+            0.10,
+            0.34,
+            "Stage 1: Attributes (GST Dip/Coherence, Sweetness, Curvature & Fault Likelihood)",
+        );
         let (dip_il, dip_xl, dip_mag, coh_brick, new_dip) = if reuse_full
             && let (Some(di), Some(dx), Some(dm), Some(cs)) = (
                 ws.volume_by_role(VolumeRole::DipInline),
@@ -2279,6 +2509,7 @@ impl Operator for FullSurveyAutoPipelineOperator {
                 ws.volume_by_role(VolumeRole::DipMagnitude),
                 ws.volume_by_role(VolumeRole::StructureCoherence),
             ) {
+            reused_attrs.push("GST Dip & Coherence".into());
             let samp = TrcKeyZSampling::full(&full_survey);
             (
                 di.store.read_brick(samp),
@@ -2289,6 +2520,7 @@ impl Operator for FullSurveyAutoPipelineOperator {
             )
         } else {
             let dip = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+            computed_attrs.push("GST Dip & Coherence".into());
             let (di, dx, dm, c) = (
                 dip.dip_il.clone(),
                 dip.dip_xl.clone(),
@@ -2299,64 +2531,171 @@ impl Operator for FullSurveyAutoPipelineOperator {
         };
         ctx.check_cancelled()?;
 
-        let fl_params = ParamMap::new()
-            .with("strike_steps", seis_ops::ParamValue::Int(8))
-            .with("dip_steps", seis_ops::ParamValue::Int(3));
-        let fl_outs = eval_brick_kernel_in_mem(
-            &FaultLikelihoodKernel::new(),
-            &[&recon.brick],
-            &fl_params,
-            &recon.survey,
-            ctx,
-        )
-        .ok();
+        // Fault Likelihood (needed for faults, surfaces, or attributes suite)
+        let need_fl = inc_attrs || max_faults > 0 || max_horizons > 0;
+        let existing_fl = if reuse_full {
+            ws.volume_by_role(VolumeRole::FaultProbability)
+        } else {
+            None
+        };
+        let (fl_outs, new_fl_brick) = if need_fl {
+            if let Some(fl_vol) = existing_fl
+                && max_faults == 0
+            {
+                reused_attrs.push("Fault Likelihood".into());
+                let fl_b = fl_vol.store.read_brick(TrcKeyZSampling::full(&full_survey));
+                (Some(vec![fl_b]), None)
+            } else {
+                let fl_params = ParamMap::new()
+                    .with("strike_steps", seis_ops::ParamValue::Int(8))
+                    .with("dip_steps", seis_ops::ParamValue::Int(3));
+                let outs = eval_brick_kernel_in_mem(
+                    &FaultLikelihoodKernel::new(),
+                    &[&recon.brick],
+                    &fl_params,
+                    &recon.survey,
+                    ctx,
+                )
+                .ok();
+                let persist_fl = if reuse_full && existing_fl.is_none() {
+                    outs.as_ref().and_then(|v| v.first()).cloned()
+                } else {
+                    None
+                };
+                if persist_fl.is_some() {
+                    computed_attrs.push("Fault Likelihood".into());
+                } else if existing_fl.is_some() {
+                    reused_attrs.push("Fault Likelihood".into());
+                }
+                (outs, persist_fl)
+            }
+        } else {
+            (None, None)
+        };
         ctx.check_cancelled()?;
-        let rc_brick = compute_reflector_convergence_from_dip(&dip_il, &dip_xl);
+
+        // Sweetness + Most-Negative Curvature (needed for channels or attributes suite)
+        let need_chan_attrs = inc_attrs || max_channels > 0;
+        let (sweet_brick, new_sweet_brick) = if need_chan_attrs {
+            if reuse_full
+                && let Some(sv) = find_volume_by_name_contains(ws, "sweetness")
+            {
+                reused_attrs.push("Sweetness".into());
+                (
+                    Some(sv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
+                    None,
+                )
+            } else {
+                let sb = compute_sweetness_brick(&recon.brick, recon.survey.z.step.max(1.0));
+                computed_attrs.push("Sweetness".into());
+                let persist = if reuse_full { Some(sb.clone()) } else { None };
+                (Some(sb), persist)
+            }
+        } else {
+            (None, None)
+        };
+        ctx.check_cancelled()?;
+
+        let (kneg_brick, new_kneg_brick) = if need_chan_attrs {
+            if reuse_full
+                && let Some(kv) = find_volume_by_name_contains(ws, "most neg")
+            {
+                reused_attrs.push("Curvature (Most Neg)".into());
+                (
+                    Some(kv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
+                    None,
+                )
+            } else {
+                let curv = compute_curvature_3d(&dip_il, &dip_xl, 1, 1);
+                computed_attrs.push("Curvature (Most Neg)".into());
+                let persist = if reuse_full {
+                    Some(curv.most_negative.clone())
+                } else {
+                    None
+                };
+                (Some(curv.most_negative), persist)
+            }
+        } else {
+            (None, None)
+        };
+        ctx.check_cancelled()?;
+
+        let rc_brick = if max_horizons > 0 {
+            Some(compute_reflector_convergence_from_dip(&dip_il, &dip_xl))
+        } else {
+            None
+        };
         ctx.check_cancelled()?;
         s1.finish();
 
         let mut next_st = ws.next_structure_id();
         let mut next_gb = ws.next_geobody_id();
 
-        // Stage 2: Bedding-Separated 3D Fault Extraction + Fault Oracle Gate
+        // Stage 2: Bedding-Separated 3D Fault Extraction (or reuse existing workspace faults!)
         let s2 = ctx.scope(
-            0.36,
-            0.54,
+            0.34,
+            0.48,
             "Stage 2: Bedding-Separated 3D Fault Extraction",
         );
-        let mut f_in = OrientedFaultInputs::new(&recon.brick);
-        f_in.coherence = Some(&coh_brick);
-        f_in.dip_il = Some(&dip_il);
-        f_in.dip_xl = Some(&dip_xl);
-        if let Some(ref flv) = fl_outs
-            && flv.len() >= 3
-        {
-            f_in.fault_likelihood = Some(&flv[0]);
-            f_in.fault_strike_deg = Some(&flv[1]);
-            f_in.fault_dip_deg = Some(&flv[2]);
-        }
-        let fault_res = extract_fault_surfaces_oriented(
-            &f_in,
-            &recon.survey,
-            &FaultExtractParams {
-                max_faults: p.get_usize("max_faults", 6),
-                start_structure_id: next_st,
-                ..Default::default()
-            },
-        );
-        let recon_faults: Vec<FaultSurface> = fault_res
-            .accepted
-            .iter()
-            .map(|(f, _, _)| f.clone())
-            .collect();
-        next_st += fault_res.accepted.len();
+        let mut accepted_faults = Vec::new();
+        let mut nf_rejected = 0usize;
+        let mut rejected_fault_diagnostics = Vec::new();
+        let recon_faults: Vec<FaultSurface> = if max_faults > 0 {
+            let mut f_in = OrientedFaultInputs::new(&recon.brick);
+            f_in.coherence = Some(&coh_brick);
+            f_in.dip_il = Some(&dip_il);
+            f_in.dip_xl = Some(&dip_xl);
+            if let Some(ref flv) = fl_outs
+                && flv.len() >= 3
+            {
+                f_in.fault_likelihood = Some(&flv[0]);
+                f_in.fault_strike_deg = Some(&flv[1]);
+                f_in.fault_dip_deg = Some(&flv[2]);
+            }
+            let fault_res = extract_fault_surfaces_oriented(
+                &f_in,
+                &recon.survey,
+                &FaultExtractParams {
+                    max_faults,
+                    start_structure_id: next_st,
+                    ..Default::default()
+                },
+            );
+            nf_rejected = fault_res.rejected_diagnostics.len();
+            rejected_fault_diagnostics = fault_res.rejected_diagnostics;
+            let rf: Vec<FaultSurface> = fault_res
+                .accepted
+                .iter()
+                .map(|(f, _, _)| f.clone())
+                .collect();
+            next_st += fault_res.accepted.len();
+            accepted_faults = fault_res.accepted;
+            rf
+        } else {
+            // Reuse existing visible workspace faults scaled into recon coordinates
+            ws.faults
+                .iter()
+                .filter(|f| f.visible)
+                .map(|f| {
+                    let mut fc = f.clone();
+                    if recon.strides != [1, 1, 1] {
+                        for st in &mut fc.sticks {
+                            for pt in &mut st.points {
+                                pt[0] /= recon.strides[0] as f32;
+                                pt[1] /= recon.strides[1] as f32;
+                                pt[2] /= recon.strides[2] as f32;
+                            }
+                        }
+                    }
+                    fc
+                })
+                .collect()
+        };
         ctx.check_cancelled()?;
         s2.finish();
 
-        // Stage 3: Falsification-Gated Salt Detection (needed before horizon tracking so horizons
-        // classify `BodyContact` around genuine diapirs rather than tracking through chaotic salt!)
-        let s3 = ctx.scope(0.54, 0.64, "Stage 3: Falsification-Gated Salt Diapir Check");
-        let max_salts = p.get_usize("max_salts", 3);
+        // Stage 3: Falsification-Gated Salt Diapir Check
+        let s3 = ctx.scope(0.48, 0.56, "Stage 3: Falsification-Gated Salt Diapir Check");
         let salts = if max_salts > 0 {
             detect_salt_diapirs(
                 &recon.brick,
@@ -2379,48 +2718,91 @@ impl Operator for FullSurveyAutoPipelineOperator {
 
         // Stage 4: Unconformity-First Stratigraphic Horizon Auto-Interpretation + Terminations
         let s4 = ctx.scope(
-            0.64,
-            0.80,
+            0.56,
+            0.70,
             "Stage 4: Unconformities, Continuous Horizons & Terminations",
         );
-        let mut strat_cfg = AutoStratigraphyConfig::default();
-        strat_cfg.max_horizons = p.get_usize("max_horizons", 5);
-        strat_cfg.dominant_freq_hz = (spec.dominant_freq_hz > 2.0).then_some(spec.dominant_freq_hz);
-        let strat_in = StratigraphyInputs {
-            seismic: &recon.brick,
-            dip_il: Some(&dip_il),
-            dip_xl: Some(&dip_xl),
-            coherence: Some(&coh_brick),
-            fault_likelihood: fl_outs.as_ref().and_then(|v| v.first()),
-            reflector_convergence: Some(&rc_brick),
-            faults: &recon_faults,
-            exclude_geobodies: &recon_salt_bodies,
+        let strat_res_opt = if max_horizons > 0 {
+            let mut strat_cfg = AutoStratigraphyConfig::default();
+            strat_cfg.max_horizons = max_horizons;
+            strat_cfg.dominant_freq_hz =
+                (spec.dominant_freq_hz > 2.0).then_some(spec.dominant_freq_hz);
+            let strat_in = StratigraphyInputs {
+                seismic: &recon.brick,
+                dip_il: Some(&dip_il),
+                dip_xl: Some(&dip_xl),
+                coherence: Some(&coh_brick),
+                fault_likelihood: fl_outs.as_ref().and_then(|v| v.first()),
+                reflector_convergence: rc_brick.as_ref(),
+                faults: &recon_faults,
+                exclude_geobodies: &recon_salt_bodies,
+            };
+            Some(auto_interpret_stratigraphy(&strat_in, &recon.survey, &strat_cfg))
+        } else {
+            None
         };
-        let strat_res = auto_interpret_stratigraphy(&strat_in, &recon.survey, &strat_cfg);
         ctx.check_cancelled()?;
         s4.finish();
 
+        // Stage 4B: 3D Fluvial / Submarine Channel & Incised-Valley Geomorphology Extraction
+        let s4b = ctx.scope(
+            0.70,
+            0.82,
+            "Stage 4B: 3D Channel & Incised-Valley Extraction (Sweetness + Curvature)",
+        );
+        let channels = if max_channels > 0 {
+            let ch_inputs = ChannelDetectInputs {
+                seismic: &recon.brick,
+                sweetness: sweet_brick.as_ref(),
+                coherence: Some(&coh_brick),
+                curvature_neg: kneg_brick.as_ref(),
+                exclude_geobodies: &recon_salt_bodies,
+            };
+            let ch_params = ChannelDetectParams {
+                max_channels,
+                start_geobody_id: next_gb,
+                start_structure_id: next_st,
+                ..Default::default()
+            };
+            detect_channels(&ch_inputs, &recon.survey, &ch_params)
+        } else {
+            Vec::new()
+        };
+        next_gb += channels.len();
+        next_st += channels.len();
+        ctx.check_cancelled()?;
+        s4b.finish();
+
+        // Gather horizons for closures & framework oracle (newly tracked OR existing workspace horizons)
+        let recon_horizons_for_analysis: Vec<Horizon3D> = if let Some(ref sr) = strat_res_opt {
+            sr.horizons.clone()
+        } else if reuse_full {
+            ws.horizons.iter().filter(|h| h.visible).cloned().collect()
+        } else {
+            Vec::new()
+        };
+
         // Stage 5: Fault-Aware Structural Closures & Falsification-Gated Gas DHIs
-        let s5 = ctx.scope(0.80, 0.92, "Stage 5: Fault-Aware Closures & Gated DHI Check");
-        let max_closures = p.get_usize("max_closures", 3);
+        let s5 = ctx.scope(0.82, 0.92, "Stage 5: Fault-Aware Closures & Gated DHI Check");
         let mut closures = Vec::new();
-        for hor in &strat_res.horizons {
-            if hor.pick_count() >= 25 {
-                let found = detect_horizon_closures_with_faults(
-                    hor,
-                    &recon_faults,
-                    &recon.survey,
-                    1.2,
-                    10,
-                    max_closures,
-                    next_st,
-                );
-                next_st += found.len();
-                closures.extend(found);
+        if max_closures > 0 {
+            for hor in &recon_horizons_for_analysis {
+                if hor.pick_count() >= 25 {
+                    let found = detect_horizon_closures_with_faults(
+                        hor,
+                        &recon_faults,
+                        &recon.survey,
+                        1.2,
+                        10,
+                        max_closures,
+                        next_st,
+                    );
+                    next_st += found.len();
+                    closures.extend(found);
+                }
             }
         }
         let closure_polys: Vec<Polygon3D> = closures.iter().map(|(p, _)| p.clone()).collect();
-        let max_gas = p.get_usize("max_gas", 4);
         let dhi_ctx = DhiDetectContext {
             dip_il: Some(&dip_il),
             dip_xl: Some(&dip_xl),
@@ -2447,11 +2829,15 @@ impl Operator for FullSurveyAutoPipelineOperator {
         ctx.check_cancelled()?;
         s5.finish();
 
-        // Stage 6: Global Structural & Stratigraphic Framework Oracle + Grounded Synthesis
-        let s6 = ctx.scope(0.92, 1.0, "Stage 6: Framework Consistency Oracle & Synthesis");
+        // Stage 6: Global Structural & Stratigraphic Framework Oracle, Well-Top Auto-Tie & Synthesis
+        let s6 = ctx.scope(
+            0.92,
+            1.0,
+            "Stage 6: Framework Oracle, Well-Top Auto-Tie & Basin Synthesis",
+        );
         let framework = verify_stratigraphic_framework_oracle(
             &recon_faults,
-            &strat_res.horizons,
+            &recon_horizons_for_analysis,
             &recon.brick,
             Some(&dip_il),
             Some(&dip_xl),
@@ -2461,29 +2847,33 @@ impl Operator for FullSurveyAutoPipelineOperator {
 
         // Extract fault-horizon heave polygons for every verified cutoff
         let mut heave_polys = Vec::new();
-        for flt in &recon_faults {
-            for hor in &strat_res.horizons {
-                if let Some(cut) = intersect_fault_with_horizon(flt, hor, &recon.survey)
-                    && let Some(mut poly) = cut.to_polygon_3d(flt.color)
-                {
-                    lift_polygon_to_full(&mut poly, recon.strides, &full_survey);
-                    heave_polys.push(poly);
+        if max_faults > 0 || max_horizons > 0 {
+            for flt in &recon_faults {
+                for hor in &recon_horizons_for_analysis {
+                    if let Some(cut) = intersect_fault_with_horizon(flt, hor, &recon.survey)
+                        && let Some(mut poly) = cut.to_polygon_3d(flt.color)
+                    {
+                        lift_polygon_to_full(&mut poly, recon.strides, &full_survey);
+                        heave_polys.push(poly);
+                    }
                 }
             }
         }
         s6.finish();
 
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let nf = fault_res.accepted.len();
-        let nf_rejected = fault_res.rejected_diagnostics.len();
-        let nh = strat_res.horizons.len();
-        let nu = strat_res.unconformity_count;
+        let nf = accepted_faults.len();
+        let nh = strat_res_opt.as_ref().map_or(0, |sr| sr.horizons.len());
+        let nu = strat_res_opt.as_ref().map_or(0, |sr| sr.unconformity_count);
+        let healed_dropouts = strat_res_opt
+            .as_ref()
+            .map_or(0, |sr| sr.healed_dropout_cells_total);
+        let n_chan = channels.len();
         let ns = salts.len();
         let ng = gas.len();
         let nc = closures.len();
         let n_cutoffs = framework.cross_fault_correlations.len();
 
-        // Aggregate horizon termination statistics across lifted full-grid horizons (matches beats 1:1!)
         let mut tot_fault_cutoffs = 0usize;
         let mut tot_unconf_trunc = 0usize;
         let mut tot_pinchouts = 0usize;
@@ -2493,106 +2883,164 @@ impl Operator for FullSurveyAutoPipelineOperator {
             &self.descriptor.name,
             self.descriptor.safety_tier,
         );
-        if let Some(dip) = new_dip {
-            delta.upsert_volumes.push(DeltaVolumeOutput {
-                port_key: "dip_il".into(),
-                name: "Dip Inline (GST)".into(),
-                role: VolumeRole::DipInline,
-                storage_label: "RAM GST".into(),
-                provenance: "Auto Pipeline".into(),
-                store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_il)),
-                sbrk_path: None,
-                default_colormap: ColormapPreset::SeismicRwb,
-                symmetric: true,
-            });
-            delta.upsert_volumes.push(DeltaVolumeOutput {
-                port_key: "dip_xl".into(),
-                name: "Dip Crossline (GST)".into(),
-                role: VolumeRole::DipCrossline,
-                storage_label: "RAM GST".into(),
-                provenance: "Auto Pipeline".into(),
-                store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_xl)),
-                sbrk_path: None,
-                default_colormap: ColormapPreset::SeismicRwb,
-                symmetric: true,
-            });
-            delta.upsert_volumes.push(DeltaVolumeOutput {
-                port_key: "dip_mag".into(),
-                name: "Dip Magnitude (GST)".into(),
-                role: VolumeRole::DipMagnitude,
-                storage_label: "RAM GST".into(),
-                provenance: "Auto Pipeline".into(),
-                store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_magnitude)),
-                sbrk_path: None,
-                default_colormap: ColormapPreset::Turbo,
-                symmetric: false,
-            });
-            delta.upsert_volumes.push(DeltaVolumeOutput {
-                port_key: "coherence".into(),
-                name: "Structure Coherence (GST)".into(),
-                role: VolumeRole::StructureCoherence,
-                storage_label: "RAM GST".into(),
-                provenance: "Auto Pipeline".into(),
-                store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.coherence)),
-                sbrk_path: None,
-                default_colormap: ColormapPreset::Coherence,
-                symmetric: false,
-            });
+        if inc_attrs {
+            if let Some(dip) = new_dip {
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "dip_il".into(),
+                    name: "Dip Inline (GST)".into(),
+                    role: VolumeRole::DipInline,
+                    storage_label: "RAM GST".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_il)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::SeismicRwb,
+                    symmetric: true,
+                });
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "dip_xl".into(),
+                    name: "Dip Crossline (GST)".into(),
+                    role: VolumeRole::DipCrossline,
+                    storage_label: "RAM GST".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_xl)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::SeismicRwb,
+                    symmetric: true,
+                });
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "dip_mag".into(),
+                    name: "Dip Magnitude (GST)".into(),
+                    role: VolumeRole::DipMagnitude,
+                    storage_label: "RAM GST".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.dip_magnitude)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                });
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "coherence".into(),
+                    name: "Structure Coherence (GST)".into(),
+                    role: VolumeRole::StructureCoherence,
+                    storage_label: "RAM GST".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), dip.coherence)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::Coherence,
+                    symmetric: false,
+                });
+            }
+            if let Some(fl_b) = new_fl_brick {
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "fault_likelihood".into(),
+                    name: "Fault Likelihood".into(),
+                    role: VolumeRole::FaultProbability,
+                    storage_label: "RAM Attr".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), fl_b)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                });
+            }
+            if let Some(sb) = new_sweet_brick {
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "sweetness".into(),
+                    name: "Sweetness".into(),
+                    role: VolumeRole::Attribute,
+                    storage_label: "RAM Attr".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), sb)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::Turbo,
+                    symmetric: false,
+                });
+            }
+            if let Some(kb) = new_kneg_brick {
+                delta.upsert_volumes.push(DeltaVolumeOutput {
+                    port_key: "curvature_neg".into(),
+                    name: "Curvature (Most Neg)".into(),
+                    role: VolumeRole::Attribute,
+                    storage_label: "RAM Attr".into(),
+                    provenance: "Auto Pipeline".into(),
+                    store: Arc::new(InMemoryVolume::new(full_survey.clone(), kb)),
+                    sbrk_path: None,
+                    default_colormap: ColormapPreset::SeismicRwb,
+                    symmetric: true,
+                });
+            }
         }
-        for (mut f, mut st, _) in fault_res.accepted {
+        for (mut f, mut st, _) in accepted_faults {
             lift_fault_to_full(&mut f, recon.strides, &full_survey);
             lift_structure_to_full(&mut st, recon.strides, &full_survey);
             delta.upsert_faults.push(f);
             delta.upsert_structures.push(st);
         }
-        for (hi, h_recon) in strat_res.horizons.into_iter().enumerate() {
-            let mut h_full = lift_horizon_to_full(h_recon, recon.strides, &full_survey);
-            if recon.strides == [1, 1, 1] {
-                h_full.refresh_draped_amplitude(&recon.brick);
+        if let Some(strat_res) = strat_res_opt {
+            for (hi, h_recon) in strat_res.horizons.into_iter().enumerate() {
+                let mut h_full = lift_horizon_to_full(h_recon, recon.strides, &full_survey);
+                if recon.strides == [1, 1, 1] {
+                    h_full.refresh_draped_amplitude(&recon.brick);
+                }
+                let rep = &strat_res.oracle_reports[hi];
+                let ts = h_full.termination_summary();
+                tot_fault_cutoffs += ts.fault_cutoff_cells;
+                tot_unconf_trunc += ts.unconformity_truncation_cells + ts.onlap_downlap_cells;
+                tot_pinchouts += ts.stratigraphic_pinchout_cells;
+                let focus = h_full
+                    .seeds
+                    .first()
+                    .map(|s| [s.il_idx, s.xl_idx, s.z_idx.round() as usize])
+                    .unwrap_or([
+                        full_survey.n_il() / 2,
+                        full_survey.n_xl() / 2,
+                        full_survey.n_z() / 2,
+                    ]);
+                let kind = if h_full.surface_kind.is_unconformity() {
+                    "Unconformity"
+                } else {
+                    "Horizon"
+                };
+                let mut st = GeologicalStructure::new(next_st, h_full.name.clone(), kind, focus);
+                next_st += 1;
+                st.color = h_full.color;
+                st.status = seis_interp::StructureStatus::Proposed;
+                st.confidence = rep.quality_score.clamp(0.35, 0.96);
+                st.summary = format!(
+                    "{} surface ({:.1}% coverage, mean neighbor r={:.2}, {} crossing(s); terminations: {} fault-cutoff, {} truncation/onlap, {} pinchout).",
+                    h_full.surface_kind.label(),
+                    rep.coverage_pct,
+                    rep.mean_neighbor_corr,
+                    rep.stratigraphic_crossings.len(),
+                    ts.fault_cutoff_cells,
+                    ts.unconformity_truncation_cells + ts.onlap_downlap_cells,
+                    ts.stratigraphic_pinchout_cells
+                );
+                st.conclusion = rep.diagnostics.join(" ");
+                st.members = vec![GeometryRef::Horizon(h_full.name.clone())];
+                st.evidence = vec![seis_interp::EvidenceItem::oracle(
+                    "Horizon Oracle",
+                    format!(
+                        "r={:.2}, cov={:.1}%, p95 |dz|={:.1} samp, passed={}",
+                        rep.mean_neighbor_corr,
+                        rep.coverage_pct,
+                        rep.p95_step_dz_samples,
+                        rep.passed
+                    ),
+                    Some(rep.quality_score),
+                    rep.passed,
+                )];
+                st.provenance = "auto_interpret_stratigraphy".into();
+                delta.upsert_horizons.push(h_full);
+                delta.upsert_structures.push(st);
             }
-            let rep = &strat_res.oracle_reports[hi];
-            let ts = h_full.termination_summary();
-            tot_fault_cutoffs += ts.fault_cutoff_cells;
-            tot_unconf_trunc += ts.unconformity_truncation_cells + ts.onlap_downlap_cells;
-            tot_pinchouts += ts.stratigraphic_pinchout_cells;
-            let focus = h_full
-                .seeds
-                .first()
-                .map(|s| [s.il_idx, s.xl_idx, s.z_idx.round() as usize])
-                .unwrap_or([full_survey.n_il() / 2, full_survey.n_xl() / 2, full_survey.n_z() / 2]);
-            let kind = if h_full.surface_kind.is_unconformity() {
-                "Unconformity"
-            } else {
-                "Horizon"
-            };
-            let mut st = GeologicalStructure::new(next_st, h_full.name.clone(), kind, focus);
-            next_st += 1;
-            st.color = h_full.color;
-            st.status = seis_interp::StructureStatus::Proposed;
-            st.confidence = rep.quality_score.clamp(0.35, 0.96);
-            st.summary = format!(
-                "{} surface ({:.1}% coverage, mean neighbor r={:.2}, {} crossing(s); terminations: {} fault-cutoff, {} truncation/onlap, {} pinchout).",
-                h_full.surface_kind.label(),
-                rep.coverage_pct,
-                rep.mean_neighbor_corr,
-                rep.stratigraphic_crossings.len(),
-                ts.fault_cutoff_cells,
-                ts.unconformity_truncation_cells + ts.onlap_downlap_cells,
-                ts.stratigraphic_pinchout_cells
-            );
-            st.conclusion = rep.diagnostics.join(" ");
-            st.members = vec![GeometryRef::Horizon(h_full.name.clone())];
-            st.evidence = vec![seis_interp::EvidenceItem::oracle(
-                "Horizon Oracle",
-                format!(
-                    "r={:.2}, cov={:.1}%, p95 |dz|={:.1} samp, passed={}",
-                    rep.mean_neighbor_corr, rep.coverage_pct, rep.p95_step_dz_samples, rep.passed
-                ),
-                Some(rep.quality_score),
-                rep.passed,
-            )];
-            st.provenance = "auto_interpret_stratigraphy".into();
-            delta.upsert_horizons.push(h_full);
+        }
+        for (mut gb, mut poly, mut st) in channels {
+            lift_geobody_to_full(&mut gb, recon.strides, &full_survey);
+            lift_polygon_to_full(&mut poly, recon.strides, &full_survey);
+            lift_structure_to_full(&mut st, recon.strides, &full_survey);
+            delta.upsert_geobodies.push(gb);
+            delta.upsert_polygons.push(poly);
             delta.upsert_structures.push(st);
         }
         for (mut gb, mut st) in salts {
@@ -2614,6 +3062,81 @@ impl Operator for FullSurveyAutoPipelineOperator {
             delta.upsert_structures.push(st);
         }
         delta.upsert_polygons.extend(heave_polys);
+
+        // Automatic Well-Top Tie Audit against all loaded wells (ties new + existing horizons!)
+        let mut well_tie_matches: Vec<serde_json::Value> = Vec::new();
+        let all_full_horizons: Vec<&Horizon3D> = if !delta.upsert_horizons.is_empty() {
+            delta.upsert_horizons.iter().collect()
+        } else {
+            ws.horizons.iter().filter(|h| h.visible).collect()
+        };
+        let z_unit = full_survey.z_domain.unit_label();
+        let z_step = full_survey.z.step.max(1e-5);
+        for well in &ws.wells {
+            if well.trajectory.is_empty() {
+                continue;
+            }
+            for marker in &well.markers {
+                let target_z_idx = (marker.z_value - full_survey.z.start) / z_step;
+                let closest = well
+                    .trajectory
+                    .iter()
+                    .min_by(|a, b| {
+                        (a[2] - target_z_idx)
+                            .abs()
+                            .total_cmp(&(b[2] - target_z_idx).abs())
+                    })
+                    .copied()
+                    .unwrap_or(well.trajectory[0]);
+                let w_il = (closest[0].round().max(0.0) as usize)
+                    .min(full_survey.n_il().saturating_sub(1));
+                let w_xl = (closest[1].round().max(0.0) as usize)
+                    .min(full_survey.n_xl().saturating_sub(1));
+                let mut best: Option<(&Horizon3D, f32)> = None;
+                for hor in &all_full_horizons {
+                    if let Some(hz) = hor.get(w_il, w_xl)
+                        && hz.is_finite()
+                    {
+                        let dz = hz - target_z_idx;
+                        if dz.abs() <= 8.0
+                            && best.is_none_or(|(_, b_dz)| dz.abs() < b_dz.abs())
+                        {
+                            best = Some((*hor, dz));
+                        }
+                    }
+                }
+                if let Some((hor, dz_samp)) = best {
+                    let dz_phys = dz_samp * z_step;
+                    let tight = dz_samp.abs() <= 2.5;
+                    if let Some(st) = delta
+                        .upsert_structures
+                        .iter_mut()
+                        .find(|s| s.name.eq_ignore_ascii_case(&hor.name))
+                    {
+                        st.evidence.push(seis_interp::EvidenceItem::oracle(
+                            "Well-Top Auto-Tie",
+                            format!(
+                                "{} '{}' @ {:.1} {z_unit}: mistie {:+.1} {z_unit} ({:+.1} samp)",
+                                well.name, marker.name, marker.z_value, dz_phys, dz_samp
+                            ),
+                            Some(dz_phys.abs()),
+                            tight,
+                        ));
+                    }
+                    well_tie_matches.push(json!({
+                        "well": well.name,
+                        "marker": marker.name,
+                        "marker_z": marker.z_value,
+                        "horizon": hor.name,
+                        "mistie_phys": dz_phys,
+                        "mistie_samples": dz_samp,
+                        "unit": z_unit,
+                        "tight_tie": tight,
+                    }));
+                }
+            }
+        }
+        let n_well_ties = well_tie_matches.len();
 
         // Build honest, oracle-grounded GeologicalSynthesis (zero fabricated salt/gas claims!)
         let mut synth = GeologicalSynthesis::default();
@@ -2660,9 +3183,15 @@ impl Operator for FullSurveyAutoPipelineOperator {
                 spec.dominant_freq_hz, spec.bandwidth_low_hz, spec.bandwidth_high_hz
             )
         };
+        let well_clause = if n_well_ties > 0 {
+            format!(", {n_well_ties} well-marker tie(s)")
+        } else {
+            String::new()
+        };
         synth.summary = format!(
-            "Oracle-gated interpretation of '{}' ({spec_brief}){stride_note}: {} verified fault(s) ({nf_rejected} non-fault candidate(s) rejected), {nh} horizon(s) ({nu} unconformity), {n_cutoffs} fault-horizon cutoff(s), {nc} closure(s), {ns} salt candidate(s), {ng} soft-kick DHI candidate(s). Framework Oracle score: {:.0}% ({}).",
+            "Oracle-gated whole-volume interpretation of '{}' ({spec_brief}){stride_note}: {} derived attribute volume(s), {} verified fault(s) ({nf_rejected} rejected), {nh} horizon(s) ({nu} unconformity), {n_chan} 3D channel(s), {n_cutoffs} fault-horizon cutoff(s), {nc} closure(s), {ns} salt candidate(s), {ng} soft-kick DHI candidate(s){well_clause}. Framework Oracle score: {:.0}% ({}).",
             full_survey.name,
+            delta.upsert_volumes.len(),
             nf,
             framework.framework_score * 100.0,
             if framework.passed { "PASSED" } else { "NEEDS REVIEW" }
@@ -2670,11 +3199,13 @@ impl Operator for FullSurveyAutoPipelineOperator {
         synth.structural_style = if ns > 0 && nf > 0 {
             format!("Salt-influenced faulted regime ({ns} transparent chaotic diapir candidate(s) + {nf} bedding-cutting fault plane(s); cutoffs: {normal_cuts} normal, {reverse_cuts} reverse).")
         } else if nf > 0 && normal_cuts > reverse_cuts {
-            format!("Extensional fault-block regime ({nf} verified fault(s), {normal_cuts} normal horizon cutoff(s), {nc} structural closure(s)).")
+            format!("Extensional fault-block regime ({nf} verified fault(s), {normal_cuts} normal horizon cutoff(s), {nc} structural closure(s), {n_chan} channel system(s)).")
         } else if nf > 0 && reverse_cuts > normal_cuts {
-            format!("Compressional / inverted faulted regime ({nf} verified fault(s), {reverse_cuts} reverse horizon cutoff(s), {nc} structural closure(s)).")
+            format!("Compressional / inverted faulted regime ({nf} verified fault(s), {reverse_cuts} reverse horizon cutoff(s), {nc} structural closure(s), {n_chan} channel system(s)).")
         } else if nf > 0 {
-            format!("Faulted stratigraphic section ({nf} verified bedding-cutting fault(s), {nu} angular unconformity surface(s)); visually verify throw kinematics across cutoffs.")
+            format!("Faulted stratigraphic section ({nf} verified bedding-cutting fault(s), {nu} angular unconformity surface(s), {n_chan} channel(s)); visually verify throw kinematics across cutoffs.")
+        } else if n_chan > 0 {
+            format!("Channelized stratigraphic basin ({n_chan} 3D fluvial/submarine channel system(s), {nh} continuous horizons, {nu} unconformity surface(s)).")
         } else if nu > 0 {
             format!("Unconformity-bounded stratigraphic basin ({nu} angular unconformity surface(s), {nh} continuous horizons, 0 verified faults).")
         } else {
@@ -2682,6 +3213,8 @@ impl Operator for FullSurveyAutoPipelineOperator {
         };
         synth.fluid_and_dhi_notes = if ng > 0 {
             format!("{ng} localized soft-kick amplitude anomaly(ies) passed polarity & footprint falsification gates; verify AVO/well calibration before confirming hydrocarbon charge.")
+        } else if n_chan > 0 {
+            format!("{n_chan} channel sand/incised-valley system(s) mapped from Sweetness & Curvature; no soft-kick flat-spot gas DHIs passed falsification gates — inspect spectral RGB along channel horizons.")
         } else {
             "No localized soft-kick DHI anomalies passed polarity and localization falsification gates (regional/hard lithologic reflectors excluded).".into()
         };
@@ -2696,14 +3229,16 @@ impl Operator for FullSurveyAutoPipelineOperator {
         if !framework.warnings.is_empty() {
             synth.uncertainties.extend(framework.warnings.iter().take(4).cloned());
         }
-        if synth.uncertainties.is_empty() {
+        if synth.uncertainties.is_empty() && n_well_ties == 0 {
             synth.uncertainties.push(
                 "Seismic-only interpretation: lithology, fluid saturation, and exact horizon ages require well calibration.".into(),
             );
         }
         synth.recommended_next_steps = vec![
-            "Inspect annotated section probes across key fault cutoffs and unconformity truncations before promoting structures to Confirmed.".into(),
-            if nc > 0 || ng > 0 {
+            "Inspect annotated section probes & 2D Surface Maps across key fault cutoffs, channels, and unconformity truncations before promoting structures to Confirmed.".into(),
+            if n_chan > 0 {
+                "Open a 2D Surface / Z-Slice Map on the channel interval or run GSD Spectral RGB to resolve point-bar & levee architecture.".into()
+            } else if nc > 0 || ng > 0 {
                 "Cross-check amplitude/spectral RGB conformance against mapped closure spill contours.".into()
             } else {
                 "Run Multi-Horizon RGT & Wheeler flattening to analyze stratigraphic wedges and depositional architecture.".into()
@@ -2736,7 +3271,7 @@ impl Operator for FullSurveyAutoPipelineOperator {
             ));
         }
 
-        // Chapter 1: Data Quality & Seismic Resolution (honest units for TimeMs vs Depth!)
+        // Chapter 1: Data Quality & Seismic Resolution
         let (ch1_narrative, beat1_title, beat1_claim, beat1_ev) = if is_depth_domain {
             let qw_m = dom_wave_m * 0.25;
             (
@@ -2845,7 +3380,7 @@ impl Operator for FullSurveyAutoPipelineOperator {
             beats: struct_beats,
         });
 
-        // Chapter 3: Chronostratigraphy, Unconformities & Terminations
+        // Chapter 3: Chronostratigraphy, Unconformities, Terminations & Well Ties
         let mut strat_beats = Vec::new();
         for st in delta
             .upsert_structures
@@ -2869,35 +3404,44 @@ impl Operator for FullSurveyAutoPipelineOperator {
                 ],
             });
         }
+        let well_tie_narrative = if n_well_ties > 0 {
+            format!(" Auto-tied {n_well_ties} well formation marker(s) across {} loaded well(s).", ws.wells.len())
+        } else {
+            String::new()
+        };
         story_chapters.push(seis_interp::StoryChapter {
             id: "ch_stratigraphy".into(),
             heading: "3. Chronostratigraphy, Unconformities & Terminations".into(),
             category: "stratigraphy".into(),
             narrative: format!(
-                "Interpreted {nh} stratigraphically ordered surface(s) ({nu} angular unconformity/onlap surface(s) + {} conformable marker(s)). Boundary termination audit classified {tot_fault_cutoffs} fault-cutoff cell(s), {tot_unconf_trunc} unconformity-truncation/onlap cell(s), and {tot_pinchouts} stratigraphic-pinchout cell(s); healed {} enclosed conformable low-SNR dropout cell(s) without bridging geologic breaks.",
-                nh.saturating_sub(nu),
-                strat_res.healed_dropout_cells_total
+                "Interpreted {nh} stratigraphically ordered surface(s) ({nu} angular unconformity/onlap surface(s) + {} conformable marker(s)). Boundary termination audit classified {tot_fault_cutoffs} fault-cutoff cell(s), {tot_unconf_trunc} unconformity-truncation/onlap cell(s), and {tot_pinchouts} stratigraphic-pinchout cell(s); healed {healed_dropouts} enclosed conformable low-SNR dropout cell(s) without bridging geologic breaks.{well_tie_narrative}",
+                nh.saturating_sub(nu)
             ),
             beats: strat_beats,
         });
 
-        // Chapter 4: Traps, Salt & Fluid / Lithology Assessment
+        // Chapter 4: Channels, Traps, Salt & Fluid / Lithology Assessment
         let mut play_beats = Vec::new();
         for st in delta.upsert_structures.iter().filter(|s| {
-            matches!(s.kind.as_str(), "Closure" | "Salt Diapir" | "Gas Show" | "Amplitude Anomaly")
+            matches!(
+                s.kind.as_str(),
+                "Channel" | "Closure" | "Salt Diapir" | "Gas Show" | "Amplitude Anomaly"
+            )
         }) {
             play_beats.push(seis_interp::StoryBeat {
                 id: format!("beat_play_{}", st.id),
                 title: format!("{} ({})", st.name, st.kind),
                 claim: format!("{} {}", st.summary, st.conclusion),
                 confidence: st.confidence,
-                oracle_verified: false,
+                oracle_verified: st.kind == "Channel",
                 focus_grid: st.focus_grid,
                 slice_axis: Some("zslice".into()),
                 linked_structure_names: vec![st.name.clone()],
                 evidence: st.evidence.clone(),
                 probe_image_path: None,
-                alternative_hypotheses: if st.kind == "Gas Show" {
+                alternative_hypotheses: if st.kind == "Channel" {
+                    vec!["Elongated sweetness anomalies can also represent carbonate shoals, incised shale fills, or acquisition footprint; verify sinuosity on stratal slices & spectral RGB.".into()]
+                } else if st.kind == "Gas Show" {
                     vec!["Low-impedance coal, brine-wet porous sand, or thin-bed tuning can mimic soft-kick bright spots without gas charge.".into()]
                 } else if st.kind == "Salt Diapir" {
                     vec!["Mobile overpressured shale diapir or intensely faulted gas chimney can mimic low-coherence transparent salt cores.".into()]
@@ -2908,10 +3452,10 @@ impl Operator for FullSurveyAutoPipelineOperator {
         }
         story_chapters.push(seis_interp::StoryChapter {
             id: "ch_traps_fluids".into(),
-            heading: "4. Traps, Closures & Fluid / Lithology Assessment".into(),
+            heading: "4. Channels, Traps, Closures & Fluid / Lithology Assessment".into(),
             category: "traps_fluids".into(),
             narrative: format!(
-                "Mapped {nc} structural closure(s), {ns} salt diapir candidate(s), and {ng} localized soft-kick DHI candidate(s). {}",
+                "Mapped {n_chan} 3D channel system(s), {nc} structural closure(s), {ns} salt diapir candidate(s), and {ng} localized soft-kick DHI candidate(s). {}",
                 synth.fluid_and_dhi_notes
             ),
             beats: play_beats,
@@ -2947,31 +3491,46 @@ impl Operator for FullSurveyAutoPipelineOperator {
         });
         delta.update_synthesis = Some(synth);
         delta.elapsed_ms = elapsed_ms;
+        let n_attrs_saved = delta.upsert_volumes.len();
         delta.provenance_summary = format!(
-            "Full interpretation ({:.1}s): {nf} faults ({nf_rejected} rejected), {nh} horizons ({nu} unconf), {n_cutoffs} cutoffs, {nc} closures, {ns} salt, {ng} DHI · Oracle {:.0}%",
+            "Whole-volume interpretation ({:.1}s): {n_attrs_saved} attr(s), {nf} faults ({nf_rejected} rejected), {nh} horizons ({nu} unconf), {n_chan} channels, {nc} closures, {ns} salt, {ng} DHI · Oracle {:.0}%",
             elapsed_ms / 1000.0,
             framework.framework_score * 100.0
         );
         delta.ui_hints = UiCommitHints {
             toast_message: Some(delta.provenance_summary.clone()),
             canvas_summary: Some(format!(
-                "{nf} faults · {nh} horizons ({nu} unconf) · {nc} closures · Oracle {:.0}%",
+                "{n_attrs_saved} attrs · {nf} faults · {nh} horizons · {n_chan} channels · Oracle {:.0}%",
                 framework.framework_score * 100.0
             )),
             reveal_new_interp_objects: true,
             ..Default::default()
         };
         delta.report_json = json!({
+            "scope": {
+                "attributes": inc_attrs,
+                "surfaces": inc_surfaces,
+                "faults": inc_faults,
+                "channels": inc_channels,
+                "salt_dhi": inc_salt_dhi,
+                "closures": inc_closures,
+            },
+            "attributes_computed": computed_attrs,
+            "attributes_reused": reused_attrs,
+            "attributes_saved_count": n_attrs_saved,
             "fault_count": nf,
             "rejected_fault_candidates": nf_rejected,
-            "rejected_fault_diagnostics": fault_res.rejected_diagnostics,
+            "rejected_fault_diagnostics": rejected_fault_diagnostics,
             "horizon_count": nh,
             "unconformity_count": nu,
+            "channel_count": n_chan,
             "cutoff_count": n_cutoffs,
             "salt_count": ns,
             "gas_dhi_count": ng,
             "closure_count": nc,
-            "healed_dropout_cells": strat_res.healed_dropout_cells_total,
+            "well_ties": well_tie_matches,
+            "well_tie_count": n_well_ties,
+            "healed_dropout_cells": healed_dropouts,
             "terminations": {
                 "fault_cutoff_cells": tot_fault_cutoffs,
                 "unconformity_or_onlap_cells": tot_unconf_trunc,
@@ -3310,7 +3869,7 @@ impl Operator for StratigraphicFrameworkOracleOperator {
     }
 }
 
-/// Register all 17 additional QC, Surface, Detection, Stratigraphy, and Full-Survey Tier-2 [`Operator`]s.
+/// Register all 18 additional QC, Surface, Detection, Channel, Stratigraphy, and Full-Survey Tier-2 [`Operator`]s.
 pub fn register_extra_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(SpectrumQcOperator::new()));
     catalog.register_operator(Arc::new(VerifyHorizonOracleOperator::new()));
@@ -3326,6 +3885,7 @@ pub fn register_extra_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(DetectHorizonClosuresOperator::new()));
     catalog.register_operator(Arc::new(ExtractGeobodiesOperator::new()));
     catalog.register_operator(Arc::new(StructureScanOperator::new()));
+    catalog.register_operator(Arc::new(ExtractChannelsOperator::new()));
     catalog.register_operator(Arc::new(FullSurveyAutoPipelineOperator::new()));
     catalog.register_operator(Arc::new(AutoStratigraphyOperator::new()));
     catalog.register_operator(Arc::new(StratigraphicFrameworkOracleOperator::new()));
