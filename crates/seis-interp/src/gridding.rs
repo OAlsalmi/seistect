@@ -1,8 +1,9 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
@@ -903,46 +904,86 @@ fn solve_minimum_curvature_masked(
         return Ok(());
     }
 
+    let mut parity2: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut color9: [Vec<(usize, usize)>; 9] = std::array::from_fn(|_| Vec::new());
+    for &(il, xl) in &active_indices {
+        parity2[(il + xl) % 2].push((il, xl));
+        color9[(il % 3) * 3 + (xl % 3)].push((il, xl));
+    }
+
     let z_lo = (min_known - max_tear * 2.0).max(clamp_min);
     let z_hi = (max_known + max_tear * 2.0).min(clamp_max);
     let tension = tension.clamp(0.05, 0.85);
     let omega_lap = 1.45f32;
     let omega_bih = 1.32f32;
+    let mut updates: Vec<(usize, f32)> = Vec::new();
 
-    // Step 2: 14 harmonic warm-up sweeps
+    // Step 2: 14 harmonic warm-up sweeps (exact 2-color Red-Black parallel SOR)
     for _ in 0..14 {
-        for parity in 0..2 {
-            for &(il, xl) in &active_indices {
-                if (il + xl) % 2 != parity {
-                    continue;
-                }
-                let idx = il * n_xl + xl;
-                let mut sum = 0.0f32;
-                let mut cnt = 0.0f32;
-                for &(di, dx) in &DIRS4 {
-                    let ni = il as isize + di;
-                    let nx = xl as isize + dx;
-                    if ni >= 0 && nx >= 0 && ni < n_il as isize && nx < n_xl as isize {
-                        let nidx = ni as usize * n_xl + nx as usize;
-                        if !barriers.wall[nidx]
-                            && !barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
-                            && vals[nidx].is_finite()
-                        {
-                            sum += vals[nidx];
-                            cnt += 1.0;
+        for cells in &parity2 {
+            if cells.len() >= 512 {
+                updates.clear();
+                updates.par_extend(cells.par_iter().filter_map(|&(il, xl)| {
+                    let idx = il * n_xl + xl;
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for &(di, dx) in &DIRS4 {
+                        let ni = il as isize + di;
+                        let nx = xl as isize + dx;
+                        if ni >= 0 && nx >= 0 && ni < n_il as isize && nx < n_xl as isize {
+                            let nidx = ni as usize * n_xl + nx as usize;
+                            if !barriers.wall[nidx]
+                                && !barriers
+                                    .segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                                && vals[nidx].is_finite()
+                            {
+                                sum += vals[nidx];
+                                cnt += 1.0;
+                            }
                         }
                     }
+                    if cnt > 0.0 {
+                        let avg = sum / cnt;
+                        Some((idx, (vals[idx] + omega_lap * (avg - vals[idx])).clamp(z_lo, z_hi)))
+                    } else {
+                        None
+                    }
+                }));
+                for &(idx, v) in &updates {
+                    vals[idx] = v;
                 }
-                if cnt > 0.0 {
-                    let avg = sum / cnt;
-                    vals[idx] = (vals[idx] + omega_lap * (avg - vals[idx])).clamp(z_lo, z_hi);
+            } else {
+                for &(il, xl) in cells {
+                    let idx = il * n_xl + xl;
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for &(di, dx) in &DIRS4 {
+                        let ni = il as isize + di;
+                        let nx = xl as isize + dx;
+                        if ni >= 0 && nx >= 0 && ni < n_il as isize && nx < n_xl as isize {
+                            let nidx = ni as usize * n_xl + nx as usize;
+                            if !barriers.wall[nidx]
+                                && !barriers
+                                    .segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                                && vals[nidx].is_finite()
+                            {
+                                sum += vals[nidx];
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                    if cnt > 0.0 {
+                        let avg = sum / cnt;
+                        vals[idx] = (vals[idx] + omega_lap * (avg - vals[idx])).clamp(z_lo, z_hi);
+                    }
                 }
             }
         }
     }
     set_pct(progress_pct, 36);
 
-    // Step 3: Tensioned 13-point Biharmonic Red-Black SOR (ray-blocked across 1-cell fault walls!)
+    // Step 3: Tensioned 13-point Biharmonic 9-Color Parallel SOR (mod-3 x mod-3 coloring guarantees
+    // zero stencil overlap within every color for exact Gauss-Seidel convergence & ray-blocked walls!)
     let max_iters = (max_reach * 4).clamp(48, 220);
     let get_v = |buf: &[f32], src_il: isize, src_xl: isize, il: isize, xl: isize| -> Option<f32> {
         if il < 0 || xl < 0 || il >= n_il as isize || xl >= n_xl as isize {
@@ -958,6 +999,55 @@ fn solve_minimum_curvature_masked(
         v.is_finite().then_some(v)
     };
 
+    let eval_bih_cell = |buf: &[f32], il: usize, xl: usize| -> Option<(usize, f32, f32)> {
+        let idx = il * n_xl + xl;
+        let ii = il as isize;
+        let xx = xl as isize;
+
+        let n1 = [
+            get_v(buf, ii, xx, ii - 1, xx),
+            get_v(buf, ii, xx, ii + 1, xx),
+            get_v(buf, ii, xx, ii, xx - 1),
+            get_v(buf, ii, xx, ii, xx + 1),
+        ];
+        let mut h_sum = 0.0f32;
+        let mut h_cnt = 0.0f32;
+        for v in n1.into_iter().flatten() {
+            h_sum += v;
+            h_cnt += 1.0;
+        }
+        if h_cnt == 0.0 {
+            return None;
+        }
+        let z_harm = h_sum / h_cnt;
+
+        let z_target = if let (Some(u), Some(d), Some(l), Some(r)) = (n1[0], n1[1], n1[2], n1[3])
+            && let (Some(ul), Some(ur), Some(dl), Some(dr)) = (
+                get_v(buf, ii, xx, ii - 1, xx - 1),
+                get_v(buf, ii, xx, ii - 1, xx + 1),
+                get_v(buf, ii, xx, ii + 1, xx - 1),
+                get_v(buf, ii, xx, ii + 1, xx + 1),
+            )
+            && let (Some(uu), Some(dd), Some(ll), Some(rr)) = (
+                get_v(buf, ii, xx, ii - 2, xx),
+                get_v(buf, ii, xx, ii + 2, xx),
+                get_v(buf, ii, xx, ii, xx - 2),
+                get_v(buf, ii, xx, ii, xx + 2),
+            )
+        {
+            let z_bih = (8.0 * (u + d + l + r) - 2.0 * (ul + ur + dl + dr) - (uu + dd + ll + rr))
+                / 20.0;
+            (1.0 - tension) * z_bih + tension * z_harm
+        } else {
+            z_harm
+        };
+
+        let old = buf[idx];
+        let next = (old + omega_bih * (z_target - old)).clamp(z_lo, z_hi);
+        Some((idx, next, (next - old).abs()))
+    };
+
+    let mut bih_updates: Vec<(usize, f32, f32)> = Vec::new();
     for iter in 0..max_iters {
         if iter % 8 == 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -967,61 +1057,29 @@ fn solve_minimum_curvature_masked(
             set_pct(progress_pct, pct);
         }
         let mut max_delta = 0.0f32;
-        for parity in 0..2 {
-            for &(il, xl) in &active_indices {
-                if (il + xl) % 2 != parity {
-                    continue;
+        for cells in &color9 {
+            if cells.len() >= 256 {
+                bih_updates.clear();
+                bih_updates.par_extend(
+                    cells
+                        .par_iter()
+                        .filter_map(|&(il, xl)| eval_bih_cell(&vals, il, xl)),
+                );
+                for &(idx, next, delta) in &bih_updates {
+                    if delta > max_delta {
+                        max_delta = delta;
+                    }
+                    vals[idx] = next;
                 }
-                let idx = il * n_xl + xl;
-                let ii = il as isize;
-                let xx = xl as isize;
-
-                // Harmonic 4-neighbor average
-                let n1 = [
-                    get_v(&vals, ii, xx, ii - 1, xx),
-                    get_v(&vals, ii, xx, ii + 1, xx),
-                    get_v(&vals, ii, xx, ii, xx - 1),
-                    get_v(&vals, ii, xx, ii, xx + 1),
-                ];
-                let mut h_sum = 0.0f32;
-                let mut h_cnt = 0.0f32;
-                for v in n1.into_iter().flatten() {
-                    h_sum += v;
-                    h_cnt += 1.0;
+            } else {
+                for &(il, xl) in cells {
+                    if let Some((idx, next, delta)) = eval_bih_cell(&vals, il, xl) {
+                        if delta > max_delta {
+                            max_delta = delta;
+                        }
+                        vals[idx] = next;
+                    }
                 }
-                if h_cnt == 0.0 {
-                    continue;
-                }
-                let z_harm = h_sum / h_cnt;
-
-                // Biharmonic 13-point stencil (falls back gracefully to harmonic near fault walls)
-                let z_target = if let (Some(u), Some(d), Some(l), Some(r)) =
-                    (n1[0], n1[1], n1[2], n1[3])
-                    && let (Some(ul), Some(ur), Some(dl), Some(dr)) = (
-                        get_v(&vals, ii, xx, ii - 1, xx - 1),
-                        get_v(&vals, ii, xx, ii - 1, xx + 1),
-                        get_v(&vals, ii, xx, ii + 1, xx - 1),
-                        get_v(&vals, ii, xx, ii + 1, xx + 1),
-                    )
-                    && let (Some(uu), Some(dd), Some(ll), Some(rr)) = (
-                        get_v(&vals, ii, xx, ii - 2, xx),
-                        get_v(&vals, ii, xx, ii + 2, xx),
-                        get_v(&vals, ii, xx, ii, xx - 2),
-                        get_v(&vals, ii, xx, ii, xx + 2),
-                    )
-                {
-                    let z_bih = (8.0 * (u + d + l + r)
-                        - 2.0 * (ul + ur + dl + dr)
-                        - (uu + dd + ll + rr))
-                        / 20.0;
-                    (1.0 - tension) * z_bih + tension * z_harm
-                } else {
-                    z_harm
-                };
-
-                let next = (vals[idx] + omega_bih * (z_target - vals[idx])).clamp(z_lo, z_hi);
-                max_delta = max_delta.max((next - vals[idx]).abs());
-                vals[idx] = next;
             }
         }
         if max_delta < 1e-3 {
@@ -1171,49 +1229,50 @@ fn solve_fault_idw_masked(
         .filter(|&(il, xl)| target_mask[il * n_xl + xl] && !barriers.wall[il * n_xl + xl])
         .collect();
     let total_t = targets.len().max(1);
-    let mut out_vals = Vec::with_capacity(targets.len());
-
-    for (ti, &(il, xl)) in targets.iter().enumerate() {
-        if ti % 512 == 0 {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err("Cancelled".into());
+    let done_counter = AtomicUsize::new(0);
+    let out_vals: Result<Vec<Option<(usize, f32)>>, String> = targets
+        .par_iter()
+        .map(|&(il, xl)| {
+            let done = done_counter.fetch_add(1, Ordering::Relaxed);
+            if done % 512 == 0 {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("Cancelled".into());
+                }
+                set_pct(progress_pct, 26 + ((done * 58) / total_t) as u32);
             }
-            set_pct(progress_pct, 26 + ((ti * 58) / total_t) as u32);
-        }
-        let q = [il as f32, xl as f32];
-        let bx0 = ((q[0] / cell_sz) as isize).clamp(0, gx_n as isize - 1);
-        let by0 = ((q[1] / cell_sz) as isize).clamp(0, gy_n as isize - 1);
-        let mut w_sum = 0.0f64;
-        let mut wz_sum = 0.0f64;
+            let q = [il as f32, xl as f32];
+            let bx0 = ((q[0] / cell_sz) as isize).clamp(0, gx_n as isize - 1);
+            let by0 = ((q[1] / cell_sz) as isize).clamp(0, gy_n as isize - 1);
+            let mut w_sum = 0.0f64;
+            let mut wz_sum = 0.0f64;
 
-        let bx_lo = (bx0 - b_rad).max(0) as usize;
-        let bx_hi = (bx0 + b_rad).min(gx_n as isize - 1) as usize;
-        let by_lo = (by0 - b_rad).max(0) as usize;
-        let by_hi = (by0 + b_rad).min(gy_n as isize - 1) as usize;
+            let bx_lo = (bx0 - b_rad).max(0) as usize;
+            let bx_hi = (bx0 + b_rad).min(gx_n as isize - 1) as usize;
+            let by_lo = (by0 - b_rad).max(0) as usize;
+            let by_hi = (by0 + b_rad).min(gy_n as isize - 1) as usize;
 
-        for bx in bx_lo..=bx_hi {
-            for by in by_lo..=by_hi {
-                for &s in &buckets[bx * gy_n + by] {
-                    let d2 = (s[0] - q[0]).powi(2) + (s[1] - q[1]).powi(2);
-                    if d2 > r_sq || d2 < 1e-8 {
-                        continue;
+            for bx in bx_lo..=bx_hi {
+                for by in by_lo..=by_hi {
+                    for &s in &buckets[bx * gy_n + by] {
+                        let d2 = (s[0] - q[0]).powi(2) + (s[1] - q[1]).powi(2);
+                        if d2 > r_sq || d2 < 1e-8 {
+                            continue;
+                        }
+                        // Line-of-sight fault barrier check (includes tear-cliff walls): never blend across faults!
+                        if barriers.segment_blocked(q, [s[0], s[1]]) {
+                            continue;
+                        }
+                        let w = 1.0 / (d2 as f64).powf(half_p as f64);
+                        w_sum += w;
+                        wz_sum += w * s[2] as f64;
                     }
-                    // Line-of-sight fault barrier check (includes tear-cliff walls): never blend across faults!
-                    if barriers.segment_blocked(q, [s[0], s[1]]) {
-                        continue;
-                    }
-                    let w = 1.0 / (d2 as f64).powf(half_p as f64);
-                    w_sum += w;
-                    wz_sum += w * s[2] as f64;
                 }
             }
-        }
-        if w_sum > 1e-12 {
-            out_vals.push((il * n_xl + xl, (wz_sum / w_sum) as f32));
-        }
-    }
+            Ok((w_sum > 1e-12).then_some((il * n_xl + xl, (wz_sum / w_sum) as f32)))
+        })
+        .collect();
 
-    for (idx, v) in out_vals {
+    for (idx, v) in out_vals?.into_iter().flatten() {
         z_grid[idx] = v.clamp(clamp_min, clamp_max);
     }
     set_pct(progress_pct, 84);
@@ -1486,40 +1545,42 @@ fn smooth_respecting_barriers(
     let tear_lim = max_tear.max(1.0);
     let mut next = z_grid.to_vec();
     for _ in 0..passes {
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let idx = il * n_xl + xl;
-                let zc = z_grid[idx];
-                if !zc.is_finite() || barriers.wall[idx] {
-                    next[idx] = zc;
-                    continue;
-                }
-                let mut sum = zc * 2.0;
-                let mut wsum = 2.0f32;
+        next.par_chunks_mut(n_xl)
+            .enumerate()
+            .for_each(|(il, next_row)| {
                 let il0 = il.saturating_sub(1);
                 let il1 = (il + 1).min(n_il - 1);
-                let xl0 = xl.saturating_sub(1);
-                let xl1 = (xl + 1).min(n_xl - 1);
-                for ni in il0..=il1 {
-                    for nx in xl0..=xl1 {
-                        if ni == il && nx == xl {
-                            continue;
-                        }
-                        let nidx = ni * n_xl + nx;
-                        if barriers.wall[nidx] {
-                            continue;
-                        }
-                        let zn = z_grid[nidx];
-                        if zn.is_finite() && (zn - zc).abs() <= tear_lim {
-                            let w = if ni == il || nx == xl { 1.0 } else { 0.5 };
-                            sum += zn * w;
-                            wsum += w;
+                for xl in 0..n_xl {
+                    let idx = il * n_xl + xl;
+                    let zc = z_grid[idx];
+                    if !zc.is_finite() || barriers.wall[idx] {
+                        next_row[xl] = zc;
+                        continue;
+                    }
+                    let mut sum = zc * 2.0;
+                    let mut wsum = 2.0f32;
+                    let xl0 = xl.saturating_sub(1);
+                    let xl1 = (xl + 1).min(n_xl - 1);
+                    for ni in il0..=il1 {
+                        for nx in xl0..=xl1 {
+                            if ni == il && nx == xl {
+                                continue;
+                            }
+                            let nidx = ni * n_xl + nx;
+                            if barriers.wall[nidx] {
+                                continue;
+                            }
+                            let zn = z_grid[nidx];
+                            if zn.is_finite() && (zn - zc).abs() <= tear_lim {
+                                let w = if ni == il || nx == xl { 1.0 } else { 0.5 };
+                                sum += zn * w;
+                                wsum += w;
+                            }
                         }
                     }
+                    next_row[xl] = sum / wsum;
                 }
-                next[idx] = sum / wsum;
-            }
-        }
+            });
         z_grid.copy_from_slice(&next);
     }
 }
@@ -1622,39 +1683,42 @@ fn median_filter_dip_plane(
     n_xl: usize,
 ) -> Vec<f32> {
     let mut dst = src.to_vec();
-    let mut buf = [0.0f32; 9];
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            let idx = il * n_xl + xl;
-            if !valid[idx] || barriers.wall[idx] {
-                continue;
-            }
-            let mut cnt = 0usize;
-            for di in -1isize..=1 {
-                for dx in -1isize..=1 {
-                    let ni = il as isize + di;
-                    let nx = xl as isize + dx;
-                    if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
-                        continue;
-                    }
-                    let ni = ni as usize;
-                    let nx = nx as usize;
-                    let nidx = ni * n_xl + nx;
-                    if valid[nidx]
-                        && !barriers.wall[nidx]
-                        && !barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
-                    {
-                        buf[cnt] = src[nidx];
-                        cnt += 1;
+    dst.par_chunks_mut(n_xl)
+        .enumerate()
+        .for_each(|(il, dst_row)| {
+            let mut buf = [0.0f32; 9];
+            for xl in 0..n_xl {
+                let idx = il * n_xl + xl;
+                if !valid[idx] || barriers.wall[idx] {
+                    continue;
+                }
+                let mut cnt = 0usize;
+                for di in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        let ni = il as isize + di;
+                        let nx = xl as isize + dx;
+                        if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                            continue;
+                        }
+                        let ni = ni as usize;
+                        let nx = nx as usize;
+                        let nidx = ni * n_xl + nx;
+                        if valid[nidx]
+                            && !barriers.wall[nidx]
+                            && !barriers
+                                .segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                        {
+                            buf[cnt] = src[nidx];
+                            cnt += 1;
+                        }
                     }
                 }
+                if cnt >= 3 {
+                    buf[..cnt].sort_by(|a, b| a.total_cmp(b));
+                    dst_row[xl] = buf[cnt / 2];
+                }
             }
-            if cnt >= 3 {
-                buf[..cnt].sort_by(|a, b| a.total_cmp(b));
-                dst[idx] = buf[cnt / 2];
-            }
-        }
-    }
+        });
     dst
 }
 
@@ -1738,12 +1802,18 @@ fn solve_seismic_dip_trend_surface(
         return Ok(None);
     }
 
+    let mut domain_parity: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    for &(il, xl) in &domain_cells {
+        domain_parity[(il + xl) % 2].push((il, xl));
+    }
+
     let mut dip_i_raw = vec![0.0f32; total];
     let mut dip_x_raw = vec![0.0f32; total];
     let mut coh_plane = vec![0.5f32; total];
     let omega = 1.46f32;
     let outer_stages = 4usize;
     let inner_sweeps = 34usize;
+    let mut sweep_updates: Vec<(usize, f32, f32)> = Vec::new();
 
     // Step 2: Iterative Background-SteeringCube Weighted Dip Integration PDE
     for stage in 0..outer_stages {
@@ -1752,69 +1822,101 @@ fn solve_seismic_dip_trend_surface(
         }
         set_pct(progress_pct, 25 + (stage as u32) * 8);
 
-        for &(il, xl) in &domain_cells {
-            let idx = il * n_xl + xl;
-            let (pi, px, c) = sample_local_dip_and_coh(il, xl, vals[idx], trend);
-            dip_i_raw[idx] = pi;
-            dip_x_raw[idx] = px;
-            coh_plane[idx] = c;
-        }
+        dip_i_raw
+            .par_chunks_mut(n_xl)
+            .zip(dip_x_raw.par_chunks_mut(n_xl))
+            .zip(coh_plane.par_chunks_mut(n_xl))
+            .enumerate()
+            .for_each(|(il, ((di_row, dx_row), c_row))| {
+                let row_off = il * n_xl;
+                for xl in 0..n_xl {
+                    let idx = row_off + xl;
+                    if !domain[idx] {
+                        continue;
+                    }
+                    let (pi, px, c) = sample_local_dip_and_coh(il, xl, vals[idx], trend);
+                    di_row[xl] = pi;
+                    dx_row[xl] = px;
+                    c_row[xl] = c;
+                }
+            });
         let dip_i = median_filter_dip_plane(&dip_i_raw, &domain, barriers, n_il, n_xl);
         let dip_x = median_filter_dip_plane(&dip_x_raw, &domain, barriers, n_il, n_xl);
+
+        let eval_trend_cell = |buf: &[f32], il: usize, xl: usize| -> Option<(usize, f32, f32)> {
+            let idx = il * n_xl + xl;
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            let c_self = coh_plane[idx];
+
+            // Soft anchor at control picks keeps Z_trend tied to the right fault-block
+            // datum without introducing sharp local kinks (residual biharmonic handles exact fit!)
+            if z_picks[idx].is_finite() {
+                let w_pin = 0.08f32;
+                num += w_pin * z_picks[idx];
+                den += w_pin;
+            }
+
+            for &(di, dx) in &DIRS4 {
+                let ni = il as isize + di;
+                let nx = xl as isize + dx;
+                if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                    continue;
+                }
+                let ni = ni as usize;
+                let nx = nx as usize;
+                let nidx = ni * n_xl + nx;
+                if !domain[nidx]
+                    || barriers.wall[nidx]
+                    || barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                {
+                    continue;
+                }
+                let p_il_mid = 0.5 * (dip_i[idx] + dip_i[nidx]);
+                let p_xl_mid = 0.5 * (dip_x[idx] + dip_x[nidx]);
+                let z_pred = buf[nidx] - p_il_mid * di as f32 - p_xl_mid * dx as f32;
+                let w = (c_self * coh_plane[nidx]).clamp(0.18, 1.0);
+                num += w * z_pred;
+                den += w;
+            }
+
+            if den > 1e-5 {
+                let old = buf[idx];
+                let target = (num / den).clamp(0.0, max_z);
+                let next = (old + omega * (target - old)).clamp(0.0, max_z);
+                Some((idx, next, (next - old).abs()))
+            } else {
+                None
+            }
+        };
 
         for sweep in 0..inner_sweeps {
             if sweep % 8 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err("Cancelled".into());
             }
             let mut max_delta = 0.0f32;
-            for parity in 0..2 {
-                for &(il, xl) in &domain_cells {
-                    if (il + xl) % 2 != parity {
-                        continue;
-                    }
-                    let idx = il * n_xl + xl;
-                    let mut num = 0.0f32;
-                    let mut den = 0.0f32;
-                    let c_self = coh_plane[idx];
-
-                    // Soft anchor at control picks keeps Z_trend tied to the right fault-block
-                    // datum without introducing sharp local kinks (residual biharmonic handles exact fit!)
-                    if z_picks[idx].is_finite() {
-                        let w_pin = 0.08f32;
-                        num += w_pin * z_picks[idx];
-                        den += w_pin;
-                    }
-
-                    for &(di, dx) in &DIRS4 {
-                        let ni = il as isize + di;
-                        let nx = xl as isize + dx;
-                        if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
-                            continue;
+            for cells in &domain_parity {
+                if cells.len() >= 512 {
+                    sweep_updates.clear();
+                    sweep_updates.par_extend(
+                        cells
+                            .par_iter()
+                            .filter_map(|&(il, xl)| eval_trend_cell(&vals, il, xl)),
+                    );
+                    for &(idx, next, delta) in &sweep_updates {
+                        if delta > max_delta {
+                            max_delta = delta;
                         }
-                        let ni = ni as usize;
-                        let nx = nx as usize;
-                        let nidx = ni * n_xl + nx;
-                        if !domain[nidx]
-                            || barriers.wall[nidx]
-                            || barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
-                        {
-                            continue;
-                        }
-                        // Midpoint Background Steering dip between (il,xl) and (ni,nx):
-                        // Z(il,xl) ≈ Z(ni,nx) - p_il * di - p_xl * dx
-                        let p_il_mid = 0.5 * (dip_i[idx] + dip_i[nidx]);
-                        let p_xl_mid = 0.5 * (dip_x[idx] + dip_x[nidx]);
-                        let z_pred = vals[nidx] - p_il_mid * di as f32 - p_xl_mid * dx as f32;
-                        let w = (c_self * coh_plane[nidx]).clamp(0.18, 1.0);
-                        num += w * z_pred;
-                        den += w;
-                    }
-
-                    if den > 1e-5 {
-                        let target = (num / den).clamp(0.0, max_z);
-                        let next = (vals[idx] + omega * (target - vals[idx])).clamp(0.0, max_z);
-                        max_delta = max_delta.max((next - vals[idx]).abs());
                         vals[idx] = next;
+                    }
+                } else {
+                    for &(il, xl) in cells {
+                        if let Some((idx, next, delta)) = eval_trend_cell(&vals, il, xl) {
+                            if delta > max_delta {
+                                max_delta = delta;
+                            }
+                            vals[idx] = next;
+                        }
                     }
                 }
             }

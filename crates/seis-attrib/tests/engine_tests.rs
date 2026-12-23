@@ -159,3 +159,87 @@ fn mojo_plugin_abi_v1_dynamic_so_roundtrip() {
 
     let _ = std::fs::remove_file(&out_so);
 }
+
+/// Reproducible synthetic 128³ (~2.1M voxel) throughput benchmark harness for release builds:
+/// `cargo test --release -p seis-attrib --test engine_tests bench_seistect_hot_paths_128_cube -- --ignored --nocapture`
+#[test]
+#[ignore = "throughput benchmark; run explicitly in --release with --ignored --nocapture"]
+fn bench_seistect_hot_paths_128_cube() {
+    use seis_attrib::{
+        ComputeBackend, DipConfig, GsdMode, RustCpuBackend, compute_gsd_brick,
+        compute_gsd_rgb_fused_bricks, compute_sobel_3d, compute_structure_tensor_dip,
+        compute_structure_tensor_slopes_brick,
+    };
+    use seis_io::BrickedVolume;
+    use std::time::Instant;
+
+    let vol = generate_synthetic_volume(&SyntheticConfig {
+        n_il: 128,
+        n_xl: 128,
+        n_z: 128,
+        ..Default::default()
+    });
+    let brick = vol.read_brick(vol.survey().full_sampling());
+    let mvox = (brick.data.len() as f64) / 1e6;
+    let cpu = RustCpuBackend;
+
+    let t = Instant::now();
+    let _sw = cpu.compute_brick(&brick, &AttributeKind::Sweetness, 4.0);
+    let sw_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _gsd = compute_gsd_brick(&brick, 4.0, 22.0, 3.0, 0.0, GsdMode::Convolution, 0.5);
+    let gsd_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _rgb = compute_gsd_rgb_fused_bricks(
+        &brick,
+        4.0,
+        [15.0, 28.0, 45.0],
+        3.0,
+        0.0,
+        GsdMode::Convolution,
+        0.5,
+    );
+    let rgb_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+    let dip_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _slopes = compute_structure_tensor_slopes_brick(&brick, &DipConfig::default());
+    let slp_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _sobel = compute_sobel_3d(&brick, 3);
+    let sobel_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "seistect_bench_128_{}.sbrk",
+        std::process::id()
+    ));
+    let t = Instant::now();
+    BrickedVolume::write_from_store(&tmp, &vol, 64).unwrap();
+    let write_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let bv = BrickedVolume::open(&tmp).unwrap();
+    let t = Instant::now();
+    let _sl = bv.read_slice(SliceAxis::Inline, 64);
+    let cold_sl_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let _sl2 = bv.read_slice(SliceAxis::Inline, 65);
+    let warm_sl_ms = t.elapsed().as_secs_f64() * 1000.0;
+    drop(bv);
+    let _ = std::fs::remove_file(&tmp);
+
+    println!("\n=== SeisTect 128^3 ({mvox:.2} MVox) Release Benchmark ===");
+    println!("  Fused Sweetness      : {sw_ms:7.2} ms  ({:.1} MVox/s)", mvox / (sw_ms * 1e-3));
+    println!("  FFT GSD (22 Hz)      : {gsd_ms:7.2} ms  ({:.1} MVox/s)", mvox / (gsd_ms * 1e-3));
+    println!("  Fused 1-FFT RGB (3x) : {rgb_ms:7.2} ms  ({:.1} MVox/s)", mvox / (rgb_ms * 1e-3));
+    println!("  GST Dip Full (6 vol) : {dip_ms:7.2} ms  ({:.1} MVox/s)", mvox / (dip_ms * 1e-3));
+    println!("  GST Slopes (3 vol)   : {slp_ms:7.2} ms  ({:.1} MVox/s)", mvox / (slp_ms * 1e-3));
+    println!("  Sobel 3D (O(1) pref) : {sobel_ms:7.2} ms  ({:.1} MVox/s)", mvox / (sobel_ms * 1e-3));
+    println!("  .sbrk v2 Write + LOD : {write_ms:7.2} ms");
+    println!("  .sbrk Inline Cold    : {cold_sl_ms:7.2} ms | Warm (+1): {warm_sl_ms:6.3} ms");
+}

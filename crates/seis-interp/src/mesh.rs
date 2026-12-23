@@ -2080,40 +2080,73 @@ fn append_geobody_geometry(
 
     // 2 passes of separable 3D Gaussian smoothing ([0.25, 0.50, 0.25]) -> silky continuous density field
     let mut scratch = vec![0.0f32; field.len()];
+    let stride_x = ny * nz;
     for _ in 0..2 {
-        // X pass
-        scratch.fill(0.0);
-        for x in 1..(nx - 1) {
-            for y in 1..(ny - 1) {
-                for z in 1..(nz - 1) {
-                    scratch[fidx(x, y, z)] = 0.25 * field[fidx(x - 1, y, z)]
-                        + 0.50 * field[fidx(x, y, z)]
-                        + 0.25 * field[fidx(x + 1, y, z)];
+        // X pass (parallel per X slab)
+        scratch
+            .par_chunks_mut(stride_x)
+            .enumerate()
+            .for_each(|(x, dst_x)| {
+                if x == 0 || x + 1 >= nx {
+                    dst_x.fill(0.0);
+                    return;
                 }
-            }
-        }
-        // Y pass
-        field.fill(0.0);
-        for x in 1..(nx - 1) {
-            for y in 1..(ny - 1) {
-                for z in 1..(nz - 1) {
-                    field[fidx(x, y, z)] = 0.25 * scratch[fidx(x, y - 1, z)]
-                        + 0.50 * scratch[fidx(x, y, z)]
-                        + 0.25 * scratch[fidx(x, y + 1, z)];
+                let xm_off = (x - 1) * stride_x;
+                let x0_off = x * stride_x;
+                let xp_off = (x + 1) * stride_x;
+                dst_x.fill(0.0);
+                for y in 1..(ny - 1) {
+                    let y_off = y * nz;
+                    for z in 1..(nz - 1) {
+                        let o = y_off + z;
+                        dst_x[o] = 0.25 * field[xm_off + o]
+                            + 0.50 * field[x0_off + o]
+                            + 0.25 * field[xp_off + o];
+                    }
                 }
-            }
-        }
-        // Z pass
-        scratch.fill(0.0);
-        for x in 1..(nx - 1) {
-            for y in 1..(ny - 1) {
-                for z in 1..(nz - 1) {
-                    scratch[fidx(x, y, z)] = 0.25 * field[fidx(x, y, z - 1)]
-                        + 0.50 * field[fidx(x, y, z)]
-                        + 0.25 * field[fidx(x, y, z + 1)];
+            });
+        // Y pass (parallel per X slab)
+        field
+            .par_chunks_mut(stride_x)
+            .enumerate()
+            .for_each(|(x, dst_x)| {
+                if x == 0 || x + 1 >= nx {
+                    dst_x.fill(0.0);
+                    return;
                 }
-            }
-        }
+                let x_off = x * stride_x;
+                dst_x.fill(0.0);
+                for y in 1..(ny - 1) {
+                    let ym = x_off + (y - 1) * nz;
+                    let y0 = x_off + y * nz;
+                    let yp = x_off + (y + 1) * nz;
+                    let dy = y * nz;
+                    for z in 1..(nz - 1) {
+                        dst_x[dy + z] =
+                            0.25 * scratch[ym + z] + 0.50 * scratch[y0 + z] + 0.25 * scratch[yp + z];
+                    }
+                }
+            });
+        // Z pass (parallel per X slab)
+        scratch
+            .par_chunks_mut(stride_x)
+            .enumerate()
+            .for_each(|(x, dst_x)| {
+                if x == 0 || x + 1 >= nx {
+                    dst_x.fill(0.0);
+                    return;
+                }
+                let x_off = x * stride_x;
+                dst_x.fill(0.0);
+                for y in 1..(ny - 1) {
+                    let y_off = y * nz;
+                    let src_y = &field[x_off + y_off..x_off + y_off + nz];
+                    let dst_y = &mut dst_x[y_off..y_off + nz];
+                    for z in 1..(nz - 1) {
+                        dst_y[z] = 0.25 * src_y[z - 1] + 0.50 * src_y[z] + 0.25 * src_y[z + 1];
+                    }
+                }
+            });
         std::mem::swap(&mut field, &mut scratch);
     }
 
@@ -2302,32 +2335,34 @@ fn append_geobody_geometry(
     }
     let mut tmp = vec![Vec3::ZERO; v_count];
     for _ in 0..3 {
-        // Shrink step (λ = 0.50)
-        for i in 0..v_count {
-            if adj[i].is_empty() {
-                tmp[i] = positions[i];
+        // Shrink step (λ = 0.50) — parallel over vertices
+        tmp.par_iter_mut().enumerate().for_each(|(i, dst)| {
+            let nbs = &adj[i];
+            if nbs.is_empty() {
+                *dst = positions[i];
             } else {
                 let mut avg = Vec3::ZERO;
-                for &nb in &adj[i] {
+                for &nb in nbs {
                     avg += positions[nb];
                 }
-                avg /= adj[i].len() as f32;
-                tmp[i] = positions[i] + 0.50 * (avg - positions[i]);
+                avg /= nbs.len() as f32;
+                *dst = positions[i] + 0.50 * (avg - positions[i]);
             }
-        }
-        // Inflate step (μ = -0.53)
-        for i in 0..v_count {
-            if adj[i].is_empty() {
-                positions[i] = tmp[i];
+        });
+        // Inflate step (μ = -0.53) — parallel over vertices
+        positions.par_iter_mut().enumerate().for_each(|(i, dst)| {
+            let nbs = &adj[i];
+            if nbs.is_empty() {
+                *dst = tmp[i];
             } else {
                 let mut avg = Vec3::ZERO;
-                for &nb in &adj[i] {
+                for &nb in nbs {
                     avg += tmp[nb];
                 }
-                avg /= adj[i].len() as f32;
-                positions[i] = tmp[i] - 0.53 * (avg - tmp[i]);
+                avg /= nbs.len() as f32;
+                *dst = tmp[i] - 0.53 * (avg - tmp[i]);
             }
-        }
+        });
     }
 
     // Smooth area-weighted vertex normals, guaranteed outward-pointing relative to body centroid

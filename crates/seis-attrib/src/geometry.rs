@@ -2,7 +2,9 @@ use rayon::prelude::*;
 use seis_core::{SliceData, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
-use crate::dip::{DipConfig, compute_structure_tensor_dip, smooth_brick_separable};
+use crate::dip::{
+    DipConfig, compute_structure_tensor_slopes_brick, smooth_brick_separable,
+};
 
 /// Output cubes from 3D volumetric multispectral reflector curvature analysis
 /// (Al-Dossary & Marfurt, 2006).
@@ -50,60 +52,61 @@ pub fn compute_sobel_3d(seismic: &VolumeBrick, z_half_window: usize) -> VolumeBr
     out.data
         .par_chunks_mut(stride_il)
         .enumerate()
-        .for_each(|(il, dst_il)| {
-            let im = il.saturating_sub(1);
-            let ip = (il + 1).min(n_il - 1);
+        .for_each_init(
+            || (vec![0.0f64; n_z + 1], vec![0.0f64; n_z + 1]),
+            |(pref_g, pref_e), (il, dst_il)| {
+                let im = il.saturating_sub(1);
+                let ip = (il + 1).min(n_il - 1);
 
-            for xl in 0..n_xl {
-                let xm = xl.saturating_sub(1);
-                let xp = (xl + 1).min(n_xl - 1);
+                for xl in 0..n_xl {
+                    let xm = xl.saturating_sub(1);
+                    let xp = (xl + 1).min(n_xl - 1);
 
-                let t_mm = seismic.trace(im, xm);
-                let t_m0 = seismic.trace(im, xl);
-                let t_mp = seismic.trace(im, xp);
-                let t_0m = seismic.trace(il, xm);
-                let t_00 = seismic.trace(il, xl);
-                let t_0p = seismic.trace(il, xp);
-                let t_pm = seismic.trace(ip, xm);
-                let t_p0 = seismic.trace(ip, xl);
-                let t_pp = seismic.trace(ip, xp);
+                    let t_mm = seismic.trace(im, xm);
+                    let t_m0 = seismic.trace(im, xl);
+                    let t_mp = seismic.trace(im, xp);
+                    let t_0m = seismic.trace(il, xm);
+                    let t_00 = seismic.trace(il, xl);
+                    let t_0p = seismic.trace(il, xp);
+                    let t_pm = seismic.trace(ip, xm);
+                    let t_p0 = seismic.trace(ip, xl);
+                    let t_pp = seismic.trace(ip, xp);
 
-                // Precompute per-sample Sobel squared gradient & energy for O(n_z) sliding sum!
-                let mut g_sq = vec![0.0f32; n_z];
-                let mut e_sq = vec![0.0f32; n_z];
-                for z in 0..n_z {
-                    let g_il = (t_pm[z] + 2.0 * t_p0[z] + t_pp[z])
-                        - (t_mm[z] + 2.0 * t_m0[z] + t_mp[z]);
-                    let g_xl = (t_mp[z] + 2.0 * t_0p[z] + t_pp[z])
-                        - (t_mm[z] + 2.0 * t_0m[z] + t_pm[z]);
-                    g_sq[z] = g_il * g_il + g_xl * g_xl;
-                    e_sq[z] = t_mm[z] * t_mm[z]
-                        + t_m0[z] * t_m0[z]
-                        + t_mp[z] * t_mp[z]
-                        + t_0m[z] * t_0m[z]
-                        + t_00[z] * t_00[z]
-                        + t_0p[z] * t_0p[z]
-                        + t_pm[z] * t_pm[z]
-                        + t_p0[z] * t_p0[z]
-                        + t_pp[z] * t_pp[z];
-                }
-
-                let dst_trc = &mut dst_il[xl * n_z..(xl + 1) * n_z];
-                for z in 0..n_z {
-                    let z0 = z.saturating_sub(hw);
-                    let z1 = (z + hw + 1).min(n_z);
-                    let mut sum_g = 0.0f32;
-                    let mut sum_e = 0.0f32;
-                    for k in z0..z1 {
-                        sum_g += g_sq[k];
-                        sum_e += e_sq[k];
+                    // Exact f64 prefix sums give O(n_z) regardless of `z_half_window` with zero per-trace allocs!
+                    pref_g[0] = 0.0;
+                    pref_e[0] = 0.0;
+                    for z in 0..n_z {
+                        let g_il = (t_pm[z] + 2.0 * t_p0[z] + t_pp[z])
+                            - (t_mm[z] + 2.0 * t_m0[z] + t_mp[z]);
+                        let g_xl = (t_mp[z] + 2.0 * t_0p[z] + t_pp[z])
+                            - (t_mm[z] + 2.0 * t_0m[z] + t_pm[z]);
+                        pref_g[z + 1] = pref_g[z] + (g_il as f64) * (g_il as f64)
+                            + (g_xl as f64) * (g_xl as f64);
+                        pref_e[z + 1] = pref_e[z]
+                            + (t_mm[z] as f64) * (t_mm[z] as f64)
+                            + (t_m0[z] as f64) * (t_m0[z] as f64)
+                            + (t_mp[z] as f64) * (t_mp[z] as f64)
+                            + (t_0m[z] as f64) * (t_0m[z] as f64)
+                            + (t_00[z] as f64) * (t_00[z] as f64)
+                            + (t_0p[z] as f64) * (t_0p[z] as f64)
+                            + (t_pm[z] as f64) * (t_pm[z] as f64)
+                            + (t_p0[z] as f64) * (t_p0[z] as f64)
+                            + (t_pp[z] as f64) * (t_pp[z] as f64);
                     }
-                    // Normalized Sobel discontinuity in [0, 1]
-                    let norm = (sum_g / (16.0 * sum_e + 1e-10)).sqrt();
-                    dst_trc[z] = norm.clamp(0.0, 1.0);
+
+                    let dst_trc = &mut dst_il[xl * n_z..(xl + 1) * n_z];
+                    for z in 0..n_z {
+                        let z0 = z.saturating_sub(hw);
+                        let z1 = (z + hw + 1).min(n_z);
+                        let sum_g = (pref_g[z1] - pref_g[z0]).max(0.0);
+                        let sum_e = (pref_e[z1] - pref_e[z0]).max(0.0);
+                        // Normalized Sobel discontinuity in [0, 1]
+                        let norm = (sum_g / (16.0 * sum_e + 1e-10)).sqrt() as f32;
+                        dst_trc[z] = norm.clamp(0.0, 1.0);
+                    }
                 }
-            }
-        });
+            },
+        );
 
     out
 }
@@ -289,7 +292,7 @@ pub fn compute_dip_guided_variance_direct(
     radius_xy: usize,
     z_half_window: usize,
 ) -> VolumeBrick {
-    let dip = compute_structure_tensor_dip(
+    let dip = compute_structure_tensor_slopes_brick(
         seismic,
         &DipConfig {
             smooth_xy: 2,
@@ -306,7 +309,7 @@ pub fn compute_curvature_direct(
     smooth_xy: usize,
     smooth_z: usize,
 ) -> CurvatureVolumeSet {
-    let dip = compute_structure_tensor_dip(
+    let dip = compute_structure_tensor_slopes_brick(
         seismic,
         &DipConfig {
             smooth_xy: 2,
@@ -460,7 +463,7 @@ mod tests {
                 }
             }
         }
-        let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+        let dip = compute_structure_tensor_slopes_brick(&brick, &DipConfig::default());
         let var = compute_dip_guided_variance(&brick, &dip.dip_il, &dip.dip_xl, 1, 3);
         let smooth_z = (16.0 + 0.6 * 4.0) as usize;
         let fault_z = (16.0 + 0.6 * 10.0 + 2.5) as usize;

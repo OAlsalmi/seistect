@@ -1,6 +1,8 @@
 //! Native GPUI Markdown (powered by `gpui-component`'s GFM `TextView::markdown`),
 //! colorized diff, and terminal renderers for Agent Chat.
 
+use std::sync::OnceLock;
+
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Styled, Window, div, px, rems, rgb, rgba,
@@ -15,6 +17,19 @@ use crate::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 
+fn cached_markdown_style() -> TextViewStyle {
+    static STYLE: OnceLock<TextViewStyle> = OnceLock::new();
+    STYLE
+        .get_or_init(|| TextViewStyle {
+            paragraph_gap: rems(0.45),
+            heading_base_font_size: px(12.0),
+            highlight_theme: HighlightTheme::default_dark().clone(),
+            is_dark: true,
+            ..Default::default()
+        })
+        .clone()
+}
+
 /// Render full GFM Markdown (headings, tables, lists, blockquotes, links, selectable text,
 /// and syntax-highlighted code blocks with a top-right Copy button) via `gpui-component`'s `TextView`.
 pub fn render_markdown(
@@ -24,13 +39,7 @@ pub fn render_markdown(
     window: &mut Window,
     cx: &mut Context<SeisWorkstation>,
 ) -> AnyElement {
-    let style = TextViewStyle {
-        paragraph_gap: rems(0.45),
-        heading_base_font_size: px(12.0),
-        highlight_theme: HighlightTheme::default_dark().clone(),
-        is_dark: true,
-        ..Default::default()
-    };
+    let style = cached_markdown_style();
 
     let view_key = (session_gen.wrapping_mul(1_000_003)) ^ (msg_idx as u64);
     let copy_seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -34,7 +34,27 @@ enum GpuOp {
         dt_ms: f32,
         freq_hz: f32,
         cycles: f32,
+        phase_deg: f32,
     },
+    Sobel {
+        z_half_window: u32,
+    },
+    Sweetness {
+        dt_ms: f32,
+    },
+}
+
+/// Max complex wavelet length supported in the pooled GPU wavelet storage buffer (`2 * 512 + 1`).
+const MAX_GPU_WAVELET_TAPS: usize = 1025;
+
+struct ReusableBuffers {
+    capacity_bytes: u64,
+    uniform_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    dst_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+    wavelet_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct GpuPipelines {
@@ -45,7 +65,10 @@ struct GpuPipelines {
     env_pipeline: wgpu::ComputePipeline,
     sim_pipeline: wgpu::ComputePipeline,
     gsd_pipeline: wgpu::ComputePipeline,
+    sobel_pipeline: wgpu::ComputePipeline,
+    sweetness_pipeline: wgpu::ComputePipeline,
     max_binding_bytes: u64,
+    cached_buffers: Option<ReusableBuffers>,
 }
 
 /// Cross-platform hardware-accelerated `wgpu` Compute Shader backend (Vulkan / DX12 / Metal)
@@ -128,6 +151,16 @@ impl WgpuComputeBackend {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -152,6 +185,8 @@ impl WgpuComputeBackend {
         let env_pipeline = make_pipe("cs_env_pipe", "cs_envelope");
         let sim_pipeline = make_pipe("cs_sim_pipe", "cs_similarity");
         let gsd_pipeline = make_pipe("cs_gsd_pipe", "cs_gsd");
+        let sobel_pipeline = make_pipe("cs_sobel_pipe", "cs_sobel");
+        let sweetness_pipeline = make_pipe("cs_sweetness_pipe", "cs_sweetness");
 
         Ok(Self {
             adapter_label,
@@ -163,7 +198,10 @@ impl WgpuComputeBackend {
                 env_pipeline,
                 sim_pipeline,
                 gsd_pipeline,
+                sobel_pipeline,
+                sweetness_pipeline,
                 max_binding_bytes,
+                cached_buffers: None,
             }),
             fallback: RustCpuBackend,
         })
@@ -175,14 +213,15 @@ impl WgpuComputeBackend {
             return Some(input.clone());
         }
         let byte_len = (total * std::mem::size_of::<f32>()) as u64;
-        let gpu = self.gpu.lock().ok()?;
+        let mut gpu = self.gpu.lock().ok()?;
         if byte_len > gpu.max_binding_bytes {
             return None;
         }
 
-        let (pipeline, params) = match op {
+        let mut wavelet_upload: Option<Vec<[f32; 2]>> = None;
+        let (op_kind, params) = match op {
             GpuOp::Rms { half_window } => (
-                &gpu.rms_pipeline,
+                0u8,
                 ComputeParams {
                     n_il: input.layout.n_il as u32,
                     n_xl: input.layout.n_xl as u32,
@@ -195,7 +234,7 @@ impl WgpuComputeBackend {
                 },
             ),
             GpuOp::Envelope => (
-                &gpu.env_pipeline,
+                1u8,
                 ComputeParams {
                     n_il: input.layout.n_il as u32,
                     n_xl: input.layout.n_xl as u32,
@@ -212,7 +251,7 @@ impl WgpuComputeBackend {
                 xl_stepout,
                 z_half_window,
             } => (
-                &gpu.sim_pipeline,
+                2u8,
                 ComputeParams {
                     n_il: input.layout.n_il as u32,
                     n_xl: input.layout.n_xl as u32,
@@ -229,73 +268,169 @@ impl WgpuComputeBackend {
                 dt_ms,
                 freq_hz,
                 cycles,
-            } => (
-                &gpu.gsd_pipeline,
+                phase_deg,
+            } => {
+                // Precompute normalized Gabor wavelet once on CPU (eliminates per-voxel exp/cos/sin on GPU!)
+                let dt_s = (dt_ms * 0.001).max(1e-6);
+                let f0 = freq_hz.clamp(1.0, (0.49 / dt_s).max(2.0));
+                let n_cycles = cycles.clamp(1.0, 20.0);
+                let sigma_s = n_cycles / (4.0 * f0);
+                let half_len = ((3.0 * sigma_s / dt_s).ceil() as usize).clamp(2, 512);
+                let len = 2 * half_len + 1;
+                let phase_rad = phase_deg.to_radians();
+                let mut pairs = Vec::with_capacity(len);
+                let mut g_sum = 0.0f64;
+                for i in 0..len {
+                    let tau = (i as isize - half_len as isize) as f32 * dt_s;
+                    let u = tau / sigma_s;
+                    let g = (-0.5 * u * u).exp();
+                    let ang = 2.0 * std::f32::consts::PI * f0 * tau + phase_rad;
+                    pairs.push([g * ang.cos(), g * ang.sin()]);
+                    g_sum += g as f64;
+                }
+                let norm = (0.5 * g_sum).max(1e-6) as f32;
+                for p in &mut pairs {
+                    p[0] /= norm;
+                    p[1] /= norm;
+                }
+                wavelet_upload = Some(pairs);
+                (
+                    3u8,
+                    ComputeParams {
+                        n_il: input.layout.n_il as u32,
+                        n_xl: input.layout.n_xl as u32,
+                        n_z: input.layout.n_z as u32,
+                        param_u0: half_len as u32,
+                        param_u1: 0,
+                        param_f0: dt_ms,
+                        param_f1: f0,
+                        param_f2: n_cycles,
+                    },
+                )
+            }
+            GpuOp::Sobel { z_half_window } => (
+                4u8,
                 ComputeParams {
                     n_il: input.layout.n_il as u32,
                     n_xl: input.layout.n_xl as u32,
                     n_z: input.layout.n_z as u32,
-                    param_u0: 64,
+                    param_u0: z_half_window.min(16),
+                    param_u1: 0,
+                    param_f0: 0.0,
+                    param_f1: 0.0,
+                    param_f2: 0.0,
+                },
+            ),
+            GpuOp::Sweetness { dt_ms } => (
+                5u8,
+                ComputeParams {
+                    n_il: input.layout.n_il as u32,
+                    n_xl: input.layout.n_xl as u32,
+                    n_z: input.layout.n_z as u32,
+                    param_u0: 0,
                     param_u1: 0,
                     param_f0: dt_ms,
-                    param_f1: freq_hz,
-                    param_f2: cycles,
+                    param_f1: 0.0,
+                    param_f2: 0.0,
                 },
             ),
         };
 
-        let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attrib_params_u"),
-            size: std::mem::size_of::<ComputeParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue
-            .write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&params));
+        // Reuse GPU staging/storage buffers & bind group across dispatches; grow monotonically
+        // (or shrink only when oversized by >8×) to eliminate per-tile allocation stalls.
+        let need_realloc = match gpu.cached_buffers.as_ref() {
+            Some(b) => byte_len > b.capacity_bytes || b.capacity_bytes > byte_len.saturating_mul(8).max(4 * 1024 * 1024),
+            None => true,
+        };
+        if need_realloc {
+            let cap = byte_len.next_power_of_two().clamp(4096, gpu.max_binding_bytes);
+            let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("attrib_params_u"),
+                size: std::mem::size_of::<ComputeParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let src_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("attrib_src_buf"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let dst_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("attrib_dst_buf"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("attrib_readback_buf"),
+                size: cap,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let wavelet_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("attrib_wavelet_buf"),
+                size: (MAX_GPU_WAVELET_TAPS * std::mem::size_of::<[f32; 2]>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("attrib_compute_bg"),
+                layout: &gpu.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wavelet_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            gpu.cached_buffers = Some(ReusableBuffers {
+                capacity_bytes: cap,
+                uniform_buf,
+                src_buf,
+                dst_buf,
+                readback_buf,
+                wavelet_buf,
+                bind_group,
+            });
+        }
 
-        let src_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attrib_src_buf"),
-            size: byte_len,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue
-            .write_buffer(&src_buf, 0, bytemuck::cast_slice(&input.data));
+        let gpu_ref = &*gpu;
+        let bufs = gpu_ref.cached_buffers.as_ref()?;
+        let pipeline = match op_kind {
+            0 => &gpu_ref.rms_pipeline,
+            1 => &gpu_ref.env_pipeline,
+            2 => &gpu_ref.sim_pipeline,
+            3 => &gpu_ref.gsd_pipeline,
+            4 => &gpu_ref.sobel_pipeline,
+            _ => &gpu_ref.sweetness_pipeline,
+        };
 
-        let dst_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attrib_dst_buf"),
-            size: byte_len,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        gpu_ref
+            .queue
+            .write_buffer(&bufs.uniform_buf, 0, bytemuck::bytes_of(&params));
+        gpu_ref
+            .queue
+            .write_buffer(&bufs.src_buf, 0, bytemuck::cast_slice(&input.data));
+        if let Some(ref wv) = wavelet_upload {
+            gpu_ref
+                .queue
+                .write_buffer(&bufs.wavelet_buf, 0, bytemuck::cast_slice(wv));
+        }
 
-        let readback_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attrib_readback_buf"),
-            size: byte_len,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("attrib_compute_bg"),
-            layout: &gpu.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dst_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = gpu
+        let mut encoder = gpu_ref
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("attrib_compute_enc"),
@@ -306,7 +441,7 @@ impl WgpuComputeBackend {
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &bufs.bind_group, &[]);
             let groups = (total as u32).div_ceil(64);
             // 2D workgroup dispatch supports bricks up to max_storage_buffer_binding_size cleanly
             let gx = groups.min(65535);
@@ -316,24 +451,28 @@ impl WgpuComputeBackend {
             }
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        encoder.copy_buffer_to_buffer(&dst_buf, 0, &readback_buf, 0, byte_len);
-        gpu.queue.submit(Some(encoder.finish()));
+        encoder.copy_buffer_to_buffer(&bufs.dst_buf, 0, &bufs.readback_buf, 0, byte_len);
+        gpu_ref.queue.submit(Some(encoder.finish()));
 
-        let slice = readback_buf.slice(..);
+        let slice = bufs.readback_buf.slice(..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = gpu.device.poll(wgpu::PollType::Wait {
+        let _ = gpu_ref.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         });
-        rx.recv().ok()?.ok()?;
+        if rx.recv().ok().and_then(Result::ok).is_none() {
+            // Drop cached buffers on readback failure so the next dispatch starts fresh.
+            gpu.cached_buffers = None;
+            return None;
+        }
 
         let view = slice.get_mapped_range().ok()?;
         let out_data: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
         drop(view);
-        readback_buf.unmap();
+        bufs.readback_buf.unmap();
 
         Some(VolumeBrick {
             layout: input.layout,
@@ -368,11 +507,16 @@ impl ComputeBackend for WgpuComputeBackend {
                 phase_deg,
                 mode: crate::spectral::GsdMode::Convolution,
                 ..
-            } if phase_deg.abs() < 1e-3 => Some(GpuOp::Gsd {
+            } => Some(GpuOp::Gsd {
                 dt_ms,
                 freq_hz,
                 cycles,
+                phase_deg,
             }),
+            AttributeKind::Sobel { z_half_window } => Some(GpuOp::Sobel {
+                z_half_window: z_half_window as u32,
+            }),
+            AttributeKind::Sweetness => Some(GpuOp::Sweetness { dt_ms }),
             _ => None,
         };
 

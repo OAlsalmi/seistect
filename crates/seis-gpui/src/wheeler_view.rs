@@ -138,20 +138,43 @@ impl SeisWorkstation {
                         opacity: 1.0,
                         gain_softness: 0.30,
                     };
-                    let mut rgba = RgbaImage::new(w as u32, n_gt as u32);
-                    for gt in 0..n_gt {
-                        for x in 0..w {
-                            let v = vals[gt * w + x];
-                            let px_rgba = if v.is_finite() {
-                                mapper.map_rgba(v)
-                            } else if (x + gt) % 6 == 0 {
-                                [28, 36, 48, 255]
-                            } else {
-                                [14, 18, 26, 255]
-                            };
-                            rgba.put_pixel(x as u32, gt as u32, image::Rgba(px_rgba));
+                    let rgba = {
+                        use rayon::prelude::*;
+                        let mut lut = mapper.build_lut_256();
+                        let op = mapper.opacity.clamp(0.0, 1.0);
+                        for px in &mut lut {
+                            px[3] = ((px[3] as f32) * op).round() as u8;
                         }
-                    }
+                        let (lo, hi) = mapper.effective_range();
+                        let span = (hi - lo).max(1e-6);
+                        let mid = (lo + hi) * 0.5;
+                        let inv_half = 1.0 / (span * 0.5).max(1e-6);
+                        let k = 1.0 + mapper.gain_softness.clamp(0.0, 1.0) * 2.4;
+                        let inv_tanh_k = 1.0 / k.tanh();
+                        let mut raw = vec![0u8; w * n_gt * 4];
+                        raw.par_chunks_mut(w * 4)
+                            .enumerate()
+                            .for_each(|(gt, row_bytes)| {
+                                let row_off = gt * w;
+                                for x in 0..w {
+                                    let v = vals[row_off + x];
+                                    let px_rgba = if v.is_finite() {
+                                        let xn = ((v - mid) * inv_half).clamp(-3.5, 3.5);
+                                        let t = (0.5 + 0.5 * (xn * k).tanh() * inv_tanh_k)
+                                            .clamp(0.0, 1.0);
+                                        lut[((t * 255.0).round() as usize).min(255)]
+                                    } else if (x + gt) % 6 == 0 {
+                                        [28, 36, 48, 255]
+                                    } else {
+                                        [14, 18, 26, 255]
+                                    };
+                                    let o = x * 4;
+                                    row_bytes[o..o + 4].copy_from_slice(&px_rgba);
+                                }
+                            });
+                        RgbaImage::from_raw(w as u32, n_gt as u32, raw)
+                            .unwrap_or_else(|| RgbaImage::new(w as u32, n_gt as u32))
+                    };
                     let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
                     let rgt_lbl = seis_io::flattening_set_short_label(&rgt_e.meta.name);
                     let rgt_phys = seis_interp::detect_rgt_is_physical(

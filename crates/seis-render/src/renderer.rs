@@ -255,6 +255,19 @@ struct SlicePlaneGpu {
 
 /// Hardware-accelerated `wgpu` 3D seismic scene renderer with depth-tested offscreen target
 /// and zero-copy fullscreen blit into the target render pass.
+struct OffscreenTargetSet {
+    size: (u32, u32),
+    msaa_color: wgpu::Texture,
+    msaa_color_view: wgpu::TextureView,
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+}
+
+const MAX_CACHED_OFFSCREEN_SETS: usize = 3;
+
 pub struct SeismicRenderer {
     backdrop_pipeline: wgpu::RenderPipeline,
     slice_pipeline: wgpu::RenderPipeline,
@@ -323,6 +336,9 @@ pub struct SeismicRenderer {
     offscreen_depth: wgpu::Texture,
     offscreen_depth_view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
+    /// Small LRU pool of inactive offscreen render targets (prevents VRAM churn when flipping
+    /// between interactive preview scale and settled full resolution, or across split 3D tabs).
+    offscreen_cache: Vec<OffscreenTargetSet>,
 }
 
 impl SeismicRenderer {
@@ -1012,6 +1028,7 @@ impl SeismicRenderer {
             offscreen_depth,
             offscreen_depth_view,
             blit_bg,
+            offscreen_cache: Vec::new(),
         };
 
         renderer.update_luts(queue, &ColorMapper::default(), &ColorMapper::default());
@@ -1672,22 +1689,46 @@ impl SeismicRenderer {
         let w = width.clamp(16, 4096);
         let h = height.clamp(16, 4096);
         if self.offscreen_size != (w, h) {
-            let (mc, mcv, c, cv, d, dv, bg) = create_offscreen_targets(
-                device,
-                &self.blit_bgl,
-                &self.scene_sampler,
-                self.offscreen_format,
-                w,
-                h,
-            );
-            self.offscreen_msaa_color = mc;
-            self.offscreen_msaa_color_view = mcv;
-            self.offscreen_color = c;
-            self.offscreen_color_view = cv;
-            self.offscreen_depth = d;
-            self.offscreen_depth_view = dv;
-            self.blit_bg = bg;
-            self.offscreen_size = (w, h);
+            let next = if let Some(pos) = self.offscreen_cache.iter().position(|t| t.size == (w, h)) {
+                self.offscreen_cache.remove(pos)
+            } else {
+                let (mc, mcv, c, cv, d, dv, bg) = create_offscreen_targets(
+                    device,
+                    &self.blit_bgl,
+                    &self.scene_sampler,
+                    self.offscreen_format,
+                    w,
+                    h,
+                );
+                OffscreenTargetSet {
+                    size: (w, h),
+                    msaa_color: mc,
+                    msaa_color_view: mcv,
+                    color: c,
+                    color_view: cv,
+                    depth: d,
+                    depth_view: dv,
+                    blit_bg: bg,
+                }
+            };
+            let prev = OffscreenTargetSet {
+                size: self.offscreen_size,
+                msaa_color: std::mem::replace(&mut self.offscreen_msaa_color, next.msaa_color),
+                msaa_color_view: std::mem::replace(
+                    &mut self.offscreen_msaa_color_view,
+                    next.msaa_color_view,
+                ),
+                color: std::mem::replace(&mut self.offscreen_color, next.color),
+                color_view: std::mem::replace(&mut self.offscreen_color_view, next.color_view),
+                depth: std::mem::replace(&mut self.offscreen_depth, next.depth),
+                depth_view: std::mem::replace(&mut self.offscreen_depth_view, next.depth_view),
+                blit_bg: std::mem::replace(&mut self.blit_bg, next.blit_bg),
+            };
+            if self.offscreen_cache.len() >= MAX_CACHED_OFFSCREEN_SETS {
+                self.offscreen_cache.remove(0);
+            }
+            self.offscreen_cache.push(prev);
+            self.offscreen_size = next.size;
             self.rebuild_volume_bind_group(device);
         }
 

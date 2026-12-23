@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
+use rayon::prelude::*;
 use seis_core::{SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
@@ -401,16 +403,21 @@ impl Horizon3D {
     pub fn refresh_draped_amplitude(&mut self, brick: &VolumeBrick) {
         let n_il = self.n_il.min(brick.layout.n_il);
         let n_xl = self.n_xl.min(brick.layout.n_xl);
+        let row_stride = self.n_xl;
+        let z_grid = &self.z_grid;
         let mut vals = vec![f32::NAN; self.n_il * self.n_xl];
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let idx = il * self.n_xl + xl;
-                let z = self.z_grid[idx];
-                if z.is_finite() {
-                    vals[idx] = sample_linear(brick.trace(il, xl), z);
+        vals[..n_il * row_stride]
+            .par_chunks_mut(row_stride)
+            .enumerate()
+            .for_each(|(il, row)| {
+                let base = il * row_stride;
+                for xl in 0..n_xl {
+                    let z = z_grid[base + xl];
+                    if z.is_finite() {
+                        row[xl] = sample_linear(brick.trace(il, xl), z);
+                    }
                 }
-            }
-        }
+            });
         self.draped_attr = vals;
     }
 
@@ -508,12 +515,68 @@ impl Horizon3D {
             let max_iters = (n_il.max(n_xl) / 2).clamp(16, 128);
             let mut next = grid.clone();
             for _ in 0..max_iters {
-                let mut filled_any = false;
-                for il in 0..n_il {
+                let filled_any = AtomicBool::new(false);
+                next.par_chunks_mut(n_xl)
+                    .enumerate()
+                    .for_each(|(il, next_row)| {
+                        let mut row_filled = false;
+                        for xl in 0..n_xl {
+                            let idx = il * n_xl + xl;
+                            if grid[idx].is_finite() {
+                                next_row[xl] = grid[idx];
+                                continue;
+                            }
+                            let mut sum = 0.0f32;
+                            let mut wsum = 0.0f32;
+                            for di in -1isize..=1 {
+                                let ni = il as isize + di;
+                                if ni < 0 || ni >= n_il as isize {
+                                    continue;
+                                }
+                                for dx in -1isize..=1 {
+                                    if di == 0 && dx == 0 {
+                                        continue;
+                                    }
+                                    let nx = xl as isize + dx;
+                                    if nx < 0 || nx >= n_xl as isize {
+                                        continue;
+                                    }
+                                    let v = grid[ni as usize * n_xl + nx as usize];
+                                    if v.is_finite() {
+                                        let w = if di == 0 || dx == 0 { 1.0 } else { 0.707 };
+                                        sum += v * w;
+                                        wsum += w;
+                                    }
+                                }
+                            }
+                            if wsum > 0.0 {
+                                next_row[xl] = sum / wsum;
+                                row_filled = true;
+                            } else {
+                                next_row[xl] = f32::NAN;
+                            }
+                        }
+                        if row_filled {
+                            filled_any.store(true, AtomicOrdering::Relaxed);
+                        }
+                    });
+                std::mem::swap(&mut grid, &mut next);
+                if !filled_any.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+            }
+        }
+
+        // Gaussian-weighted 3x3 smoothing over finite cells only.
+        let mut next = grid.clone();
+        for _ in 0..smooth_passes {
+            next.par_chunks_mut(n_xl)
+                .enumerate()
+                .for_each(|(il, next_row)| {
                     for xl in 0..n_xl {
                         let idx = il * n_xl + xl;
-                        if grid[idx].is_finite() {
-                            next[idx] = grid[idx];
+                        if !grid[idx].is_finite() {
+                            next_row[xl] = f32::NAN;
                             continue;
                         }
                         let mut sum = 0.0f32;
@@ -524,73 +587,25 @@ impl Horizon3D {
                                 continue;
                             }
                             for dx in -1isize..=1 {
-                                if di == 0 && dx == 0 {
-                                    continue;
-                                }
                                 let nx = xl as isize + dx;
                                 if nx < 0 || nx >= n_xl as isize {
                                     continue;
                                 }
                                 let v = grid[ni as usize * n_xl + nx as usize];
                                 if v.is_finite() {
-                                    let w = if di == 0 || dx == 0 { 1.0 } else { 0.707 };
+                                    let w = match (di.abs(), dx.abs()) {
+                                        (0, 0) => 4.0,
+                                        (0, 1) | (1, 0) => 2.0,
+                                        _ => 1.0,
+                                    };
                                     sum += v * w;
                                     wsum += w;
                                 }
                             }
                         }
-                        if wsum > 0.0 {
-                            next[idx] = sum / wsum;
-                            filled_any = true;
-                        } else {
-                            next[idx] = f32::NAN;
-                        }
+                        next_row[xl] = if wsum > 0.0 { sum / wsum } else { grid[idx] };
                     }
-                }
-                std::mem::swap(&mut grid, &mut next);
-                if !filled_any {
-                    break;
-                }
-            }
-        }
-
-        // Gaussian-weighted 3x3 smoothing over finite cells only.
-        let mut next = grid.clone();
-        for _ in 0..smooth_passes {
-            for il in 0..n_il {
-                for xl in 0..n_xl {
-                    let idx = il * n_xl + xl;
-                    if !grid[idx].is_finite() {
-                        next[idx] = f32::NAN;
-                        continue;
-                    }
-                    let mut sum = 0.0f32;
-                    let mut wsum = 0.0f32;
-                    for di in -1isize..=1 {
-                        let ni = il as isize + di;
-                        if ni < 0 || ni >= n_il as isize {
-                            continue;
-                        }
-                        for dx in -1isize..=1 {
-                            let nx = xl as isize + dx;
-                            if nx < 0 || nx >= n_xl as isize {
-                                continue;
-                            }
-                            let v = grid[ni as usize * n_xl + nx as usize];
-                            if v.is_finite() {
-                                let w = match (di.abs(), dx.abs()) {
-                                    (0, 0) => 4.0,
-                                    (0, 1) | (1, 0) => 2.0,
-                                    _ => 1.0,
-                                };
-                                sum += v * w;
-                                wsum += w;
-                            }
-                        }
-                    }
-                    next[idx] = if wsum > 0.0 { sum / wsum } else { grid[idx] };
-                }
-            }
+                });
             std::mem::swap(&mut grid, &mut next);
         }
 
@@ -1540,78 +1555,105 @@ impl HorizonTracker {
 
         let mut p_il_grid = vec![0.0f32; n_il * n_xl];
         let mut p_xl_grid = vec![0.0f32; n_il * n_xl];
-
-        for _outer in 0..outer_iters {
-            // Sample local GST dip along current evolving horizon Z
-            for il in 0..n_il {
-                for xl in 0..n_xl {
-                    let idx = il * n_xl + xl;
-                    if !z_cur[idx].is_finite() {
-                        continue;
-                    }
-                    let zi = (z_cur[idx].round() as usize).min(n_z - 1);
-                    p_il_grid[idx] = dip_il.get(il, xl, zi).clamp(-3.5, 3.5);
-                    p_xl_grid[idx] = dip_xl.get(il, xl, zi).clamp(-3.5, 3.5);
+        let mut parity2: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let idx = il * n_xl + xl;
+                if !pinned[idx] && z_cur[idx].is_finite() {
+                    parity2[(il + xl) % 2].push((il, xl));
                 }
             }
+        }
+        let mut updates: Vec<(usize, f32, f32)> = Vec::new();
+
+        for _outer in 0..outer_iters {
+            // Sample local GST dip along current evolving horizon Z in parallel per row
+            p_il_grid
+                .par_chunks_mut(n_xl)
+                .zip(p_xl_grid.par_chunks_mut(n_xl))
+                .enumerate()
+                .for_each(|(il, (pi_row, px_row))| {
+                    let row_off = il * n_xl;
+                    for xl in 0..n_xl {
+                        let zv = z_cur[row_off + xl];
+                        if !zv.is_finite() {
+                            continue;
+                        }
+                        let zi = (zv.round() as usize).min(n_z - 1);
+                        pi_row[xl] = dip_il.get(il, xl, zi).clamp(-3.5, 3.5);
+                        px_row[xl] = dip_xl.get(il, xl, zi).clamp(-3.5, 3.5);
+                    }
+                });
+
+            let eval_cell = |buf: &[f32], il: usize, xl: usize| -> Option<(usize, f32, f32)> {
+                let idx = il * n_xl + xl;
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                let p_i_c = p_il_grid[idx];
+                let p_x_c = p_xl_grid[idx];
+                let mut accum_nb = |ni: usize, nx: usize, p_nb: f32, p_c: f32, sign: f32| {
+                    let nidx = ni * n_xl + nx;
+                    if !buf[nidx].is_finite() {
+                        return;
+                    }
+                    if fault_barriers.is_wall(il, xl)
+                        || fault_barriers.is_wall(ni, nx)
+                        || fault_barriers.segment_blocked([il as f32, xl as f32], [ni as f32, nx as f32])
+                    {
+                        return;
+                    }
+                    let dp = (p_nb - p_c).abs();
+                    let w = 1.0 / (1.0 + dp * dp);
+                    let p_mid = 0.5 * (p_nb + p_c);
+                    num += w * (buf[nidx] + sign * p_mid);
+                    den += w;
+                };
+                if il > 0 {
+                    accum_nb(il - 1, xl, p_il_grid[(il - 1) * n_xl + xl], p_i_c, 1.0);
+                }
+                if il + 1 < n_il {
+                    accum_nb(il + 1, xl, p_il_grid[(il + 1) * n_xl + xl], p_i_c, -1.0);
+                }
+                if xl > 0 {
+                    accum_nb(il, xl - 1, p_xl_grid[il * n_xl + (xl - 1)], p_x_c, 1.0);
+                }
+                if xl + 1 < n_xl {
+                    accum_nb(il, xl + 1, p_xl_grid[il * n_xl + (xl + 1)], p_x_c, -1.0);
+                }
+                if den > 1e-6 {
+                    let old = buf[idx];
+                    let target = (num / den).clamp(0.0, max_z);
+                    let updated = (old + omega * (target - old)).clamp(0.0, max_z);
+                    Some((idx, updated, (updated - old).abs()))
+                } else {
+                    None
+                }
+            };
 
             for _sweep in 0..inner_sweeps {
                 let mut max_delta = 0.0f32;
-                for parity in 0..2 {
-                    for il in 0..n_il {
-                        let xl_start = (il + parity) % 2;
-                        let mut xl = xl_start;
-                        while xl < n_xl {
-                            let idx = il * n_xl + xl;
-                            if !pinned[idx] && z_cur[idx].is_finite() {
-                                let mut num = 0.0f32;
-                                let mut den = 0.0f32;
-                                let p_i_c = p_il_grid[idx];
-                                let p_x_c = p_xl_grid[idx];
-
-                                let mut accum_nb = |ni: usize, nx: usize, p_nb: f32, p_c: f32, sign: f32| {
-                                    let nidx = ni * n_xl + nx;
-                                    if !z_cur[nidx].is_finite() {
-                                        return;
-                                    }
-                                    if fault_barriers.is_wall(idx / n_xl, idx % n_xl)
-                                        || fault_barriers.is_wall(ni, nx)
-                                        || fault_barriers.segment_blocked(
-                                            [il as f32, xl as f32],
-                                            [ni as f32, nx as f32],
-                                        )
-                                    {
-                                        return;
-                                    }
-                                    let dp = (p_nb - p_c).abs();
-                                    let w = 1.0 / (1.0 + dp * dp);
-                                    let p_mid = 0.5 * (p_nb + p_c);
-                                    num += w * (z_cur[nidx] + sign * p_mid);
-                                    den += w;
-                                };
-
-                                if il > 0 {
-                                    accum_nb(il - 1, xl, p_il_grid[(il - 1) * n_xl + xl], p_i_c, 1.0);
-                                }
-                                if il + 1 < n_il {
-                                    accum_nb(il + 1, xl, p_il_grid[(il + 1) * n_xl + xl], p_i_c, -1.0);
-                                }
-                                if xl > 0 {
-                                    accum_nb(il, xl - 1, p_xl_grid[il * n_xl + (xl - 1)], p_x_c, 1.0);
-                                }
-                                if xl + 1 < n_xl {
-                                    accum_nb(il, xl + 1, p_xl_grid[il * n_xl + (xl + 1)], p_x_c, -1.0);
-                                }
-
-                                if den > 1e-6 {
-                                    let target = (num / den).clamp(0.0, max_z);
-                                    let updated = (z_cur[idx] + omega * (target - z_cur[idx]))
-                                        .clamp(0.0, max_z);
-                                    max_delta = max_delta.max((updated - z_cur[idx]).abs());
-                                    z_cur[idx] = updated;
-                                }
+                for cells in &parity2 {
+                    if cells.len() >= 512 {
+                        updates.clear();
+                        updates.par_extend(
+                            cells
+                                .par_iter()
+                                .filter_map(|&(il, xl)| eval_cell(&z_cur, il, xl)),
+                        );
+                        for &(idx, updated, delta) in &updates {
+                            if delta > max_delta {
+                                max_delta = delta;
                             }
-                            xl += 2;
+                            z_cur[idx] = updated;
+                        }
+                    } else {
+                        for &(il, xl) in cells {
+                            if let Some((idx, updated, delta)) = eval_cell(&z_cur, il, xl) {
+                                if delta > max_delta {
+                                    max_delta = delta;
+                                }
+                                z_cur[idx] = updated;
+                            }
                         }
                     }
                 }
@@ -2547,64 +2589,74 @@ pub fn despike_horizon_grid(
         return 0;
     }
     let snapshot = z_grid.to_vec();
-    let mut fixed_cnt = 0usize;
+    let fixed_cnt = AtomicUsize::new(0);
     let scarp_mad_cap = (max_tear * 0.38).max(0.6);
 
-    for il in reg.il_min..=reg.il_max {
-        for xl in reg.xl_min..=reg.xl_max {
-            let idx = il * n_xl + xl;
-            if is_seed.get(idx).copied().unwrap_or(false) {
-                continue;
+    z_grid
+        .par_chunks_mut(n_xl)
+        .enumerate()
+        .for_each(|(il, row)| {
+            if il < reg.il_min || il > reg.il_max {
+                return;
             }
-            let zc = snapshot[idx];
-            if !zc.is_finite() {
-                continue;
-            }
-            if polygon_mask
-                .is_some_and(|p| p.vertices.len() >= 3 && !p.contains_il_xl(il as f32, xl as f32))
-            {
-                continue;
-            }
-            let mut nbs = [0.0f32; 8];
-            let mut cnt = 0usize;
-            for di in -1isize..=1 {
-                let ni = il as isize + di;
-                if ni < 0 || ni >= n_il as isize {
+            let mut local_fixed = 0usize;
+            for xl in reg.xl_min..=reg.xl_max {
+                let idx = il * n_xl + xl;
+                if is_seed.get(idx).copied().unwrap_or(false) {
                     continue;
                 }
-                for dx in -1isize..=1 {
-                    if di == 0 && dx == 0 {
+                let zc = snapshot[idx];
+                if !zc.is_finite() {
+                    continue;
+                }
+                if polygon_mask
+                    .is_some_and(|p| p.vertices.len() >= 3 && !p.contains_il_xl(il as f32, xl as f32))
+                {
+                    continue;
+                }
+                let mut nbs = [0.0f32; 8];
+                let mut cnt = 0usize;
+                for di in -1isize..=1 {
+                    let ni = il as isize + di;
+                    if ni < 0 || ni >= n_il as isize {
                         continue;
                     }
-                    let nx = xl as isize + dx;
-                    if nx < 0 || nx >= n_xl as isize {
-                        continue;
-                    }
-                    let v = snapshot[ni as usize * n_xl + nx as usize];
-                    if v.is_finite() {
-                        nbs[cnt] = v;
-                        cnt += 1;
+                    for dx in -1isize..=1 {
+                        if di == 0 && dx == 0 {
+                            continue;
+                        }
+                        let nx = xl as isize + dx;
+                        if nx < 0 || nx >= n_xl as isize {
+                            continue;
+                        }
+                        let v = snapshot[ni as usize * n_xl + nx as usize];
+                        if v.is_finite() {
+                            nbs[cnt] = v;
+                            cnt += 1;
+                        }
                     }
                 }
+                if cnt < 4 {
+                    continue;
+                }
+                nbs[..cnt].sort_by(|a, b| a.total_cmp(b));
+                let med = nbs[cnt / 2];
+                let mut devs = [0.0f32; 8];
+                for k in 0..cnt {
+                    devs[k] = (nbs[k] - med).abs();
+                }
+                devs[..cnt].sort_by(|a, b| a.total_cmp(b));
+                let mad = devs[cnt / 2];
+                if mad <= scarp_mad_cap && (zc - med).abs() > (mad * 3.2).max(1.5) {
+                    row[xl] = med;
+                    local_fixed += 1;
+                }
             }
-            if cnt < 4 {
-                continue;
+            if local_fixed > 0 {
+                fixed_cnt.fetch_add(local_fixed, AtomicOrdering::Relaxed);
             }
-            nbs[..cnt].sort_by(|a, b| a.total_cmp(b));
-            let med = nbs[cnt / 2];
-            let mut devs = [0.0f32; 8];
-            for k in 0..cnt {
-                devs[k] = (nbs[k] - med).abs();
-            }
-            devs[..cnt].sort_by(|a, b| a.total_cmp(b));
-            let mad = devs[cnt / 2];
-            if mad <= scarp_mad_cap && (zc - med).abs() > (mad * 3.2).max(1.5) {
-                z_grid[idx] = med;
-                fixed_cnt += 1;
-            }
-        }
-    }
-    fixed_cnt
+        });
+    fixed_cnt.load(AtomicOrdering::Relaxed)
 }
 
 /// Petrel-style Fault-Aware **Convergent Minimum Curvature / Tensioned Biharmonic Gridding (`∇⁴z = 0`)**:
@@ -2804,40 +2856,67 @@ pub fn make_surface_biharmonic(
     let omega_lap = 1.45f32;
     let omega_bih = 1.32f32;
 
+    let mut parity2: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut color9: [Vec<(usize, usize)>; 9] = std::array::from_fn(|_| Vec::new());
+    for li in 0..sub_il {
+        for lx in 0..sub_xl {
+            if active_fill[li * sub_xl + lx] {
+                parity2[(li + lx) % 2].push((li, lx));
+                color9[(li % 3) * 3 + (lx % 3)].push((li, lx));
+            }
+        }
+    }
+    let mut lap_updates: Vec<(usize, f32)> = Vec::new();
+
     for _ in 0..14 {
-        for parity in 0..2 {
-            for li in 0..sub_il {
-                let mut lx = (li + parity) % 2;
-                while lx < sub_xl {
-                    let lidx = li * sub_xl + lx;
-                    if active_fill[lidx] {
-                        let g_il = (il0 + li) as f32;
-                        let g_xl = (xl0 + lx) as f32;
-                        let mut sum = 0.0f32;
-                        let mut cnt = 0.0f32;
-                        for &(di, dx) in &DIRS4 {
-                            let ni = li as isize + di;
-                            let nx = lx as isize + dx;
-                            if ni >= 0 && nx >= 0 && ni < sub_il as isize && nx < sub_xl as isize {
-                                let t_il = (il0 as isize + ni) as f32;
-                                let t_xl = (xl0 as isize + nx) as f32;
-                                if fault_barriers.segment_blocked([g_il, g_xl], [t_il, t_xl]) {
-                                    continue;
-                                }
-                                let nv = vals[ni as usize * sub_xl + nx as usize];
-                                if nv.is_finite() {
-                                    sum += nv;
-                                    cnt += 1.0;
-                                }
-                            }
+        for cells in &parity2 {
+            let eval_lap = |buf: &[f32], li: usize, lx: usize| -> Option<(usize, f32)> {
+                let lidx = li * sub_xl + lx;
+                let g_il = (il0 + li) as f32;
+                let g_xl = (xl0 + lx) as f32;
+                let mut sum = 0.0f32;
+                let mut cnt = 0.0f32;
+                for &(di, dx) in &DIRS4 {
+                    let ni = li as isize + di;
+                    let nx = lx as isize + dx;
+                    if ni >= 0 && nx >= 0 && ni < sub_il as isize && nx < sub_xl as isize {
+                        let t_il = (il0 as isize + ni) as f32;
+                        let t_xl = (xl0 as isize + nx) as f32;
+                        if fault_barriers.segment_blocked([g_il, g_xl], [t_il, t_xl]) {
+                            continue;
                         }
-                        if cnt > 0.0 {
-                            let avg = sum / cnt;
-                            vals[lidx] = (vals[lidx] + omega_lap * (avg - vals[lidx]))
-                                .clamp(z_clamp_lo, z_clamp_hi);
+                        let nv = buf[ni as usize * sub_xl + nx as usize];
+                        if nv.is_finite() {
+                            sum += nv;
+                            cnt += 1.0;
                         }
                     }
-                    lx += 2;
+                }
+                if cnt > 0.0 {
+                    let avg = sum / cnt;
+                    Some((
+                        lidx,
+                        (buf[lidx] + omega_lap * (avg - buf[lidx])).clamp(z_clamp_lo, z_clamp_hi),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if cells.len() >= 512 {
+                lap_updates.clear();
+                lap_updates.par_extend(
+                    cells
+                        .par_iter()
+                        .filter_map(|&(li, lx)| eval_lap(&vals, li, lx)),
+                );
+                for &(lidx, v) in &lap_updates {
+                    vals[lidx] = v;
+                }
+            } else {
+                for &(li, lx) in cells {
+                    if let Some((lidx, v)) = eval_lap(&vals, li, lx) {
+                        vals[lidx] = v;
+                    }
                 }
             }
         }
@@ -2858,66 +2937,79 @@ pub fn make_surface_biharmonic(
         v.is_finite().then_some(v)
     };
 
+    let eval_bih = |buf: &[f32], li: usize, lx: usize| -> Option<(usize, f32, f32)> {
+        let lidx = li * sub_xl + lx;
+        let i = li as isize;
+        let x = lx as isize;
+        let old = buf[lidx];
+
+        let n1 = sample_at(buf, i, x, i - 1, x);
+        let s1 = sample_at(buf, i, x, i + 1, x);
+        let w1 = sample_at(buf, i, x, i, x - 1);
+        let e1 = sample_at(buf, i, x, i, x + 1);
+        let mut lap_sum = 0.0f32;
+        let mut lap_cnt = 0.0f32;
+        for o in [n1, s1, w1, e1].into_iter().flatten() {
+            lap_sum += o;
+            lap_cnt += 1.0;
+        }
+        if lap_cnt == 0.0 {
+            return None;
+        }
+        let z_lap = lap_sum / lap_cnt;
+
+        let target = if let (Some(vn), Some(vs), Some(vw), Some(ve)) = (n1, s1, w1, e1)
+            && let (Some(vnw), Some(vne), Some(vsw), Some(vse)) = (
+                sample_at(buf, i, x, i - 1, x - 1),
+                sample_at(buf, i, x, i - 1, x + 1),
+                sample_at(buf, i, x, i + 1, x - 1),
+                sample_at(buf, i, x, i + 1, x + 1),
+            )
+            && let (Some(vn2), Some(vs2), Some(vw2), Some(ve2)) = (
+                sample_at(buf, i, x, i - 2, x),
+                sample_at(buf, i, x, i + 2, x),
+                sample_at(buf, i, x, i, x - 2),
+                sample_at(buf, i, x, i, x + 2),
+            )
+        {
+            let z_bih = (8.0 * (vn + vs + vw + ve)
+                - 2.0 * (vnw + vne + vsw + vse)
+                - (vn2 + vs2 + vw2 + ve2))
+                / 20.0;
+            (1.0 - tension) * z_bih + tension * z_lap
+        } else {
+            z_lap
+        };
+
+        let updated = (old + omega_bih * (target - old)).clamp(z_clamp_lo, z_clamp_hi);
+        Some((lidx, updated, (updated - old).abs()))
+    };
+
+    let mut bih_updates: Vec<(usize, f32, f32)> = Vec::new();
     for _ in 0..max_iters {
         let mut max_delta = 0.0f32;
-        for parity in 0..2 {
-            for li in 0..sub_il {
-                let mut lx = (li + parity) % 2;
-                while lx < sub_xl {
-                    let lidx = li * sub_xl + lx;
-                    if active_fill[lidx] {
-                        let i = li as isize;
-                        let x = lx as isize;
-                        let old = vals[lidx];
-
-                        // 4-neighbor Laplace average
-                        let n1 = sample_at(&vals, i, x, i - 1, x);
-                        let s1 = sample_at(&vals, i, x, i + 1, x);
-                        let w1 = sample_at(&vals, i, x, i, x - 1);
-                        let e1 = sample_at(&vals, i, x, i, x + 1);
-                        let mut lap_sum = 0.0f32;
-                        let mut lap_cnt = 0.0f32;
-                        for o in [n1, s1, w1, e1].into_iter().flatten() {
-                            lap_sum += o;
-                            lap_cnt += 1.0;
+        for cells in &color9 {
+            if cells.len() >= 256 {
+                bih_updates.clear();
+                bih_updates.par_extend(
+                    cells
+                        .par_iter()
+                        .filter_map(|&(li, lx)| eval_bih(&vals, li, lx)),
+                );
+                for &(lidx, updated, delta) in &bih_updates {
+                    if delta > max_delta {
+                        max_delta = delta;
+                    }
+                    vals[lidx] = updated;
+                }
+            } else {
+                for &(li, lx) in cells {
+                    if let Some((lidx, updated, delta)) = eval_bih(&vals, li, lx) {
+                        if delta > max_delta {
+                            max_delta = delta;
                         }
-                        if lap_cnt == 0.0 {
-                            lx += 2;
-                            continue;
-                        }
-                        let z_lap = lap_sum / lap_cnt;
-
-                        // Full 13-point Briggs/Smith-Wessel biharmonic stencil when interior 5x5 neighborhood is valid
-                        let target = if let (Some(vn), Some(vs), Some(vw), Some(ve)) = (n1, s1, w1, e1)
-                            && let (Some(vnw), Some(vne), Some(vsw), Some(vse)) = (
-                                sample_at(&vals, i, x, i - 1, x - 1),
-                                sample_at(&vals, i, x, i - 1, x + 1),
-                                sample_at(&vals, i, x, i + 1, x - 1),
-                                sample_at(&vals, i, x, i + 1, x + 1),
-                            )
-                            && let (Some(vn2), Some(vs2), Some(vw2), Some(ve2)) = (
-                                sample_at(&vals, i, x, i - 2, x),
-                                sample_at(&vals, i, x, i + 2, x),
-                                sample_at(&vals, i, x, i, x - 2),
-                                sample_at(&vals, i, x, i, x + 2),
-                            )
-                        {
-                            let z_bih = (8.0 * (vn + vs + vw + ve)
-                                - 2.0 * (vnw + vne + vsw + vse)
-                                - (vn2 + vs2 + vw2 + ve2))
-                                / 20.0;
-                            (1.0 - tension) * z_bih + tension * z_lap
-                        } else {
-                            // Linear curvature extrapolation at 1-cell boundary halo (natural Neumann BC)
-                            z_lap
-                        };
-
-                        let updated = (old + omega_bih * (target - old))
-                            .clamp(z_clamp_lo, z_clamp_hi);
-                        max_delta = max_delta.max((updated - old).abs());
                         vals[lidx] = updated;
                     }
-                    lx += 2;
                 }
             }
         }

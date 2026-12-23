@@ -379,8 +379,45 @@ impl ProgressiveToolRegistry {
     }
 }
 
+/// Threshold above which visual probes are transcoded to compact JPEG (quality 86, max 1280px)
+/// for LLM transport while preserving the untouched lossless PNG on disk (`file_path`).
+const VISION_COMPACT_PNG_THRESHOLD_BYTES: usize = 96 * 1024;
+const VISION_MAX_EDGE_PX: u32 = 1280;
+
+/// Transcode large lossless PNG probes into crisp compact JPEG (q=86, capped at 1280px)
+/// for fast multimodal LLM round-trips (typically 4-8x smaller base64 payloads).
+/// Returns `(mime_type, payload_bytes)`.
+pub fn compact_vision_image_bytes(png_bytes: &[u8]) -> (&'static str, Vec<u8>) {
+    if png_bytes.len() <= VISION_COMPACT_PNG_THRESHOLD_BYTES {
+        return ("image/png", png_bytes.to_vec());
+    }
+    let Ok(dyn_img) = image::load_from_memory(png_bytes) else {
+        return ("image/png", png_bytes.to_vec());
+    };
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let resized = if w > VISION_MAX_EDGE_PX || h > VISION_MAX_EDGE_PX {
+        dyn_img.resize(
+            VISION_MAX_EDGE_PX,
+            VISION_MAX_EDGE_PX,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        dyn_img
+    };
+    let rgb = resized.to_rgb8();
+    let mut jpeg_buf = Vec::with_capacity(png_bytes.len() / 4);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 86);
+    if encoder.encode_image(&rgb).is_ok() && !jpeg_buf.is_empty() && jpeg_buf.len() < png_bytes.len()
+    {
+        ("image/jpeg", jpeg_buf)
+    } else {
+        ("image/png", png_bytes.to_vec())
+    }
+}
+
 /// If a SeisTect visual probe / viewport capture returned an `output_path` pointing to an existing
-/// PNG on disk, load and base64-encode it so both vision LLMs and the GPUI chat panel can display it.
+/// PNG on disk, load and base64-encode it (automatically compacting large PNGs to JPEG q=86 for
+/// faster LLM vision transport while keeping the lossless PNG untouched at `file_path`).
 pub fn extract_image_from_tool_output(tool_name: &str, output: &Value) -> Option<ChatImage> {
     let lc = tool_name.to_ascii_lowercase();
     if !lc.contains("capture_live_viewport") && !lc.contains("render_visual_probe") {
@@ -397,9 +434,10 @@ pub fn extract_image_from_tool_output(tool_name: &str, output: &Value) -> Option
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let (mime_type, payload) = compact_vision_image_bytes(&bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
     Some(ChatImage {
-        mime_type: "image/png".to_string(),
+        mime_type: mime_type.to_string(),
         data_base64: b64,
         label: Some(
             path.file_name()

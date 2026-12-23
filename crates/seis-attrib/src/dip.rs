@@ -64,7 +64,7 @@ pub(crate) fn smooth_brick_separable_inplace(
     let n_z = buf.layout.n_z;
     let stride_il = n_xl * n_z;
 
-    // Pass 1: Z smoothing (buf -> tmp)
+    // Pass 1: Z smoothing (buf -> tmp) with exact f64 O(1) sliding running sum
     if r_z == 0 || n_z <= 1 {
         tmp.data.copy_from_slice(&buf.data);
     } else {
@@ -73,24 +73,24 @@ pub(crate) fn smooth_brick_separable_inplace(
             .enumerate()
             .for_each(|(trace_idx, dst)| {
                 let s = &buf.data[trace_idx * n_z..(trace_idx + 1) * n_z];
-                let mut acc = 0.0f32;
+                let mut acc = 0.0f64;
                 let mut cnt = 0usize;
                 let init_hi = r_z.min(n_z - 1);
                 for &v in &s[0..=init_hi] {
-                    acc += v;
+                    acc += v as f64;
                     cnt += 1;
                 }
-                dst[0] = acc / cnt as f32;
+                dst[0] = (acc / cnt as f64) as f32;
                 for z in 1..n_z {
                     if z + r_z < n_z {
-                        acc += s[z + r_z];
+                        acc += s[z + r_z] as f64;
                         cnt += 1;
                     }
                     if z > r_z {
-                        acc -= s[z - r_z - 1];
+                        acc -= s[z - r_z - 1] as f64;
                         cnt -= 1;
                     }
-                    dst[z] = acc / (cnt.max(1) as f32);
+                    dst[z] = (acc / (cnt.max(1) as f64)) as f32;
                 }
             });
     }
@@ -100,49 +100,121 @@ pub(crate) fn smooth_brick_separable_inplace(
         return;
     }
 
-    // Pass 2: XL smoothing (tmp -> buf)
-    buf.data
-        .par_chunks_mut(stride_il)
-        .enumerate()
-        .for_each(|(il, dst_il)| {
-            let src_il = &tmp.data[il * stride_il..(il + 1) * stride_il];
-            for xl in 0..n_xl {
-                let lo = xl.saturating_sub(r_xy);
-                let hi = (xl + r_xy).min(n_xl - 1);
-                let inv = 1.0 / ((hi - lo + 1) as f32);
-                let dst = &mut dst_il[xl * n_z..(xl + 1) * n_z];
-                dst.fill(0.0);
-                for x in lo..=hi {
-                    let s = &src_il[x * n_z..(x + 1) * n_z];
+    // Pass 2: XL smoothing (tmp -> buf) with exact f64 O(1) sliding running sum (AVX2-friendly over Z)
+    if n_xl <= 1 {
+        buf.data.copy_from_slice(&tmp.data);
+    } else {
+        let init_hi_xl = r_xy.min(n_xl - 1);
+        buf.data
+            .par_chunks_mut(stride_il)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f64; n_z],
+                |acc, (il, dst_il)| {
+                    let src_il = &tmp.data[il * stride_il..(il + 1) * stride_il];
+                    acc.fill(0.0);
+                    let mut cnt = 0usize;
+                    for x in 0..=init_hi_xl {
+                        let s = &src_il[x * n_z..(x + 1) * n_z];
+                        for z in 0..n_z {
+                            acc[z] += s[z] as f64;
+                        }
+                        cnt += 1;
+                    }
+                    let inv0 = 1.0 / (cnt.max(1) as f64);
+                    let dst0 = &mut dst_il[0..n_z];
                     for z in 0..n_z {
-                        dst[z] += s[z];
+                        dst0[z] = (acc[z] * inv0) as f32;
+                    }
+                    for xl in 1..n_xl {
+                        if xl + r_xy < n_xl {
+                            let s_add = &src_il[(xl + r_xy) * n_z..(xl + r_xy + 1) * n_z];
+                            for z in 0..n_z {
+                                acc[z] += s_add[z] as f64;
+                            }
+                            cnt += 1;
+                        }
+                        if xl > r_xy {
+                            let s_sub = &src_il[(xl - r_xy - 1) * n_z..(xl - r_xy) * n_z];
+                            for z in 0..n_z {
+                                acc[z] -= s_sub[z] as f64;
+                            }
+                            cnt -= 1;
+                        }
+                        let inv = 1.0 / (cnt.max(1) as f64);
+                        let dst = &mut dst_il[xl * n_z..(xl + 1) * n_z];
+                        for z in 0..n_z {
+                            dst[z] = (acc[z] * inv) as f32;
+                        }
+                    }
+                },
+            );
+    }
+
+    // Pass 3: IL smoothing (buf -> tmp, then swap back into buf) with L1-resident f64 O(1) running sum
+    if n_il <= 1 {
+        return;
+    }
+    let block_il = n_il
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(8);
+    tmp.data
+        .par_chunks_mut(block_il * stride_il)
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f64; n_z],
+            |acc, (blk_idx, out_blk)| {
+                let il_start = blk_idx * block_il;
+                let blk_n_il = out_blk.len() / stride_il;
+                if blk_n_il == 0 {
+                    return;
+                }
+                let lo0 = il_start.saturating_sub(r_xy);
+                let hi0 = (il_start + r_xy).min(n_il - 1);
+                for xl in 0..n_xl {
+                    let xl_off = xl * n_z;
+                    acc.fill(0.0);
+                    let mut cnt = 0usize;
+                    for i in lo0..=hi0 {
+                        let s = &buf.data[i * stride_il + xl_off..i * stride_il + xl_off + n_z];
+                        for z in 0..n_z {
+                            acc[z] += s[z] as f64;
+                        }
+                        cnt += 1;
+                    }
+                    let inv0 = 1.0 / (cnt.max(1) as f64);
+                    let d0 = &mut out_blk[xl_off..xl_off + n_z];
+                    for z in 0..n_z {
+                        d0[z] = (acc[z] * inv0) as f32;
+                    }
+                    for local_il in 1..blk_n_il {
+                        let il = il_start + local_il;
+                        if il + r_xy < n_il {
+                            let s_add = &buf.data
+                                [(il + r_xy) * stride_il + xl_off..(il + r_xy) * stride_il + xl_off + n_z];
+                            for z in 0..n_z {
+                                acc[z] += s_add[z] as f64;
+                            }
+                            cnt += 1;
+                        }
+                        if il > r_xy {
+                            let s_sub = &buf.data[(il - r_xy - 1) * stride_il + xl_off
+                                ..(il - r_xy - 1) * stride_il + xl_off + n_z];
+                            for z in 0..n_z {
+                                acc[z] -= s_sub[z] as f64;
+                            }
+                            cnt -= 1;
+                        }
+                        let inv = 1.0 / (cnt.max(1) as f64);
+                        let dst = &mut out_blk
+                            [local_il * stride_il + xl_off..local_il * stride_il + xl_off + n_z];
+                        for z in 0..n_z {
+                            dst[z] = (acc[z] * inv) as f32;
+                        }
                     }
                 }
-                for v in dst.iter_mut() {
-                    *v *= inv;
-                }
-            }
-        });
-
-    // Pass 3: IL smoothing (buf -> tmp, then swap back into buf)
-    tmp.data
-        .par_chunks_mut(stride_il)
-        .enumerate()
-        .for_each(|(il, dst_il)| {
-            let lo = il.saturating_sub(r_xy);
-            let hi = (il + r_xy).min(n_il - 1);
-            let inv = 1.0 / ((hi - lo + 1) as f32);
-            dst_il.fill(0.0);
-            for i in lo..=hi {
-                let s = &buf.data[i * stride_il..(i + 1) * stride_il];
-                for (d, &sv) in dst_il.iter_mut().zip(s.iter()) {
-                    *d += sv;
-                }
-            }
-            for v in dst_il.iter_mut() {
-                *v *= inv;
-            }
-        });
+            },
+        );
     std::mem::swap(&mut buf.data, &mut tmp.data);
 }
 
@@ -562,5 +634,66 @@ mod tests {
         let avz = 5.0 * vx + 9.0 * vz;
         assert!((avx - l1 * vx).abs() < 1e-4);
         assert!((avz - l1 * vz).abs() < 1e-4);
+    }
+
+    #[test]
+    fn running_sum_separable_smoother_matches_exact_3d_box_reference() {
+        let (n_il, n_xl, n_z) = (25, 19, 29);
+        let mut src = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                for z in 0..n_z {
+                    let v = ((il * 7 + xl * 13 + z * 3) as f32 * 0.17).sin() * 10.0 + (il as f32 * 0.2);
+                    src.set(il, xl, z, v);
+                }
+            }
+        }
+        for &(r_xy, r_z) in &[(1usize, 2usize), (4, 3), (0, 2), (3, 0)] {
+            let fast = smooth_brick_separable(&src, r_xy, r_z);
+            // Independent exact 3D separable box reference
+            let mut p1 = VolumeBrick::zeros(n_il, n_xl, n_z);
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    for z in 0..n_z {
+                        let lo = z.saturating_sub(r_z);
+                        let hi = (z + r_z).min(n_z - 1);
+                        let sum: f64 = (lo..=hi).map(|k| src.get(il, xl, k) as f64).sum();
+                        p1.set(il, xl, z, (sum / (hi - lo + 1) as f64) as f32);
+                    }
+                }
+            }
+            let mut p2 = VolumeBrick::zeros(n_il, n_xl, n_z);
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let lo = xl.saturating_sub(r_xy);
+                    let hi = (xl + r_xy).min(n_xl - 1);
+                    for z in 0..n_z {
+                        let sum: f64 = (lo..=hi).map(|x| p1.get(il, x, z) as f64).sum();
+                        p2.set(il, xl, z, (sum / (hi - lo + 1) as f64) as f32);
+                    }
+                }
+            }
+            let mut p3 = VolumeBrick::zeros(n_il, n_xl, n_z);
+            for il in 0..n_il {
+                let lo = il.saturating_sub(r_xy);
+                let hi = (il + r_xy).min(n_il - 1);
+                for xl in 0..n_xl {
+                    for z in 0..n_z {
+                        let sum: f64 = (lo..=hi).map(|i| p2.get(i, xl, z) as f64).sum();
+                        p3.set(il, xl, z, (sum / (hi - lo + 1) as f64) as f32);
+                    }
+                }
+            }
+            let max_err = fast
+                .data
+                .iter()
+                .zip(p3.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "O(1) running sum mismatch for r_xy={r_xy}, r_z={r_z}: max_err={max_err}"
+            );
+        }
     }
 }

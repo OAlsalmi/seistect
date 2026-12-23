@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use rustfft::{FftPlanner, num_complex::Complex};
+use rustfft::num_complex::Complex;
 use seis_core::{ColormapPreset, SurvInfo};
 use seis_io::VolumeRole;
 use seis_ops::{
@@ -10,6 +10,8 @@ use seis_ops::{
     KernelMeta, OpError, OperatorCategory, OperatorDescriptor, OperatorId, OperatorRegistry,
     ParamMap, ParamSpec, PortSpec, SafetyTier, TilePattern,
 };
+
+use crate::backend::cached_fft_pair;
 
 // =================================================================================================
 // Shared FFT / Analytic-Signal Trace Primitives (zero-allocation per-trace workspace helpers)
@@ -181,9 +183,7 @@ impl BrickKernel for CosinePhaseKernel {
         let (n_il, n_xl, n_z) = (inp.layout.n_il, inp.layout.n_xl, inp.layout.n_z);
         let n_traces = n_il * n_xl;
         let nfft = next_pow2(n_z);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
 
         let src = inp.data;
         let dst = &mut outputs[0].data;
@@ -191,25 +191,26 @@ impl BrickKernel for CosinePhaseKernel {
 
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                let mut imag = vec![0.0f32; n_z];
-                compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, &mut buf, &mut imag);
-                for z in 0..n_z {
-                    let re = in_tr[z];
-                    let env = re.hypot(imag[z]);
-                    out_tr[z] = if env > 1e-12 {
-                        (re / env).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                }
-                Ok(())
-            })?;
+            .try_for_each_init(
+                || (vec![Complex::new(0.0f32, 0.0); nfft], vec![0.0f32; n_z]),
+                |(buf, imag), (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, buf, imag);
+                    for z in 0..n_z {
+                        let re = in_tr[z];
+                        let env = re.hypot(imag[z]);
+                        out_tr[z] = if env > 1e-12 {
+                            (re / env).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    Ok(())
+                },
+            )?;
         let _ = n_traces;
         Ok(())
     }
@@ -282,9 +283,7 @@ impl BrickKernel for PseudoReliefKernel {
         let inp = inputs[0];
         let n_z = inp.layout.n_z;
         let nfft = next_pow2(n_z);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
         let w = *hw;
         let src = inp.data;
         let dst = &mut outputs[0].data;
@@ -292,38 +291,45 @@ impl BrickKernel for PseudoReliefKernel {
 
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut prefix = vec![0.0f64; n_z + 1];
-                for z in 0..n_z {
-                    let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
-                    prefix[z + 1] = prefix[z] + v * v;
-                }
-                let mut rms = vec![0.0f32; n_z];
-                let mut mean = 0.0f64;
-                for z in 0..n_z {
-                    let lo = z.saturating_sub(w);
-                    let hi = (z + w + 1).min(n_z);
-                    let r = ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64).sqrt() as f32;
-                    rms[z] = r;
-                    mean += r as f64;
-                }
-                let mean_f = (mean / n_z.max(1) as f64) as f32;
-                for r in &mut rms {
-                    *r -= mean_f;
-                }
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                let mut imag = vec![0.0f32; n_z];
-                compute_hilbert_1d(&rms, &fft_fwd, &fft_inv, &mut buf, &mut imag);
-                // −90° phase shift of detrended RMS energy = −H[rms_detrended]
-                for z in 0..n_z {
-                    out_tr[z] = -imag[z];
-                }
-                Ok(())
-            })?;
+            .try_for_each_init(
+                || {
+                    (
+                        vec![0.0f64; n_z + 1],
+                        vec![0.0f32; n_z],
+                        vec![Complex::new(0.0f32, 0.0); nfft],
+                        vec![0.0f32; n_z],
+                    )
+                },
+                |(prefix, rms, buf, imag), (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    prefix[0] = 0.0;
+                    for z in 0..n_z {
+                        let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
+                        prefix[z + 1] = prefix[z] + v * v;
+                    }
+                    let mut mean = 0.0f64;
+                    for z in 0..n_z {
+                        let lo = z.saturating_sub(w);
+                        let hi = (z + w + 1).min(n_z);
+                        let r = ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64).sqrt() as f32;
+                        rms[z] = r;
+                        mean += r as f64;
+                    }
+                    let mean_f = (mean / n_z.max(1) as f64) as f32;
+                    for r in rms.iter_mut() {
+                        *r -= mean_f;
+                    }
+                    compute_hilbert_1d(rms, &fft_fwd, &fft_inv, buf, imag);
+                    // −90° phase shift of detrended RMS energy = −H[rms_detrended]
+                    for z in 0..n_z {
+                        out_tr[z] = -imag[z];
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }
@@ -396,29 +402,28 @@ impl BrickKernel for PhaseRotateKernel {
         let inp = inputs[0];
         let n_z = inp.layout.n_z;
         let nfft = next_pow2(n_z);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
         let src = inp.data;
         let dst = &mut outputs[0].data;
         let cancel = ctx.cancel;
 
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                let mut imag = vec![0.0f32; n_z];
-                compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, &mut buf, &mut imag);
-                for z in 0..n_z {
-                    let x = if in_tr[z].is_finite() { in_tr[z] } else { 0.0 };
-                    out_tr[z] = x * cos_t - imag[z] * sin_t;
-                }
-                Ok(())
-            })?;
+            .try_for_each_init(
+                || (vec![Complex::new(0.0f32, 0.0); nfft], vec![0.0f32; n_z]),
+                |(buf, imag), (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, buf, imag);
+                    for z in 0..n_z {
+                        let x = if in_tr[z].is_finite() { in_tr[z] } else { 0.0 };
+                        out_tr[z] = x * cos_t - imag[z] * sin_t;
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }
@@ -538,56 +543,52 @@ impl BrickKernel for WeightedFreqBandwidthKernel {
     ) -> Result<(), OpError> {
         let inp = inputs[0];
         let n_z = inp.layout.n_z;
-        let n_traces = inp.layout.n_il * inp.layout.n_xl;
         let nyq = 0.5 / dt_sec.max(1e-5);
         let nfft = next_pow2(n_z);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
 
         let src = inp.data;
         let cancel = ctx.cancel;
-        let per_trace: Vec<(Vec<f32>, Vec<f32>)> = (0..n_traces)
-            .into_par_iter()
-            .map(|ti| -> Result<(Vec<f32>, Vec<f32>), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                let mut imag = vec![0.0f32; n_z];
-                compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, &mut buf, &mut imag);
-                let (env, freq, bw) = trace_inst_freq_and_env(in_tr, &imag, dt_sec, nyq);
-                let mut wf = vec![0.0f32; n_z];
-                let mut wbw = vec![0.0f32; n_z];
-                for z in 0..n_z {
-                    let lo = z.saturating_sub(hw);
-                    let hi = (z + hw + 1).min(n_z);
-                    let mut sum_w = 0.0f64;
-                    let mut sum_f = 0.0f64;
-                    let mut sum_b = 0.0f64;
-                    for k in lo..hi {
-                        let w2 = (env[k] as f64) * (env[k] as f64);
-                        sum_w += w2;
-                        sum_f += w2 * (freq[k] as f64);
-                        sum_b += w2 * (bw[k] as f64);
-                    }
-                    if sum_w > 1e-18 {
-                        wf[z] = (sum_f / sum_w) as f32;
-                        wbw[z] = (sum_b / sum_w) as f32;
-                    }
-                }
-                Ok((wf, wbw))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
         let (out0, rest) = outputs.split_at_mut(1);
         let out1 = &mut rest[0];
-        for (ti, (wf, wbw)) in per_trace.into_iter().enumerate() {
-            let base = ti * n_z;
-            out0[0].data[base..base + n_z].copy_from_slice(&wf);
-            out1.data[base..base + n_z].copy_from_slice(&wbw);
-        }
+
+        out0[0]
+            .data
+            .par_chunks_mut(n_z)
+            .zip(out1.data.par_chunks_mut(n_z))
+            .enumerate()
+            .try_for_each_init(
+                || (vec![Complex::new(0.0f32, 0.0); nfft], vec![0.0f32; n_z]),
+                |(buf, imag), (ti, (wf, wbw))| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, buf, imag);
+                    let (env, freq, bw) = trace_inst_freq_and_env(in_tr, imag, dt_sec, nyq);
+                    for z in 0..n_z {
+                        let lo = z.saturating_sub(hw);
+                        let hi = (z + hw + 1).min(n_z);
+                        let mut sum_w = 0.0f64;
+                        let mut sum_f = 0.0f64;
+                        let mut sum_b = 0.0f64;
+                        for k in lo..hi {
+                            let w2 = (env[k] as f64) * (env[k] as f64);
+                            sum_w += w2;
+                            sum_f += w2 * (freq[k] as f64);
+                            sum_b += w2 * (bw[k] as f64);
+                        }
+                        if sum_w > 1e-18 {
+                            wf[z] = (sum_f / sum_w) as f32;
+                            wbw[z] = (sum_b / sum_w) as f32;
+                        } else {
+                            wf[z] = 0.0;
+                            wbw[z] = 0.0;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }
@@ -661,43 +662,42 @@ impl BrickKernel for ThinBedIndicatorKernel {
         let n_z = inp.layout.n_z;
         let nyq = 0.5 / dt_sec.max(1e-5);
         let nfft = next_pow2(n_z);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
         let src = inp.data;
         let dst = &mut outputs[0].data;
         let cancel = ctx.cancel;
 
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                let mut imag = vec![0.0f32; n_z];
-                compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, &mut buf, &mut imag);
-                let (env, freq, _) = trace_inst_freq_and_env(in_tr, &imag, dt_sec, nyq);
-                for z in 0..n_z {
-                    let lo = z.saturating_sub(hw);
-                    let hi = (z + hw + 1).min(n_z);
-                    let mut sum_w = 0.0f64;
-                    let mut sum_f = 0.0f64;
-                    for k in lo..hi {
-                        let w2 = (env[k] as f64) * (env[k] as f64);
-                        sum_w += w2;
-                        sum_f += w2 * (freq[k] as f64);
+            .try_for_each_init(
+                || (vec![Complex::new(0.0f32, 0.0); nfft], vec![0.0f32; n_z]),
+                |(buf, imag), (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
                     }
-                    let fw = if sum_w > 1e-18 {
-                        (sum_f / sum_w) as f32
-                    } else {
-                        freq[z]
-                    };
-                    out_tr[z] = (freq[z] - fw).clamp(-nyq, nyq);
-                }
-                Ok(())
-            })?;
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    compute_hilbert_1d(in_tr, &fft_fwd, &fft_inv, buf, imag);
+                    let (env, freq, _) = trace_inst_freq_and_env(in_tr, imag, dt_sec, nyq);
+                    for z in 0..n_z {
+                        let lo = z.saturating_sub(hw);
+                        let hi = (z + hw + 1).min(n_z);
+                        let mut sum_w = 0.0f64;
+                        let mut sum_f = 0.0f64;
+                        for k in lo..hi {
+                            let w2 = (env[k] as f64) * (env[k] as f64);
+                            sum_w += w2;
+                            sum_f += w2 * (freq[k] as f64);
+                        }
+                        let fw = if sum_w > 1e-18 {
+                            (sum_f / sum_w) as f32
+                        } else {
+                            freq[z]
+                        };
+                        out_tr[z] = (freq[z] - fw).clamp(-nyq, nyq);
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }
@@ -780,28 +780,31 @@ impl BrickKernel for TraceAgcKernel {
 
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 128 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut prefix = vec![0.0f64; n_z + 1];
-                for z in 0..n_z {
-                    let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
-                    prefix[z + 1] = prefix[z] + v * v;
-                }
-                let global_rms = (prefix[n_z] / n_z.max(1) as f64).sqrt();
-                let floor = 0.02 * global_rms + 1e-12;
-                for z in 0..n_z {
-                    let lo = z.saturating_sub(hw);
-                    let hi = (z + hw + 1).min(n_z);
-                    let local_rms = ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64).sqrt();
-                    let gain = (target_rms as f64) / (local_rms + floor);
-                    let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
-                    out_tr[z] = (v * gain) as f32;
-                }
-                Ok(())
-            })?;
+            .try_for_each_init(
+                || vec![0.0f64; n_z + 1],
+                |prefix, (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 128 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    prefix[0] = 0.0;
+                    for z in 0..n_z {
+                        let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
+                        prefix[z + 1] = prefix[z] + v * v;
+                    }
+                    let global_rms = (prefix[n_z] / n_z.max(1) as f64).sqrt();
+                    let floor = 0.02 * global_rms + 1e-12;
+                    for z in 0..n_z {
+                        let lo = z.saturating_sub(hw);
+                        let hi = (z + hw + 1).min(n_z);
+                        let local_rms = ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64).sqrt();
+                        let gain = (target_rms as f64) / (local_rms + floor);
+                        let v = if in_tr[z].is_finite() { in_tr[z] as f64 } else { 0.0 };
+                        out_tr[z] = (v * gain) as f32;
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }
@@ -898,84 +901,96 @@ impl BrickKernel for SpectralWhiteningKernel {
         let nfft = next_pow2(n_z);
         let df = 1.0 / ((nfft as f32) * prep.dt_sec.max(1e-5));
         let half = nfft / 2;
-        let mut planner = FftPlanner::<f32>::new();
-        let fft_fwd = planner.plan_fft_forward(nfft);
-        let fft_inv = planner.plan_fft_inverse(nfft);
+        let (fft_fwd, fft_inv) = cached_fft_pair(nfft);
         let src = inp.data;
         let dst = &mut outputs[0].data;
         let cancel = ctx.cancel;
 
         let f_ref = ((prep.low_hz + prep.high_hz) * 0.5).max(1.0);
+        // Precompute static band * blueing frequency curve once for the entire tile.
+        let band_blue: Vec<f32> = (0..=half)
+            .map(|k| {
+                let f = (k as f32) * df;
+                let band = cosine_band_weight(f, prep.low_hz, prep.high_hz);
+                let blue = if prep.blueing_exp > 0.0 && f > 0.0 {
+                    (f / f_ref).powf(prep.blueing_exp)
+                } else {
+                    1.0
+                };
+                band * blue
+            })
+            .collect();
+
         dst.par_chunks_mut(n_z)
             .enumerate()
-            .try_for_each(|(ti, out_tr)| -> Result<(), OpError> {
-                if ti % 64 == 0 && cancel.is_cancelled() {
-                    return Err(OpError::Cancelled);
-                }
-                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
-                let mut in_e = 0.0f64;
-                let mut buf = vec![Complex::new(0.0f32, 0.0); nfft];
-                for z in 0..n_z {
-                    let v = if in_tr[z].is_finite() { in_tr[z] } else { 0.0 };
-                    in_e += (v as f64) * (v as f64);
-                    buf[z] = Complex::new(v, 0.0);
-                }
-                let in_rms = (in_e / n_z.max(1) as f64).sqrt();
-                if in_rms < 1e-12 {
-                    out_tr.fill(0.0);
-                    return Ok(());
-                }
-                fft_fwd.process(&mut buf);
+            .try_for_each_init(
+                || {
+                    (
+                        vec![Complex::new(0.0f32, 0.0); nfft],
+                        vec![0.0f32; half + 1],
+                        vec![0.0f32; half + 1],
+                    )
+                },
+                |(buf, mag, smooth), (ti, out_tr)| -> Result<(), OpError> {
+                    if ti % 64 == 0 && cancel.is_cancelled() {
+                        return Err(OpError::Cancelled);
+                    }
+                    let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                    let mut in_e = 0.0f64;
+                    for z in 0..n_z {
+                        let v = if in_tr[z].is_finite() { in_tr[z] } else { 0.0 };
+                        in_e += (v as f64) * (v as f64);
+                        buf[z] = Complex::new(v, 0.0);
+                    }
+                    buf[n_z..nfft].fill(Complex::new(0.0, 0.0));
+                    let in_rms = (in_e / n_z.max(1) as f64).sqrt();
+                    if in_rms < 1e-12 {
+                        out_tr.fill(0.0);
+                        return Ok(());
+                    }
+                    fft_fwd.process(buf);
 
-                let mut mag = vec![0.0f32; half + 1];
-                let mut max_mag = 0.0f32;
-                for k in 0..=half {
-                    let m = buf[k].norm();
-                    mag[k] = m;
-                    if m > max_mag {
-                        max_mag = m;
+                    let mut max_mag = 0.0f32;
+                    for k in 0..=half {
+                        let m = buf[k].norm();
+                        mag[k] = m;
+                        if m > max_mag {
+                            max_mag = m;
+                        }
                     }
-                }
-                let stab = max_mag * prep.prewhite_frac + 1e-12;
-                let mut smooth = vec![0.0f32; half + 1];
-                for k in 0..=half {
-                    let lo = k.saturating_sub(2);
-                    let hi = (k + 3).min(half + 1);
-                    let sum: f32 = mag[lo..hi].iter().sum();
-                    smooth[k] = sum / ((hi - lo) as f32);
-                }
+                    let stab = max_mag * prep.prewhite_frac + 1e-12;
+                    for k in 0..=half {
+                        let lo = k.saturating_sub(2);
+                        let hi = (k + 3).min(half + 1);
+                        let sum: f32 = mag[lo..hi].iter().sum();
+                        smooth[k] = sum / ((hi - lo) as f32);
+                    }
 
-                for k in 0..=half {
-                    let f = (k as f32) * df;
-                    let band = cosine_band_weight(f, prep.low_hz, prep.high_hz);
-                    let blue = if prep.blueing_exp > 0.0 && f > 0.0 {
-                        (f / f_ref).powf(prep.blueing_exp)
-                    } else {
-                        1.0
-                    };
-                    let gain = (band * blue) / (smooth[k] + stab);
-                    buf[k] *= gain;
-                    if k > 0 && k < half {
-                        buf[nfft - k] *= gain;
+                    for k in 0..=half {
+                        let gain = band_blue[k] / (smooth[k] + stab);
+                        buf[k] *= gain;
+                        if k > 0 && k < half {
+                            buf[nfft - k] *= gain;
+                        }
                     }
-                }
-                fft_inv.process(&mut buf);
-                let inv = 1.0 / (nfft as f32);
-                let mut out_e = 0.0f64;
-                for z in 0..n_z {
-                    let v = buf[z].re * inv;
-                    out_tr[z] = if v.is_finite() { v } else { 0.0 };
-                    out_e += (out_tr[z] as f64) * (out_tr[z] as f64);
-                }
-                let out_rms = (out_e / n_z.max(1) as f64).sqrt();
-                if out_rms > 1e-12 {
-                    let norm = (in_rms / out_rms) as f32;
-                    for v in out_tr.iter_mut() {
-                        *v *= norm;
+                    fft_inv.process(buf);
+                    let inv = 1.0 / (nfft as f32);
+                    let mut out_e = 0.0f64;
+                    for z in 0..n_z {
+                        let v = buf[z].re * inv;
+                        out_tr[z] = if v.is_finite() { v } else { 0.0 };
+                        out_e += (out_tr[z] as f64) * (out_tr[z] as f64);
                     }
-                }
-                Ok(())
-            })?;
+                    let out_rms = (out_e / n_z.max(1) as f64).sqrt();
+                    if out_rms > 1e-12 {
+                        let norm = (in_rms / out_rms) as f32;
+                        for v in out_tr.iter_mut() {
+                            *v *= norm;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         Ok(())
     }
 }

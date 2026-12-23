@@ -360,6 +360,119 @@ pub struct ProjectedContourLabel {
 
 /// Per-tab runtime render/image caches keyed by `VizWindow::id`, preventing collisions when
 /// two 3D, two 2D Map, or two Wheeler windows are tiled side-by-side in 2-Up mode.
+/// Cached UV-projected 2D horizon map contours & label anchors (`Arc`-shared so hover/pan/swipe
+/// hit with zero polyline re-allocations or Marching Squares recomputation).
+#[derive(Default)]
+pub struct CachedMapContoursUv {
+    pub polylines: Vec<(bool, Vec<(f32, f32)>)>,
+    pub secondary_polylines: Vec<(u32, Vec<(f32, f32)>)>,
+    pub raw_labels: Vec<(f32, f32, bool, String)>,
+}
+
+/// Cached 2D fault-plane slice/horizon intersections, heave polygons, stick control nodes & labels
+/// (`Arc`-shared so panning, zooming, or hovering never re-runs `intersect_fault_with_horizon` or
+/// `build_grid_mesh(8, 24)`).
+#[derive(Default)]
+pub struct CachedFaultOverlays2D {
+    pub fault_lines: Vec<(u32, bool, Vec<(f32, f32)>)>,
+    pub fault_heave_polys: Vec<(u32, Vec<(f32, f32)>)>,
+    pub fault_nodes: Vec<(u32, bool, f32, f32)>,
+    pub fault_labels: Vec<(u32, bool, f32, f32, String)>,
+}
+
+/// Isolated lightweight GPUI child entity for the 24px 2D viewport hover coordinate/amplitude readout.
+/// Updating this entity on mouse-move repaints ONLY this 1-line label — zero `SeisWorkstation` root
+/// re-renders (0% CPU on 2D canvas, 3D viewport, Object Tree, Ribbon, and Agent Chat during hover!).
+#[derive(Default)]
+pub struct Hover2DReadout {
+    pub text: String,
+    pub fallback: String,
+    pub has_hover: bool,
+}
+
+impl gpui::Render for Hover2DReadout {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement, Styled, div, px};
+        let shown = if self.has_hover && !self.text.is_empty() {
+            self.text.clone()
+        } else {
+            self.fallback.clone()
+        };
+        div()
+            .h(px(24.))
+            .px(px(10.))
+            .bg(crate::theme::c(crate::theme::BG_HEADER))
+            .border_t_1()
+            .border_color(crate::theme::c(crate::theme::BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(crate::theme::c(crate::theme::TEXT_MUTED))
+            .child(shown)
+    }
+}
+
+/// Parallel 256-entry LUT RGBA rasterizer matching [`ColorMapper::map_rgba`] and the 3D GPU
+/// colormap LUT, eliminating single-threaded per-pixel `put_pixel` & stop-search overhead.
+pub fn rasterize_scalar_grid_rgba_par(
+    vals: &[f32],
+    width: usize,
+    height: usize,
+    mapper: &ColorMapper,
+    nan_rgba: Option<[u8; 4]>,
+) -> image::RgbaImage {
+    use rayon::prelude::*;
+
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut lut = mapper.build_lut_256();
+    let op = mapper.opacity.clamp(0.0, 1.0);
+    for px in &mut lut {
+        px[3] = ((px[3] as f32) * op).round() as u8;
+    }
+    let (lo, hi) = mapper.effective_range();
+    let span = (hi - lo).max(1e-6);
+    let inv_span = 1.0 / span;
+    let soft = mapper.gain_softness.clamp(0.0, 1.0);
+    let use_soft = mapper.symmetric && soft > 0.005;
+    let mid = (lo + hi) * 0.5;
+    let inv_half = 1.0 / (span * 0.5).max(1e-6);
+    let k = 1.0 + soft * 2.4;
+    let inv_tanh_k = 1.0 / k.tanh();
+    let nan_px = nan_rgba.unwrap_or([0, 0, 0, 0]);
+
+    let mut raw = vec![0u8; w * h * 4];
+    raw.par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(y, row_bytes)| {
+            let row_off = y * w;
+            for x in 0..w {
+                let v = vals.get(row_off + x).copied().unwrap_or(f32::NAN);
+                let px = if !v.is_finite() {
+                    nan_px
+                } else {
+                    let t = if use_soft {
+                        let xn = ((v - mid) * inv_half).clamp(-3.5, 3.5);
+                        (0.5 + 0.5 * (xn * k).tanh() * inv_tanh_k).clamp(0.0, 1.0)
+                    } else {
+                        ((v - lo) * inv_span).clamp(0.0, 1.0)
+                    };
+                    // `build_lut_256` already baked `mapper.reverse` into the LUT!
+                    let idx = ((t * 255.0).round() as usize).min(255);
+                    lut[idx]
+                };
+                let o = x * 4;
+                row_bytes[o..o + 4].copy_from_slice(&px);
+            }
+        });
+    image::RgbaImage::from_raw(w as u32, h as u32, raw)
+        .unwrap_or_else(|| image::RgbaImage::new(w as u32, h as u32))
+}
+
 pub struct TabRenderCache {
     pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub frame_image: Option<Arc<RenderImage>>,
@@ -367,6 +480,10 @@ pub struct TabRenderCache {
     /// annotations & callouts lock 1:1 to the displayed cube pixels without detaching/rotating ahead.
     pub rendered_camera: Option<OrbitCamera>,
     pub contour_labels_cache: RefCell<Option<(u64, Vec<ProjectedContourLabel>)>>,
+    pub map_contours_uv_cache: Option<(u64, Arc<CachedMapContoursUv>)>,
+    pub z_horizon_curves_cache: Option<(u64, Arc<Vec<(u32, Vec<(f32, f32)>)>>)>,
+    pub fault_overlays_2d_cache: Option<(u64, Arc<CachedFaultOverlays2D>)>,
+    pub hover_2d_readout: Option<gpui::Entity<Hover2DReadout>>,
     pub last_logical_px: (u32, u32),
     pub resize_gen: u64,
     pub dirty_frame: bool,
@@ -391,6 +508,10 @@ impl Default for TabRenderCache {
             frame_image: None,
             rendered_camera: None,
             contour_labels_cache: RefCell::new(None),
+            map_contours_uv_cache: None,
+            z_horizon_curves_cache: None,
+            fault_overlays_2d_cache: None,
+            hover_2d_readout: None,
             last_logical_px: (0, 0),
             resize_gen: 0,
             dirty_frame: true,
@@ -594,6 +715,7 @@ pub struct SeisWorkstation {
     pub well_section_image: Option<Arc<RenderImage>>,
     pub well_section_cache_key: Option<(usize, Vec<usize>)>,
     pub well_section_trace_coords: Vec<[f32; 2]>,
+    pub well_section_values: Option<(usize, usize, Vec<f32>)>,
     pub well_section_markers: Vec<(String, f32, [f32; 4], Vec<(String, f32)>)>,
     pub scroll_2d_accum: f32,
     pub pan_2d_last_pos: Option<(usize, f32, f32)>,
@@ -651,6 +773,7 @@ pub struct SeisWorkstation {
     pub arbitrary_section_image: Option<Arc<RenderImage>>,
     pub arbitrary_section_cache_key: Option<(usize, u64)>,
     pub arbitrary_section_trace_coords: Vec<[f32; 2]>,
+    pub arbitrary_section_values: Option<(usize, usize, Vec<f32>)>,
     /// Last spatial Pin-to-Chat marker dropped on a 2D Map/Section `(il_f, xl_f, z_f, label)`.
     pub spatial_chat_pin: Option<(f32, f32, f32, String)>,
     /// Active 2D Swipe Curtain divider drag (`Some(tab_id)` while dragging).
@@ -1099,6 +1222,7 @@ impl SeisWorkstation {
             well_section_image: None,
             well_section_cache_key: None,
             well_section_trace_coords: Vec::new(),
+            well_section_values: None,
             well_section_markers: Vec::new(),
             scroll_2d_accum: 0.0,
             pan_2d_last_pos: None,
@@ -1148,6 +1272,7 @@ impl SeisWorkstation {
             arbitrary_section_image: None,
             arbitrary_section_cache_key: None,
             arbitrary_section_trace_coords: Vec::new(),
+            arbitrary_section_values: None,
             spatial_chat_pin: None,
             swipe_dragging_tab: None,
             ribbon_tab: RibbonTab::Home,
@@ -2517,28 +2642,32 @@ impl SeisWorkstation {
     }
 
     pub fn set_slice_index(&mut self, axis: SliceAxis, idx: usize) {
-        let clamped = idx.min(self.slice_max_index(axis));
-        let changed = match axis {
-            SliceAxis::Inline => {
-                let c = self.il_idx != clamped;
-                self.il_idx = clamped;
-                c
-            }
-            SliceAxis::Crossline => {
-                let c = self.xl_idx != clamped;
-                self.xl_idx = clamped;
-                c
-            }
-            SliceAxis::ZSlice => {
-                let c = self.z_idx != clamped;
-                self.z_idx = clamped;
-                c
-            }
-        };
+        let max_idx = self.slice_max_index(axis);
+        let clamped = idx.min(max_idx);
+        let prev = self.slice_index(axis);
+        let changed = prev != clamped;
+        match axis {
+            SliceAxis::Inline => self.il_idx = clamped,
+            SliceAxis::Crossline => self.xl_idx = clamped,
+            SliceAxis::ZSlice => self.z_idx = clamped,
+        }
         if changed {
             self.refresh_slice(axis);
             self.dirty_geom = true;
             self.dirty_frame = true;
+
+            // Predictive directional `.sbrk` brick prefetch: silently warms the next brick sheet
+            // ahead in the scrub direction on a background Rayon thread (zero UI-thread cost!).
+            if self.volume.lod_count() > 1 {
+                let dir: isize = if clamped > prev { 1 } else { -1 };
+                let ahead = (clamped as isize + dir * 16).clamp(0, max_idx as isize) as usize;
+                if ahead != clamped {
+                    let store = Arc::clone(&self.volumes.active().store);
+                    rayon::spawn(move || {
+                        store.prefetch_slice(axis, ahead);
+                    });
+                }
+            }
         }
     }
 

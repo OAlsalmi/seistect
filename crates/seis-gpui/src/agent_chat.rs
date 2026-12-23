@@ -352,6 +352,9 @@ pub struct AgentChatState {
     pub pending_images: Vec<UiChatImage>,
     pub messages: Vec<UiChatMessage>,
     pub session_gen: u64,
+    /// Per-message cached structure-spotlight matches `(sig, structure_ids)` eliminating
+    /// per-frame lowercasing & substring scans across every message + tool output.
+    pub mentions_cache: std::cell::RefCell<std::collections::HashMap<usize, (u64, Vec<usize>)>>,
     pub is_streaming: bool,
     pub stopping: bool,
     pub status_line: String,
@@ -588,6 +591,7 @@ impl AgentChatState {
             pending_images: Vec::new(),
             messages: Vec::new(),
             session_gen: 1,
+            mentions_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             is_streaming: false,
             stopping: false,
             status_line: "Ready".to_string(),
@@ -796,11 +800,51 @@ impl SeisWorkstation {
             let rx = b.events();
             self.agent_chat.backend = Some(b);
             let task = cx.spawn_in(window, async move |this, cx| {
-                while let Ok(ev) = rx.recv().await {
+                // Coalesce bursts of TextDelta / ThinkingDelta tokens at ~30 Hz (33 ms) so high-speed
+                // LLM streaming never triggers 200+ full-window GPUI repaints per second, while
+                // flushing all structural/tool/done events immediately.
+                let min_delta_interval = std::time::Duration::from_millis(33);
+                let mut last_notify = std::time::Instant::now() - min_delta_interval;
+                let mut batch: Vec<ChatEvent> = Vec::with_capacity(32);
+
+                while let Ok(first) = rx.recv().await {
+                    batch.clear();
+                    let mut has_urgent = !matches!(
+                        first,
+                        ChatEvent::TextDelta(_) | ChatEvent::ThinkingDelta(_)
+                    );
+                    batch.push(first);
+                    while let Ok(ev) = rx.try_recv() {
+                        if !matches!(ev, ChatEvent::TextDelta(_) | ChatEvent::ThinkingDelta(_)) {
+                            has_urgent = true;
+                        }
+                        batch.push(ev);
+                        if batch.len() >= 128 {
+                            break;
+                        }
+                    }
+                    if !has_urgent {
+                        let elapsed = last_notify.elapsed();
+                        if elapsed < min_delta_interval {
+                            cx.background_executor()
+                                .timer(min_delta_interval - elapsed)
+                                .await;
+                            while let Ok(ev) = rx.try_recv() {
+                                batch.push(ev);
+                                if batch.len() >= 256 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let drained: Vec<ChatEvent> = batch.drain(..).collect();
                     let ok = this.update_in(cx, |this, window, cx| {
-                        this.apply_agent_chat_event(ev, window, cx);
+                        for ev in drained {
+                            this.apply_agent_chat_event(ev, window, cx);
+                        }
                         cx.notify();
                     });
+                    last_notify = std::time::Instant::now();
                     if ok.is_err() {
                         break;
                     }
@@ -1462,13 +1506,15 @@ impl SeisWorkstation {
             self.push_toast(ToastLevel::Error, "PNG encode failed for viewport attach");
             return;
         }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let (mime_type, compact_bytes) =
+            seis_agent::chat::tools::compact_vision_image_bytes(&png_bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&compact_bytes);
         let tab_label = self
             .active_viz_window()
             .map(|t| format!("{} (IL {} / XL {})", t.title, self.il_idx, self.xl_idx))
             .unwrap_or_else(|| "Live Viewport".into());
         let raw = ChatImage {
-            mime_type: "image/png".to_string(),
+            mime_type: mime_type.to_string(),
             data_base64: b64,
             label: Some(tab_label),
             file_path: None,
@@ -4963,23 +5009,59 @@ impl SeisWorkstation {
                     ));
                 }
 
-                // Interactive inline Structure Spotlight Pills for any structure mentioned in this turn
+                // Interactive inline Structure Spotlight Pills (cached per message signature so
+                // redraws/hovers never re-lowercase message text + 20 tool outputs every frame!)
                 if !self.structures.is_empty() {
-                    let mut haystack = text.to_ascii_lowercase();
+                    let mut msig = 0xcbf29ce484222325u64;
+                    let mix = |h: &mut u64, v: u64| {
+                        *h ^= v;
+                        *h = h.wrapping_mul(0x100000001b3);
+                    };
+                    mix(&mut msig, self.agent_chat.session_gen);
+                    mix(&mut msig, text.len() as u64);
+                    mix(&mut msig, tool_calls.len() as u64);
                     for tc in tool_calls {
-                        haystack.push(' ');
-                        haystack.push_str(&tc.summary.to_ascii_lowercase());
-                        haystack.push(' ');
-                        haystack.push_str(&tc.output_pretty.to_ascii_lowercase());
+                        mix(&mut msig, tc.summary.len() as u64);
+                        mix(&mut msig, tc.output_pretty.len() as u64);
                     }
-                    let mentioned: Vec<(usize, String, String, u32, bool)> = self
-                        .structures
+                    mix(&mut msig, self.structures.len() as u64);
+                    for st in &self.structures {
+                        mix(&mut msig, st.id as u64);
+                        mix(&mut msig, st.name.len() as u64);
+                    }
+
+                    let matched_ids: Vec<usize> = {
+                        let mut cache = self.agent_chat.mentions_cache.borrow_mut();
+                        if let Some((prev_sig, ids)) = cache.get(&mi)
+                            && *prev_sig == msig
+                        {
+                            ids.clone()
+                        } else {
+                            let mut haystack = text.to_ascii_lowercase();
+                            for tc in tool_calls {
+                                haystack.push(' ');
+                                haystack.push_str(&tc.summary.to_ascii_lowercase());
+                                haystack.push(' ');
+                                haystack.push_str(&tc.output_pretty.to_ascii_lowercase());
+                            }
+                            let ids: Vec<usize> = self
+                                .structures
+                                .iter()
+                                .filter(|st| {
+                                    let n = st.name.trim().to_ascii_lowercase();
+                                    n.len() >= 3 && haystack.contains(&n)
+                                })
+                                .take(6)
+                                .map(|st| st.id)
+                                .collect();
+                            cache.insert(mi, (msig, ids.clone()));
+                            ids
+                        }
+                    };
+
+                    let mentioned: Vec<(usize, String, String, u32, bool)> = matched_ids
                         .iter()
-                        .filter(|st| {
-                            let n = st.name.trim().to_ascii_lowercase();
-                            n.len() >= 3 && haystack.contains(&n)
-                        })
-                        .take(6)
+                        .filter_map(|&sid| self.structures.iter().find(|s| s.id == sid))
                         .map(|st| {
                             (
                                 st.id,

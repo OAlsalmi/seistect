@@ -7,16 +7,18 @@ use crate::renderer::{
     ExtraSliceUpload, LineVertex, MeshVertex, RenderFrameParams, SeismicRenderer,
 };
 
+const MAX_CACHED_OUTPUT_TEXTURES: usize = 4;
+
 /// Standalone headless `wgpu` 3D seismic renderer that renders directly to `Bgra8Unorm`
 /// (native pixel layout for GPUI's `RenderImage` with zero CPU channel-swapping!).
 pub struct HeadlessSeismicRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: SeismicRenderer,
-    output_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    /// Small LRU pool of output BGRA textures (eliminates texture churn on preview <-> full-res flips).
+    output_tex_cache: Vec<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     staging_buf: Option<wgpu::Buffer>,
-    staging_bytes_per_row: u32,
-    staging_height: u32,
+    staging_capacity_bytes: u64,
 }
 
 impl HeadlessSeismicRenderer {
@@ -55,10 +57,9 @@ impl HeadlessSeismicRenderer {
             device,
             queue,
             renderer,
-            output_tex: None,
+            output_tex_cache: Vec::new(),
             staging_buf: None,
-            staging_bytes_per_row: 0,
-            staging_height: 0,
+            staging_capacity_bytes: 0,
         })
     }
 
@@ -193,11 +194,16 @@ impl HeadlessSeismicRenderer {
             .render_offscreen(&self.device, &self.queue, &mut encoder, w, h, params);
 
         // Final HDR Linear (Rgba16Float) -> Display sRGB (Bgra8Unorm) blit pass!
-        let needs_out = self
-            .output_tex
-            .as_ref()
-            .is_none_or(|(ow, oh, _, _)| *ow != w || *oh != h);
-        if needs_out {
+        // Reuse cached output textures across preview <-> full-res flips & split 3D tabs.
+        let out_idx = if let Some(pos) = self
+            .output_tex_cache
+            .iter()
+            .position(|(ow, oh, _, _)| *ow == w && *oh == h)
+        {
+            let entry = self.output_tex_cache.remove(pos);
+            self.output_tex_cache.push(entry);
+            self.output_tex_cache.len() - 1
+        } else {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("headless_bgra_output"),
                 size: wgpu::Extent3d {
@@ -213,9 +219,13 @@ impl HeadlessSeismicRenderer {
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
-            self.output_tex = Some((w, h, tex, view));
-        }
-        let (_, _, out_tex, out_view) = self.output_tex.as_ref().unwrap();
+            if self.output_tex_cache.len() >= MAX_CACHED_OUTPUT_TEXTURES {
+                self.output_tex_cache.remove(0);
+            }
+            self.output_tex_cache.push((w, h, tex, view));
+            self.output_tex_cache.len() - 1
+        };
+        let (_, _, out_tex, out_view) = &self.output_tex_cache[out_idx];
         {
             let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("headless_hdr_to_srgb_blit"),
@@ -238,20 +248,24 @@ impl HeadlessSeismicRenderer {
 
         let bpr = padded_w * 4;
         debug_assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        let needed_bytes = (bpr as u64) * (h as u64);
 
-        if self.staging_buf.is_none()
-            || self.staging_bytes_per_row != bpr
-            || self.staging_height != h
-        {
+        // Reuse staging buffer across preview/full-res sizes; only reallocate if too small
+        // (or if hugely oversized > 8x and > 16 MB).
+        let need_staging = self.staging_buf.is_none()
+            || needed_bytes > self.staging_capacity_bytes
+            || (self.staging_capacity_bytes > 16 * 1024 * 1024
+                && self.staging_capacity_bytes > needed_bytes.saturating_mul(8));
+        if need_staging {
+            let cap = needed_bytes.max(1024 * 1024);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("headless_bgra_readback"),
-                size: (bpr as u64) * (h as u64),
+                size: cap,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             self.staging_buf = Some(buf);
-            self.staging_bytes_per_row = bpr;
-            self.staging_height = h;
+            self.staging_capacity_bytes = cap;
         }
 
         let staging = self.staging_buf.as_ref().unwrap();
@@ -279,7 +293,7 @@ impl HeadlessSeismicRenderer {
 
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = staging.slice(..);
+        let slice = staging.slice(..needed_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -289,7 +303,7 @@ impl HeadlessSeismicRenderer {
         let row_bytes = (w * 4) as usize;
         let stride_bytes = bpr as usize;
         let byte_len = row_bytes * (h as usize);
-        let mut out = vec![0u8; byte_len];
+        let mut out = Vec::with_capacity(byte_len);
         if poll_ok
             && rx
                 .recv_timeout(std::time::Duration::from_secs(10))
@@ -299,13 +313,11 @@ impl HeadlessSeismicRenderer {
         {
             if let Ok(mapped) = slice.get_mapped_range() {
                 if stride_bytes == row_bytes {
-                    out.copy_from_slice(&mapped[..byte_len]);
+                    out.extend_from_slice(&mapped[..byte_len]);
                 } else {
                     for y in 0..(h as usize) {
                         let src_off = y * stride_bytes;
-                        let dst_off = y * row_bytes;
-                        out[dst_off..dst_off + row_bytes]
-                            .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+                        out.extend_from_slice(&mapped[src_off..src_off + row_bytes]);
                     }
                 }
             }
@@ -314,8 +326,10 @@ impl HeadlessSeismicRenderer {
             // Reset staging buffer if readback failed/timed out so the next frame allocates a
             // fresh unmapped buffer instead of tripping a wgpu mapped-buffer validation error.
             self.staging_buf = None;
-            self.staging_bytes_per_row = 0;
-            self.staging_height = 0;
+            self.staging_capacity_bytes = 0;
+        }
+        if out.len() < byte_len {
+            out.resize(byte_len, 0);
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;

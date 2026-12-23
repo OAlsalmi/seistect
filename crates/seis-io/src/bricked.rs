@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -94,9 +94,18 @@ impl LodLevelMeta {
     }
 }
 
+struct ClockSlot {
+    key: (usize, usize),
+    val: Arc<Vec<f32>>,
+    /// Scan-resistant 2-bit CLOCK reference counter: cold inserts start at 0, cache hits bump up to 2.
+    refs: u8,
+}
+
+/// O(1)-amortized scan-resistant CLOCK cache shard eliminating O(N) `min_by_key` scans under lock.
 struct ShardLru {
-    map: HashMap<(usize, usize), (u64, Arc<Vec<f32>>)>,
-    tick: u64,
+    index: HashMap<(usize, usize), usize>,
+    slots: Vec<ClockSlot>,
+    hand: usize,
     max_entries: usize,
 }
 
@@ -104,50 +113,84 @@ impl ShardLru {
     fn new(max_entries: usize) -> Self {
         let cap = max_entries.max(8);
         Self {
-            map: HashMap::with_capacity(cap),
-            tick: 0,
+            index: HashMap::with_capacity(cap),
+            slots: Vec::with_capacity(cap),
+            hand: 0,
             max_entries: cap,
         }
     }
 
     #[inline]
     fn get(&mut self, key: (usize, usize)) -> Option<Arc<Vec<f32>>> {
-        if let Some(entry) = self.map.get_mut(&key) {
-            self.tick = self.tick.wrapping_add(1);
-            entry.0 = self.tick;
-            return Some(Arc::clone(&entry.1));
+        if let Some(&slot_idx) = self.index.get(&key) {
+            let slot = &mut self.slots[slot_idx];
+            slot.refs = (slot.refs + 1).min(2);
+            return Some(Arc::clone(&slot.val));
         }
         None
     }
 
     #[inline]
     fn insert(&mut self, key: (usize, usize), val: Arc<Vec<f32>>) {
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(entry) = self.map.get_mut(&key) {
-            entry.0 = self.tick;
-            entry.1 = val;
+        if let Some(&slot_idx) = self.index.get(&key) {
+            let slot = &mut self.slots[slot_idx];
+            slot.val = val;
+            slot.refs = (slot.refs + 1).min(2);
             return;
         }
-        if self.map.len() >= self.max_entries
-            && let Some((&victim, _)) = self.map.iter().min_by_key(|(_, (t, _))| *t)
-        {
-            self.map.remove(&victim);
+        if self.slots.len() < self.max_entries {
+            let slot_idx = self.slots.len();
+            self.slots.push(ClockSlot { key, val, refs: 0 });
+            self.index.insert(key, slot_idx);
+            return;
         }
-        self.map.insert(key, (self.tick, val));
+        // O(1)-amortized CLOCK hand sweep: cold scan bricks (refs == 0) are evicted before hot hits.
+        let len = self.slots.len();
+        loop {
+            let slot = &mut self.slots[self.hand];
+            if slot.refs == 0 {
+                let victim_key = slot.key;
+                self.index.remove(&victim_key);
+                slot.key = key;
+                slot.val = val;
+                slot.refs = 0;
+                self.index.insert(key, self.hand);
+                self.hand = (self.hand + 1) % len;
+                return;
+            }
+            slot.refs -= 1;
+            self.hand = (self.hand + 1) % len;
+        }
     }
 }
 
-/// 16-way sharded true-LRU brick cache so Rayon worker threads decode and cache bricks
-/// in parallel with minimal mutex contention and zero slice-level cache thrashing.
+struct InFlightBrick {
+    result: Mutex<Option<Arc<Vec<f32>>>>,
+    cv: Condvar,
+}
+
+struct CacheShard {
+    lru: ShardLru,
+    in_flight: HashMap<(usize, usize), Arc<InFlightBrick>>,
+}
+
+/// 16-way sharded scan-resistant CLOCK brick cache with singleflight in-flight deduplication:
+/// Rayon worker threads decode disjoint bricks in parallel while concurrent requests for the
+/// same uncached brick share a single LZ4 + AVX2 decode instead of decoding redundantly.
 struct ShardedBrickCache {
-    shards: [Mutex<ShardLru>; CACHE_SHARDS],
+    shards: [Mutex<CacheShard>; CACHE_SHARDS],
 }
 
 impl ShardedBrickCache {
     fn new(total_bricks: usize) -> Self {
         let per_shard = total_bricks.div_ceil(CACHE_SHARDS).max(8);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(ShardLru::new(per_shard))),
+            shards: std::array::from_fn(|_| {
+                Mutex::new(CacheShard {
+                    lru: ShardLru::new(per_shard),
+                    in_flight: HashMap::new(),
+                })
+            }),
         }
     }
 
@@ -158,17 +201,57 @@ impl ShardedBrickCache {
     }
 
     #[inline]
-    fn get(&self, key: (usize, usize)) -> Option<Arc<Vec<f32>>> {
+    fn contains_without_touch(&self, key: (usize, usize)) -> bool {
         let shard = &self.shards[Self::shard_idx(key)];
-        shard.lock().ok().and_then(|mut g| g.get(key))
+        shard
+            .lock()
+            .ok()
+            .is_some_and(|g| g.lru.index.contains_key(&key) || g.in_flight.contains_key(&key))
     }
 
-    #[inline]
-    fn insert(&self, key: (usize, usize), val: Arc<Vec<f32>>) {
+    fn get_or_decode<F>(&self, key: (usize, usize), decode: F) -> Arc<Vec<f32>>
+    where
+        F: FnOnce() -> Vec<f32>,
+    {
         let shard = &self.shards[Self::shard_idx(key)];
-        if let Ok(mut g) = shard.lock() {
-            g.insert(key, val);
+        let (waiter, leader_slot) = {
+            let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = g.lru.get(key) {
+                return hit;
+            }
+            if let Some(existing) = g.in_flight.get(&key) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let slot = Arc::new(InFlightBrick {
+                    result: Mutex::new(None),
+                    cv: Condvar::new(),
+                });
+                g.in_flight.insert(key, Arc::clone(&slot));
+                (None, Some(slot))
+            }
+        };
+
+        if let Some(slot) = waiter {
+            let mut res = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            while res.is_none() {
+                res = slot.cv.wait(res).unwrap_or_else(|e| e.into_inner());
+            }
+            return Arc::clone(res.as_ref().unwrap());
         }
+
+        // Leader thread decodes outside the shard lock so other bricks decode in parallel.
+        let arc = Arc::new(decode());
+        if let Some(slot) = leader_slot {
+            {
+                let mut res = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+                *res = Some(Arc::clone(&arc));
+                slot.cv.notify_all();
+            }
+            let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+            g.in_flight.remove(&key);
+            g.lru.insert(key, Arc::clone(&arc));
+        }
+        arc
     }
 }
 
@@ -228,6 +311,51 @@ unsafe fn shuffle_f32_to_bytes_avx2(src: &[f32], p0: &mut [u8], p1: &mut [u8], p
         p1[i] = b[1];
         p2[i] = b[2];
         p3[i] = b[3];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unshuffle_bytes_to_f32_avx2(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let n = out.len();
+    let p0_ptr = p0.as_ptr();
+    let p1_ptr = p1.as_ptr();
+    let p2_ptr = p2.as_ptr();
+    let p3_ptr = p3.as_ptr();
+    let out_bytes = out.as_mut_ptr() as *mut u8;
+
+    let n32 = n & !31;
+    let mut i = 0usize;
+    while i < n32 {
+        unsafe {
+            let m0 = _mm256_loadu_si256(p0_ptr.add(i) as *const __m256i);
+            let m1 = _mm256_loadu_si256(p1_ptr.add(i) as *const __m256i);
+            let m2 = _mm256_loadu_si256(p2_ptr.add(i) as *const __m256i);
+            let m3 = _mm256_loadu_si256(p3_ptr.add(i) as *const __m256i);
+            let t01_lo = _mm256_unpacklo_epi8(m0, m1);
+            let t01_hi = _mm256_unpackhi_epi8(m0, m1);
+            let t23_lo = _mm256_unpacklo_epi8(m2, m3);
+            let t23_hi = _mm256_unpackhi_epi8(m2, m3);
+            let w0 = _mm256_unpacklo_epi16(t01_lo, t23_lo); // lo: 0..4, hi: 16..20
+            let w1 = _mm256_unpackhi_epi16(t01_lo, t23_lo); // lo: 4..8, hi: 20..24
+            let w2 = _mm256_unpacklo_epi16(t01_hi, t23_hi); // lo: 8..12, hi: 24..28
+            let w3 = _mm256_unpackhi_epi16(t01_hi, t23_hi); // lo: 12..16, hi: 28..32
+            let o0 = _mm256_permute2x128_si256::<0x20>(w0, w1); // floats 0..8
+            let o1 = _mm256_permute2x128_si256::<0x20>(w2, w3); // floats 8..16
+            let o2 = _mm256_permute2x128_si256::<0x31>(w0, w1); // floats 16..24
+            let o3 = _mm256_permute2x128_si256::<0x31>(w2, w3); // floats 24..32
+            _mm256_storeu_si256(out_bytes.add(i * 4) as *mut __m256i, o0);
+            _mm256_storeu_si256(out_bytes.add(i * 4 + 32) as *mut __m256i, o1);
+            _mm256_storeu_si256(out_bytes.add(i * 4 + 64) as *mut __m256i, o2);
+            _mm256_storeu_si256(out_bytes.add(i * 4 + 96) as *mut __m256i, o3);
+        }
+        i += 32;
+    }
+    while i < n {
+        out[i] = f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
         i += 1;
     }
 }
@@ -342,6 +470,15 @@ fn unshuffle_bytes_to_f32(src: &[u8], n: usize) -> Result<Vec<f32>, BrickedError
     let p2 = &src[2 * n..3 * n];
     let p3 = &src[3 * n..4 * n];
     let mut out = vec![0.0f32; n];
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above; slices all have length `n`.
+        unsafe {
+            unshuffle_bytes_to_f32_avx2(p0, p1, p2, p3, &mut out);
+        }
+        return Ok(out);
+    }
 
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("sse2") {
@@ -2502,17 +2639,76 @@ impl BrickedVolume {
             return Arc::clone(zero_brick);
         }
         let key = (lod, b_idx);
-        if let Some(hit) = cache.get(key) {
-            return hit;
-        }
         let off = entry.offset as usize;
         let len = entry.stored_len as usize;
         let brick_elems = self.brick_dim * self.brick_dim * self.brick_dim;
-        let decoded = decode_brick_slice(&self.mmap[off..off + len], entry.flags, brick_elems)
-            .unwrap_or_else(|_| vec![0.0f32; brick_elems]);
-        let arc = Arc::new(decoded);
-        cache.insert(key, Arc::clone(&arc));
-        arc
+        cache.get_or_decode(key, || {
+            decode_brick_slice(&self.mmap[off..off + len], entry.flags, brick_elems)
+                .unwrap_or_else(|_| vec![0.0f32; brick_elems])
+        })
+    }
+
+    /// Warm missing bricks for a 2D slice into the sharded brick cache without copying into a slice buffer.
+    fn prefetch_slice_v2(&self, axis: SliceAxis, index: usize) {
+        let BrickedFormat::V2Compressed {
+            levels,
+            zero_brick,
+            cache,
+        } = &self.format
+        else {
+            return;
+        };
+        let Some(lvl) = levels.first() else {
+            return;
+        };
+        let b = self.brick_dim;
+        let missing: Vec<(usize, usize, usize)> = match axis {
+            SliceAxis::Inline => {
+                let bi = self.survey.inline.clamp_index(index) / b;
+                (0..lvl.bricks_xl)
+                    .flat_map(|bx| (0..lvl.bricks_z).map(move |bz| (bi, bx, bz)))
+                    .filter(|&(bi, bx, bz)| {
+                        let b_idx = lvl.brick_index(bi, bx, bz);
+                        let e = lvl.entries[b_idx];
+                        e.flags != BRICK_FLAG_ZERO
+                            && e.stored_len > 0
+                            && !cache.contains_without_touch((0, b_idx))
+                    })
+                    .collect()
+            }
+            SliceAxis::Crossline => {
+                let bx = self.survey.crossline.clamp_index(index) / b;
+                (0..lvl.bricks_il)
+                    .flat_map(|bi| (0..lvl.bricks_z).map(move |bz| (bi, bx, bz)))
+                    .filter(|&(bi, bx, bz)| {
+                        let b_idx = lvl.brick_index(bi, bx, bz);
+                        let e = lvl.entries[b_idx];
+                        e.flags != BRICK_FLAG_ZERO
+                            && e.stored_len > 0
+                            && !cache.contains_without_touch((0, b_idx))
+                    })
+                    .collect()
+            }
+            SliceAxis::ZSlice => {
+                let bz = self.survey.z.clamp_index(index) / b;
+                (0..lvl.bricks_il)
+                    .flat_map(|bi| (0..lvl.bricks_xl).map(move |bx| (bi, bx, bz)))
+                    .filter(|&(bi, bx, bz)| {
+                        let b_idx = lvl.brick_index(bi, bx, bz);
+                        let e = lvl.entries[b_idx];
+                        e.flags != BRICK_FLAG_ZERO
+                            && e.stored_len > 0
+                            && !cache.contains_without_touch((0, b_idx))
+                    })
+                    .collect()
+            }
+        };
+        if missing.is_empty() {
+            return;
+        }
+        missing.into_par_iter().for_each(|(bi, bx, bz)| {
+            let _ = self.fetch_brick_v2(levels, zero_brick, cache, 0, bi, bx, bz);
+        });
     }
 
     /// Read an entire precomputed LOD level (`0` = full res, `1` = 2x, `2` = 4x) in parallel.
@@ -2589,32 +2785,36 @@ impl BrickedVolume {
                 let li = il % b;
                 let width = lvl.n_xl;
                 let height = lvl.n_z;
-                let pairs: Vec<(usize, usize)> = (0..lvl.bricks_xl)
-                    .flat_map(|bx| (0..lvl.bricks_z).map(move |bz| (bx, bz)))
-                    .collect();
-                let bricks: Vec<((usize, usize), Arc<Vec<f32>>)> = pairs
+                let bricks: Vec<Arc<Vec<f32>>> = (0..lvl.bricks_z)
+                    .flat_map(|bz| (0..lvl.bricks_xl).map(move |bx| (bx, bz)))
+                    .collect::<Vec<_>>()
                     .into_par_iter()
                     .map(|(bx, bz)| {
-                        (
-                            (bx, bz),
-                            self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz),
-                        )
+                        self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz)
                     })
                     .collect();
                 let mut values = vec![0.0f32; width * height];
-                for ((bx, bz), buf) in bricks {
-                    let xl0 = bx * b;
-                    let z0 = bz * b;
-                    let nx = (xl0 + b).min(width) - xl0;
-                    let nz = (z0 + b).min(height) - z0;
-                    for lx in 0..nx {
-                        let src_off = (li * b + lx) * b;
-                        let xl = xl0 + lx;
-                        for lz in 0..nz {
-                            values[(z0 + lz) * width + xl] = buf[src_off + lz];
+                let band_elems = b * width;
+                values
+                    .par_chunks_mut(band_elems)
+                    .enumerate()
+                    .for_each(|(bz, band)| {
+                        let z0 = bz * b;
+                        let nz = (z0 + b).min(height) - z0;
+                        let row_base = bz * lvl.bricks_xl;
+                        for bx in 0..lvl.bricks_xl {
+                            let buf = &bricks[row_base + bx];
+                            let xl0 = bx * b;
+                            let nx = (xl0 + b).min(width) - xl0;
+                            for lx in 0..nx {
+                                let src_off = (li * b + lx) * b;
+                                let xl = xl0 + lx;
+                                for lz in 0..nz {
+                                    band[lz * width + xl] = buf[src_off + lz];
+                                }
+                            }
                         }
-                    }
-                }
+                    });
                 SliceData::new(axis, index, width, height, values)
             }
             SliceAxis::Crossline => {
@@ -2624,32 +2824,36 @@ impl BrickedVolume {
                 let lx = xl % b;
                 let width = lvl.n_il;
                 let height = lvl.n_z;
-                let pairs: Vec<(usize, usize)> = (0..lvl.bricks_il)
-                    .flat_map(|bi| (0..lvl.bricks_z).map(move |bz| (bi, bz)))
-                    .collect();
-                let bricks: Vec<((usize, usize), Arc<Vec<f32>>)> = pairs
+                let bricks: Vec<Arc<Vec<f32>>> = (0..lvl.bricks_z)
+                    .flat_map(|bz| (0..lvl.bricks_il).map(move |bi| (bi, bz)))
+                    .collect::<Vec<_>>()
                     .into_par_iter()
                     .map(|(bi, bz)| {
-                        (
-                            (bi, bz),
-                            self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz),
-                        )
+                        self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz)
                     })
                     .collect();
                 let mut values = vec![0.0f32; width * height];
-                for ((bi, bz), buf) in bricks {
-                    let il0 = bi * b;
-                    let z0 = bz * b;
-                    let ni = (il0 + b).min(width) - il0;
-                    let nz = (z0 + b).min(height) - z0;
-                    for li in 0..ni {
-                        let src_off = (li * b + lx) * b;
-                        let il = il0 + li;
-                        for lz in 0..nz {
-                            values[(z0 + lz) * width + il] = buf[src_off + lz];
+                let band_elems = b * width;
+                values
+                    .par_chunks_mut(band_elems)
+                    .enumerate()
+                    .for_each(|(bz, band)| {
+                        let z0 = bz * b;
+                        let nz = (z0 + b).min(height) - z0;
+                        let row_base = bz * lvl.bricks_il;
+                        for bi in 0..lvl.bricks_il {
+                            let buf = &bricks[row_base + bi];
+                            let il0 = bi * b;
+                            let ni = (il0 + b).min(width) - il0;
+                            for li in 0..ni {
+                                let src_off = (li * b + lx) * b;
+                                let il = il0 + li;
+                                for lz in 0..nz {
+                                    band[lz * width + il] = buf[src_off + lz];
+                                }
+                            }
                         }
-                    }
-                }
+                    });
                 SliceData::new(axis, index, width, height, values)
             }
             SliceAxis::ZSlice => {
@@ -2658,31 +2862,35 @@ impl BrickedVolume {
                 let lz = z % b;
                 let width = lvl.n_xl;
                 let height = lvl.n_il;
-                let pairs: Vec<(usize, usize)> = (0..lvl.bricks_il)
+                let bricks: Vec<Arc<Vec<f32>>> = (0..lvl.bricks_il)
                     .flat_map(|bi| (0..lvl.bricks_xl).map(move |bx| (bi, bx)))
-                    .collect();
-                let bricks: Vec<((usize, usize), Arc<Vec<f32>>)> = pairs
+                    .collect::<Vec<_>>()
                     .into_par_iter()
                     .map(|(bi, bx)| {
-                        (
-                            (bi, bx),
-                            self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz),
-                        )
+                        self.fetch_brick_v2(levels, zero_brick, cache, use_lod, bi, bx, bz)
                     })
                     .collect();
                 let mut values = vec![0.0f32; width * height];
-                for ((bi, bx), buf) in bricks {
-                    let il0 = bi * b;
-                    let xl0 = bx * b;
-                    let ni = (il0 + b).min(height) - il0;
-                    let nx = (xl0 + b).min(width) - xl0;
-                    for li in 0..ni {
-                        let row_off = (il0 + li) * width + xl0;
-                        for lx in 0..nx {
-                            values[row_off + lx] = buf[(li * b + lx) * b + lz];
+                let band_elems = b * width;
+                values
+                    .par_chunks_mut(band_elems)
+                    .enumerate()
+                    .for_each(|(bi, band)| {
+                        let il0 = bi * b;
+                        let ni = (il0 + b).min(height) - il0;
+                        let row_base = bi * lvl.bricks_xl;
+                        for bx in 0..lvl.bricks_xl {
+                            let buf = &bricks[row_base + bx];
+                            let xl0 = bx * b;
+                            let nx = (xl0 + b).min(width) - xl0;
+                            for li in 0..ni {
+                                let row_off = li * width + xl0;
+                                for lx in 0..nx {
+                                    band[row_off + lx] = buf[(li * b + lx) * b + lz];
+                                }
+                            }
                         }
-                    }
-                }
+                    });
                 SliceData::new(axis, index, width, height, values)
             }
         }
@@ -2788,45 +2996,53 @@ impl VolumeStore for BrickedVolume {
                 let bz0 = sampling.z_start / b;
                 let bz1 = (sampling.z_end - 1) / b;
 
+                let bx_cnt = bx1 - bx0 + 1;
+                let bz_cnt = bz1 - bz0 + 1;
                 let coords: Vec<(usize, usize, usize)> = (bi0..=bi1)
                     .flat_map(|bi| {
                         (bx0..=bx1).flat_map(move |bx| (bz0..=bz1).map(move |bz| (bi, bx, bz)))
                     })
                     .collect();
-                let decoded: Vec<((usize, usize, usize), Arc<Vec<f32>>)> = coords
+                let decoded: Vec<Arc<Vec<f32>>> = coords
                     .into_par_iter()
                     .map(|(bi, bx, bz)| {
-                        let buf = self.fetch_brick_v2(levels, zero_brick, cache, 0, bi, bx, bz);
-                        ((bi, bx, bz), buf)
+                        self.fetch_brick_v2(levels, zero_brick, cache, 0, bi, bx, bz)
                     })
                     .collect();
 
-                let mut out = VolumeBrick::zeros(n_il, n_xl, n_z);
-                for ((bi, bx, bz), buf) in decoded {
-                    let g_il0 = (bi * b).max(sampling.il_start);
-                    let g_il1 = ((bi + 1) * b).min(sampling.il_end);
-                    let g_xl0 = (bx * b).max(sampling.xl_start);
-                    let g_xl1 = ((bx + 1) * b).min(sampling.xl_end);
-                    let g_z0 = (bz * b).max(sampling.z_start);
-                    let g_z1 = ((bz + 1) * b).min(sampling.z_end);
-                    let len_z = g_z1 - g_z0;
-                    let src_z0 = g_z0 - bz * b;
-                    let dst_z0 = g_z0 - sampling.z_start;
-
-                    for g_il in g_il0..g_il1 {
+                let mut out_data = vec![0.0f32; n_il * n_xl * n_z];
+                let stride_il = n_xl * n_z;
+                out_data
+                    .par_chunks_mut(stride_il)
+                    .enumerate()
+                    .for_each(|(out_il, plane)| {
+                        let g_il = sampling.il_start + out_il;
+                        let bi = g_il / b;
                         let li = g_il - bi * b;
-                        let out_il = g_il - sampling.il_start;
-                        for g_xl in g_xl0..g_xl1 {
-                            let lx = g_xl - bx * b;
-                            let out_xl = g_xl - sampling.xl_start;
-                            let src_off = (li * b + lx) * b + src_z0;
-                            let dst_trc = out.trace_mut(out_il, out_xl);
-                            dst_trc[dst_z0..dst_z0 + len_z]
-                                .copy_from_slice(&buf[src_off..src_off + len_z]);
+                        let bi_off = (bi - bi0) * bx_cnt * bz_cnt;
+                        for bx in bx0..=bx1 {
+                            let g_xl0 = (bx * b).max(sampling.xl_start);
+                            let g_xl1 = ((bx + 1) * b).min(sampling.xl_end);
+                            let bx_off = bi_off + (bx - bx0) * bz_cnt;
+                            for bz in bz0..=bz1 {
+                                let buf = &decoded[bx_off + (bz - bz0)];
+                                let g_z0 = (bz * b).max(sampling.z_start);
+                                let g_z1 = ((bz + 1) * b).min(sampling.z_end);
+                                let len_z = g_z1 - g_z0;
+                                let src_z0 = g_z0 - bz * b;
+                                let dst_z0 = g_z0 - sampling.z_start;
+                                for g_xl in g_xl0..g_xl1 {
+                                    let lx = g_xl - bx * b;
+                                    let out_xl = g_xl - sampling.xl_start;
+                                    let src_off = (li * b + lx) * b + src_z0;
+                                    let dst_off = out_xl * n_z + dst_z0;
+                                    plane[dst_off..dst_off + len_z]
+                                        .copy_from_slice(&buf[src_off..src_off + len_z]);
+                                }
+                            }
                         }
-                    }
-                }
-                out
+                    });
+                VolumeBrick::from_vec(n_il, n_xl, n_z, out_data)
             }
         }
     }
@@ -2895,6 +3111,10 @@ impl VolumeStore for BrickedVolume {
 
     fn read_slice_lod(&self, axis: SliceAxis, index: usize, lod_level: usize) -> SliceData {
         BrickedVolume::read_slice_lod(self, axis, index, lod_level)
+    }
+
+    fn prefetch_slice(&self, axis: SliceAxis, index: usize) {
+        self.prefetch_slice_v2(axis, index);
     }
 
     fn read_trace(&self, il: usize, xl: usize) -> Vec<f32> {
@@ -3079,7 +3299,7 @@ mod tests {
 
     #[test]
     fn simd_byte_shuffle_roundtrip_bit_exact_across_lengths() {
-        for &n in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 255, 1024, 4096] {
+        for &n in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 1024, 4096] {
             let src: Vec<f32> = (0..n)
                 .map(|i| {
                     let bits = ((i as u32).wrapping_mul(0x9E37_79B9)) ^ 0x3F80_0000;
@@ -3102,6 +3322,64 @@ mod tests {
             for (a, b) in src.iter().zip(back.iter()) {
                 assert_eq!(a.to_bits(), b.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn clock_shard_cache_respects_capacity_and_second_chance() {
+        let mut shard = ShardLru::new(8);
+        for k in 0..8 {
+            shard.insert((0, k), Arc::new(vec![k as f32]));
+        }
+        // Clear initial reference bits by probing a burst while re-touching key 0
+        assert_eq!(shard.get((0, 0)).unwrap()[0], 0.0);
+        for k in 8..24 {
+            // Re-touch key 0 periodically so it gets second-chance protection
+            let _ = shard.get((0, 0));
+            shard.insert((0, k), Arc::new(vec![k as f32]));
+            assert!(shard.slots.len() <= 8);
+            assert_eq!(shard.index.len(), shard.slots.len());
+        }
+        assert!(shard.get((0, 0)).is_some(), "frequently touched hot brick should survive CLOCK eviction");
+        assert!(shard.get((0, 23)).is_some(), "most recently inserted brick should stay resident");
+    }
+
+    #[test]
+    fn singleflight_cache_deduplicates_concurrent_decodes() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(ShardedBrickCache::new(64));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let results: Vec<Arc<Vec<f32>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let c = Arc::clone(&cache);
+                    let cnt = Arc::clone(&decode_calls);
+                    let b = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        b.wait();
+                        c.get_or_decode((0, 42), || {
+                            cnt.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            vec![7.5f32; 16]
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            1,
+            "8 concurrent misses on same brick must decode exactly once"
+        );
+        for r in &results {
+            assert_eq!(r[0], 7.5);
+            assert!(Arc::ptr_eq(r, &results[0]));
         }
     }
 }

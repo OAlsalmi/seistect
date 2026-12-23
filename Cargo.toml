@@ -44,3 +44,10 @@ seis-agent = { path = "crates/seis-agent" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use seis_core::{ColormapPreset, SliceAxis, SliceData, SurvInfo, VolumeBrick};
 use seis_io::VolumeRole;
 use seis_ops::{
@@ -9,12 +10,16 @@ use seis_ops::{
 };
 
 use crate::backend::{ComputeBackend, RustCpuBackend};
-use crate::dip::{DipConfig, compute_structure_tensor_dip, dip_steered_median_filter};
+use crate::dip::{
+    DipConfig, compute_structure_tensor_dip, compute_structure_tensor_slopes_brick,
+    dip_steered_median_filter,
+};
 use crate::geometry::compute_glcm_slice;
 use crate::gpu_compute::WgpuComputeBackend;
 use crate::spec::AttributeKind;
 use crate::spectral::{
-    GsdMode, IsaConfig, compute_gsd_brick, compute_isa_trace, compute_low_freq_shadow_brick,
+    GsdMode, IsaConfig, compute_gsd_rgb_fused_into, compute_isa_trace,
+    compute_low_freq_shadow_brick,
 };
 
 type KindBuilderFn = fn(&ParamMap) -> AttributeKind;
@@ -316,7 +321,7 @@ impl BrickKernel for DipSteeredMedianKernel {
             let dxl = inputs[2].to_owned_brick();
             dip_steered_median_filter(&seismic, &dil, &dxl, *prepared)
         } else {
-            let dip = compute_structure_tensor_dip(&seismic, &DipConfig::default());
+            let dip = compute_structure_tensor_slopes_brick(&seismic, &DipConfig::default());
             ctx.check_cancelled()?;
             dip_steered_median_filter(&seismic, &dip.dip_il, &dip.dip_xl, *prepared)
         };
@@ -933,18 +938,25 @@ impl BrickKernel for GsdSpectralRgbKernel {
                 "GSD RGB Cubes requires 3 output bricks".into(),
             ));
         }
-        let brick = inputs[0].to_owned_brick();
         let (freqs, cycles, phase_deg, mode, max_len) = *prepared;
         let dt = ctx.dt_ms();
-        let r_b = compute_gsd_brick(&brick, dt, freqs[0], cycles, phase_deg, mode, max_len);
+        let inp = &inputs[0];
+        let (out0, rest) = outputs.split_at_mut(1);
+        let (out1, out2) = rest.split_at_mut(1);
+        compute_gsd_rgb_fused_into(
+            inp.data,
+            inp.layout.n_z,
+            dt,
+            freqs,
+            cycles,
+            phase_deg,
+            mode,
+            max_len,
+            out0[0].data,
+            out1[0].data,
+            out2[0].data,
+        );
         ctx.check_cancelled()?;
-        let g_b = compute_gsd_brick(&brick, dt, freqs[1], cycles, phase_deg, mode, max_len);
-        ctx.check_cancelled()?;
-        let b_b = compute_gsd_brick(&brick, dt, freqs[2], cycles, phase_deg, mode, max_len);
-        ctx.check_cancelled()?;
-        outputs[0].data.copy_from_slice(&r_b.data);
-        outputs[1].data.copy_from_slice(&g_b.data);
-        outputs[2].data.copy_from_slice(&b_b.data);
         Ok(())
     }
 }
@@ -1163,19 +1175,26 @@ impl BrickKernel for IsaMatchingPursuitKernel {
             ));
         }
         let inp = &inputs[0];
-        let (n_il, n_xl, n_z) = (inp.layout.n_il, inp.layout.n_xl, inp.layout.n_z);
+        let n_z = inp.layout.n_z;
         let dt_ms = ctx.dt_ms();
+        let src = inp.data;
+        let cancel = ctx.cancel;
         let (out0_slice, rest) = outputs.split_at_mut(1);
         let out_freq = &mut out0_slice[0];
         let out_amp = &mut rest[0];
 
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                ctx.check_cancelled()?;
-                let gather = compute_isa_trace(inp.trace(il, xl), dt_ms, prepared);
+        out_freq
+            .data
+            .par_chunks_mut(n_z)
+            .zip(out_amp.data.par_chunks_mut(n_z))
+            .enumerate()
+            .try_for_each(|(ti, (dst_f, dst_a))| -> Result<(), OpError> {
+                if ti % 16 == 0 && cancel.is_cancelled() {
+                    return Err(OpError::Cancelled);
+                }
+                let in_tr = &src[ti * n_z..(ti + 1) * n_z];
+                let gather = compute_isa_trace(in_tr, dt_ms, prepared);
                 let n_freq = gather.freqs_hz.len();
-                let dst_f = out_freq.trace_mut(il, xl);
-                let dst_a = out_amp.trace_mut(il, xl);
                 for z in 0..n_z {
                     let mut best_a = 0.0f32;
                     let mut best_f = 0.0f32;
@@ -1190,8 +1209,8 @@ impl BrickKernel for IsaMatchingPursuitKernel {
                     dst_f[z] = best_f;
                     dst_a[z] = best_a;
                 }
-            }
-        }
+                Ok(())
+            })?;
         Ok(())
     }
 }

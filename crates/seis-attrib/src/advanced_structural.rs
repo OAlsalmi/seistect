@@ -10,7 +10,7 @@ use seis_ops::{
     ParamMap, ParamSpec, PortSpec, SafetyTier, TilePattern,
 };
 
-use crate::dip::{DipConfig, compute_structure_tensor_dip};
+use crate::dip::{DipConfig, compute_structure_tensor_slopes_brick};
 use crate::geometry::compute_curvature_3d;
 
 #[inline]
@@ -156,7 +156,7 @@ impl BrickKernel for SofKuwaharaKernel {
         ctx.check_cancelled()?;
         let brick = brick_from_view(inputs[0]);
         let (n_il, n_xl, n_z) = (brick.layout.n_il, brick.layout.n_xl, brick.layout.n_z);
-        let dip = compute_structure_tensor_dip(
+        let dip = compute_structure_tensor_slopes_brick(
             &brick,
             &DipConfig {
                 smooth_xy: sxy,
@@ -336,7 +336,7 @@ impl BrickKernel for EigenCoherenceC3Kernel {
         ctx.check_cancelled()?;
         let brick = brick_from_view(inputs[0]);
         let (n_il, n_xl, n_z) = (brick.layout.n_il, brick.layout.n_xl, brick.layout.n_z);
-        let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+        let dip = compute_structure_tensor_slopes_brick(&brick, &DipConfig::default());
         ctx.check_cancelled()?;
 
         let side = 2 * r + 1;
@@ -559,7 +559,7 @@ impl BrickKernel for ShapeCurvatureKernel {
     ) -> Result<(), OpError> {
         ctx.check_cancelled()?;
         let brick = brick_from_view(inputs[0]);
-        let dip = compute_structure_tensor_dip(
+        let dip = compute_structure_tensor_slopes_brick(
             &brick,
             &DipConfig {
                 smooth_xy: sxy,
@@ -697,7 +697,7 @@ impl BrickKernel for AberrancyKernel {
         ctx.check_cancelled()?;
         let brick = brick_from_view(inputs[0]);
         let (n_il, n_xl, n_z) = (brick.layout.n_il, brick.layout.n_xl, brick.layout.n_z);
-        let dip = compute_structure_tensor_dip(
+        let dip = compute_structure_tensor_slopes_brick(
             &brick,
             &DipConfig {
                 smooth_xy: sxy,
@@ -831,7 +831,7 @@ impl BrickKernel for ReflectorConvergenceKernel {
         ctx.check_cancelled()?;
         let brick = brick_from_view(inputs[0]);
         let (n_il, n_xl, n_z) = (brick.layout.n_il, brick.layout.n_xl, brick.layout.n_z);
-        let dip = compute_structure_tensor_dip(
+        let dip = compute_structure_tensor_slopes_brick(
             &brick,
             &DipConfig {
                 smooth_xy: sxy,
@@ -1001,7 +1001,7 @@ impl BrickKernel for FaultLikelihoodKernel {
         let n_vox = n_il * n_xl * n_z;
 
         // 1. Estimate local structural dip so reflector semblance has no stair-step bias.
-        let dip = compute_structure_tensor_dip(&brick, &DipConfig::default());
+        let dip = compute_structure_tensor_slopes_brick(&brick, &DipConfig::default());
         ctx.check_cancelled()?;
 
         // 2. Compute per-voxel dip-steered semblance numerator (sum_sq) and denominator (sq_sum).

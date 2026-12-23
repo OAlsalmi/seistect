@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 
+use rayon::prelude::*;
 use seis_core::{SurvInfo, VolumeBrick, ZDomain};
 use serde::{Deserialize, Serialize};
 
@@ -1535,125 +1536,144 @@ pub fn detect_salt_diapirs(
     }
     let rms = (ss / live_cnt as f64).sqrt().max(1e-5) as f32;
 
-    // Local vertical RMS envelope (±2 samples) so reflection zero-crossings are NEVER mistaken for
-    // seismic transparency! Also detect dead/muted water-column & bottom-mute voxels.
+    // Local vertical RMS envelope (±2 samples) & mute detection in parallel per inline slab
+    let stride_il = n_xl * n_z;
     let mut local_env = vec![0.0f32; total];
     let mut raw_mute = vec![false; total];
     let mute_floor = 0.03 * rms;
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                let z0 = z.saturating_sub(2);
-                let z1 = (z + 2).min(n_z - 1);
-                let mut sq = 0.0f32;
-                let mut c = 0.0f32;
-                for nz in z0..=z1 {
-                    let v = raw_seismic.data[idx3(il, xl, nz)];
-                    sq += v * v;
-                    c += 1.0;
-                }
-                let env = (sq / c.max(1.0)).sqrt();
-                let id = idx3(il, xl, z);
-                local_env[id] = env;
-                if env < mute_floor {
-                    raw_mute[id] = true;
-                }
-            }
-        }
-    }
-    // Vertically dilate dead/mute mask (±4 samples) so water-bottom & bottom-mute transition ramps
-    // can NEVER masquerade as transparent salt diapirs!
-    let mut near_mute = raw_mute.clone();
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                if raw_mute[idx3(il, xl, z)] {
-                    let z0 = z.saturating_sub(4);
-                    let z1 = (z + 4).min(n_z - 1);
-                    for nz in z0..=z1 {
-                        near_mute[idx3(il, xl, nz)] = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Build salt likelihood score in [0, 1] (zeroed on dead/mute zones)
-    let mut score = vec![0.0f32; total];
-    let has_coh = coherence.is_some_and(|c| c.data.len() == total);
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                let id = idx3(il, xl, z);
-                if near_mute[id] {
-                    continue;
-                }
-                let amp_norm = (local_env[id] / (rms * 1.15)).clamp(0.0, 1.5);
-                let transp = (1.0 - amp_norm).clamp(0.0, 1.0);
-                let disorder = if let Some(coh) = coherence
-                    && has_coh
-                {
-                    (1.0 - coh.data[id].clamp(0.0, 1.0)).clamp(0.0, 1.0)
-                } else {
-                    let c_val = raw_seismic.data[id];
-                    let mut diff = 0.0f32;
-                    let mut nb = 0.0f32;
-                    for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                        let ni = il as isize + di;
-                        let nx = xl as isize + dx;
-                        if ni >= 0 && ni < n_il as isize && nx >= 0 && nx < n_xl as isize {
-                            diff += (c_val - raw_seismic.data[idx3(ni as usize, nx as usize, z)]).abs();
-                            nb += 1.0;
-                        }
-                    }
-                    if nb > 0.0 {
-                        (diff / (nb * rms * 1.4)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                };
-                score[id] = 0.62 * disorder + 0.38 * transp;
-            }
-        }
-    }
-
-    // True 3D smoothing (±2 vertical, ±1 lateral) so coherent layered reflectors & noise speckles dissolve
-    let mut vert_sm = vec![0.0f32; total];
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                let z0 = z.saturating_sub(2);
-                let z1 = (z + 2).min(n_z - 1);
-                let mut s = 0.0f32;
-                let mut c = 0.0f32;
-                for nz in z0..=z1 {
-                    s += score[idx3(il, xl, nz)];
-                    c += 1.0;
-                }
-                vert_sm[idx3(il, xl, z)] = s / c;
-            }
-        }
-    }
-    let mut smooth = vec![0.0f32; total];
-    for il in 0..n_il {
-        let i0 = il.saturating_sub(1);
-        let i1 = (il + 1).min(n_il - 1);
-        for xl in 0..n_xl {
-            let x0 = xl.saturating_sub(1);
-            let x1 = (xl + 1).min(n_xl - 1);
-            for z in 0..n_z {
-                let mut s = 0.0f32;
-                let mut c = 0.0f32;
-                for qi in i0..=i1 {
-                    for qx in x0..=x1 {
-                        s += vert_sm[idx3(qi, qx, z)];
+    local_env
+        .par_chunks_mut(stride_il)
+        .zip(raw_mute.par_chunks_mut(stride_il))
+        .enumerate()
+        .for_each(|(il, (env_slab, mute_slab))| {
+            let il_off = il * stride_il;
+            for xl in 0..n_xl {
+                let tr_off = xl * n_z;
+                let tr = &raw_seismic.data[il_off + tr_off..il_off + tr_off + n_z];
+                for z in 0..n_z {
+                    let z0 = z.saturating_sub(2);
+                    let z1 = (z + 2).min(n_z - 1);
+                    let mut sq = 0.0f32;
+                    let mut c = 0.0f32;
+                    for &v in &tr[z0..=z1] {
+                        sq += v * v;
                         c += 1.0;
                     }
+                    let env = (sq / c.max(1.0)).sqrt();
+                    let loc = tr_off + z;
+                    env_slab[loc] = env;
+                    if env < mute_floor {
+                        mute_slab[loc] = true;
+                    }
                 }
-                smooth[idx3(il, xl, z)] = s / c;
             }
-        }
-    }
+        });
+    // Vertically dilate dead/mute mask (±4 samples) in parallel per trace
+    let mut near_mute = raw_mute.clone();
+    near_mute
+        .par_chunks_mut(n_z)
+        .zip(raw_mute.par_chunks(n_z))
+        .for_each(|(dst_tr, src_tr)| {
+            for z in 0..n_z {
+                if src_tr[z] {
+                    let z0 = z.saturating_sub(4);
+                    let z1 = (z + 4).min(n_z - 1);
+                    dst_tr[z0..=z1].fill(true);
+                }
+            }
+        });
+
+    // Build salt likelihood score in [0, 1] (zeroed on dead/mute zones) in parallel per inline slab
+    let mut score = vec![0.0f32; total];
+    let has_coh = coherence.is_some_and(|c| c.data.len() == total);
+    let coh_opt = coherence.filter(|_| has_coh);
+    score
+        .par_chunks_mut(stride_il)
+        .enumerate()
+        .for_each(|(il, sc_slab)| {
+            let il_off = il * stride_il;
+            for xl in 0..n_xl {
+                let tr_off = xl * n_z;
+                for z in 0..n_z {
+                    let loc = tr_off + z;
+                    let id = il_off + loc;
+                    if near_mute[id] {
+                        continue;
+                    }
+                    let amp_norm = (local_env[id] / (rms * 1.15)).clamp(0.0, 1.5);
+                    let transp = (1.0 - amp_norm).clamp(0.0, 1.0);
+                    let disorder = if let Some(coh) = coh_opt {
+                        (1.0 - coh.data[id].clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                    } else {
+                        let c_val = raw_seismic.data[id];
+                        let mut diff = 0.0f32;
+                        let mut nb = 0.0f32;
+                        for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let ni = il as isize + di;
+                            let nx = xl as isize + dx;
+                            if ni >= 0 && ni < n_il as isize && nx >= 0 && nx < n_xl as isize {
+                                diff +=
+                                    (c_val - raw_seismic.data[idx3(ni as usize, nx as usize, z)])
+                                        .abs();
+                                nb += 1.0;
+                            }
+                        }
+                        if nb > 0.0 {
+                            (diff / (nb * rms * 1.4)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    sc_slab[loc] = 0.62 * disorder + 0.38 * transp;
+                }
+            }
+        });
+
+    // True 3D smoothing (±2 vertical, ±1 lateral) in parallel per trace / inline slab
+    let mut vert_sm = vec![0.0f32; total];
+    vert_sm
+        .par_chunks_mut(n_z)
+        .zip(score.par_chunks(n_z))
+        .for_each(|(dst_tr, src_tr)| {
+            for z in 0..n_z {
+                let z0 = z.saturating_sub(2);
+                let z1 = (z + 2).min(n_z - 1);
+                let mut s = 0.0f32;
+                let mut c = 0.0f32;
+                for &v in &src_tr[z0..=z1] {
+                    s += v;
+                    c += 1.0;
+                }
+                dst_tr[z] = s / c;
+            }
+        });
+    let mut smooth = vec![0.0f32; total];
+    smooth
+        .par_chunks_mut(stride_il)
+        .enumerate()
+        .for_each(|(il, sm_slab)| {
+            let i0 = il.saturating_sub(1);
+            let i1 = (il + 1).min(n_il - 1);
+            for xl in 0..n_xl {
+                let x0 = xl.saturating_sub(1);
+                let x1 = (xl + 1).min(n_xl - 1);
+                let tr_off = xl * n_z;
+                let dst_tr = &mut sm_slab[tr_off..tr_off + n_z];
+                let cnt = ((i1 - i0 + 1) * (x1 - x0 + 1)) as f32;
+                let inv = 1.0 / cnt;
+                for qi in i0..=i1 {
+                    for qx in x0..=x1 {
+                        let s_tr = &vert_sm[idx3(qi, qx, 0)..idx3(qi, qx, 0) + n_z];
+                        for z in 0..n_z {
+                            dst_tr[z] += s_tr[z];
+                        }
+                    }
+                }
+                for v in dst_tr.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        });
 
     let mut live_sum = 0.0f64;
     let mut live_n = 0usize;
@@ -2064,44 +2084,48 @@ pub fn detect_gas_dhi_anomalies_gated(
     let has_env = envelope.is_some_and(|e| e.data.len() == total);
     let has_freq = inst_freq.is_some_and(|f| f.data.len() == total);
 
-    // Build magnitude field (envelope if supplied, else |raw_seismic|)
+    // Build magnitude field (envelope if supplied, else |raw_seismic|) in parallel
     let mag: Vec<f32> = if let Some(env) = envelope
         && has_env
     {
         env.data.clone()
     } else {
-        raw_seismic.data.iter().map(|v| v.abs()).collect()
+        raw_seismic.data.par_iter().map(|v| v.abs()).collect()
     };
 
-    // Compute statistics ONLY over live non-mute samples (prevents water-column / bottom-mute zeros
-    // from dragging mean/std down and causing false SNR=5x bright spots on AGC volumes!).
-    let mut sum_m = 0.0f64;
-    let mut live_cnt = 0usize;
-    let mut z_sum = vec![0.0f64; n_z];
-    let mut z_cnt = vec![0usize; n_z];
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                let v = mag[idx3(il, xl, z)];
-                if v.is_finite() && v > 1e-6 {
-                    sum_m += v as f64;
-                    live_cnt += 1;
-                    z_sum[z] += v as f64;
-                    z_cnt[z] += 1;
+    // Parallel per-Z statistics over live non-mute samples
+    let stride_il = n_xl * n_z;
+    let z_pairs: Vec<(f64, usize)> = (0..n_z)
+        .into_par_iter()
+        .map(|z| {
+            let mut s = 0.0f64;
+            let mut c = 0usize;
+            for il in 0..n_il {
+                let il_off = il * stride_il;
+                for xl in 0..n_xl {
+                    let v = mag[il_off + xl * n_z + z];
+                    if v.is_finite() && v > 1e-6 {
+                        s += v as f64;
+                        c += 1;
+                    }
                 }
             }
-        }
-    }
+            (s, c)
+        })
+        .collect();
+    let z_sum: Vec<f64> = z_pairs.iter().map(|p| p.0).collect();
+    let z_cnt: Vec<usize> = z_pairs.iter().map(|p| p.1).collect();
+    let sum_m: f64 = z_sum.iter().sum();
+    let live_cnt: usize = z_cnt.iter().sum();
     if live_cnt == 0 {
         return Vec::new();
     }
     let mean = (sum_m / live_cnt as f64) as f32;
-    let mut var_s = 0.0f64;
-    for &v in &mag {
-        if v.is_finite() && v > 1e-6 {
-            var_s += ((v - mean) as f64).powi(2);
-        }
-    }
+    let var_s: f64 = mag
+        .par_iter()
+        .filter(|&&v| v.is_finite() && v > 1e-6)
+        .map(|&v| ((v - mean) as f64).powi(2))
+        .sum();
     let std = (var_s / live_cnt as f64).max(1e-10).sqrt() as f32;
     let thresh = mean + sigma_threshold.max(1.8) * std;
 
@@ -2608,54 +2632,59 @@ pub fn detect_channels(
         .curvature_neg
         .is_some_and(|b| b.layout.n_il == n_il && b.layout.n_xl == n_xl && b.layout.n_z == n_z);
 
+    let stride_il = n_xl * n_z;
     let mut energy = vec![0.0f32; total];
     let mut raw_mute = vec![false; total];
-    for il in 0..n_il {
-        for xl in 0..n_xl {
-            for z in 0..n_z {
-                let z0 = z.saturating_sub(2);
-                let z1 = (z + 2).min(n_z - 1);
-                let mut sq = 0.0f32;
-                let mut c = 0.0f32;
-                for nz in z0..=z1 {
-                    let v = raw.data[idx3(il, xl, nz)];
-                    if v.is_finite() {
-                        sq += v * v;
-                        c += 1.0;
+    let sweet_opt = inputs.sweetness.filter(|_| has_sweet);
+    energy
+        .par_chunks_mut(stride_il)
+        .zip(raw_mute.par_chunks_mut(stride_il))
+        .enumerate()
+        .for_each(|(il, (e_slab, m_slab))| {
+            let il_off = il * stride_il;
+            for xl in 0..n_xl {
+                let tr_off = xl * n_z;
+                let tr = &raw.data[il_off + tr_off..il_off + tr_off + n_z];
+                for z in 0..n_z {
+                    let z0 = z.saturating_sub(2);
+                    let z1 = (z + 2).min(n_z - 1);
+                    let mut sq = 0.0f32;
+                    let mut c = 0.0f32;
+                    for &v in &tr[z0..=z1] {
+                        if v.is_finite() {
+                            sq += v * v;
+                            c += 1.0;
+                        }
                     }
+                    let loc_env = (sq / c.max(1.0)).sqrt();
+                    let loc_idx = tr_off + z;
+                    if loc_env < mute_floor {
+                        m_slab[loc_idx] = true;
+                    }
+                    e_slab[loc_idx] = if let Some(sw) = sweet_opt {
+                        let sv = sw.data[il_off + loc_idx];
+                        if sv.is_finite() { sv.max(0.0) } else { 0.0 }
+                    } else {
+                        loc_env
+                    };
                 }
-                let loc_env = (sq / c.max(1.0)).sqrt();
-                let id = idx3(il, xl, z);
-                if loc_env < mute_floor {
-                    raw_mute[id] = true;
-                }
-                energy[id] = if let Some(sw) = inputs.sweetness
-                    && has_sweet
-                {
-                    let sv = sw.data[id];
-                    if sv.is_finite() { sv.max(0.0) } else { 0.0 }
-                } else {
-                    loc_env
-                };
             }
-        }
-    }
+        });
 
-    // Dilate mute mask vertically (±3) and mask out excluded geobodies (e.g. Salt Diapirs)
+    // Dilate mute mask vertically (±3) in parallel per trace and mask out excluded geobodies
     let mut masked = raw_mute.clone();
-    for il in 0..n_il {
-        for xl in 0..n_xl {
+    masked
+        .par_chunks_mut(n_z)
+        .zip(raw_mute.par_chunks(n_z))
+        .for_each(|(dst_tr, src_tr)| {
             for z in 0..n_z {
-                if raw_mute[idx3(il, xl, z)] {
+                if src_tr[z] {
                     let z0 = z.saturating_sub(3);
                     let z1 = (z + 3).min(n_z - 1);
-                    for nz in z0..=z1 {
-                        masked[idx3(il, xl, nz)] = true;
-                    }
+                    dst_tr[z0..=z1].fill(true);
                 }
             }
-        }
-    }
+        });
     for gb in inputs.exclude_geobodies {
         for &[gi, gx, gz] in &gb.voxels {
             let (gi, gx, gz) = (gi as usize, gx as usize, gz as usize);
@@ -2666,125 +2695,132 @@ pub fn detect_channels(
     }
 
     // 2. Per-Z-level lateral z-score normalization (eliminates depth gain & flat regional sheets!)
-    let mut score = vec![0.0f32; total];
-    let mut slice_bg_mean = vec![0.0f32; n_z];
-    let mut slice_bg_std = vec![1.0f32; n_z];
+    let kneg_opt = inputs.curvature_neg.filter(|_| has_kneg);
+    let coh_opt = inputs.coherence.filter(|_| has_coh);
 
-    for z in 0..n_z {
-        let mut s_e = 0.0f64;
-        let mut s_k = 0.0f64;
-        let mut cnt = 0usize;
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let id = idx3(il, xl, z);
-                if masked[id] {
-                    continue;
-                }
-                s_e += energy[id] as f64;
-                if let Some(kn) = inputs.curvature_neg
-                    && has_kneg
-                {
-                    let kv = kn.data[id];
-                    if kv.is_finite() {
-                        s_k += (-kv).max(0.0) as f64;
+    // Parallel per-Z statistics pass: returns (mean_e, std_e, valid_e, mean_k, std_k, valid_k)
+    let z_stats: Vec<(f32, f32, bool, f32, f32, bool)> = (0..n_z)
+        .into_par_iter()
+        .map(|z| {
+            let mut s_e = 0.0f64;
+            let mut s_k = 0.0f64;
+            let mut cnt = 0usize;
+            for il in 0..n_il {
+                let il_off = il * stride_il;
+                for xl in 0..n_xl {
+                    let id = il_off + xl * n_z + z;
+                    if masked[id] {
+                        continue;
                     }
-                }
-                cnt += 1;
-            }
-        }
-        if cnt < 16 {
-            continue;
-        }
-        let mean_e = (s_e / cnt as f64) as f32;
-        let mean_k = (s_k / cnt as f64) as f32;
-        let mut var_e = 0.0f64;
-        let mut var_k = 0.0f64;
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let id = idx3(il, xl, z);
-                if masked[id] {
-                    continue;
-                }
-                let de = energy[id] - mean_e;
-                var_e += (de as f64) * (de as f64);
-                if let Some(kn) = inputs.curvature_neg
-                    && has_kneg
-                {
-                    let kv = kn.data[id];
-                    if kv.is_finite() {
-                        let dk = (-kv).max(0.0) - mean_k;
-                        var_k += (dk as f64) * (dk as f64);
-                    }
-                }
-            }
-        }
-        let std_e = (var_e / cnt as f64).sqrt() as f32;
-        let std_k = (var_k / cnt as f64).sqrt() as f32;
-        slice_bg_mean[z] = mean_e;
-        slice_bg_std[z] = std_e.max(1e-5);
-
-        // If a Z slice is laterally uniform (regional flat bed!), std_e is tiny relative to mean_e
-        // -> zero lateral anomaly score so flat regional reflectors NEVER trigger as channels!
-        let min_meaningful_std = (mean_e * 0.08).max(1e-4);
-        let valid_energy_contrast = std_e >= min_meaningful_std;
-        let valid_curv_contrast = has_kneg && std_k >= 1e-4;
-        if !valid_energy_contrast && !valid_curv_contrast {
-            continue;
-        }
-
-        for il in 0..n_il {
-            for xl in 0..n_xl {
-                let id = idx3(il, xl, z);
-                if masked[id] {
-                    continue;
-                }
-                let ze = if valid_energy_contrast {
-                    ((energy[id] - mean_e) / std_e).max(0.0)
-                } else {
-                    0.0
-                };
-                let zk = if valid_curv_contrast
-                    && let Some(kn) = inputs.curvature_neg
-                {
-                    let kv = kn.data[id];
-                    if kv.is_finite() {
-                        (((-kv).max(0.0) - mean_k) / std_k).max(0.0)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-                // Subtle lateral coherence margin contrast bonus when coherence is available
-                let coh_edge = if let Some(coh) = inputs.coherence
-                    && has_coh
-                {
-                    let c_here = coh.data[id].clamp(0.0, 1.0);
-                    let mut min_nb = c_here;
-                    for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                        let ni = il as isize + di;
-                        let nx = xl as isize + dx;
-                        if ni >= 0 && ni < n_il as isize && nx >= 0 && nx < n_xl as isize {
-                            min_nb = min_nb.min(coh.data[idx3(ni as usize, nx as usize, z)].clamp(0.0, 1.0));
+                    s_e += energy[id] as f64;
+                    if let Some(kn) = kneg_opt {
+                        let kv = kn.data[id];
+                        if kv.is_finite() {
+                            s_k += (-kv).max(0.0) as f64;
                         }
                     }
-                    // High internal contrast near low-coherence channel bank
-                    ((1.0 - min_nb) * 0.35).clamp(0.0, 0.35)
-                } else {
-                    0.0
-                };
-
-                let base = if valid_energy_contrast && valid_curv_contrast {
-                    (0.72 * ze + 0.28 * zk).max(0.88 * ze)
-                } else if valid_energy_contrast {
-                    ze
-                } else {
-                    zk * 0.85
-                };
-                score[id] = if base > 0.5 { base + coh_edge } else { base };
+                    cnt += 1;
+                }
             }
-        }
-    }
+            if cnt < 16 {
+                return (0.0, 1.0, false, 0.0, 1.0, false);
+            }
+            let mean_e = (s_e / cnt as f64) as f32;
+            let mean_k = (s_k / cnt as f64) as f32;
+            let mut var_e = 0.0f64;
+            let mut var_k = 0.0f64;
+            for il in 0..n_il {
+                let il_off = il * stride_il;
+                for xl in 0..n_xl {
+                    let id = il_off + xl * n_z + z;
+                    if masked[id] {
+                        continue;
+                    }
+                    let de = energy[id] - mean_e;
+                    var_e += (de as f64) * (de as f64);
+                    if let Some(kn) = kneg_opt {
+                        let kv = kn.data[id];
+                        if kv.is_finite() {
+                            let dk = (-kv).max(0.0) - mean_k;
+                            var_k += (dk as f64) * (dk as f64);
+                        }
+                    }
+                }
+            }
+            let std_e = (var_e / cnt as f64).sqrt() as f32;
+            let std_k = (var_k / cnt as f64).sqrt() as f32;
+            let min_meaningful_std = (mean_e * 0.08).max(1e-4);
+            let valid_e = std_e >= min_meaningful_std;
+            let valid_k = has_kneg && std_k >= 1e-4;
+            (mean_e, std_e.max(1e-5), valid_e, mean_k, std_k.max(1e-5), valid_k)
+        })
+        .collect();
+
+    let slice_bg_mean: Vec<f32> = z_stats.iter().map(|s| s.0).collect();
+
+    // Cache-friendly parallel [il][xl][z] score evaluation pass
+    let mut score = vec![0.0f32; total];
+    score
+        .par_chunks_mut(stride_il)
+        .enumerate()
+        .for_each(|(il, sc_slab)| {
+            let il_off = il * stride_il;
+            for xl in 0..n_xl {
+                let tr_off = xl * n_z;
+                for z in 0..n_z {
+                    let (mean_e, std_e, valid_e, mean_k, std_k, valid_k) = z_stats[z];
+                    if !valid_e && !valid_k {
+                        continue;
+                    }
+                    let loc_idx = tr_off + z;
+                    let id = il_off + loc_idx;
+                    if masked[id] {
+                        continue;
+                    }
+                    let ze = if valid_e {
+                        ((energy[id] - mean_e) / std_e).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let zk = if valid_k
+                        && let Some(kn) = kneg_opt
+                    {
+                        let kv = kn.data[id];
+                        if kv.is_finite() {
+                            (((-kv).max(0.0) - mean_k) / std_k).max(0.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let coh_edge = if let Some(coh) = coh_opt {
+                        let c_here = coh.data[id].clamp(0.0, 1.0);
+                        let mut min_nb = c_here;
+                        for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let ni = il as isize + di;
+                            let nx = xl as isize + dx;
+                            if ni >= 0 && ni < n_il as isize && nx >= 0 && nx < n_xl as isize {
+                                min_nb = min_nb.min(
+                                    coh.data[idx3(ni as usize, nx as usize, z)].clamp(0.0, 1.0),
+                                );
+                            }
+                        }
+                        ((1.0 - min_nb) * 0.35).clamp(0.0, 0.35)
+                    } else {
+                        0.0
+                    };
+                    let base = if valid_e && valid_k {
+                        (0.72 * ze + 0.28 * zk).max(0.88 * ze)
+                    } else if valid_e {
+                        ze
+                    } else {
+                        zk * 0.85
+                    };
+                    sc_slab[loc_idx] = if base > 0.5 { base + coh_edge } else { base };
+                }
+            }
+        });
 
     // 3. Extract 6-connected 3D components above sigma_threshold and apply channel morphometric oracles
     let thr = params.sigma_threshold.max(1.1);

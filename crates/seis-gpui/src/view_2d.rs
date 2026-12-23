@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, AppContext, Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, RenderImage,
     ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, point, px, rgb, rgba,
 };
@@ -1551,11 +1551,12 @@ impl SeisWorkstation {
 
         // Precompute visible horizon polylines (vertical sections), continuous Z-level intersection
         // curves (Z-Slice), and Marching-Squares elevation contours + labels across ALL 2D Map modes!
+        // Map elevation UV polylines & Z-slice Marching-Squares curves are Arc-cached in `tab_caches`
+        // so hover/pan/zoom/swipe frames incur zero contour extraction or Vec reallocations.
         let mut horizon_paths: Vec<(u32, Vec<Option<(f32, f32)>>)> = Vec::new();
-        let mut map_z_horizon_curves: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
-        let mut map_contour_polylines: Vec<(bool, Vec<(f32, f32)>)> = Vec::new();
-        let mut secondary_contour_polylines: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
-        let mut map_contour_raw_labels: Vec<(f32, f32, bool, String)> = Vec::new();
+        let mut map_z_horizon_curves: Arc<Vec<(u32, Vec<(f32, f32)>)>> = Arc::new(Vec::new());
+        let mut cached_map_contours: Arc<crate::state::CachedMapContoursUv> =
+            Arc::new(crate::state::CachedMapContoursUv::default());
         let mut map_closures_uv: Vec<(Vec<(f32, f32)>, f32, f32, String)> = Vec::new();
         let contour_opacity = self.contour_opacity.clamp(0.0, 1.0);
         let show_z_horizon_curves =
@@ -1563,6 +1564,22 @@ impl SeisWorkstation {
         let show_map_elev_contours = is_map && self.show_horizon_contours;
         let max_tear = self.tracker_cfg.max_fault_tear_samples;
         let contour_lbl_mode = self.contour_label_mode;
+
+        #[inline]
+        fn mix64(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        let horizon_fp = |h: &seis_interp::Horizon3D| -> u64 {
+            let mut fp = 0xcbf29ce484222325u64;
+            mix64(&mut fp, h.z_grid.len() as u64);
+            let step = (h.z_grid.len() / 32).max(1);
+            for v in h.z_grid.iter().step_by(step) {
+                mix64(&mut fp, v.to_bits() as u64);
+            }
+            mix64(&mut fp, rgba_f32_to_hex(h.color) as u64);
+            fp
+        };
 
         if show_overlays && !well_composite {
             if arbitrary_line && !self.arbitrary_section_trace_coords.is_empty() {
@@ -1588,35 +1605,17 @@ impl SeisWorkstation {
             if show_map_elev_contours
                 && let Some(prim_hi) = primary_map_h_idx
             {
-                if let Some(cset) = self.ensure_horizon_contours(prim_hi) {
-                    for pl in &cset.polylines {
-                        let uv_pts: Vec<(f32, f32)> = pl
-                            .points
-                            .iter()
-                            .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
-                            .collect();
-                        if uv_pts.len() >= 2 {
-                            map_contour_polylines.push((pl.is_major, uv_pts));
-                        }
-                    }
-                    if contour_lbl_mode != ContourLabelMode::Off {
-                        let major_only = contour_lbl_mode == ContourLabelMode::MajorOnly;
-                        for lb in &cset.labels {
-                            if major_only && !lb.is_major {
-                                continue;
-                            }
-                            let u = lb.grid_pos[1] / n_xl_m1;
-                            let v = lb.grid_pos[0] / n_il_m1;
-                            let lbl = if lb.is_major {
-                                lb.text_with_unit.clone()
-                            } else {
-                                lb.text.clone()
-                            };
-                            map_contour_raw_labels.push((u, v, lb.is_major, lbl));
-                        }
-                    }
+                let (eff_iv, _, _) = self.effective_contour_params();
+                let mut mkey = 0xcbf29ce484222325u64;
+                mix64(&mut mkey, prim_hi as u64);
+                mix64(&mut mkey, eff_iv.to_bits() as u64);
+                mix64(&mut mkey, max_tear.to_bits() as u64);
+                mix64(&mut mkey, contour_lbl_mode as u64);
+                mix64(&mut mkey, survey.n_il() as u64);
+                mix64(&mut mkey, survey.n_xl() as u64);
+                if let Some(ph) = self.horizons.get(prim_hi) {
+                    mix64(&mut mkey, horizon_fp(ph));
                 }
-                // Secondary checked horizons overlay their major contours in their horizon color!
                 for h_i in 0..self.horizons.len() {
                     if h_i == prim_hi {
                         continue;
@@ -1625,25 +1624,86 @@ impl SeisWorkstation {
                         .as_ref()
                         .and_then(|v| v.horizons.get(h_i).copied())
                         .unwrap_or(false);
-                    if !vis || !self.horizon_is_gridded_surface(h_i) {
-                        continue;
+                    if vis && self.horizon_is_gridded_surface(h_i) {
+                        mix64(&mut mkey, h_i as u64);
+                        mix64(&mut mkey, horizon_fp(&self.horizons[h_i]));
                     }
-                    let h_col = rgba_f32_to_hex(self.horizons[h_i].color);
-                    if let Some(cset) = self.ensure_horizon_contours(h_i) {
+                }
+
+                let hit = self
+                    .tab_caches
+                    .get(&(tab_id as u64))
+                    .and_then(|c| c.map_contours_uv_cache.as_ref())
+                    .filter(|(k, _)| *k == mkey)
+                    .map(|(_, v)| Arc::clone(v));
+
+                if let Some(arc) = hit {
+                    cached_map_contours = arc;
+                } else {
+                    let mut built = crate::state::CachedMapContoursUv::default();
+                    if let Some(cset) = self.ensure_horizon_contours(prim_hi) {
                         for pl in &cset.polylines {
-                            if !pl.is_major {
-                                continue;
-                            }
                             let uv_pts: Vec<(f32, f32)> = pl
                                 .points
                                 .iter()
                                 .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
                                 .collect();
                             if uv_pts.len() >= 2 {
-                                secondary_contour_polylines.push((h_col, uv_pts));
+                                built.polylines.push((pl.is_major, uv_pts));
+                            }
+                        }
+                        if contour_lbl_mode != ContourLabelMode::Off {
+                            let major_only = contour_lbl_mode == ContourLabelMode::MajorOnly;
+                            for lb in &cset.labels {
+                                if major_only && !lb.is_major {
+                                    continue;
+                                }
+                                let u = lb.grid_pos[1] / n_xl_m1;
+                                let v = lb.grid_pos[0] / n_il_m1;
+                                let lbl = if lb.is_major {
+                                    lb.text_with_unit.clone()
+                                } else {
+                                    lb.text.clone()
+                                };
+                                built.raw_labels.push((u, v, lb.is_major, lbl));
                             }
                         }
                     }
+                    // Secondary checked horizons overlay their major contours in their horizon color!
+                    for h_i in 0..self.horizons.len() {
+                        if h_i == prim_hi {
+                            continue;
+                        }
+                        let vis = tab_vis
+                            .as_ref()
+                            .and_then(|v| v.horizons.get(h_i).copied())
+                            .unwrap_or(false);
+                        if !vis || !self.horizon_is_gridded_surface(h_i) {
+                            continue;
+                        }
+                        let h_col = rgba_f32_to_hex(self.horizons[h_i].color);
+                        if let Some(cset) = self.ensure_horizon_contours(h_i) {
+                            for pl in &cset.polylines {
+                                if !pl.is_major {
+                                    continue;
+                                }
+                                let uv_pts: Vec<(f32, f32)> = pl
+                                    .points
+                                    .iter()
+                                    .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                                    .collect();
+                                if uv_pts.len() >= 2 {
+                                    built.secondary_polylines.push((h_col, uv_pts));
+                                }
+                            }
+                        }
+                    }
+                    let arc = Arc::new(built);
+                    self.tab_caches
+                        .entry(tab_id as u64)
+                        .or_default()
+                        .map_contours_uv_cache = Some((mkey, Arc::clone(&arc)));
+                    cached_map_contours = arc;
                 }
             }
 
@@ -1668,61 +1728,119 @@ impl SeisWorkstation {
                 }
             }
 
-            for (h_i, h) in self.horizons.iter().enumerate() {
-                let vis = tab_vis
-                    .as_ref()
-                    .and_then(|v| v.horizons.get(h_i).copied())
-                    .unwrap_or(h.visible);
-                if !vis {
-                    continue;
+            if matches!(axis, SliceAxis::ZSlice) && show_z_horizon_curves {
+                let mut zkey = 0xcbf29ce484222325u64;
+                mix64(&mut zkey, self.z_idx as u64);
+                mix64(&mut zkey, max_tear.to_bits() as u64);
+                mix64(&mut zkey, survey.n_il() as u64);
+                mix64(&mut zkey, survey.n_xl() as u64);
+                for (h_i, h) in self.horizons.iter().enumerate() {
+                    let vis = tab_vis
+                        .as_ref()
+                        .and_then(|v| v.horizons.get(h_i).copied())
+                        .unwrap_or(h.visible);
+                    if vis {
+                        mix64(&mut zkey, h_i as u64);
+                        mix64(&mut zkey, horizon_fp(h));
+                    }
                 }
-                let col = rgba_f32_to_hex(h.color);
-                match axis {
-                    SliceAxis::Inline => {
-                        let mut pts = Vec::new();
-                        let il = self.il_idx.min(h.n_il.saturating_sub(1));
-                        for xl in 0..h.n_xl {
-                            pts.push(h.get(il, xl).map(|z| (xl as f32 / n_xl_m1, z / n_z_m1)));
+                let hit = self
+                    .tab_caches
+                    .get(&(tab_id as u64))
+                    .and_then(|c| c.z_horizon_curves_cache.as_ref())
+                    .filter(|(k, _)| *k == zkey)
+                    .map(|(_, v)| Arc::clone(v));
+                if let Some(arc) = hit {
+                    map_z_horizon_curves = arc;
+                } else {
+                    let mut curves = Vec::new();
+                    for (h_i, h) in self.horizons.iter().enumerate() {
+                        let vis = tab_vis
+                            .as_ref()
+                            .and_then(|v| v.horizons.get(h_i).copied())
+                            .unwrap_or(h.visible);
+                        if !vis {
+                            continue;
                         }
-                        horizon_paths.push((col, pts));
-                    }
-                    SliceAxis::Crossline => {
-                        let mut pts = Vec::new();
-                        let xl = self.xl_idx.min(h.n_xl.saturating_sub(1));
-                        for il in 0..h.n_il {
-                            pts.push(h.get(il, xl).map(|z| (il as f32 / n_il_m1, z / n_z_m1)));
-                        }
-                        horizon_paths.push((col, pts));
-                    }
-                    SliceAxis::ZSlice if show_z_horizon_curves => {
-                        // Crisp Marching-Squares iso-contour where this horizon cuts the current Z-slice
-                        for chain in extract_horizon_level_contours(h, self.z_idx as f32, max_tear) {
+                        let col = rgba_f32_to_hex(h.color);
+                        for chain in extract_horizon_level_contours(h, self.z_idx as f32, max_tear)
+                        {
                             if chain.len() >= 2 {
                                 let uv: Vec<(f32, f32)> = chain
                                     .into_iter()
                                     .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
                                     .collect();
-                                map_z_horizon_curves.push((col, uv));
+                                curves.push((col, uv));
                             }
                         }
                     }
-                    SliceAxis::ZSlice => {}
+                    let arc = Arc::new(curves);
+                    self.tab_caches
+                        .entry(tab_id as u64)
+                        .or_default()
+                        .z_horizon_curves_cache = Some((zkey, Arc::clone(&arc)));
+                    map_z_horizon_curves = arc;
+                }
+            } else {
+                for (h_i, h) in self.horizons.iter().enumerate() {
+                    let vis = tab_vis
+                        .as_ref()
+                        .and_then(|v| v.horizons.get(h_i).copied())
+                        .unwrap_or(h.visible);
+                    if !vis {
+                        continue;
+                    }
+                    let col = rgba_f32_to_hex(h.color);
+                    match axis {
+                        SliceAxis::Inline => {
+                            let mut pts = Vec::new();
+                            let il = self.il_idx.min(h.n_il.saturating_sub(1));
+                            for xl in 0..h.n_xl {
+                                pts.push(h.get(il, xl).map(|z| (xl as f32 / n_xl_m1, z / n_z_m1)));
+                            }
+                            horizon_paths.push((col, pts));
+                        }
+                        SliceAxis::Crossline => {
+                            let mut pts = Vec::new();
+                            let xl = self.xl_idx.min(h.n_xl.saturating_sub(1));
+                            for il in 0..h.n_il {
+                                pts.push(h.get(il, xl).map(|z| (il as f32 / n_il_m1, z / n_z_m1)));
+                            }
+                            horizon_paths.push((col, pts));
+                        }
+                        SliceAxis::ZSlice => {}
+                    }
                 }
             }
             }
         }
+        let cached_map_contours_for_labels = Arc::clone(&cached_map_contours);
 
         // Precompute high-visibility 2D fault intersections, picked sticks, control nodes, heave
-        // polygons, and name labels across ALL axes (Inline, Crossline, Z-Slice, and Horizon Maps)!
-        let mut fault_lines: Vec<(u32, bool, Vec<(f32, f32)>)> = Vec::new();
-        let mut fault_heave_polys: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
-        let mut fault_nodes: Vec<(u32, bool, f32, f32)> = Vec::new();
-        let mut fault_labels: Vec<(u32, bool, f32, f32, String)> = Vec::new();
+        // polygons, and name labels — Arc-cached in `tab_caches` so hover/pan/zoom/swipe frames
+        // NEVER re-run `intersect_fault_with_horizon`, `build_grid_mesh(8, 24)`, or `chain_2d_segments`!
+        let mut cached_fault_overlays: Arc<crate::state::CachedFaultOverlays2D> =
+            Arc::new(crate::state::CachedFaultOverlays2D::default());
         if show_overlays && !well_composite && !arbitrary_line && !is_surface_viewer {
-            let active_hor = primary_map_h_idx
-                .or_else(|| (self.active_horizon < self.horizons.len()).then_some(self.active_horizon))
-                .and_then(|i| self.horizons.get(i));
+            let active_hor_idx = primary_map_h_idx
+                .or_else(|| (self.active_horizon < self.horizons.len()).then_some(self.active_horizon));
+            let active_hor = active_hor_idx.and_then(|i| self.horizons.get(i));
             let active_fi = self.active_fault;
+
+            let mut fkey = 0xcbf29ce484222325u64;
+            mix64(&mut fkey, axis as u64);
+            mix64(&mut fkey, idx as u64);
+            mix64(&mut fkey, is_map as u64);
+            mix64(&mut fkey, map_mode as u64);
+            mix64(&mut fkey, active_fi as u64);
+            mix64(&mut fkey, survey.n_il() as u64);
+            mix64(&mut fkey, survey.n_xl() as u64);
+            mix64(&mut fkey, survey.n_z() as u64);
+            if is_map && map_mode != Map2DMode::ZSlice
+                && let Some(hor) = active_hor
+            {
+                mix64(&mut fkey, horizon_fp(hor));
+            }
             for (f_i, flt) in self.faults.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -1731,100 +1849,154 @@ impl SeisWorkstation {
                 if !vis {
                     continue;
                 }
-                let col = rgba_f32_to_hex(flt.color);
-                let is_active_flt = f_i == active_fi;
-                let mut label_anchor: Option<(f32, f32)> = None;
+                mix64(&mut fkey, f_i as u64);
+                mix64(&mut fkey, rgba_f32_to_hex(flt.color) as u64);
+                mix64(&mut fkey, flt.name.len() as u64);
+                mix64(&mut fkey, flt.sticks.len() as u64);
+                for st in &flt.sticks {
+                    mix64(&mut fkey, st.points.len() as u64);
+                    if let Some(p0) = st.points.first() {
+                        mix64(&mut fkey, p0[0].to_bits() as u64);
+                        mix64(&mut fkey, p0[1].to_bits() as u64);
+                        mix64(&mut fkey, p0[2].to_bits() as u64);
+                    }
+                    if let Some(pl) = st.points.last() {
+                        mix64(&mut fkey, pl[0].to_bits() as u64);
+                        mix64(&mut fkey, pl[1].to_bits() as u64);
+                        mix64(&mut fkey, pl[2].to_bits() as u64);
+                    }
+                }
+            }
 
-                // 1. Continuous 3D lofted fault-plane slice intersection on EVERY axis!
-                if is_map && map_mode != Map2DMode::ZSlice {
-                    if let Some(hor) = active_hor
-                        && let Some(cutoff) =
-                            seis_interp::intersect_fault_with_horizon(flt, hor, &survey)
-                    {
-                        let trace: Vec<(f32, f32)> = cutoff
-                            .trace_points
-                            .iter()
-                            .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
-                            .collect();
-                        if trace.len() >= 2 {
-                            label_anchor = Some(trace[trace.len() / 2]);
-                            fault_lines.push((col, is_active_flt, trace));
-                        }
-                        if cutoff.heave_polygon.len() >= 3 {
-                            let poly_uv: Vec<(f32, f32)> = cutoff
-                                .heave_polygon
+            let hit = self
+                .tab_caches
+                .get(&(tab_id as u64))
+                .and_then(|c| c.fault_overlays_2d_cache.as_ref())
+                .filter(|(k, _)| *k == fkey)
+                .map(|(_, v)| Arc::clone(v));
+
+            if let Some(arc) = hit {
+                cached_fault_overlays = arc;
+            } else {
+                let mut built = crate::state::CachedFaultOverlays2D::default();
+                for (f_i, flt) in self.faults.iter().enumerate() {
+                    let vis = tab_vis
+                        .as_ref()
+                        .and_then(|v| v.faults.get(f_i).copied())
+                        .unwrap_or(flt.visible);
+                    if !vis {
+                        continue;
+                    }
+                    let col = rgba_f32_to_hex(flt.color);
+                    let is_active_flt = f_i == active_fi;
+                    let mut label_anchor: Option<(f32, f32)> = None;
+
+                    // 1. Continuous 3D lofted fault-plane slice intersection on EVERY axis!
+                    if is_map && map_mode != Map2DMode::ZSlice {
+                        if let Some(hor) = active_hor
+                            && let Some(cutoff) =
+                                seis_interp::intersect_fault_with_horizon(flt, hor, &survey)
+                        {
+                            let trace: Vec<(f32, f32)> = cutoff
+                                .trace_points
                                 .iter()
                                 .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
                                 .collect();
-                            fault_heave_polys.push((col, poly_uv));
-                        }
-                    }
-                } else if let Some(mesh) = flt.build_grid_mesh(8, 24)
-                    && mesh.cols >= 2
-                {
-                    let segs_uv: Vec<([f32; 2], [f32; 2])> = match axis {
-                        SliceAxis::Inline => mesh
-                            .slice_at_inline(idx as f32)
-                            .into_iter()
-                            .map(|(a, b)| ([a[0] / n_xl_m1, a[1] / n_z_m1], [b[0] / n_xl_m1, b[1] / n_z_m1]))
-                            .collect(),
-                        SliceAxis::Crossline => mesh
-                            .slice_at_crossline(idx as f32)
-                            .into_iter()
-                            .map(|(a, b)| ([a[0] / n_il_m1, a[1] / n_z_m1], [b[0] / n_il_m1, b[1] / n_z_m1]))
-                            .collect(),
-                        SliceAxis::ZSlice => mesh
-                            .slice_at_z(idx as f32)
-                            .into_iter()
-                            .map(|(a, b)| ([a[1] / n_xl_m1, a[0] / n_il_m1], [b[1] / n_xl_m1, b[0] / n_il_m1]))
-                            .collect(),
-                    };
-                    for chain in chain_2d_segments(&segs_uv, 0.015) {
-                        if chain.len() >= 2 {
-                            let uv_chain: Vec<(f32, f32)> =
-                                chain.into_iter().map(|p| (p[0], p[1])).collect();
-                            if label_anchor.is_none() {
-                                label_anchor = Some(uv_chain[uv_chain.len() / 2]);
+                            if trace.len() >= 2 {
+                                label_anchor = Some(trace[trace.len() / 2]);
+                                built.fault_lines.push((col, is_active_flt, trace));
                             }
-                            fault_lines.push((col, is_active_flt, uv_chain));
+                            if cutoff.heave_polygon.len() >= 3 {
+                                let poly_uv: Vec<(f32, f32)> = cutoff
+                                    .heave_polygon
+                                    .iter()
+                                    .map(|p| (p[1] / n_xl_m1, p[0] / n_il_m1))
+                                    .collect();
+                                built.fault_heave_polys.push((col, poly_uv));
+                            }
+                        }
+                    } else if let Some(mesh) = flt.build_grid_mesh(8, 24)
+                        && mesh.cols >= 2
+                    {
+                        let segs_uv: Vec<([f32; 2], [f32; 2])> = match axis {
+                            SliceAxis::Inline => mesh
+                                .slice_at_inline(idx as f32)
+                                .into_iter()
+                                .map(|(a, b)| {
+                                    ([a[0] / n_xl_m1, a[1] / n_z_m1], [b[0] / n_xl_m1, b[1] / n_z_m1])
+                                })
+                                .collect(),
+                            SliceAxis::Crossline => mesh
+                                .slice_at_crossline(idx as f32)
+                                .into_iter()
+                                .map(|(a, b)| {
+                                    ([a[0] / n_il_m1, a[1] / n_z_m1], [b[0] / n_il_m1, b[1] / n_z_m1])
+                                })
+                                .collect(),
+                            SliceAxis::ZSlice => mesh
+                                .slice_at_z(idx as f32)
+                                .into_iter()
+                                .map(|(a, b)| {
+                                    ([a[1] / n_xl_m1, a[0] / n_il_m1], [b[1] / n_xl_m1, b[0] / n_il_m1])
+                                })
+                                .collect(),
+                        };
+                        for chain in chain_2d_segments(&segs_uv, 0.015) {
+                            if chain.len() >= 2 {
+                                let uv_chain: Vec<(f32, f32)> =
+                                    chain.into_iter().map(|p| (p[0], p[1])).collect();
+                                if label_anchor.is_none() {
+                                    label_anchor = Some(uv_chain[uv_chain.len() / 2]);
+                                }
+                                built.fault_lines.push((col, is_active_flt, uv_chain));
+                            }
                         }
                     }
-                }
 
-                // 2. Always render nearby picked stick polylines & control-point nodes (including 1st click!)
-                for stick in &flt.sticks {
-                    let mut seg = Vec::new();
-                    for pt in &stick.points {
-                        if let Some((u, v)) = project_point_to_2d(
-                            axis,
-                            idx as f32,
-                            pt[0],
-                            pt[1],
-                            pt[2],
-                            n_il_m1,
-                            n_xl_m1,
-                            n_z_m1,
-                            3.5,
-                        ) {
-                            fault_nodes.push((col, is_active_flt, u, v));
-                            seg.push((u, v));
+                    // 2. Always render nearby picked stick polylines & control-point nodes (including 1st click!)
+                    for stick in &flt.sticks {
+                        let mut seg = Vec::new();
+                        for pt in &stick.points {
+                            if let Some((u, v)) = project_point_to_2d(
+                                axis,
+                                idx as f32,
+                                pt[0],
+                                pt[1],
+                                pt[2],
+                                n_il_m1,
+                                n_xl_m1,
+                                n_z_m1,
+                                3.5,
+                            ) {
+                                built.fault_nodes.push((col, is_active_flt, u, v));
+                                seg.push((u, v));
+                            }
                         }
-                    }
-                    if seg.len() >= 2 {
-                        if label_anchor.is_none() {
+                        if seg.len() >= 2 {
+                            if label_anchor.is_none() {
+                                label_anchor = Some(seg[0]);
+                            }
+                            built.fault_lines.push((col, is_active_flt, seg));
+                        } else if seg.len() == 1 && label_anchor.is_none() {
                             label_anchor = Some(seg[0]);
                         }
-                        fault_lines.push((col, is_active_flt, seg));
-                    } else if seg.len() == 1 && label_anchor.is_none() {
-                        label_anchor = Some(seg[0]);
+                    }
+
+                    if let Some((lu, lv)) = label_anchor {
+                        built
+                            .fault_labels
+                            .push((col, is_active_flt, lu, lv, flt.name.clone()));
                     }
                 }
-
-                if let Some((lu, lv)) = label_anchor {
-                    fault_labels.push((col, is_active_flt, lu, lv, flt.name.clone()));
-                }
+                let arc = Arc::new(built);
+                self.tab_caches
+                    .entry(tab_id as u64)
+                    .or_default()
+                    .fault_overlays_2d_cache = Some((fkey, Arc::clone(&arc)));
+                cached_fault_overlays = arc;
             }
         }
+        let cached_fault_overlays_for_labels = Arc::clone(&cached_fault_overlays);
 
         // Precompute nearby wells & point sets (plus wellhead / pierce rings + names on 2D Maps!)
         let mut well_paths: Vec<(u32, Vec<(f32, f32)>)> = Vec::new();
@@ -2405,28 +2577,29 @@ impl SeisWorkstation {
                 )
         };
 
-        // Footer probe readout
+        // Isolated 24px footer probe readout entity (mouse hover updates ONLY this entity,
+        // never triggering a full `SeisWorkstation` root re-render!)
         let probe_val_label = if is_map && map_mode != Map2DMode::ZSlice && !is_rgb_map {
             map_mode.label()
         } else {
             "Amp"
         };
-        let probe = if let Some((il_f, xl_f, z_f, val)) = self.section_2d_hover {
-            format!(
-                "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  {probe_val_label} {:+.3}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
-                survey.inline.start as f32 + il_f * survey.inline.step as f32,
-                survey.crossline.start as f32 + xl_f * survey.crossline.step as f32,
-                survey.z.start + z_f * survey.z.step,
-                survey.z_domain.unit_label(),
-                val
-            )
-        } else {
-            format!(
-                "2D {} View  ·  {}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
-                if well_composite { "Well Composite" } else { axis.label() },
-                self.primary_attrib.display_name()
-            )
+        let fallback_probe = format!(
+            "2D {} View  ·  {}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
+            if well_composite { "Well Composite" } else { axis.label() },
+            self.primary_attrib.display_name()
+        );
+        let hover_entity = {
+            let entry = self.tab_caches.entry(tab_id as u64).or_default();
+            entry
+                .hover_2d_readout
+                .get_or_insert_with(|| cx.new(|_| crate::state::Hover2DReadout::default()))
+                .clone()
         };
+        hover_entity.update(cx, |h, _| {
+            h.fallback = fallback_probe;
+        });
+        let hover_entity_move = hover_entity.clone();
 
         let bounds_scroll = bounds_cell.clone();
         let bounds_pan = bounds_cell.clone();
@@ -2737,7 +2910,6 @@ impl SeisWorkstation {
                     let s = this.volume.survey();
                     let il = (il_f.round() as usize).min(s.n_il().saturating_sub(1));
                     let xl = (xl_f.round() as usize).min(s.n_xl().saturating_sub(1));
-                    let z = (z_f.round() as usize).min(s.n_z().saturating_sub(1));
                     let val = if is_map
                         && map_mode != Map2DMode::ZSlice
                         && !is_rgb_map
@@ -2751,8 +2923,26 @@ impl SeisWorkstation {
                             .get(il.min(mn_il.saturating_sub(1)) * mn_xl + xl.min(mn_xl.saturating_sub(1)))
                             .copied()
                             .unwrap_or(0.0)
-                    } else if well_composite || arbitrary_line {
-                        this.volume.read_trace(il, xl).get(z).copied().unwrap_or(0.0)
+                    } else if well_composite {
+                        if let Some((w, h, ref vals)) = this.well_section_values {
+                            let col = ((u * w.saturating_sub(1) as f32).round() as usize)
+                                .min(w.saturating_sub(1));
+                            let row = ((v * h.saturating_sub(1) as f32).round() as usize)
+                                .min(h.saturating_sub(1));
+                            vals.get(row * w + col).copied().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
+                    } else if arbitrary_line {
+                        if let Some((w, h, ref vals)) = this.arbitrary_section_values {
+                            let col = ((u * w.saturating_sub(1) as f32).round() as usize)
+                                .min(w.saturating_sub(1));
+                            let row = ((v * h.saturating_sub(1) as f32).round() as usize)
+                                .min(h.saturating_sub(1));
+                            vals.get(row * w + col).copied().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
                     } else {
                         let sl = match axis {
                             SliceAxis::Inline => &this.inline_prim,
@@ -2772,7 +2962,19 @@ impl SeisWorkstation {
                     });
                     if changed {
                         this.section_2d_hover = Some((il_f, xl_f, z_f, val));
-                        cx.notify();
+                        let readout = format!(
+                            "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  {probe_val_label} {:+.3}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
+                            s.inline.start as f32 + il_f * s.inline.step as f32,
+                            s.crossline.start as f32 + xl_f * s.crossline.step as f32,
+                            s.z.start + z_f * s.z.step,
+                            s.z_domain.unit_label(),
+                            val
+                        );
+                        hover_entity_move.update(cx, |h, cx| {
+                            h.text = readout;
+                            h.has_hover = true;
+                            cx.notify();
+                        });
                     }
                 }
             }))
@@ -3221,9 +3423,9 @@ impl SeisWorkstation {
                         }
 
                         // Secondary checked horizons' major contours (multi-horizon structure comparison!)
-                        if !secondary_contour_polylines.is_empty() && contour_opacity > 0.01 {
+                        if !cached_map_contours.secondary_polylines.is_empty() && contour_opacity > 0.01 {
                             let sec_halo = rgba(0x05070cb4);
-                            for (col, seg) in &secondary_contour_polylines {
+                            for (col, seg) in &cached_map_contours.secondary_polylines {
                                 let mut hpb = PathBuilder::stroke(px(3.0));
                                 let mut pb = PathBuilder::stroke(px(1.5));
                                 for (i, &(u, v)) in seg.iter().enumerate() {
@@ -3246,7 +3448,7 @@ impl SeisWorkstation {
                         }
 
                         // 2D Horizon Map Elevation Contours (high-contrast dual-stroke halo + core!)
-                        if !map_contour_polylines.is_empty() && contour_opacity > 0.01 {
+                        if !cached_map_contours.polylines.is_empty() && contour_opacity > 0.01 {
                             let effective_cmap = map_colormap.unwrap_or_else(|| default_map_colormap(map_mode));
                             let use_light_ink = match map_contour_style {
                                 MapContourStyle::Light => true,
@@ -3280,7 +3482,7 @@ impl SeisWorkstation {
                             let minor_halo = rgba((halo_rgb << 8) | minor_halo_a);
                             let major_halo = rgba((halo_rgb << 8) | major_halo_a);
 
-                            for (is_major, seg) in &map_contour_polylines {
+                            for (is_major, seg) in &cached_map_contours.polylines {
                                 let (hw, cw, hc, cc) = if *is_major {
                                     (4.0, 2.15, major_halo, major_col)
                                 } else {
@@ -3437,7 +3639,7 @@ impl SeisWorkstation {
                         }
 
                         // 2D Map Fault Heave Polygons (subtle translucent fill + crisp hairline border)
-                        for (col, poly) in &fault_heave_polys {
+                        for (col, poly) in &cached_fault_overlays.fault_heave_polys {
                             if poly.len() >= 3 {
                                 let mut fpb = PathBuilder::fill();
                                 let mut hpb = PathBuilder::stroke(px(2.8));
@@ -3471,7 +3673,7 @@ impl SeisWorkstation {
                         }
 
                         // Projected Fault Planes & Fault Sticks (sleek hairline dark casing + crisp core)
-                        for (col, is_active_flt, seg) in &fault_lines {
+                        for (col, is_active_flt, seg) in &cached_fault_overlays.fault_lines {
                             let halo_w = if *is_active_flt { 3.8 } else { 3.3 };
                             let core_w = if *is_active_flt { 2.4 } else { 2.0 };
                             let mut hpb = PathBuilder::stroke(px(halo_w));
@@ -3531,7 +3733,7 @@ impl SeisWorkstation {
                         }
 
                         // Picked Fault Control Nodes (crisp minimal vector pins — visible from pick #1)
-                        for &(col, is_active_flt, u, v) in &fault_nodes {
+                        for &(col, is_active_flt, u, v) in &cached_fault_overlays.fault_nodes {
                             let px_x = ox + u * w;
                             let px_y = oy + v * h;
                             let outer_r = if is_active_flt { 3.3 } else { 2.8 };
@@ -3575,7 +3777,7 @@ impl SeisWorkstation {
                         }
 
                         // 2D Z-Slice Horizon Iso-Intersection Contours (smooth Marching-Squares curves)
-                        for (col, seg) in &map_z_horizon_curves {
+                        for (col, seg) in map_z_horizon_curves.iter() {
                             let mut hpb = PathBuilder::stroke(px(3.2));
                             let mut pb = PathBuilder::stroke(px(1.8));
                             for (i, &(u, v)) in seg.iter().enumerate() {
@@ -3998,12 +4200,13 @@ impl SeisWorkstation {
         }
 
         // Zoom-aware screen-space decluttered cartographic contour elevation labels on 2D Maps
-        if show_overlays && is_map && !map_contour_raw_labels.is_empty() {
+        if show_overlays && is_map && !cached_map_contours_for_labels.raw_labels.is_empty() {
             let canvas_w = rect_mapping.map(|m| m.2).unwrap_or(800.0).max(160.0);
             let canvas_h = rect_mapping.map(|m| m.3).unwrap_or(600.0).max(160.0);
             let mut placed_px: Vec<(f32, f32, bool)> = Vec::new();
             let mut accepted_labels: Vec<(f32, f32, bool, String)> = Vec::new();
-            for (u, v, is_major, clabel) in map_contour_raw_labels {
+            for (u, v, is_major, clabel) in &cached_map_contours_for_labels.raw_labels {
+                let (u, v, is_major) = (*u, *v, *is_major);
                 let (lu, lv) = map_uv_to_canvas(u, v);
                 if !(0.03..=0.95).contains(&lu) || !(0.04..=0.94).contains(&lv) {
                     continue;
@@ -4018,7 +4221,7 @@ impl SeisWorkstation {
                 });
                 if !collides {
                     placed_px.push((sx, sy, is_major));
-                    accepted_labels.push((lu, lv, is_major, clabel));
+                    accepted_labels.push((lu, lv, is_major, clabel.clone()));
                     if accepted_labels.len() >= 72 {
                         break;
                     }
@@ -4327,8 +4530,14 @@ impl SeisWorkstation {
         }
 
         // Floating fault name pills on 2D Sections & Maps (shown when Labels are enabled)
-        if show_overlays && !well_composite && self.highlight.show_labels && !fault_labels.is_empty() {
-            for (col, is_active_flt, u, v, flabel) in fault_labels {
+        if show_overlays
+            && !well_composite
+            && self.highlight.show_labels
+            && !cached_fault_overlays_for_labels.fault_labels.is_empty()
+        {
+            for (col, is_active_flt, u, v, flabel) in &cached_fault_overlays_for_labels.fault_labels {
+                let (col, is_active_flt, u, v) = (*col, *is_active_flt, *u, *v);
+                let flabel = flabel.clone();
                 let (lu, lv) = map_uv_to_canvas(u, v);
                 if (0.01..=0.94).contains(&lu) && (0.02..=0.95).contains(&lv) {
                     canvas_host = canvas_host.child(
@@ -4619,19 +4828,7 @@ impl SeisWorkstation {
                     .child(canvas_host)
                     .child(right_cbar),
             )
-            .child(
-                div()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .bg(c(BG_HEADER))
-                    .border_t_1()
-                    .border_color(c(BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.))
-                    .text_color(c(TEXT_MUTED))
-                    .child(probe),
-            )
+            .child(hover_entity)
             .into_any_element()
     }
 
@@ -4745,14 +4942,15 @@ impl SeisWorkstation {
         self.arbitrary_section_trace_coords = sec.trace_coords.clone();
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
-        let mut rgba = RgbaImage::new(width as u32, height as u32);
-        for z in 0..height {
-            for x in 0..width {
-                let v = sec.slice.values[z * width + x];
-                rgba.put_pixel(x as u32, z as u32, image::Rgba(self.primary_mapper.map_rgba(v)));
-            }
-        }
+        let rgba = crate::state::rasterize_scalar_grid_rgba_par(
+            &sec.slice.values,
+            width,
+            height,
+            &self.primary_mapper,
+            None,
+        );
         let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+        self.arbitrary_section_values = Some((width, height, sec.slice.values));
         self.arbitrary_section_image = Some(ri.clone());
         self.arbitrary_section_cache_key = Some(key);
         Some(ri)
@@ -5157,22 +5355,29 @@ impl SeisWorkstation {
                 sb = sb.max(floor);
             }
 
-            let mut rgba = RgbaImage::new(n_xl as u32, n_il as u32);
-            for il in 0..n_il {
-                for xl in 0..n_xl {
-                    let idx = il * n_xl + xl;
-                    let (rv, gv, bv) = (r_vals[idx], g_vals[idx], b_vals[idx]);
-                    if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
-                        rgba.put_pixel(xl as u32, il as u32, image::Rgba([13, 17, 24, 255]));
-                        continue;
+            use rayon::prelude::*;
+            let mut raw = vec![0u8; n_il * n_xl * 4];
+            raw.par_chunks_mut(n_xl * 4)
+                .enumerate()
+                .for_each(|(il, row_bytes)| {
+                    let row_off = il * n_xl;
+                    for xl in 0..n_xl {
+                        let idx = row_off + xl;
+                        let (rv, gv, bv) = (r_vals[idx], g_vals[idx], b_vals[idx]);
+                        let px = if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+                            [13, 17, 24, 255]
+                        } else {
+                            let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
+                            let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
+                            let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
+                            [r, g, b, 255]
+                        };
+                        let o = xl * 4;
+                        row_bytes[o..o + 4].copy_from_slice(&px);
                     }
-                    let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
-                    let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
-                    let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
-                    rgba.put_pixel(xl as u32, il as u32, image::Rgba([r, g, b, 255]));
-                }
-            }
-            rgba
+                });
+            RgbaImage::from_raw(n_xl as u32, n_il as u32, raw)
+                .unwrap_or_else(|| RgbaImage::new(n_xl as u32, n_il as u32))
         };
 
         // Resolve the 3 unstretched source bricks according to explicit RgbSourceMode
@@ -5684,17 +5889,13 @@ impl SeisWorkstation {
         self.well_section_trace_coords = sec.trace_coords.clone();
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
-        let mut rgba = RgbaImage::new(width as u32, height as u32);
-        for z in 0..height {
-            for x in 0..width {
-                let v = sec.slice.values[z * width + x];
-                rgba.put_pixel(
-                    x as u32,
-                    z as u32,
-                    image::Rgba(self.primary_mapper.map_rgba(v)),
-                );
-            }
-        }
+        let mut rgba = crate::state::rasterize_scalar_grid_rgba_par(
+            &sec.slice.values,
+            width,
+            height,
+            &self.primary_mapper,
+            None,
+        );
         // Compute normalized u position of each well along the composite line + draw vertical well sticks
         self.well_section_markers.clear();
         let z_span = (survey.z.stop() - survey.z.start).max(1e-5);
@@ -5741,6 +5942,7 @@ impl SeisWorkstation {
         }
 
         let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+        self.well_section_values = Some((width, height, sec.slice.values));
         self.well_section_image = Some(ri.clone());
         self.well_section_cache_key = Some(key);
         Some(ri)
@@ -6095,13 +6297,13 @@ impl SeisWorkstation {
 
         let w = slice_data.width.max(1);
         let hh = slice_data.height.max(1);
-        let mut rgba = RgbaImage::new(w as u32, hh as u32);
-        for y in 0..hh {
-            for x in 0..w {
-                let v = slice_data.values[y * w + x];
-                rgba.put_pixel(x as u32, y as u32, image::Rgba(mapper.map_rgba(v)));
-            }
-        }
+        let rgba = crate::state::rasterize_scalar_grid_rgba_par(
+            &slice_data.values,
+            w,
+            hh,
+            &mapper,
+            None,
+        );
         let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
         let cache = self.tab_cache_mut(tab_id);
         if let Some(old) = cache.swipe_compare_image.replace(ri.clone()) {

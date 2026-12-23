@@ -2518,10 +2518,111 @@ fn infer_step(sorted_unique: &[i32]) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_ibm_be_slice_avx2(raw: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let n = out.len().min(raw.len() / 4);
+    let bswap = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+    );
+    let frac_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+    let exp_mask = _mm256_set1_epi32(0x7F);
+    let sign_mask = _mm256_set1_epi32(0x8000_0000u32 as i32);
+    let zero_i32 = _mm256_setzero_si256();
+    let bias_743 = _mm256_set1_epi64x(743);
+
+    let src_ptr = raw.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        unsafe {
+            let v_be = _mm256_loadu_si256(src_ptr.add(i * 4) as *const __m256i);
+            let words = _mm256_shuffle_epi8(v_be, bswap);
+            let frac8 = _mm256_and_si256(words, frac_mask);
+            let exp8 = _mm256_and_si256(_mm256_srli_epi32::<24>(words), exp_mask);
+
+            // Lower 4 lanes -> exact f64 scale = 2^(4*e - 280) = bits((743 + 4*e) << 52)
+            let frac_lo = _mm256_castsi256_si128(frac8);
+            let exp_lo = _mm256_castsi256_si128(exp8);
+            let e_lo64 = _mm256_cvtepu32_epi64(exp_lo);
+            let sc_lo = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(
+                _mm256_add_epi64(_mm256_slli_epi64::<2>(e_lo64), bias_743),
+            ));
+            let mag_lo = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtepi32_pd(frac_lo), sc_lo));
+
+            // Upper 4 lanes
+            let frac_hi = _mm256_extracti128_si256::<1>(frac8);
+            let exp_hi = _mm256_extracti128_si256::<1>(exp8);
+            let e_hi64 = _mm256_cvtepu32_epi64(exp_hi);
+            let sc_hi = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(
+                _mm256_add_epi64(_mm256_slli_epi64::<2>(e_hi64), bias_743),
+            ));
+            let mag_hi = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtepi32_pd(frac_hi), sc_hi));
+
+            let mag8 = _mm256_castps_si256(_mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(mag_lo),
+                mag_hi,
+            ));
+            let nz_mask = _mm256_cmpgt_epi32(frac8, zero_i32);
+            let sign8 = _mm256_and_si256(nz_mask, _mm256_and_si256(words, sign_mask));
+            let res8 = _mm256_castsi256_ps(_mm256_or_si256(mag8, sign8));
+            _mm256_storeu_ps(dst_ptr.add(i), res8);
+        }
+        i += 8;
+    }
+    while i < n {
+        let off = i * 4;
+        let bits = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        out[i] = ibm_to_ieee_f32(bits);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_ieee_be_slice_avx2(raw: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let n = out.len().min(raw.len() / 4);
+    let bswap = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+    );
+    let src_ptr = raw.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        unsafe {
+            let v_be = _mm256_loadu_si256(src_ptr.add(i * 4) as *const __m256i);
+            let v_le = _mm256_shuffle_epi8(v_be, bswap);
+            _mm256_storeu_ps(dst_ptr.add(i), _mm256_castsi256_ps(v_le));
+        }
+        i += 8;
+    }
+    while i < n {
+        let off = i * 4;
+        out[i] = f32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        i += 1;
+    }
+}
+
 #[inline]
 fn decode_samples(raw: &[u8], format: i16, out: &mut [f32]) -> Result<(), SegyError> {
     match format {
         1 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && out.len() >= 8 {
+                // SAFETY: AVX2 availability verified above; loop bounds check `out.len().min(raw.len()/4)`.
+                unsafe {
+                    decode_ibm_be_slice_avx2(raw, out);
+                }
+                return Ok(());
+            }
             for (chunk, dst) in raw.chunks_exact(4).zip(out.iter_mut()) {
                 let bits = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 *dst = ibm_to_ieee_f32(bits);
@@ -2538,6 +2639,14 @@ fn decode_samples(raw: &[u8], format: i16, out: &mut [f32]) -> Result<(), SegyEr
             }
         }
         5 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && out.len() >= 8 {
+                // SAFETY: AVX2 availability verified above; loop bounds check `out.len().min(raw.len()/4)`.
+                unsafe {
+                    decode_ieee_be_slice_avx2(raw, out);
+                }
+                return Ok(());
+            }
             for (chunk, dst) in raw.chunks_exact(4).zip(out.iter_mut()) {
                 *dst = f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
@@ -3038,6 +3147,44 @@ mod tests {
                 );
             }
             let _ = std::fs::remove_file(&sbrk_tmp);
+        }
+    }
+
+    #[test]
+    fn avx2_ibm_and_ieee_decode_samples_bit_exact_across_all_exponents() {
+        // Test all 128 IBM exponents × signs × edge mantissas + odd tail lengths!
+        let mut words: Vec<u32> = Vec::new();
+        words.push(0x0000_0000);
+        words.push(0x8000_0000);
+        words.push(0x4100_0000); // signed zero with nonzero exp
+        words.push(0xC100_0000); // negative zero with nonzero exp
+        for exp in 0u32..128 {
+            for &frac in &[0x0000_0001u32, 0x0010_0000, 0x0080_0001, 0x00FF_FFFF] {
+                words.push((exp << 24) | frac);
+                words.push(0x8000_0000 | (exp << 24) | frac);
+            }
+        }
+        // Keep an odd length (not multiple of 8) to exercise both AVX2 loop + scalar tail
+        words.push(0x4212_3456);
+        let raw_ibm: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut decoded = vec![0.0f32; words.len()];
+        decode_samples(&raw_ibm, 1, &mut decoded).unwrap();
+        for (i, (&w, &got)) in words.iter().zip(decoded.iter()).enumerate() {
+            let expected = ibm_to_ieee_f32(w);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "IBM AVX2 mismatch at idx={i} word=0x{w:08X}: got={got} expected={expected}"
+            );
+        }
+
+        // Format 5 IEEE BE roundtrip across odd length
+        let ieee_vals: Vec<f32> = (0..131).map(|i| (i as f32 - 65.5) * 1.375).collect();
+        let raw_ieee: Vec<u8> = ieee_vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut decoded_ieee = vec![0.0f32; ieee_vals.len()];
+        decode_samples(&raw_ieee, 5, &mut decoded_ieee).unwrap();
+        for (a, b) in ieee_vals.iter().zip(decoded_ieee.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 }

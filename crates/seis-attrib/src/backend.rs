@@ -1,8 +1,9 @@
 use std::f32::consts::PI;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use rustfft::{FftPlanner, num_complex::Complex};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use seis_core::{BrickLayout, ColormapPreset, VolumeBrick};
 
 use crate::dip::{DipConfig, compute_structure_tensor_dip};
@@ -10,7 +11,32 @@ use crate::geometry::{
     compute_curvature_direct, compute_dip_guided_variance_direct, compute_sobel_3d,
 };
 use crate::spec::AttributeKind;
-use crate::spectral::compute_gsd_brick;
+use crate::spectral::{GsdMode, compute_gsd_brick, compute_gsd_rgb_fused_bricks};
+
+/// Process-wide cached `FftPlanner` so repeated slice/tile calls never rebuild twiddle tables.
+fn global_fft_planner() -> &'static Mutex<FftPlanner<f32>> {
+    static PLANNER: OnceLock<Mutex<FftPlanner<f32>>> = OnceLock::new();
+    PLANNER.get_or_init(|| Mutex::new(FftPlanner::<f32>::new()))
+}
+
+/// Fetch a cached forward FFT plan for `len`.
+pub(crate) fn cached_fft_forward(len: usize) -> Arc<dyn Fft<f32>> {
+    let mut planner = global_fft_planner()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    planner.plan_fft_forward(len)
+}
+
+/// Fetch a cached `(forward, inverse)` FFT plan pair for `len`.
+pub(crate) fn cached_fft_pair(len: usize) -> (Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>) {
+    let mut planner = global_fft_planner()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (
+        planner.plan_fft_forward(len),
+        planner.plan_fft_inverse(len),
+    )
+}
 
 /// Parameter descriptor exposed by a custom Mojo/C-ABI kernel so the UI can
 /// automatically render interactive sliders and re-run the kernel live.
@@ -86,6 +112,54 @@ pub struct CBrickViewMut {
 pub trait ComputeBackend: Send + Sync {
     fn name(&self) -> &str;
     fn compute_brick(&self, input: &VolumeBrick, kind: &AttributeKind, dt_ms: f32) -> VolumeBrick;
+    /// Compute 3-frequency GSD RGB bricks. Defaults to 3 individual calls; CPU backends can
+    /// override with a single shared-FFT fused pass.
+    fn compute_gsd_rgb_bricks(
+        &self,
+        input: &VolumeBrick,
+        dt_ms: f32,
+        freqs_hz: [f32; 3],
+        cycles: f32,
+        phase_deg: f32,
+        mode: GsdMode,
+        max_filter_len: f32,
+    ) -> [VolumeBrick; 3] {
+        [
+            self.compute_brick(
+                input,
+                &AttributeKind::Gsd {
+                    freq_hz: freqs_hz[0],
+                    cycles,
+                    phase_deg,
+                    mode,
+                    max_filter_len,
+                },
+                dt_ms,
+            ),
+            self.compute_brick(
+                input,
+                &AttributeKind::Gsd {
+                    freq_hz: freqs_hz[1],
+                    cycles,
+                    phase_deg,
+                    mode,
+                    max_filter_len,
+                },
+                dt_ms,
+            ),
+            self.compute_brick(
+                input,
+                &AttributeKind::Gsd {
+                    freq_hz: freqs_hz[2],
+                    cycles,
+                    phase_deg,
+                    mode,
+                    max_filter_len,
+                },
+                dt_ms,
+            ),
+        ]
+    }
     fn custom_kernels(&self) -> &[CustomKernelInfo] {
         &[]
     }
@@ -107,6 +181,19 @@ pub struct RustCpuBackend;
 impl ComputeBackend for RustCpuBackend {
     fn name(&self) -> &str {
         "Rust CPU (rayon + rustfft)"
+    }
+
+    fn compute_gsd_rgb_bricks(
+        &self,
+        input: &VolumeBrick,
+        dt_ms: f32,
+        freqs_hz: [f32; 3],
+        cycles: f32,
+        phase_deg: f32,
+        mode: GsdMode,
+        max_filter_len: f32,
+    ) -> [VolumeBrick; 3] {
+        compute_gsd_rgb_fused_bricks(input, dt_ms, freqs_hz, cycles, phase_deg, mode, max_filter_len)
     }
 
     fn compute_brick(&self, input: &VolumeBrick, kind: &AttributeKind, dt_ms: f32) -> VolumeBrick {
@@ -188,80 +275,93 @@ fn compute_hilbert_family(input: &VolumeBrick, dt_ms: f32, mode: HilbertMode) ->
     let fft_len = n_z.next_power_of_two().max(8);
     let dt_s = (dt_ms * 0.001).max(1e-6);
 
-    let mut planner = FftPlanner::<f32>::new();
-    let fft_fwd = planner.plan_fft_forward(fft_len);
-    let fft_inv = planner.plan_fft_inverse(fft_len);
+    let (fft_fwd, fft_inv) = cached_fft_pair(fft_len);
+    let scratch_len = fft_fwd
+        .get_inplace_scratch_len()
+        .max(fft_inv.get_inplace_scratch_len());
 
     let mut out_data = vec![0.0f32; layout.len()];
     let inv_n = 1.0 / (fft_len as f32);
+    let half = fft_len / 2;
+    let nyquist = 0.5 / dt_s;
+    let inv_2pi_dt = 1.0 / (2.0 * PI * dt_s);
+    let need_phases = matches!(mode, HilbertMode::FreqHz);
 
     out_data
         .par_chunks_mut(n_z)
         .zip(input.data.par_chunks(n_z))
-        .for_each(|(dst, src)| {
-            let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_len];
-            for (i, &v) in src.iter().enumerate() {
-                buf[i].re = v;
-            }
-            fft_fwd.process(&mut buf);
+        .for_each_init(
+            || {
+                (
+                    vec![Complex::new(0.0f32, 0.0f32); fft_len],
+                    vec![Complex::new(0.0f32, 0.0f32); scratch_len],
+                    if need_phases {
+                        vec![0.0f32; n_z]
+                    } else {
+                        Vec::new()
+                    },
+                )
+            },
+            |(buf, scratch, phases), (dst, src)| {
+                for (i, &v) in src.iter().enumerate() {
+                    buf[i] = Complex::new(v, 0.0);
+                }
+                buf[n_z..fft_len].fill(Complex::new(0.0, 0.0));
+                fft_fwd.process_with_scratch(buf, scratch);
 
-            // Analytic signal multiplier in frequency domain:
-            // DC (0) & Nyquist (N/2): * 1, positive freqs (1..N/2): * 2, negative freqs: * 0
-            let half = fft_len / 2;
-            for c in &mut buf[1..half] {
-                *c *= 2.0;
-            }
-            for c in &mut buf[(half + 1)..fft_len] {
-                *c = Complex::new(0.0, 0.0);
-            }
+                // Analytic signal multiplier in frequency domain:
+                // DC (0) & Nyquist (N/2): * 1, positive freqs (1..N/2): * 2, negative freqs: * 0
+                for c in &mut buf[1..half] {
+                    *c *= 2.0;
+                }
+                buf[(half + 1)..fft_len].fill(Complex::new(0.0, 0.0));
 
-            fft_inv.process(&mut buf);
+                fft_inv.process_with_scratch(buf, scratch);
 
-            match mode {
-                HilbertMode::Envelope => {
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        let a = buf[i] * inv_n;
-                        *d = a.norm();
+                match mode {
+                    HilbertMode::Envelope => {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let a = buf[i] * inv_n;
+                            *d = a.norm();
+                        }
+                    }
+                    HilbertMode::PhaseDeg => {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let a = buf[i] * inv_n;
+                            *d = a.im.atan2(a.re).to_degrees();
+                        }
+                    }
+                    HilbertMode::FreqHz => {
+                        for i in 0..n_z {
+                            let a = buf[i] * inv_n;
+                            phases[i] = a.im.atan2(a.re);
+                        }
+                        for i in 0..n_z {
+                            let dphi = if i == 0 && n_z > 1 {
+                                wrap_pi(phases[1] - phases[0])
+                            } else if i + 1 == n_z && n_z > 1 {
+                                wrap_pi(phases[n_z - 1] - phases[n_z - 2])
+                            } else if n_z > 2 {
+                                0.5 * (wrap_pi(phases[i + 1] - phases[i])
+                                    + wrap_pi(phases[i] - phases[i - 1]))
+                            } else {
+                                0.0
+                            };
+                            let freq = dphi * inv_2pi_dt;
+                            dst[i] = freq.clamp(0.0, nyquist);
+                        }
+                    }
+                    HilbertMode::ApparentPolarity => {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let a = buf[i] * inv_n;
+                            let env = a.norm();
+                            let sign = if src[i] >= 0.0 { 1.0 } else { -1.0 };
+                            *d = env * sign;
+                        }
                     }
                 }
-                HilbertMode::PhaseDeg => {
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        let a = buf[i] * inv_n;
-                        *d = a.im.atan2(a.re).to_degrees();
-                    }
-                }
-                HilbertMode::FreqHz => {
-                    let nyquist = 0.5 / dt_s;
-                    let mut phases = vec![0.0f32; n_z];
-                    for i in 0..n_z {
-                        let a = buf[i] * inv_n;
-                        phases[i] = a.im.atan2(a.re);
-                    }
-                    for i in 0..n_z {
-                        let dphi = if i == 0 && n_z > 1 {
-                            wrap_pi(phases[1] - phases[0])
-                        } else if i + 1 == n_z && n_z > 1 {
-                            wrap_pi(phases[n_z - 1] - phases[n_z - 2])
-                        } else if n_z > 2 {
-                            0.5 * (wrap_pi(phases[i + 1] - phases[i])
-                                + wrap_pi(phases[i] - phases[i - 1]))
-                        } else {
-                            0.0
-                        };
-                        let freq = dphi / (2.0 * PI * dt_s);
-                        dst[i] = freq.clamp(0.0, nyquist);
-                    }
-                }
-                HilbertMode::ApparentPolarity => {
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        let a = buf[i] * inv_n;
-                        let env = a.norm();
-                        let sign = if src[i] >= 0.0 { 1.0 } else { -1.0 };
-                        *d = env * sign;
-                    }
-                }
-            }
-        });
+            },
+        );
 
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
@@ -286,33 +386,92 @@ fn compute_rms_energy(input: &VolumeBrick, half_window: usize) -> VolumeBrick {
     out_data
         .par_chunks_mut(n_z)
         .zip(input.data.par_chunks(n_z))
-        .for_each(|(dst, src)| {
-            // Prefix sum of squares gives O(n_z) regardless of window size!
-            let mut prefix = vec![0.0f64; n_z + 1];
-            for (i, &v) in src.iter().enumerate() {
-                prefix[i + 1] = prefix[i] + (v as f64) * (v as f64);
-            }
-            for (z, d) in dst.iter_mut().enumerate() {
-                let lo = z.saturating_sub(hw);
-                let hi = (z + hw + 1).min(n_z);
-                let count = (hi - lo).max(1) as f64;
-                *d = ((prefix[hi] - prefix[lo]) / count).max(0.0).sqrt() as f32;
-            }
-        });
+        .for_each_init(
+            || vec![0.0f64; n_z + 1],
+            |prefix, (dst, src)| {
+                // Prefix sum of squares gives O(n_z) regardless of window size!
+                prefix[0] = 0.0;
+                for (i, &v) in src.iter().enumerate() {
+                    prefix[i + 1] = prefix[i] + (v as f64) * (v as f64);
+                }
+                for (z, d) in dst.iter_mut().enumerate() {
+                    let lo = z.saturating_sub(hw);
+                    let hi = (z + hw + 1).min(n_z);
+                    let count = (hi - lo).max(1) as f64;
+                    *d = ((prefix[hi] - prefix[lo]) / count).max(0.0).sqrt() as f32;
+                }
+            },
+        );
 
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
 
+/// Single-pass fused Sweetness (`Envelope / sqrt(max(|InstFreq|, 2.0))`): computes one analytic
+/// signal FFT per trace instead of two full Hilbert passes (2x faster, 2x less peak RAM).
 fn compute_sweetness(input: &VolumeBrick, dt_ms: f32) -> VolumeBrick {
-    let env = compute_hilbert_family(input, dt_ms, HilbertMode::Envelope);
-    let freq = compute_hilbert_family(input, dt_ms, HilbertMode::FreqHz);
-    let out: Vec<f32> = env
-        .data
-        .iter()
-        .zip(freq.data.iter())
-        .map(|(&e, &f)| e / f.abs().max(2.0).sqrt())
-        .collect();
-    VolumeBrick::from_vec(input.layout.n_il, input.layout.n_xl, input.layout.n_z, out)
+    let layout = input.layout;
+    let n_z = layout.n_z;
+    let fft_len = n_z.next_power_of_two().max(8);
+    let dt_s = (dt_ms * 0.001).max(1e-6);
+
+    let (fft_fwd, fft_inv) = cached_fft_pair(fft_len);
+    let scratch_len = fft_fwd
+        .get_inplace_scratch_len()
+        .max(fft_inv.get_inplace_scratch_len());
+
+    let mut out_data = vec![0.0f32; layout.len()];
+    let inv_n = 1.0 / (fft_len as f32);
+    let half = fft_len / 2;
+    let nyquist = 0.5 / dt_s;
+    let inv_2pi_dt = 1.0 / (2.0 * PI * dt_s);
+
+    out_data
+        .par_chunks_mut(n_z)
+        .zip(input.data.par_chunks(n_z))
+        .for_each_init(
+            || {
+                (
+                    vec![Complex::new(0.0f32, 0.0f32); fft_len],
+                    vec![Complex::new(0.0f32, 0.0f32); scratch_len],
+                    vec![0.0f32; n_z],
+                )
+            },
+            |(buf, scratch, phases), (dst, src)| {
+                for (i, &v) in src.iter().enumerate() {
+                    buf[i] = Complex::new(v, 0.0);
+                }
+                buf[n_z..fft_len].fill(Complex::new(0.0, 0.0));
+                fft_fwd.process_with_scratch(buf, scratch);
+
+                for c in &mut buf[1..half] {
+                    *c *= 2.0;
+                }
+                buf[(half + 1)..fft_len].fill(Complex::new(0.0, 0.0));
+                fft_inv.process_with_scratch(buf, scratch);
+
+                for i in 0..n_z {
+                    let a = buf[i] * inv_n;
+                    phases[i] = a.im.atan2(a.re);
+                }
+                for i in 0..n_z {
+                    let env = (buf[i] * inv_n).norm();
+                    let dphi = if i == 0 && n_z > 1 {
+                        wrap_pi(phases[1] - phases[0])
+                    } else if i + 1 == n_z && n_z > 1 {
+                        wrap_pi(phases[n_z - 1] - phases[n_z - 2])
+                    } else if n_z > 2 {
+                        0.5 * (wrap_pi(phases[i + 1] - phases[i])
+                            + wrap_pi(phases[i] - phases[i - 1]))
+                    } else {
+                        0.0
+                    };
+                    let freq = (dphi * inv_2pi_dt).clamp(0.0, nyquist);
+                    dst[i] = env / freq.abs().max(2.0).sqrt();
+                }
+            },
+        );
+
+    VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
 
 /// Band-limited cumulative integration of seismic reflectivity (`1 / (i * omega)` with
@@ -330,9 +489,10 @@ fn compute_relative_acoustic_impedance(
     let lo = low_cut_hz.clamp(2.0, 25.0);
     let taper = (lo * 0.6).max(2.0);
 
-    let mut planner = FftPlanner::<f32>::new();
-    let fft_fwd = planner.plan_fft_forward(fft_len);
-    let fft_inv = planner.plan_fft_inverse(fft_len);
+    let (fft_fwd, fft_inv) = cached_fft_pair(fft_len);
+    let scratch_len = fft_fwd
+        .get_inplace_scratch_len()
+        .max(fft_inv.get_inplace_scratch_len());
     let inv_n = 1.0 / (fft_len as f32);
 
     // Precompute stabilized `1 / (i * omega) = -i / omega` filter.
@@ -367,20 +527,28 @@ fn compute_relative_acoustic_impedance(
     out_data
         .par_chunks_mut(n_z)
         .zip(input.data.par_chunks(n_z))
-        .for_each(|(dst, src)| {
-            let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_len];
-            for (i, &v) in src.iter().enumerate() {
-                buf[i].re = v;
-            }
-            fft_fwd.process(&mut buf);
-            for (c, &h) in buf.iter_mut().zip(filter.iter()) {
-                *c *= h;
-            }
-            fft_inv.process(&mut buf);
-            for (i, d) in dst.iter_mut().enumerate() {
-                *d = buf[i].re * inv_n;
-            }
-        });
+        .for_each_init(
+            || {
+                (
+                    vec![Complex::new(0.0f32, 0.0f32); fft_len],
+                    vec![Complex::new(0.0f32, 0.0f32); scratch_len],
+                )
+            },
+            |(buf, scratch), (dst, src)| {
+                for (i, &v) in src.iter().enumerate() {
+                    buf[i] = Complex::new(v, 0.0);
+                }
+                buf[n_z..fft_len].fill(Complex::new(0.0, 0.0));
+                fft_fwd.process_with_scratch(buf, scratch);
+                for (c, &h) in buf.iter_mut().zip(filter.iter()) {
+                    *c *= h;
+                }
+                fft_inv.process_with_scratch(buf, scratch);
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = buf[i].re * inv_n;
+                }
+            },
+        );
 
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
@@ -438,9 +606,10 @@ fn compute_bandpass(input: &VolumeBrick, dt_ms: f32, low_hz: f32, high_hz: f32) 
     let high = high_hz.max(low + 2.0);
     let taper = ((high - low) * 0.15).clamp(2.0, 8.0);
 
-    let mut planner = FftPlanner::<f32>::new();
-    let fft_fwd = planner.plan_fft_forward(fft_len);
-    let fft_inv = planner.plan_fft_inverse(fft_len);
+    let (fft_fwd, fft_inv) = cached_fft_pair(fft_len);
+    let scratch_len = fft_fwd
+        .get_inplace_scratch_len()
+        .max(fft_inv.get_inplace_scratch_len());
     let inv_n = 1.0 / (fft_len as f32);
 
     // Precompute cosine-tapered frequency response.
@@ -469,20 +638,28 @@ fn compute_bandpass(input: &VolumeBrick, dt_ms: f32, low_hz: f32, high_hz: f32) 
     out_data
         .par_chunks_mut(n_z)
         .zip(input.data.par_chunks(n_z))
-        .for_each(|(dst, src)| {
-            let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_len];
-            for (i, &v) in src.iter().enumerate() {
-                buf[i].re = v;
-            }
-            fft_fwd.process(&mut buf);
-            for (c, &gain) in buf.iter_mut().zip(mask.iter()) {
-                *c *= gain;
-            }
-            fft_inv.process(&mut buf);
-            for (i, d) in dst.iter_mut().enumerate() {
-                *d = buf[i].re * inv_n;
-            }
-        });
+        .for_each_init(
+            || {
+                (
+                    vec![Complex::new(0.0f32, 0.0f32); fft_len],
+                    vec![Complex::new(0.0f32, 0.0f32); scratch_len],
+                )
+            },
+            |(buf, scratch), (dst, src)| {
+                for (i, &v) in src.iter().enumerate() {
+                    buf[i] = Complex::new(v, 0.0);
+                }
+                buf[n_z..fft_len].fill(Complex::new(0.0, 0.0));
+                fft_fwd.process_with_scratch(buf, scratch);
+                for (c, &gain) in buf.iter_mut().zip(mask.iter()) {
+                    *c *= gain;
+                }
+                fft_inv.process_with_scratch(buf, scratch);
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = buf[i].re * inv_n;
+                }
+            },
+        );
 
     VolumeBrick::from_vec(layout.n_il, layout.n_xl, layout.n_z, out_data)
 }
@@ -671,5 +848,32 @@ mod tests {
         let stop_out = RustCpuBackend.compute_brick(&stop_in, &kind, dt_ms);
         let stop_gain = rms_of(&stop_out) / rms_of(&stop_in);
         assert!(stop_gain < 0.05, "expected stopband gain ~0.0, got {stop_gain}");
+    }
+
+    #[test]
+    fn fused_sweetness_matches_two_pass_envelope_over_sqrt_freq() {
+        let vol = generate_synthetic_volume(&SyntheticConfig {
+            n_il: 8,
+            n_xl: 8,
+            n_z: 96,
+            ..Default::default()
+        });
+        let brick = vol.read_brick(vol.survey().full_sampling());
+        let env = compute_hilbert_family(&brick, 4.0, HilbertMode::Envelope);
+        let freq = compute_hilbert_family(&brick, 4.0, HilbertMode::FreqHz);
+        let sweet = compute_sweetness(&brick, 4.0);
+
+        let mut max_diff = 0.0f32;
+        for i in 0..brick.data.len() {
+            let expected = env.data[i] / freq.data[i].abs().max(2.0).sqrt();
+            let diff = (sweet.data[i] - expected).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        assert!(
+            max_diff < 1e-5,
+            "fused single-pass sweetness must match two-pass reference (max_diff={max_diff})"
+        );
     }
 }

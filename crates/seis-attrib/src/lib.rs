@@ -55,8 +55,9 @@ pub use mojo::{
 pub use spec::{AttributeFamily, AttributeKind, AttributeSpec};
 pub use spectral::{
     AmplitudeSpectrum, GsdMode, IsaAtom, IsaConfig, IsaFrequencyGather, compute_amplitude_spectrum,
-    compute_gsd_brick, compute_isa_trace, compute_low_freq_shadow_brick,
-    narrow_rgb_frequencies_for_thickness, tuning_frequency_hz, tuning_thickness_ms,
+    compute_gsd_brick, compute_gsd_rgb_fused_bricks, compute_gsd_rgb_fused_into, compute_isa_trace,
+    compute_low_freq_shadow_brick, narrow_rgb_frequencies_for_thickness, tuning_frequency_hz,
+    tuning_thickness_ms,
 };
 pub use streaming::{
     BrickedGstDipSet, compute_attribute_to_sbrk, compute_dip_steered_median_to_sbrk,

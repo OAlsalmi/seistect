@@ -2502,129 +2502,166 @@ impl Operator for FullSurveyAutoPipelineOperator {
             0.34,
             "Stage 1: Attributes (GST Dip/Coherence, Sweetness, Curvature & Fault Likelihood)",
         );
-        let (dip_il, dip_xl, dip_mag, coh_brick, new_dip) = if reuse_full
-            && let (Some(di), Some(dx), Some(dm), Some(cs)) = (
-                ws.volume_by_role(VolumeRole::DipInline),
-                ws.volume_by_role(VolumeRole::DipCrossline),
-                ws.volume_by_role(VolumeRole::DipMagnitude),
-                ws.volume_by_role(VolumeRole::StructureCoherence),
-            ) {
+        let need_chan_attrs = inc_attrs || max_channels > 0;
+        let need_fl = inc_attrs || max_faults > 0 || max_horizons > 0;
+
+        // Stage 1A: Compute/load GST Dip & Coherence concurrently with Sweetness (independent inputs).
+        let (
+            (dip_il, dip_xl, dip_mag, coh_brick, new_dip, dip_reused),
+            (sweet_brick, new_sweet_brick, sweet_reused),
+        ) = rayon::join(
+            || {
+                if reuse_full
+                    && let (Some(di), Some(dx), Some(dm), Some(cs)) = (
+                        ws.volume_by_role(VolumeRole::DipInline),
+                        ws.volume_by_role(VolumeRole::DipCrossline),
+                        ws.volume_by_role(VolumeRole::DipMagnitude),
+                        ws.volume_by_role(VolumeRole::StructureCoherence),
+                    )
+                {
+                    let samp = TrcKeyZSampling::full(&full_survey);
+                    (
+                        di.store.read_brick(samp),
+                        dx.store.read_brick(samp),
+                        dm.store.read_brick(samp),
+                        cs.store.read_brick(samp),
+                        None,
+                        true,
+                    )
+                } else {
+                    let dip = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+                    if reuse_full {
+                        let (di, dx, dm, c) = (
+                            dip.dip_il.clone(),
+                            dip.dip_xl.clone(),
+                            dip.dip_magnitude.clone(),
+                            dip.coherence.clone(),
+                        );
+                        (di, dx, dm, c, Some(dip), false)
+                    } else {
+                        (dip.dip_il, dip.dip_xl, dip.dip_magnitude, dip.coherence, None, false)
+                    }
+                }
+            },
+            || {
+                if !need_chan_attrs {
+                    return (None, None, None);
+                }
+                if reuse_full
+                    && let Some(sv) = find_volume_by_name_contains(ws, "sweetness")
+                {
+                    (
+                        Some(sv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
+                        None,
+                        Some(true),
+                    )
+                } else {
+                    let sb = compute_sweetness_brick(&recon.brick, recon.survey.z.step.max(1.0));
+                    let persist = if reuse_full { Some(sb.clone()) } else { None };
+                    (Some(sb), persist, Some(false))
+                }
+            },
+        );
+        if dip_reused {
             reused_attrs.push("GST Dip & Coherence".into());
-            let samp = TrcKeyZSampling::full(&full_survey);
-            (
-                di.store.read_brick(samp),
-                dx.store.read_brick(samp),
-                dm.store.read_brick(samp),
-                cs.store.read_brick(samp),
-                None,
-            )
         } else {
-            let dip = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
             computed_attrs.push("GST Dip & Coherence".into());
-            let (di, dx, dm, c) = (
-                dip.dip_il.clone(),
-                dip.dip_xl.clone(),
-                dip.dip_magnitude.clone(),
-                dip.coherence.clone(),
-            );
-            (di, dx, dm, c, if reuse_full { Some(dip) } else { None })
-        };
+        }
+        match sweet_reused {
+            Some(true) => reused_attrs.push("Sweetness".into()),
+            Some(false) => computed_attrs.push("Sweetness".into()),
+            None => {}
+        }
         ctx.check_cancelled()?;
 
-        // Fault Likelihood (needed for faults, surfaces, or attributes suite)
-        let need_fl = inc_attrs || max_faults > 0 || max_horizons > 0;
+        // Stage 1B: Compute/load Fault Likelihood, Most-Negative Curvature & Reflector Convergence concurrently!
         let existing_fl = if reuse_full {
             ws.volume_by_role(VolumeRole::FaultProbability)
         } else {
             None
         };
-        let (fl_outs, new_fl_brick) = if need_fl {
-            if let Some(fl_vol) = existing_fl
-                && max_faults == 0
-            {
-                reused_attrs.push("Fault Likelihood".into());
-                let fl_b = fl_vol.store.read_brick(TrcKeyZSampling::full(&full_survey));
-                (Some(vec![fl_b]), None)
-            } else {
-                let fl_params = ParamMap::new()
-                    .with("strike_steps", seis_ops::ParamValue::Int(8))
-                    .with("dip_steps", seis_ops::ParamValue::Int(3));
-                let outs = eval_brick_kernel_in_mem(
-                    &FaultLikelihoodKernel::new(),
-                    &[&recon.brick],
-                    &fl_params,
-                    &recon.survey,
-                    ctx,
-                )
-                .ok();
-                let persist_fl = if reuse_full && existing_fl.is_none() {
-                    outs.as_ref().and_then(|v| v.first()).cloned()
-                } else {
-                    None
-                };
-                if persist_fl.is_some() {
-                    computed_attrs.push("Fault Likelihood".into());
-                } else if existing_fl.is_some() {
-                    reused_attrs.push("Fault Likelihood".into());
-                }
-                (outs, persist_fl)
-            }
-        } else {
-            (None, None)
-        };
-        ctx.check_cancelled()?;
-
-        // Sweetness + Most-Negative Curvature (needed for channels or attributes suite)
-        let need_chan_attrs = inc_attrs || max_channels > 0;
-        let (sweet_brick, new_sweet_brick) = if need_chan_attrs {
-            if reuse_full
-                && let Some(sv) = find_volume_by_name_contains(ws, "sweetness")
-            {
-                reused_attrs.push("Sweetness".into());
-                (
-                    Some(sv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
-                    None,
-                )
-            } else {
-                let sb = compute_sweetness_brick(&recon.brick, recon.survey.z.step.max(1.0));
-                computed_attrs.push("Sweetness".into());
-                let persist = if reuse_full { Some(sb.clone()) } else { None };
-                (Some(sb), persist)
-            }
-        } else {
-            (None, None)
-        };
-        ctx.check_cancelled()?;
-
-        let (kneg_brick, new_kneg_brick) = if need_chan_attrs {
-            if reuse_full
-                && let Some(kv) = find_volume_by_name_contains(ws, "most neg")
-            {
-                reused_attrs.push("Curvature (Most Neg)".into());
-                (
-                    Some(kv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
-                    None,
-                )
-            } else {
-                let curv = compute_curvature_3d(&dip_il, &dip_xl, 1, 1);
-                computed_attrs.push("Curvature (Most Neg)".into());
-                let persist = if reuse_full {
-                    Some(curv.most_negative.clone())
-                } else {
-                    None
-                };
-                (Some(curv.most_negative), persist)
-            }
-        } else {
-            (None, None)
-        };
-        ctx.check_cancelled()?;
-
-        let rc_brick = if max_horizons > 0 {
-            Some(compute_reflector_convergence_from_dip(&dip_il, &dip_xl))
-        } else {
-            None
-        };
+        let ((fl_outs, new_fl_brick, fl_status), ((kneg_brick, new_kneg_brick, kneg_reused), rc_brick)) =
+            rayon::join(
+                || {
+                    if !need_fl {
+                        return (None, None, None);
+                    }
+                    if let Some(fl_vol) = existing_fl
+                        && max_faults == 0
+                    {
+                        let fl_b = fl_vol.store.read_brick(TrcKeyZSampling::full(&full_survey));
+                        (Some(vec![fl_b]), None, Some(true))
+                    } else {
+                        let fl_params = ParamMap::new()
+                            .with("strike_steps", seis_ops::ParamValue::Int(8))
+                            .with("dip_steps", seis_ops::ParamValue::Int(3));
+                        let outs = eval_brick_kernel_in_mem(
+                            &FaultLikelihoodKernel::new(),
+                            &[&recon.brick],
+                            &fl_params,
+                            &recon.survey,
+                            ctx,
+                        )
+                        .ok();
+                        let persist_fl = if reuse_full && existing_fl.is_none() {
+                            outs.as_ref().and_then(|v| v.first()).cloned()
+                        } else {
+                            None
+                        };
+                        let status = if persist_fl.is_some() {
+                            Some(false)
+                        } else if existing_fl.is_some() {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        (outs, persist_fl, status)
+                    }
+                },
+                || {
+                    rayon::join(
+                        || {
+                            if !need_chan_attrs {
+                                return (None, None, None);
+                            }
+                            if reuse_full
+                                && let Some(kv) = find_volume_by_name_contains(ws, "most neg")
+                            {
+                                (
+                                    Some(kv.store.read_brick(TrcKeyZSampling::full(&full_survey))),
+                                    None,
+                                    Some(true),
+                                )
+                            } else {
+                                let curv = compute_curvature_3d(&dip_il, &dip_xl, 1, 1);
+                                let persist = if reuse_full {
+                                    Some(curv.most_negative.clone())
+                                } else {
+                                    None
+                                };
+                                (Some(curv.most_negative), persist, Some(false))
+                            }
+                        },
+                        || {
+                            if max_horizons > 0 {
+                                Some(compute_reflector_convergence_from_dip(&dip_il, &dip_xl))
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                },
+            );
+        match fl_status {
+            Some(true) => reused_attrs.push("Fault Likelihood".into()),
+            Some(false) => computed_attrs.push("Fault Likelihood".into()),
+            None => {}
+        }
+        match kneg_reused {
+            Some(true) => reused_attrs.push("Curvature (Most Neg)".into()),
+            Some(false) => computed_attrs.push("Curvature (Most Neg)".into()),
+            None => {}
+        }
         ctx.check_cancelled()?;
         s1.finish();
 
@@ -3620,8 +3657,10 @@ impl Operator for AutoStratigraphyOperator {
 
         let s1 = ctx.scope(0.0, 0.40, "Computing dip, coherence & spectrum");
         let recon = read_recon_volume(raw.store.as_ref(), &full_survey, 2_500_000, ctx)?;
-        let spec = compute_amplitude_spectrum(&recon.brick, recon.survey.z.step.max(1.0));
-        let dip = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+        let (spec, dip) = rayon::join(
+            || compute_amplitude_spectrum(&recon.brick, recon.survey.z.step.max(1.0)),
+            || compute_structure_tensor_dip(&recon.brick, &DipConfig::default()),
+        );
         let rc_brick = compute_reflector_convergence_from_dip(&dip.dip_il, &dip.dip_xl);
         s1.finish();
 

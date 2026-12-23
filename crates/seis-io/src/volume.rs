@@ -41,6 +41,10 @@ pub trait VolumeStore: Send + Sync {
         self.read_slice(axis, index)
     }
 
+    /// Warm the internal brick cache for `(axis, index)` without allocating a full 2D slice buffer.
+    /// Intended for background predictive prefetching during interactive slice scrubbing.
+    fn prefetch_slice(&self, _axis: SliceAxis, _index: usize) {}
+
     /// Read a whole-survey brick bounded to at most `max_voxels` for GPU 3D volume raymarching,
     /// using precomputed `SEISBRK2` 2x/4x LOD mipmaps when available.
     fn read_brick_for_gpu_cloud(&self, max_voxels: usize) -> VolumeBrick {

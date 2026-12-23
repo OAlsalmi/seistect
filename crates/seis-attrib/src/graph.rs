@@ -294,22 +294,15 @@ pub fn compute_gsd_rgb_with_backend(
     max_filter_len: f32,
     backend: &dyn crate::backend::ComputeBackend,
 ) -> SpectralRgbResult {
-    let run_freq = |freq_hz: f32| -> VolumeBrick {
-        backend.compute_brick(
-            input,
-            &AttributeKind::Gsd {
-                freq_hz,
-                cycles,
-                phase_deg,
-                mode,
-                max_filter_len,
-            },
-            dt_ms,
-        )
-    };
-    let low_band = run_freq(freqs_hz[0]);
-    let mid_band = run_freq(freqs_hz[1]);
-    let high_band = run_freq(freqs_hz[2]);
+    let [low_band, mid_band, high_band] = backend.compute_gsd_rgb_bricks(
+        input,
+        dt_ms,
+        freqs_hz,
+        cycles,
+        phase_deg,
+        mode,
+        max_filter_len,
+    );
     let half_w = (freqs_hz[0] * 0.15).max(2.0);
     SpectralRgbResult {
         low_band,
