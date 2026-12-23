@@ -531,6 +531,7 @@ pub fn load_chat_history(ws: &ProjectWorkspace) -> Vec<UiChatMessage> {
                 text,
                 thinking,
                 show_thinking: false,
+                show_tool_calls: false,
                 plan,
                 tool_calls: tool_calls
                     .into_iter()
@@ -544,6 +545,7 @@ pub fn load_chat_history(ws: &ProjectWorkspace) -> Vec<UiChatMessage> {
                         summary: tc.summary,
                         output_pretty: tc.output_pretty,
                         expanded: false,
+                        show_raw_json: false,
                         focus_grid: tc.focus_grid,
                         locations: tc.locations,
                         diffs: tc.diffs,
@@ -2147,6 +2149,7 @@ mod tests {
                 text: "Found a gas anomaly near IL 12.".into(),
                 thinking: "Checking amplitude envelope".into(),
                 show_thinking: false,
+                show_tool_calls: false,
                 plan: Vec::new(),
                 tool_calls: Vec::new(),
                 images: Vec::new(),

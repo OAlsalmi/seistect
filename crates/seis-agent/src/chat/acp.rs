@@ -35,7 +35,7 @@ use futures::sink;
 use serde_json::{Value, json};
 
 use crate::chat::config::{ChatConfig, McpTransportConfig};
-use crate::chat::tools::extract_image_from_tool_output;
+use crate::chat::tools::{extract_image_from_tool_output, summarize_tool_result};
 use crate::chat::{
     AgentBackend, ChatEvent, ChatImage, PermissionDecision, PlanItem, SEISTECT_GEOSCIENCE_PLAYBOOK,
     SessionConfigGroup, SessionOption, SlashCommandInfo, ToolCallUpdatePayload, ToolDiffBlock,
@@ -901,8 +901,22 @@ fn handle_session_notification(
             });
 
             if !diffs.is_empty() || terminal.is_some() || image.is_some() || !texts.is_empty() {
-                let summary = if !texts.is_empty() {
-                    Some(texts.join(" "))
+                let raw_out = tc.raw_output.or_else(|| {
+                    if !texts.is_empty() {
+                        let joined = texts.join("\n");
+                        serde_json::from_str::<Value>(&joined)
+                            .ok()
+                            .or_else(|| Some(json!({ "text": joined })))
+                    } else {
+                        None
+                    }
+                });
+                let status_str = tool_status_str(tc.status);
+                let ok_flag = status_str != "failed";
+                let summary = if let Some(ref out_v) = raw_out {
+                    Some(summarize_tool_result(&title, ok_flag, out_v))
+                } else if !texts.is_empty() {
+                    Some(texts.join(" ").chars().take(120).collect())
                 } else {
                     None
                 };
@@ -910,10 +924,10 @@ fn handle_session_notification(
                     call_id,
                     title: Some(title),
                     kind,
-                    status: Some(tool_status_str(tc.status)),
+                    status: Some(status_str),
                     summary,
                     arguments: None,
-                    output: tc.raw_output,
+                    output: raw_out,
                     locations,
                     diffs,
                     terminal,
@@ -971,13 +985,20 @@ fn handle_session_notification(
             {
                 names.remove(&call_id);
             }
-            let summary = if !texts.is_empty() {
-                let joined = texts.join(" ");
-                Some(joined.chars().take(120).collect())
-            } else if let Some(d) = diffs.first() {
+            let ok_flag = status.as_deref() != Some("failed");
+            let summary = if let Some(d) = diffs.first() {
                 Some(format!("Edited {}", d.path))
             } else if let Some(t) = terminal.as_ref() {
                 Some(format!("$ {}", t.command))
+            } else if let Some(ref out_v) = raw_output {
+                Some(summarize_tool_result(
+                    resolved_name.as_deref().unwrap_or("tool"),
+                    ok_flag,
+                    out_v,
+                ))
+            } else if !texts.is_empty() {
+                let joined = texts.join(" ");
+                Some(joined.chars().take(120).collect())
             } else {
                 status.as_deref().map(|s| match s {
                     "completed" => "Completed".to_string(),

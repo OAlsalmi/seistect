@@ -410,30 +410,209 @@ pub fn extract_image_from_tool_output(tool_name: &str, output: &Value) -> Option
     })
 }
 
-/// Build a concise human-readable one-line summary for a tool result card.
+/// Build a concise human-readable one-line summary for a tool result card (never dumping raw JSON
+/// braces when structured domain fields can be formatted cleanly).
 pub fn summarize_tool_result(tool_name: &str, ok: bool, output: &Value) -> String {
-    if !ok {
-        let msg = output
-            .as_str()
-            .or_else(|| output.get("error").and_then(|v| v.as_str()))
-            .unwrap_or("Tool failed");
-        return truncate_chars(msg, 120);
-    }
-    if let Some(s) = output.get("summary").and_then(|v| v.as_str()) {
-        return truncate_chars(s, 120);
-    }
-    if let Some(p) = output.get("output_path").and_then(|v| v.as_str()) {
-        return format!("Rendered {p}");
-    }
-    if let Some(count) = output.get("active_tool_count").and_then(|v| v.as_u64()) {
-        return format!("Active tools: {count}");
-    }
-    let raw = serde_json::to_string(output).unwrap_or_else(|_| "ok".into());
-    if raw.len() <= 110 {
-        raw
+    // Unwrap `{"text": "<json-or-prose>"}` wrappers emitted by ACP harnesses / MCP text content.
+    let unwrapped_owned: Option<Value> = if let Some(txt) = output.get("text").and_then(|v| v.as_str())
+        && output.as_object().is_some_and(|m| m.len() == 1)
+    {
+        serde_json::from_str::<Value>(txt.trim()).ok()
+    } else if let Some(s) = output.as_str() {
+        serde_json::from_str::<Value>(s.trim()).ok()
     } else {
-        format!("{tool_name}: {}", truncate_chars(&raw, 96))
+        None
+    };
+    let val = unwrapped_owned.as_ref().unwrap_or(output);
+
+    if !ok {
+        let msg = val
+            .as_str()
+            .or_else(|| val.get("error").and_then(|v| v.as_str()))
+            .or_else(|| val.get("message").and_then(|v| v.as_str()))
+            .or_else(|| val.get("text").and_then(|v| v.as_str()))
+            .unwrap_or("Tool failed");
+        return truncate_chars(msg.trim(), 130);
     }
+
+    // 1. Explicit human-readable summary/message fields
+    for k in ["summary", "provenance_summary", "message"] {
+        if let Some(s) = val.get(k).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+            && !s.trim_start().starts_with('{')
+        {
+            return truncate_chars(s.trim(), 130);
+        }
+    }
+
+    // 2. Visual probes & viewport captures
+    if let Some(p) = val
+        .get("output_path")
+        .or_else(|| val.get("path"))
+        .and_then(|v| v.as_str())
+    {
+        let fname = Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.to_string());
+        if let (Some(w), Some(h)) = (
+            val.get("width_px").and_then(|v| v.as_u64()),
+            val.get("height_px").and_then(|v| v.as_u64()),
+        ) {
+            return truncate_chars(&format!("Rendered {fname} ({w}×{h})"), 130);
+        }
+        return truncate_chars(&format!("Rendered {fname}"), 130);
+    }
+
+    // 3. Tool discovery
+    if let Some(count) = val.get("active_tool_count").and_then(|v| v.as_u64()) {
+        let n_new = val
+            .get("activated_tools")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        return if n_new > 0 {
+            format!("Activated {n_new} tools ({count} active)")
+        } else {
+            format!("{count} tools active")
+        };
+    }
+
+    // 4. Spectrum QC
+    if let Some(dom) = val.get("dominant_freq_hz").or_else(|| val.get("dominant_hz")).and_then(|v| v.as_f64()) {
+        let bw = val
+            .get("bandwidth_hz")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((a[0].as_f64()?, a[1].as_f64()?)));
+        return match bw {
+            Some((lo, hi)) => format!("Spectrum: {dom:.1} Hz dominant ({lo:.0}–{hi:.0} Hz band)"),
+            None => format!("Spectrum: {dom:.1} Hz dominant"),
+        };
+    }
+
+    // 5. Framework / Horizon / RGT / Well-Tie Oracles
+    if let Some(score) = val
+        .get("framework_score")
+        .or_else(|| val.get("quality_score"))
+        .and_then(|v| v.as_f64())
+    {
+        let passed = val.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status = if passed { "PASSED" } else { "NEEDS REVIEW" };
+        return format!("Oracle: {:.0}% ({status})", score * 100.0);
+    }
+
+    // 6. Full-survey / channel / fault / closure counts
+    if val.get("fault_count").is_some()
+        || val.get("horizon_count").is_some()
+        || val.get("channel_count").is_some()
+        || val.get("closure_count").is_some()
+    {
+        let mut parts = Vec::new();
+        for (k, lbl) in [
+            ("attributes_saved_count", "attrs"),
+            ("horizon_count", "horizons"),
+            ("fault_count", "faults"),
+            ("channel_count", "channels"),
+            ("closure_count", "closures"),
+            ("salt_count", "salt"),
+            ("gas_dhi_count", "DHIs"),
+        ] {
+            if let Some(n) = val.get(k).and_then(|v| v.as_u64()) {
+                parts.push(format!("{n} {lbl}"));
+            }
+        }
+        if !parts.is_empty() {
+            return truncate_chars(&parts.join(" · "), 130);
+        }
+    }
+
+    // 7. Workspace inventory (`list_workspace`)
+    if val.get("volumes").is_some() && (val.get("horizons").is_some() || val.get("survey").is_some()) {
+        let mut parts = Vec::new();
+        if let Some(name) = val
+            .get("survey")
+            .and_then(|s| s.get("name"))
+            .and_then(|v| v.as_str())
+        {
+            parts.push(name.to_string());
+        }
+        for (k, lbl) in [
+            ("volumes", "vols"),
+            ("horizons", "horizons"),
+            ("faults", "faults"),
+            ("wells", "wells"),
+            ("geobodies", "geobodies"),
+            ("structures", "structures"),
+        ] {
+            if let Some(arr) = val.get(k).and_then(|v| v.as_array()) {
+                parts.push(format!("{} {lbl}", arr.len()));
+            }
+        }
+        if !parts.is_empty() {
+            return truncate_chars(&parts.join(" · "), 130);
+        }
+    }
+
+    // 8. Operators catalog or Geological Memory list
+    if let Some(ops) = val.get("operators").and_then(|v| v.as_array()) {
+        return format!("Listed {} operators", ops.len());
+    }
+    if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+        return format!("{} geological memory entries", entries.len());
+    }
+
+    // 9. Plain text content
+    if let Some(txt) = val
+        .as_str()
+        .or_else(|| val.get("text").and_then(|v| v.as_str()))
+    {
+        let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean.is_empty() && !clean.starts_with('{') && !clean.starts_with('[') {
+            return truncate_chars(&clean, 130);
+        }
+    }
+
+    // 10. Generic structured object -> compact human `key: value` pairs (NO raw JSON braces!)
+    if let Some(map) = val.as_object() {
+        let mut pairs = Vec::new();
+        for (k, v) in map {
+            if matches!(k.as_str(), "execution_mode" | "ok" | "tool") {
+                continue;
+            }
+            let fmt_v = match v {
+                Value::String(s) if !s.is_empty() => truncate_chars(s, 36),
+                Value::Number(n) => {
+                    if let Some(f) = n.as_f64() {
+                        if (f - f.round()).abs() < 1e-4 {
+                            format!("{:.0}", f)
+                        } else {
+                            format!("{f:.2}")
+                        }
+                    } else {
+                        n.to_string()
+                    }
+                }
+                Value::Bool(b) => if *b { "yes".into() } else { "no".into() },
+                Value::Array(a) => format!("{} items", a.len()),
+                _ => continue,
+            };
+            pairs.push(format!("{}: {fmt_v}", k.replace('_', " ")));
+            if pairs.len() >= 4 {
+                break;
+            }
+        }
+        if !pairs.is_empty() {
+            return truncate_chars(&pairs.join(" · "), 130);
+        }
+        return format!("Completed ({} fields)", map.len());
+    }
+
+    if let Some(arr) = val.as_array() {
+        return format!("Returned {} items", arr.len());
+    }
+    let _ = tool_name;
+    "Completed".to_string()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

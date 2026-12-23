@@ -333,7 +333,7 @@ impl AttributeKind {
             Self::FirstDerivative => "First Derivative",
             Self::SecondDerivative => "Second Derivative",
             Self::Bandpass { .. } => "Bandpass Filter",
-            Self::Gsd { .. } => "Spectral Decomp (GSD)",
+            Self::Gsd { .. } => "Spectral Decomposition (GSD)",
             Self::Similarity { .. } => "Similarity / Coherence",
             Self::DipGuidedVariance { .. } => "Dip-Guided Variance",
             Self::Sobel { .. } => "Sobel Filter (3D Edge)",

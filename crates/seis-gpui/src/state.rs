@@ -769,6 +769,7 @@ pub struct SeisWorkstation {
     pub mojo_plugin_id: Option<seis_ops::PluginId>,
     pub active_op_inspector_id: Option<seis_ops::OperatorId>,
     pub active_op_params: seis_ops::ParamMap,
+    pub op_catalog_category_filter: Option<seis_ops::OperatorCategory>,
     pub trace_fft_cache: Option<((usize, usize, usize), Vec<f32>, Vec<f32>)>,
     pub retrack_debounce_task: Option<Task<()>>,
 
@@ -1243,6 +1244,7 @@ impl SeisWorkstation {
             mojo_plugin_id: startup_mojo_plugin_id,
             active_op_inspector_id: None,
             active_op_params: seis_ops::ParamMap::new(),
+            op_catalog_category_filter: None,
             trace_fft_cache: None,
             retrack_debounce_task: None,
             flattener_env: detect_flattener_python(),

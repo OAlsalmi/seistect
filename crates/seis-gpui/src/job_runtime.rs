@@ -883,10 +883,17 @@ impl SeisWorkstation {
     /// automatically exposes every registered Rust CPU, wgpu GPU, and hot-loaded Mojo ABI v3/v1
     /// operator with auto-generated parameter widgets (`Float`, `Int`, `Bool`, `Enum`) and backend policy!
     pub fn render_operator_runner_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let entries = self.op_catalog.catalog(None, None);
+        let all_entries = self.op_catalog.catalog(None, None);
+        let cat_filter = self.op_catalog_category_filter;
+        let entries: Vec<_> = all_entries
+            .iter()
+            .filter(|e| cat_filter.is_none_or(|c| e.descriptor.category == c))
+            .cloned()
+            .collect();
         let selected_id = self
             .active_op_inspector_id
             .clone()
+            .filter(|id| entries.iter().any(|e| e.descriptor.id == *id))
             .or_else(|| {
                 entries
                     .iter()
@@ -894,6 +901,57 @@ impl SeisWorkstation {
                     .or_else(|| entries.first())
                     .map(|e| e.descriptor.id.clone())
             });
+
+        // Quick Category Filter Pills (makes Spectral Decomposition & domain algorithms 1 click away!)
+        let mut cat_row = div().flex().flex_wrap().gap(px(3.));
+        for (cid, lbl, target_cat) in [
+            ("op-cat-all", "All", None),
+            ("op-cat-freq", "Freq/Spec", Some(seis_ops::OperatorCategory::FrequencyWaveform)),
+            ("op-cat-amp", "Amp", Some(seis_ops::OperatorCategory::AmplitudeEnergy)),
+            ("op-cat-geom", "Geom", Some(seis_ops::OperatorCategory::GeometryContinuity)),
+            ("op-cat-struct", "Struct", Some(seis_ops::OperatorCategory::Structural)),
+            ("op-cat-surf", "Surf", Some(seis_ops::OperatorCategory::Surface)),
+            ("op-cat-flat", "Flat", Some(seis_ops::OperatorCategory::Flattening)),
+            ("op-cat-det", "Detect", Some(seis_ops::OperatorCategory::Detection)),
+            ("op-cat-ml", "ML", Some(seis_ops::OperatorCategory::MachineLearning)),
+        ] {
+            let active = cat_filter == target_cat;
+            cat_row = cat_row.child(
+                div()
+                    .id(cid)
+                    .px(px(5.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(if active { c(ACCENT_BLUE) } else { c(BG_CONTROL) })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(c(ACCENT_BLUE))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
+                    .cursor_pointer()
+                    .text_size(px(8.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.op_catalog_category_filter = target_cat;
+                            cx.notify();
+                        }),
+                    )
+                    .child(lbl),
+            );
+        }
 
         // Backend Policy selector pills
         let mut policy_row = div().flex().gap(px(3.));
@@ -1020,9 +1078,14 @@ impl SeisWorkstation {
             );
         }
 
-        let mut root = card(format!("OPERATOR CATALOG ({})", entries.len()))
-            .child(policy_row)
-            .child(op_list);
+        let mut root = card(format!(
+            "OPERATOR CATALOG ({}/{})",
+            entries.len(),
+            all_entries.len()
+        ))
+        .child(policy_row)
+        .child(cat_row)
+        .child(op_list);
 
         if let Some(sel_id) = selected_id
             && let Some(entry) = entries.iter().find(|e| e.descriptor.id == sel_id)

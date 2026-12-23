@@ -611,7 +611,7 @@ fn all_single_attr_defs() -> Vec<(OperatorDescriptor, KindBuilderFn)> {
         (
             single_desc(
                 "seis.attrib.gsd",
-                "Spectral Decomp (GSD)",
+                "Spectral Decomposition (GSD / CWT)",
                 OperatorCategory::FrequencyWaveform,
                 "Generalized Spectral Decomposition isolating thin-bed tuning at target carrier frequency.",
                 VolumeRole::Attribute,
@@ -634,7 +634,7 @@ fn all_single_attr_defs() -> Vec<(OperatorDescriptor, KindBuilderFn)> {
                     ParamSpec::bool("correlation", "Correlation Mode", false).advanced(),
                     ParamSpec::float("max_filter_len", "Max Filter Len", 0.5, 0.0, 2.0).advanced(),
                 ],
-                &["gsd", "spectral"],
+                &["gsd", "spectral", "spectral_decomposition", "spec_decomp"],
             ),
             build_gsd,
         ),
@@ -834,7 +834,7 @@ impl GsdSpectralRgbKernel {
             descriptor: OperatorDescriptor {
                 id: OperatorId::new("seis.attrib.gsd_rgb_cubes"),
                 version: 1,
-                name: "Spectral Decomp RGB Cubes (3 bands)".into(),
+                name: "Spectral Decomposition — 3-Band RGB Cubes".into(),
                 category: OperatorCategory::FrequencyWaveform,
                 description: "Computes Red (low), Green (mid), and Blue (high) Generalized Spectral Decomposition 3D volumes in one pass.".into(),
                 safety_tier: SafetyTier::InterpretationEdit,
@@ -869,7 +869,11 @@ impl GsdSpectralRgbKernel {
                     role: VolumeRole::Attribute,
                     accent_hex: Some(0x38bdf8),
                 },
-                aliases: vec!["gsd_rgb_cubes".into(), "spectral_rgb_cubes".into()],
+                aliases: vec![
+                    "gsd_rgb_cubes".into(),
+                    "spectral_rgb_cubes".into(),
+                    "spectral_decomposition_rgb".into(),
+                ],
                 doc: None,
             },
         }
@@ -1075,9 +1079,9 @@ impl IsaMatchingPursuitKernel {
             descriptor: OperatorDescriptor {
                 id: OperatorId::new("seis.attrib.isa_dominant_freq"),
                 version: 1,
-                name: "ISA Matching Pursuit Spectral (2 cubes)".into(),
+                name: "Spectral Decomposition — ISA Matching Pursuit (2 cubes)".into(),
                 category: OperatorCategory::FrequencyWaveform,
-                description: "Windowless Matching Pursuit Morlet decomposition emitting Dominant Frequency (Hz) and Peak Spectral Amplitude cubes.".into(),
+                description: "Windowless Matching Pursuit Morlet spectral decomposition emitting Dominant Frequency (Hz) and Peak Spectral Amplitude cubes.".into(),
                 safety_tier: SafetyTier::InterpretationEdit,
                 job_class: JobClass::ComputeHeavy,
                 inputs: vec![PortSpec::volume("seismic", "Seismic")],
@@ -1099,7 +1103,11 @@ impl IsaMatchingPursuitKernel {
                     role: VolumeRole::Attribute,
                     accent_hex: Some(0xf59e0b),
                 },
-                aliases: vec!["isa".into(), "isa_dominant_freq".into()],
+                aliases: vec![
+                    "isa".into(),
+                    "isa_dominant_freq".into(),
+                    "spectral_decomposition_isa".into(),
+                ],
                 doc: None,
             },
         }

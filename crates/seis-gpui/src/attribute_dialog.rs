@@ -63,7 +63,7 @@ impl AttributeDialogOp {
             Self::RmsEnergy => "RMS Energy",
             Self::Sweetness => "Sweetness",
             Self::RelativeAcousticImpedance => "Rel. Acoustic Impedance",
-            Self::Gsd => "Spectral Decomp (GSD)",
+            Self::Gsd => "Spectral Decomposition (GSD)",
             Self::Bandpass => "Bandpass Filter",
             Self::InstantaneousFrequency => "Instantaneous Freq",
             Self::InstantaneousPhase => "Instantaneous Phase",

@@ -1496,6 +1496,57 @@ impl SeisWorkstation {
                             cx.notify();
                         }),
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(5.))
+                    .child(icon_action_button(
+                        "attr-spec-decomp-gsd",
+                        Icon::Palette,
+                        0x38bdf8,
+                        "Spectral Decomp (GSD)",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let id = seis_ops::OperatorId::new("seis.attrib.gsd");
+                            this.op_catalog_category_filter =
+                                Some(seis_ops::OperatorCategory::FrequencyWaveform);
+                            this.active_op_inspector_id = Some(id.clone());
+                            if let Some(entry) = this
+                                .op_catalog
+                                .catalog(None, None)
+                                .into_iter()
+                                .find(|e| e.descriptor.id == id)
+                            {
+                                this.active_op_params =
+                                    seis_ops::ParamMap::defaults_for(&entry.descriptor.params);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_action_button(
+                        "attr-spec-decomp-rgb",
+                        Icon::Layers,
+                        0x06b6d4,
+                        "Spectral Decomp RGB (3)",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let id = seis_ops::OperatorId::new("seis.attrib.gsd_rgb_cubes");
+                            this.op_catalog_category_filter =
+                                Some(seis_ops::OperatorCategory::FrequencyWaveform);
+                            this.active_op_inspector_id = Some(id.clone());
+                            if let Some(entry) = this
+                                .op_catalog
+                                .catalog(None, None)
+                                .into_iter()
+                                .find(|e| e.descriptor.id == id)
+                            {
+                                this.active_op_params =
+                                    seis_ops::ParamMap::defaults_for(&entry.descriptor.params);
+                            }
+                            cx.notify();
+                        }),
+                    )),
             );
 
         // Clean summary card for the intentional RGB Blend & Horizon/Stratal Probe dialog

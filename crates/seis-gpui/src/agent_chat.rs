@@ -89,6 +89,7 @@ pub struct UiToolCall {
     pub summary: String,
     pub output_pretty: String,
     pub expanded: bool,
+    pub show_raw_json: bool,
     pub focus_grid: Option<[usize; 3]>,
     pub locations: Vec<ToolLocation>,
     pub diffs: Vec<ToolDiffBlock>,
@@ -113,6 +114,7 @@ pub enum UiChatMessage {
         text: String,
         thinking: String,
         show_thinking: bool,
+        show_tool_calls: bool,
         plan: Vec<PlanItem>,
         tool_calls: Vec<UiToolCall>,
         images: Vec<UiChatImage>,
@@ -702,6 +704,7 @@ impl SeisWorkstation {
                 text: String::new(),
                 thinking: String::new(),
                 show_thinking: false,
+                show_tool_calls: false,
                 plan: Vec::new(),
                 tool_calls: Vec::new(),
                 images: Vec::new(),
@@ -979,6 +982,7 @@ impl SeisWorkstation {
                     text: String::new(),
                     thinking: String::new(),
                     show_thinking: false,
+                    show_tool_calls: false,
                     plan: Vec::new(),
                     tool_calls: Vec::new(),
                     images: Vec::new(),
@@ -1033,6 +1037,7 @@ impl SeisWorkstation {
                             summary: "Running…".to_string(),
                             output_pretty: String::new(),
                             expanded: false,
+                            show_raw_json: false,
                             focus_grid,
                             locations,
                             diffs: Vec::new(),
@@ -1164,6 +1169,7 @@ impl SeisWorkstation {
                 summary: "Running…".to_string(),
                 output_pretty: String::new(),
                 expanded: false,
+                show_raw_json: false,
                 focus_grid: upd.arguments.as_ref().and_then(extract_focus_grid),
                 locations: Vec::new(),
                 diffs: Vec::new(),
@@ -1663,6 +1669,7 @@ impl SeisWorkstation {
                     text: md,
                     thinking: String::new(),
                     show_thinking: false,
+                    show_tool_calls: false,
                     plan: Vec::new(),
                     tool_calls: Vec::new(),
                     images: Vec::new(),
@@ -1794,6 +1801,7 @@ impl SeisWorkstation {
                         text: list,
                         thinking: String::new(),
                         show_thinking: false,
+                        show_tool_calls: false,
                         plan: Vec::new(),
                         tool_calls: Vec::new(),
                         images: Vec::new(),
@@ -1820,6 +1828,7 @@ impl SeisWorkstation {
                         ),
                         thinking: String::new(),
                         show_thinking: false,
+                        show_tool_calls: false,
                         plan: Vec::new(),
                         tool_calls: Vec::new(),
                         images: Vec::new(),
@@ -4304,6 +4313,7 @@ impl SeisWorkstation {
                 text,
                 thinking,
                 show_thinking,
+                show_tool_calls,
                 plan,
                 tool_calls,
                 images,
@@ -4462,172 +4472,481 @@ impl SeisWorkstation {
                     );
                 }
 
-                for (ti, tc) in tool_calls.iter().enumerate() {
-                    let badge_col = match tc.ok {
-                        None => ACCENT_BLUE,
-                        Some(true) => 0x34d399,
-                        Some(false) => ACCENT_FAULT,
-                    };
-                    let badge_sym = match tc.ok {
-                        None => "◐",
-                        Some(true) => "✓",
-                        Some(false) => "✕",
-                    };
-                    let (kind_lbl, kind_col) = tool_kind_badge(tc.kind.as_deref(), &tc.source);
-                    let focus_pt = tc.focus_grid;
+                if !tool_calls.is_empty() {
+                    let n_total = tool_calls.len();
+                    let n_ok = tool_calls.iter().filter(|t| t.ok == Some(true)).count();
+                    let n_err = tool_calls.iter().filter(|t| t.ok == Some(false)).count();
+                    let n_run = tool_calls.iter().filter(|t| t.ok.is_none()).count();
+                    let active_title = tool_calls
+                        .iter()
+                        .rev()
+                        .find(|t| t.ok.is_none())
+                        .map(|t| pretty_tool_title(&t.name, &t.arguments_preview));
 
-                    let mut row = div()
-                        .id(("chat-tc", mi * 1000 + ti))
-                        .px(px(7.))
-                        .py(px(5.))
+                    let (grp_sym, grp_col, grp_border) = if n_run > 0 {
+                        ("◐", ACCENT_BLUE, 0x2563eb_u32)
+                    } else if n_err > 0 {
+                        ("⚠", 0xf59e0b, 0xb45309_u32)
+                    } else {
+                        ("✓", 0x34d399, 0x1e4d3b_u32)
+                    };
+
+                    let count_noun = if n_total == 1 { "tool call" } else { "tool calls" };
+                    let headline = if let Some(ref running_name) = active_title {
+                        format!("{n_total} {count_noun} · Running {running_name}…")
+                    } else {
+                        format!("{n_total} {count_noun}")
+                    };
+                    let group_open = *show_tool_calls;
+
+                    let mut status_pills = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0();
+                    if n_ok > 0 {
+                        status_pills = status_pills.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(0.5))
+                                .rounded(px(3.))
+                                .bg(rgba(0x10b98122))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(0x34d399))
+                                .child(format!("{n_ok} ✓")),
+                        );
+                    }
+                    if n_run > 0 {
+                        status_pills = status_pills.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(0.5))
+                                .rounded(px(3.))
+                                .bg(rgba(0x3b82f626))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(0x93c5fd))
+                                .child(format!("{n_run} ◐")),
+                        );
+                    }
+                    if n_err > 0 {
+                        status_pills = status_pills.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(0.5))
+                                .rounded(px(3.))
+                                .bg(rgba(0xf43f5e26))
+                                .text_size(px(8.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(0xfca5a5))
+                                .child(format!("{n_err} ✕")),
+                        );
+                    }
+                    status_pills = status_pills.child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(c(TEXT_MUTED))
+                            .child(if group_open { "Hide" } else { "Inspect" }),
+                    );
+
+                    let mut group_wrap = div()
                         .rounded(px(6.))
-                        .bg(c(0x0d121b))
+                        .bg(c(0x0b1019))
                         .border_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .hover(|s| s.bg(c(0x131b29)))
-                        .cursor_pointer()
+                        .border_color(if group_open {
+                            c(BORDER_STRONG)
+                        } else {
+                            rgba((grp_border << 8) | 0x88)
+                        })
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(UiChatMessage::Assistant { tool_calls, .. }) =
-                                    this.agent_chat.messages.get_mut(mi)
-                                    && let Some(item) = tool_calls.get_mut(ti)
-                                {
-                                    item.expanded = !item.expanded;
-                                }
-                                cx.notify();
-                            }),
-                        )
                         .child(
                             div()
+                                .id(("chat-tc-group", mi))
+                                .px(px(8.))
+                                .py(px(5.5))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(c(0x131c2b)))
+                                .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(c(badge_col))
-                                                .child(badge_sym),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(4.))
-                                                .py(px(0.5))
-                                                .rounded(px(3.))
-                                                .bg(c(0x162032))
-                                                .text_size(px(8.))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(c(kind_col))
-                                                .child(kind_lbl),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(c(ACCENT_HORIZON))
-                                                .child(tc.name.clone()),
-                                        ),
+                                .gap(px(6.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(UiChatMessage::Assistant {
+                                            show_tool_calls,
+                                            ..
+                                        }) = this.agent_chat.messages.get_mut(mi)
+                                        {
+                                            *show_tool_calls = !*show_tool_calls;
+                                        }
+                                        cx.notify();
+                                    }),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .children(focus_pt.map(|pt| {
-                                            div()
-                                                .id(("chat-tc-focus", mi * 1000 + ti))
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(c(0x162235))
-                                                .hover(|s| s.bg(c(ACCENT_BLUE)))
-                                                .cursor_pointer()
-                                                .text_size(px(8.5))
-                                                .text_color(c(0x7dd3fc))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.focus_grid_point(pt);
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child("Focus")
-                                        }))
+                                        .gap(px(5.))
+                                        .overflow_hidden()
                                         .child(
                                             div()
-                                                .text_size(px(8.5))
+                                                .text_size(px(9.5))
                                                 .text_color(c(TEXT_MUTED))
-                                                .child(tc.source.clone()),
+                                                .child(if group_open { "▾" } else { "▸" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(c(grp_col))
+                                                .child(grp_sym),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(c(TEXT_PRIMARY))
+                                                .overflow_hidden()
+                                                .child(headline),
                                         ),
-                                ),
+                                )
+                                .child(status_pills),
                         );
 
-                    if !tc.locations.is_empty() {
-                        let mut locs = div().flex().flex_wrap().gap(px(4.));
-                        for loc in &tc.locations {
-                            let loc_txt = match loc.line {
-                                Some(l) => format!("{}:{l}", loc.path),
-                                None => loc.path.clone(),
+                    if group_open {
+                        let mut list_box = div()
+                            .px(px(6.))
+                            .pb(px(6.))
+                            .pt(px(2.))
+                            .border_t_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.));
+
+                        for (ti, tc) in tool_calls.iter().enumerate() {
+                            let badge_col = match tc.ok {
+                                None => ACCENT_BLUE,
+                                Some(true) => 0x34d399,
+                                Some(false) => ACCENT_FAULT,
                             };
-                            locs = locs.child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .bg(c(0x111723))
-                                    .border_1()
-                                    .border_color(c(BORDER_SUBTLE))
-                                    .text_size(px(8.5))
-                                    .text_color(c(0x93c5fd))
-                                    .child(loc_txt),
+                            let badge_sym = match tc.ok {
+                                None => "◐",
+                                Some(true) => "✓",
+                                Some(false) => "✕",
+                            };
+                            let (kind_lbl, kind_col) =
+                                tool_kind_badge(tc.kind.as_deref(), &tc.source);
+                            let focus_pt = tc.focus_grid;
+                            let display_title =
+                                pretty_tool_title(&tc.name, &tc.arguments_preview);
+                            let display_summary = clean_tool_summary(
+                                &tc.name,
+                                tc.ok,
+                                &tc.summary,
+                                &tc.output_pretty,
                             );
+
+                            let mut row = div()
+                                .id(("chat-tc", mi * 1000 + ti))
+                                .px(px(7.))
+                                .py(px(5.))
+                                .rounded(px(5.))
+                                .bg(c(0x0f1623))
+                                .border_1()
+                                .border_color(if tc.expanded {
+                                    c(BORDER_STRONG)
+                                } else {
+                                    c(BORDER_SUBTLE)
+                                })
+                                .hover(|s| s.bg(c(0x141e2f)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(UiChatMessage::Assistant {
+                                            tool_calls, ..
+                                        }) = this.agent_chat.messages.get_mut(mi)
+                                            && let Some(item) = tool_calls.get_mut(ti)
+                                        {
+                                            item.expanded = !item.expanded;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(c(badge_col))
+                                                        .child(badge_sym),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(4.))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.))
+                                                        .bg(c(0x162235))
+                                                        .text_size(px(7.8))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(c(kind_col))
+                                                        .child(kind_lbl),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(c(TEXT_PRIMARY))
+                                                        .overflow_hidden()
+                                                        .child(display_title),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .flex_shrink_0()
+                                                .children(focus_pt.map(|pt| {
+                                                    div()
+                                                        .id(("chat-tc-focus", mi * 1000 + ti))
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(c(0x162235))
+                                                        .hover(|s| s.bg(c(ACCENT_BLUE)))
+                                                        .cursor_pointer()
+                                                        .text_size(px(8.5))
+                                                        .text_color(c(0x7dd3fc))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.focus_grid_point(pt);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("Focus")
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(c(TEXT_MUTED))
+                                                        .child(if tc.expanded { "▾" } else { "▸" }),
+                                                ),
+                                        ),
+                                );
+
+                            if !tc.locations.is_empty() {
+                                let mut locs = div().flex().flex_wrap().gap(px(4.));
+                                for loc in &tc.locations {
+                                    let loc_txt = match loc.line {
+                                        Some(l) => format!("{}:{l}", loc.path),
+                                        None => loc.path.clone(),
+                                    };
+                                    locs = locs.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(c(0x111723))
+                                            .border_1()
+                                            .border_color(c(BORDER_SUBTLE))
+                                            .text_size(px(8.5))
+                                            .text_color(c(0x93c5fd))
+                                            .child(loc_txt),
+                                    );
+                                }
+                                row = row.child(locs);
+                            }
+
+                            if !display_summary.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .pl(px(14.))
+                                        .text_size(px(9.2))
+                                        .text_color(if tc.ok == Some(false) {
+                                            c(0xfca5a5)
+                                        } else {
+                                            c(TEXT_SECONDARY)
+                                        })
+                                        .child(display_summary),
+                                );
+                            }
+
+                            for diff in &tc.diffs {
+                                row = row.child(render_diff_block(diff));
+                            }
+
+                            if let Some(ref term) = tc.terminal {
+                                row = row.child(render_terminal_block(term));
+                            }
+
+                            if tc.expanded {
+                                let mut details = div()
+                                    .mt(px(2.))
+                                    .pt(px(5.))
+                                    .border_t_1()
+                                    .border_color(c(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    });
+
+                                if let Some(params_el) =
+                                    render_tool_params_chips(&tc.arguments_preview)
+                                {
+                                    details = details.child(params_el);
+                                }
+
+                                if let Some(result_el) =
+                                    render_structured_tool_output(&tc.output_pretty)
+                                {
+                                    details = details.child(result_el);
+                                }
+
+                                // Subtle footer: Raw JSON toggle + Copy Output + raw tool id
+                                let raw_payload = if tc.output_pretty.trim().is_empty() {
+                                    tc.arguments_preview.clone()
+                                } else {
+                                    format!(
+                                        "// Tool: {}\n// Args: {}\n{}",
+                                        tc.name, tc.arguments_preview, tc.output_pretty
+                                    )
+                                };
+                                let raw_for_copy = raw_payload.clone();
+                                let show_raw = tc.show_raw_json;
+                                details = details.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .pt(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(8.0))
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(format!("{} · {}", tc.name, tc.source)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .id(("chat-tc-raw", mi * 1000 + ti))
+                                                        .px(px(5.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(3.))
+                                                        .bg(c(BG_CONTROL))
+                                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                                        .cursor_pointer()
+                                                        .text_size(px(8.2))
+                                                        .text_color(c(TEXT_SECONDARY))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(
+                                                                    UiChatMessage::Assistant {
+                                                                        tool_calls,
+                                                                        ..
+                                                                    },
+                                                                ) = this
+                                                                    .agent_chat
+                                                                    .messages
+                                                                    .get_mut(mi)
+                                                                    && let Some(item) =
+                                                                        tool_calls.get_mut(ti)
+                                                                {
+                                                                    item.show_raw_json =
+                                                                        !item.show_raw_json;
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(if show_raw {
+                                                            "▾ Raw JSON"
+                                                        } else {
+                                                            "▸ Raw JSON"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("chat-tc-copy", mi * 1000 + ti))
+                                                        .px(px(5.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(3.))
+                                                        .bg(c(BG_CONTROL))
+                                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                                        .cursor_pointer()
+                                                        .text_size(px(8.2))
+                                                        .text_color(c(TEXT_SECONDARY))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        raw_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                this.push_toast(
+                                                                    ToastLevel::Info,
+                                                                    "Copied tool call payload",
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("Copy"),
+                                                ),
+                                        ),
+                                );
+
+                                if show_raw {
+                                    details = details.child(
+                                        div()
+                                            .p(px(6.))
+                                            .rounded(px(4.))
+                                            .bg(c(0x080c14))
+                                            .border_1()
+                                            .border_color(c(BORDER_SUBTLE))
+                                            .text_size(px(8.5))
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(truncate_ui_str(&raw_payload, 3500)),
+                                    );
+                                }
+
+                                row = row.child(details);
+                            }
+                            list_box = list_box.child(row);
                         }
-                        row = row.child(locs);
+                        group_wrap = group_wrap.child(list_box);
                     }
-
-                    if !tc.summary.is_empty() {
-                        row = row.child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child(tc.summary.clone()),
-                        );
-                    }
-
-                    for diff in &tc.diffs {
-                        row = row.child(render_diff_block(diff));
-                    }
-
-                    if let Some(ref term) = tc.terminal {
-                        row = row.child(render_terminal_block(term));
-                    }
-
-                    if tc.expanded {
-                        row = row.child(
-                            div()
-                                .pt(px(3.))
-                                .border_t_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .text_size(px(9.))
-                                .text_color(c(TEXT_MUTED))
-                                .child(format!(
-                                    "Args: {}\n{}",
-                                    tc.arguments_preview, tc.output_pretty
-                                )),
-                        );
-                    }
-                    card = card.child(row);
+                    card = card.child(group_wrap);
                 }
 
                 for img in images {
@@ -6087,6 +6406,556 @@ fn builtin_geoscience_slash_commands() -> Vec<SlashCommandInfo> {
     ]
 }
 
+fn truncate_ui_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Convert raw MCP/ACP tool names (`mcp__seistect__seistect_render_visual_probe`, `seistect_run_operator`)
+/// into crisp, human-readable geoscience action labels enriched with key argument context.
+fn pretty_tool_title(raw_name: &str, args_json: &str) -> String {
+    let trimmed = raw_name.trim();
+    // Strip common MCP / SeisTect namespaces
+    let stripped = trimmed
+        .rsplit("__")
+        .next()
+        .unwrap_or(trimmed)
+        .strip_prefix("seistect_")
+        .or_else(|| trimmed.strip_prefix("seistect."))
+        .unwrap_or_else(|| trimmed.rsplit("__").next().unwrap_or(trimmed));
+
+    let base = if stripped.contains(' ') {
+        stripped.to_string()
+    } else {
+        stripped
+            .split(['_', '-', '.'])
+            .filter(|t| !t.is_empty())
+            .map(|tok| {
+                let lc = tok.to_ascii_lowercase();
+                match lc.as_str() {
+                    "qc" => "QC".to_string(),
+                    "rgt" => "RGT".to_string(),
+                    "rgb" => "RGB".to_string(),
+                    "gsd" => "GSD".to_string(),
+                    "dhi" => "DHI".to_string(),
+                    "roi" => "ROI".to_string(),
+                    "ui" => "UI".to_string(),
+                    "2d" => "2D".to_string(),
+                    "3d" => "3D".to_string(),
+                    _ => {
+                        let mut chars = lc.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                let mut s = first.to_uppercase().to_string();
+                                s.push_str(chars.as_str());
+                                s
+                            }
+                            None => String::new(),
+                        }
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Enrich with key context from arguments (operator ID, probe slice, window kind, horizon name)
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_json) {
+        if let Some(op) = map.get("operator_id").and_then(|v| v.as_str()) {
+            return format!("{base} · {op}");
+        }
+        if let Some(kind) = map.get("kind").and_then(|v| v.as_str()) {
+            if let Some(idx) = map.get("index").and_then(|v| v.as_u64()) {
+                return format!("{base} · {kind} {idx}");
+            }
+            if let Some(h) = map.get("horizon_name").and_then(|v| v.as_str()) {
+                return format!("{base} · {h}");
+            }
+            return format!("{base} · {kind}");
+        }
+        if let Some(attr) = map
+            .get("attribute")
+            .or_else(|| map.get("category"))
+            .or_else(|| map.get("action"))
+            .and_then(|v| v.as_str())
+        {
+            return format!("{base} · {attr}");
+        }
+        if let Some(h) = map.get("horizon_name").and_then(|v| v.as_str()) {
+            return format!("{base} · {h}");
+        }
+    }
+
+    if base.is_empty() {
+        "Tool Call".to_string()
+    } else {
+        base
+    }
+}
+
+/// Ensure the 1-line summary shown on a tool call card is ALWAYS human-readable, even for older
+/// saved ACP transcripts whose `summary` or `output_pretty` contains raw JSON blobs.
+fn clean_tool_summary(
+    tool_name: &str,
+    ok: Option<bool>,
+    summary: &str,
+    output_pretty: &str,
+) -> String {
+    let s = summary.trim();
+    let looks_like_json = s.starts_with('{') || s.starts_with('[') || s.contains("\":");
+    if !s.is_empty() && !looks_like_json {
+        return truncate_ui_str(s, 140);
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(output_pretty.trim()) {
+        return seis_agent::chat::tools::summarize_tool_result(
+            tool_name,
+            ok.unwrap_or(true),
+            &parsed,
+        );
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+        return seis_agent::chat::tools::summarize_tool_result(
+            tool_name,
+            ok.unwrap_or(true),
+            &parsed,
+        );
+    }
+    truncate_ui_str(s, 120)
+}
+
+fn pretty_field_label(key: &str) -> String {
+    key.split('_')
+        .filter(|t| !t.is_empty())
+        .map(|tok| {
+            let lc = tok.to_ascii_lowercase();
+            match lc.as_str() {
+                "hz" => "Hz".to_string(),
+                "ms" => "ms".to_string(),
+                "px" => "px".to_string(),
+                "id" => "ID".to_string(),
+                "il" => "IL".to_string(),
+                "xl" => "XL".to_string(),
+                "z" => "Z".to_string(),
+                "rgt" => "RGT".to_string(),
+                "rgb" => "RGB".to_string(),
+                "gsd" => "GSD".to_string(),
+                "dhi" => "DHI".to_string(),
+                "snr" => "SNR".to_string(),
+                "grv" => "GRV".to_string(),
+                "roi" => "ROI".to_string(),
+                _ => {
+                    let mut chars = lc.chars();
+                    match chars.next() {
+                        Some(c0) => {
+                            let mut out = c0.to_uppercase().to_string();
+                            out.push_str(chars.as_str());
+                            out
+                        }
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_human_scalar(key: &str, v: &Value) -> Option<(String, u32)> {
+    match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b {
+            ("✓ Yes".to_string(), 0x34d399)
+        } else {
+            ("✕ No".to_string(), 0x94a3b8)
+        }),
+        Value::Number(n) => {
+            let txt = if let Some(i) = n.as_i64() {
+                if key.ends_with("_ms") {
+                    format!("{i} ms")
+                } else if key.ends_with("_hz") {
+                    format!("{i} Hz")
+                } else {
+                    i.to_string()
+                }
+            } else if let Some(f) = n.as_f64() {
+                if key.ends_with("_ms") {
+                    if f >= 1000.0 {
+                        format!("{:.2} s", f / 1000.0)
+                    } else {
+                        format!("{f:.0} ms")
+                    }
+                } else if key.ends_with("_hz") {
+                    format!("{f:.1} Hz")
+                } else if key.contains("score") && (0.0..=1.0).contains(&f) {
+                    format!("{:.0}%", f * 100.0)
+                } else if (f - f.round()).abs() < 1e-4 {
+                    format!("{:.0}", f)
+                } else {
+                    format!("{f:.2}")
+                }
+            } else {
+                n.to_string()
+            };
+            Some((txt, 0x7dd3fc))
+        }
+        Value::String(s) => {
+            let clean = s.trim();
+            if clean.is_empty() {
+                return None;
+            }
+            let display = if key.contains("path") && clean.contains('/') {
+                std::path::Path::new(clean)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| clean.to_string())
+            } else {
+                clean.to_string()
+            };
+            Some((truncate_ui_str(&display, 80), TEXT_PRIMARY))
+        }
+        _ => None,
+    }
+}
+
+/// Render parsed JSON tool arguments as clean `Key: Value` chips (no raw `{}` braces).
+fn render_tool_params_chips(args_json: &str) -> Option<AnyElement> {
+    let parsed = serde_json::from_str::<Value>(args_json.trim()).ok()?;
+    let map = parsed.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+
+    let mut chips = div().flex().flex_wrap().gap(px(4.));
+    let mut added = 0usize;
+    for (k, v) in map {
+        let val_str = if let Some((s, _)) = format_human_scalar(k, v) {
+            s
+        } else if let Some(arr) = v.as_array() {
+            let short: Vec<String> = arr
+                .iter()
+                .take(4)
+                .filter_map(|x| format_human_scalar("", x).map(|(s, _)| s))
+                .collect();
+            if short.len() == arr.len() && !short.is_empty() {
+                format!("[{}]", short.join(", "))
+            } else {
+                format!("{} items", arr.len())
+            }
+        } else if let Some(obj) = v.as_object() {
+            format!("{} fields", obj.len())
+        } else {
+            continue;
+        };
+        chips = chips.child(
+            div()
+                .px(px(5.5))
+                .py(px(1.5))
+                .rounded(px(4.))
+                .bg(c(0x131d2e))
+                .border_1()
+                .border_color(c(0x233550))
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(8.5))
+                .child(
+                    div()
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!("{}:", pretty_field_label(k))),
+                )
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(0x93c5fd))
+                        .child(truncate_ui_str(&val_str, 48)),
+                ),
+        );
+        added += 1;
+        if added >= 12 {
+            break;
+        }
+    }
+    if added == 0 {
+        return None;
+    }
+
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(
+                div()
+                    .text_size(px(7.8))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(TEXT_MUTED))
+                    .child("PARAMETERS"),
+            )
+            .child(chips)
+            .into_any_element(),
+    )
+}
+
+/// Summarize a JSON object inside an array (e.g., a volume, horizon, fault, structure, or well tie)
+/// as a single clean readable row.
+fn format_nested_object_row(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let title = obj
+        .get("name")
+        .or_else(|| obj.get("title"))
+        .or_else(|| obj.get("well"))
+        .or_else(|| obj.get("id"))
+        .or_else(|| obj.get("operator_id"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(format!("#{n}")),
+            _ => None,
+        });
+    let mut extras = Vec::new();
+    for k in [
+        "kind",
+        "role",
+        "category",
+        "status",
+        "marker",
+        "horizon",
+        "fact",
+        "summary",
+        "coverage_pct",
+        "fault_style",
+        "mistie_phys",
+        "voxel_count",
+        "sticks",
+    ] {
+        if let Some(v) = obj.get(k)
+            && let Some((s, _)) = format_human_scalar(k, v)
+        {
+            extras.push(truncate_ui_str(&s, 44));
+            if extras.len() >= 3 {
+                break;
+            }
+        }
+    }
+    match (title, extras.is_empty()) {
+        (Some(t), false) => Some(format!("{t} — {}", extras.join(" · "))),
+        (Some(t), true) => Some(t),
+        (None, false) => Some(extras.join(" · ")),
+        (None, true) => None,
+    }
+}
+
+/// Render parsed JSON tool results as clean structured metrics, readable item lists, and banners
+/// instead of dumping a raw JSON wall.
+fn render_structured_tool_output(output_pretty: &str) -> Option<AnyElement> {
+    let trimmed = output_pretty.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parsed = match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => {
+            // Unwrap ACP `{"text": "<json>"}` envelopes automatically
+            if let Some(inner_str) = v.get("text").and_then(|t| t.as_str())
+                && v.as_object().is_some_and(|m| m.len() == 1)
+                && let Ok(inner_val) = serde_json::from_str::<Value>(inner_str.trim())
+            {
+                inner_val
+            } else {
+                v
+            }
+        }
+        Err(_) => {
+            return Some(
+                div()
+                    .p(px(6.))
+                    .rounded(px(4.))
+                    .bg(c(0x0b1019))
+                    .text_size(px(9.0))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(truncate_ui_str(trimmed, 600))
+                    .into_any_element(),
+            );
+        }
+    };
+
+    let Some(map) = parsed.as_object() else {
+        if let Some(txt) = parsed.as_str() {
+            return Some(
+                div()
+                    .p(px(6.))
+                    .rounded(px(4.))
+                    .bg(c(0x0b1019))
+                    .text_size(px(9.0))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(truncate_ui_str(txt, 600))
+                    .into_any_element(),
+            );
+        }
+        return None;
+    };
+
+    let mut box_el = div().flex().flex_col().gap(px(5.)).child(
+        div()
+            .text_size(px(7.8))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(c(TEXT_MUTED))
+            .child("RESULT"),
+    );
+
+    // 1. Error highlight banner if present
+    if let Some(err) = map.get("error").and_then(|v| v.as_str()) {
+        box_el = box_el.child(
+            div()
+                .p(px(6.))
+                .rounded(px(4.))
+                .bg(rgba(0xf43f5e20))
+                .border_1()
+                .border_color(rgba(0xf43f5e66))
+                .text_size(px(9.0))
+                .text_color(c(0xfca5a5))
+                .child(truncate_ui_str(err, 300)),
+        );
+    }
+
+    // 2. Scalar metric pills (flatten 1-level nested objects like `survey`, `framework_oracle`, `scope`)
+    let mut metrics = div().flex().flex_wrap().gap(px(4.));
+    let mut metric_count = 0usize;
+    let mut list_sections: Vec<(String, Vec<String>, usize)> = Vec::new();
+
+    for (k, v) in map {
+        if matches!(k.as_str(), "error" | "execution_mode" | "note") {
+            continue;
+        }
+        if let Some((val_txt, val_col)) = format_human_scalar(k, v) {
+            metrics = metrics.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.5))
+                    .rounded(px(4.))
+                    .bg(c(0x0c1320))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(8.8))
+                    .child(
+                        div()
+                            .text_color(c(TEXT_MUTED))
+                            .child(pretty_field_label(k)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(val_col))
+                            .child(val_txt),
+                    ),
+            );
+            metric_count += 1;
+        } else if let Some(sub) = v.as_object() {
+            for (sk, sv) in sub {
+                if let Some((val_txt, val_col)) = format_human_scalar(sk, sv) {
+                    metrics = metrics.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.5))
+                            .rounded(px(4.))
+                            .bg(c(0x0c1320))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(8.8))
+                            .child(
+                                div()
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!(
+                                        "{} · {}",
+                                        pretty_field_label(k),
+                                        pretty_field_label(sk)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(val_col))
+                                    .child(val_txt),
+                            ),
+                    );
+                    metric_count += 1;
+                    if metric_count >= 16 {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(arr) = v.as_array()
+            && !arr.is_empty()
+        {
+            let mut rows = Vec::new();
+            for item in arr.iter().take(6) {
+                if let Some((s, _)) = format_human_scalar(k, item) {
+                    rows.push(s);
+                } else if let Some(obj) = item.as_object()
+                    && let Some(row_s) = format_nested_object_row(obj)
+                {
+                    rows.push(row_s);
+                }
+            }
+            if !rows.is_empty() {
+                list_sections.push((pretty_field_label(k), rows, arr.len()));
+            }
+        }
+    }
+
+    if metric_count > 0 {
+        box_el = box_el.child(metrics);
+    }
+
+    // 3. Readable list sections (horizons, faults, volumes, structures, warnings, etc.)
+    for (sec_label, rows, total_len) in list_sections.into_iter().take(5) {
+        let mut sec = div()
+            .p(px(5.5))
+            .rounded(px(4.))
+            .bg(c(0x0b1019))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(8.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(0x93c5fd))
+                    .child(format!("{sec_label} ({total_len})")),
+            );
+        for r in &rows {
+            sec = sec.child(
+                div()
+                    .text_size(px(8.6))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(format!("• {r}")),
+            );
+        }
+        if total_len > rows.len() {
+            sec = sec.child(
+                div()
+                    .text_size(px(8.2))
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!("+{} more", total_len - rows.len())),
+            );
+        }
+        box_el = box_el.child(sec);
+    }
+
+    Some(box_el.into_any_element())
+}
+
 fn tool_kind_badge(kind: Option<&str>, source: &str) -> (&'static str, u32) {
     match kind.map(|k| k.to_ascii_lowercase()).as_deref() {
         Some("read") => ("READ", 0x7dd3fc),
@@ -6307,5 +7176,30 @@ mod tests {
             })),
             Some([44, 55, 66])
         );
+    }
+
+    #[test]
+    fn pretty_tool_title_and_summary_humanize_acp_mcp_names_and_json() {
+        assert_eq!(
+            pretty_tool_title(
+                "mcp__seistect__seistect_render_visual_probe",
+                r#"{"kind":"inline","index":120}"#
+            ),
+            "Render Visual Probe · inline 120"
+        );
+        assert_eq!(
+            pretty_tool_title(
+                "seistect_run_operator",
+                r#"{"operator_id":"seis.attrib.gsd_rgb_cubes"}"#
+            ),
+            "Run Operator · seis.attrib.gsd_rgb_cubes"
+        );
+        let raw_ws = r#"{"survey":{"name":"F3_Demo"},"volumes":[{"name":"Raw"}],"horizons":[{"name":"Top"},{"name":"Base"}],"faults":[],"wells":[]}"#;
+        let summary = clean_tool_summary("seistect_list_workspace", Some(true), raw_ws, raw_ws);
+        assert!(
+            summary.contains("F3_Demo") && summary.contains("1 vols") && summary.contains("2 horizons"),
+            "expected humanized workspace summary without raw JSON braces, got: {summary}"
+        );
+        assert!(!summary.contains('{'));
     }
 }
