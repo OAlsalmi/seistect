@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Styled, canvas, div, point, px, rgb, rgba,
 };
-use seis_core::TrcKeyZSampling;
 use seis_interp::extract_geobodies;
 
 use crate::icons::{Icon, icon};
@@ -835,7 +834,15 @@ impl SeisWorkstation {
     pub fn extract_bright_spot_geobodies(&mut self) {
         let survey = self.volume.survey().clone();
         let entry = self.volumes.active().clone();
-        let brick = entry.store.read_brick(TrcKeyZSampling::full(&survey));
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            entry.store.as_ref(),
+            &survey,
+            4_200_000,
+            &ctx_dummy,
+        ) else {
+            return;
+        };
         let stats = entry.meta.stats;
         let use_abs = entry.meta.role.is_symmetric();
         let thr = if use_abs {
@@ -843,15 +850,37 @@ impl SeisWorkstation {
         } else {
             stats.min + (stats.max - stats.min) * 0.72
         };
-        let bodies = extract_geobodies(
-            &brick,
-            &survey,
+        let mut bodies = extract_geobodies(
+            &recon.brick,
+            &recon.survey,
             thr,
             use_abs,
             20,
             8,
             format!("{} threshold={:.2}", entry.meta.name, thr),
         );
+        if recon.strides != [1, 1, 1] {
+            let lim = [
+                survey.n_il().saturating_sub(1),
+                survey.n_xl().saturating_sub(1),
+                survey.n_z().saturating_sub(1),
+            ];
+            for gb in &mut bodies {
+                for k in 0..3 {
+                    gb.bbox_min[k] = (gb.bbox_min[k] * recon.strides[k]).min(lim[k]);
+                    gb.bbox_max[k] = (gb.bbox_max[k] * recon.strides[k]
+                        + recon.strides[k].saturating_sub(1))
+                    .min(lim[k]);
+                    gb.centroid_grid[k] =
+                        (gb.centroid_grid[k] * recon.strides[k] as f32).min(lim[k] as f32);
+                }
+                for v in &mut gb.voxels {
+                    v[0] = ((v[0] as usize * recon.strides[0]).min(lim[0])) as u32;
+                    v[1] = ((v[1] as usize * recon.strides[1]).min(lim[1])) as u32;
+                    v[2] = ((v[2] as usize * recon.strides[2]).min(lim[2])) as u32;
+                }
+            }
+        }
         let n = bodies.len();
         let top_grv = bodies
             .first()

@@ -10,7 +10,7 @@ use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Task, Wind
 use image::{Frame, RgbaImage};
 use seis_attrib::{
     AttributeEngine, AttributeKind, BackendBenchmark, ComputeBackend, DipConfig, MojoBackend,
-    RustCpuBackend, SpectralRgbResult, WgpuComputeBackend, compute_gsd_rgb,
+    RustCpuBackend, SpectralRgbResult, WgpuComputeBackend, compute_gsd_rgb_fused_bricks,
     compute_structure_tensor_dip,
 };
 use seis_core::{ColorMapper, ColormapPreset, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
@@ -1092,7 +1092,7 @@ pub struct SeisWorkstation {
     pub map_attr_summary: String,
     pub map_attr_values: Option<(usize, usize, Vec<f32>, ColorMapper, String)>,
     pub rgb_dialog: RgbBlendDialogState,
-    pub spectral_rgb_cache: Option<(usize, u64, SpectralRgbResult)>,
+    pub spectral_rgb_cache: Option<(usize, u64, [usize; 3], SpectralRgbResult)>,
     pub well_section_image: Option<Arc<RenderImage>>,
     pub well_section_cache_key: Option<(usize, Vec<usize>)>,
     pub well_section_trace_coords: Vec<[f32; 2]>,
@@ -3552,16 +3552,29 @@ impl SeisWorkstation {
             self.dirty_frame = true;
             return;
         }
+        let survey = self.volume.survey().clone();
         let use_dip = self.dip_guided_tracking;
-        if use_dip && self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
+        if use_dip
+            && survey.total_samples() <= 12_000_000
+            && self.volumes.get_by_role(VolumeRole::DipInline).is_none()
+        {
             // Auto-compute GST dip volumes silently without switching away from the active seismic volume
             let active_before = self.volumes.active_id();
             self.compute_and_register_dip_volumes();
             self.select_volume(active_before);
         }
-        let survey = self.volume.survey().clone();
-        let brick = self.volume.read_brick(survey.full_sampling());
-        let dip_pair = if use_dip {
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            self.volume.as_ref(),
+            &survey,
+            12_000_000,
+            &ctx_dummy,
+        ) else {
+            return;
+        };
+        let strides = recon.strides;
+        let reuse_full = strides == [1, 1, 1];
+        let dip_pair = if use_dip && reuse_full {
             match (
                 self.volumes.get_by_role(VolumeRole::DipInline),
                 self.volumes.get_by_role(VolumeRole::DipCrossline),
@@ -3578,22 +3591,71 @@ impl SeisWorkstation {
 
         let t0 = Instant::now();
         let hor = &mut self.horizons[self.active_horizon];
-        let count = if let Some((dil, dxl)) = &dip_pair {
-            HorizonTracker::track_from_seeds_dip_guided_with_faults(
-                &brick,
-                dil,
-                dxl,
-                hor,
-                &self.faults,
-                &self.tracker_cfg,
-            )
+        let count = if reuse_full {
+            if let Some((dil, dxl)) = &dip_pair {
+                HorizonTracker::track_from_seeds_dip_guided_with_faults(
+                    &recon.brick,
+                    dil,
+                    dxl,
+                    hor,
+                    &self.faults,
+                    &self.tracker_cfg,
+                )
+            } else {
+                HorizonTracker::track_from_seeds_with_faults(
+                    &recon.brick,
+                    hor,
+                    &self.faults,
+                    &self.tracker_cfg,
+                )
+            }
         } else {
-            HorizonTracker::track_from_seeds_with_faults(
-                &brick,
-                hor,
-                &self.faults,
+            let r_il = recon.survey.n_il();
+            let r_xl = recon.survey.n_xl();
+            let mut eval_h = Horizon3D::new(hor.name.clone(), r_il, r_xl, hor.color);
+            for sd in &hor.seeds {
+                eval_h.seeds.push(SeedPoint {
+                    il_idx: (sd.il_idx / strides[0]).min(r_il.saturating_sub(1)),
+                    xl_idx: (sd.xl_idx / strides[1]).min(r_xl.saturating_sub(1)),
+                    z_idx: (sd.z_idx / strides[2] as f32)
+                        .clamp(0.0, recon.survey.n_z().saturating_sub(1) as f32),
+                });
+            }
+            let eval_faults: Vec<FaultSurface> = self
+                .faults
+                .iter()
+                .map(|f| {
+                    let mut fc = f.clone();
+                    for st in &mut fc.sticks {
+                        for pt in &mut st.points {
+                            pt[0] /= strides[0] as f32;
+                            pt[1] /= strides[1] as f32;
+                            pt[2] /= strides[2] as f32;
+                        }
+                    }
+                    fc
+                })
+                .collect();
+            let _ = HorizonTracker::track_from_seeds_with_faults(
+                &recon.brick,
+                &mut eval_h,
+                &eval_faults,
                 &self.tracker_cfg,
-            )
+            );
+            hor.z_grid.fill(f32::NAN);
+            let max_z = survey.n_z().saturating_sub(1) as f32;
+            let mut filled = 0usize;
+            for fi in 0..hor.n_il {
+                let ri = (fi / strides[0]).min(r_il.saturating_sub(1));
+                for fx in 0..hor.n_xl {
+                    let rx = (fx / strides[1]).min(r_xl.saturating_sub(1));
+                    if let Some(z) = eval_h.get(ri, rx) {
+                        hor.set(fi, fx, (z * strides[2] as f32).clamp(0.0, max_z));
+                        filled += 1;
+                    }
+                }
+            }
+            filled
         };
         let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mode_lbl = if dip_pair.is_some() {
@@ -3773,37 +3835,107 @@ impl SeisWorkstation {
             return;
         }
         self.push_undo_checkpoint("Dip-Guided Surface", None);
-        if self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
+        let survey = self.volume.survey().clone();
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            self.volume.as_ref(),
+            &survey,
+            12_000_000,
+            &ctx_dummy,
+        ) else {
+            self.make_active_horizon_surface(cx);
+            return;
+        };
+        let strides = recon.strides;
+        let reuse_full = strides == [1, 1, 1];
+        if reuse_full && self.volumes.get_by_role(VolumeRole::DipInline).is_none() {
             let active_before = self.volumes.active_id();
             self.compute_and_register_dip_volumes();
             self.select_volume(active_before);
         }
-        let survey = self.volume.survey().clone();
-        let brick = self.volume.read_brick(survey.full_sampling());
-        let Some((dil, dxl)) = self
-            .volumes
-            .get_by_role(VolumeRole::DipInline)
-            .zip(self.volumes.get_by_role(VolumeRole::DipCrossline))
-            .map(|(a, b)| {
-                (
+        let (dil, dxl) = if reuse_full {
+            match self
+                .volumes
+                .get_by_role(VolumeRole::DipInline)
+                .zip(self.volumes.get_by_role(VolumeRole::DipCrossline))
+            {
+                Some((a, b)) => (
                     a.store.read_brick(survey.full_sampling()),
                     b.store.read_brick(survey.full_sampling()),
-                )
-            })
-        else {
-            self.make_active_horizon_surface(cx);
-            return;
+                ),
+                None => {
+                    self.make_active_horizon_surface(cx);
+                    return;
+                }
+            }
+        } else {
+            // Compute local dip directly on the bounded recon cube (~48 MB max) instead of 18 GB full cubes
+            let dip_set = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+            (dip_set.dip_il, dip_set.dip_xl)
         };
         let t0 = Instant::now();
-        let cnt = HorizonTracker::solve_surface_from_dip(
-            &brick,
-            &dil,
-            &dxl,
-            &mut self.horizons[self.active_horizon],
-            &self.faults,
-            &self.tracker_cfg,
-            true,
-        );
+        let cnt = if reuse_full {
+            HorizonTracker::solve_surface_from_dip(
+                &recon.brick,
+                &dil,
+                &dxl,
+                &mut self.horizons[self.active_horizon],
+                &self.faults,
+                &self.tracker_cfg,
+                true,
+            )
+        } else {
+            let hor = &mut self.horizons[self.active_horizon];
+            let r_il = recon.survey.n_il();
+            let r_xl = recon.survey.n_xl();
+            let mut eval_h = Horizon3D::new(hor.name.clone(), r_il, r_xl, hor.color);
+            for sd in &hor.seeds {
+                eval_h.seeds.push(SeedPoint {
+                    il_idx: (sd.il_idx / strides[0]).min(r_il.saturating_sub(1)),
+                    xl_idx: (sd.xl_idx / strides[1]).min(r_xl.saturating_sub(1)),
+                    z_idx: (sd.z_idx / strides[2] as f32)
+                        .clamp(0.0, recon.survey.n_z().saturating_sub(1) as f32),
+                });
+            }
+            let eval_faults: Vec<FaultSurface> = self
+                .faults
+                .iter()
+                .map(|f| {
+                    let mut fc = f.clone();
+                    for st in &mut fc.sticks {
+                        for pt in &mut st.points {
+                            pt[0] /= strides[0] as f32;
+                            pt[1] /= strides[1] as f32;
+                            pt[2] /= strides[2] as f32;
+                        }
+                    }
+                    fc
+                })
+                .collect();
+            let _ = HorizonTracker::solve_surface_from_dip(
+                &recon.brick,
+                &dil,
+                &dxl,
+                &mut eval_h,
+                &eval_faults,
+                &self.tracker_cfg,
+                true,
+            );
+            hor.z_grid.fill(f32::NAN);
+            let max_z = survey.n_z().saturating_sub(1) as f32;
+            let mut filled = 0usize;
+            for fi in 0..hor.n_il {
+                let ri = (fi / strides[0]).min(r_il.saturating_sub(1));
+                for fx in 0..hor.n_xl {
+                    let rx = (fx / strides[1]).min(r_xl.saturating_sub(1));
+                    if let Some(z) = eval_h.get(ri, rx) {
+                        hor.set(fi, fx, (z * strides[2] as f32).clamp(0.0, max_z));
+                        filled += 1;
+                    }
+                }
+            }
+            filled
+        };
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let hname = self.horizons[self.active_horizon].name.clone();
         self.has_unsaved_changes = true;
@@ -3829,8 +3961,16 @@ impl SeisWorkstation {
         self.horizons[hi].color_by_depth = next == seis_interp::HorizonColorMode::DepthSpectrum;
         if next == seis_interp::HorizonColorMode::AmplitudeDraped {
             let s = self.volume.survey().clone();
-            let brick = self.volume.read_brick(s.full_sampling());
-            self.horizons[hi].refresh_draped_amplitude(&brick);
+            let ctx_dummy = seis_ops::ExecContext::default();
+            if let Ok(map) = seis_runtime::extract_horizon_attribute_streaming_store(
+                self.volume.as_ref(),
+                &s,
+                &self.horizons[hi],
+                seis_interp::HorizonAttrMode::Amplitude,
+                &ctx_dummy,
+            ) {
+                self.horizons[hi].draped_attr = map.values;
+            }
         }
         let hname = self.horizons[hi].name.clone();
         self.dirty_interp = true;
@@ -3858,13 +3998,14 @@ impl SeisWorkstation {
 
     /// Compute and cache 3-frequency GSD Spectral Decomposition RGB volumes using the user's
     /// explicit `rgb_dialog` configuration (input volume, carrier frequencies, cycles, phase, mode).
-    pub fn ensure_spectral_rgb_cache(&mut self) -> Option<&SpectralRgbResult> {
+    /// Streams with native Z Nyquist (`s_z = 1`) capped at 3M voxels (~36 MB total cache RAM).
+    pub fn ensure_spectral_rgb_cache(&mut self) -> Option<([usize; 3], &SpectralRgbResult)> {
         let vid = self.rgb_dialog.input_volume_id;
         let phash = self.rgb_dialog.gsd_volume_hash();
         let needs = self
             .spectral_rgb_cache
             .as_ref()
-            .is_none_or(|(cached_id, cached_hash, _)| *cached_id != vid.0 || *cached_hash != phash);
+            .is_none_or(|(cached_id, cached_hash, _, _)| *cached_id != vid.0 || *cached_hash != phash);
         if needs {
             let entry = self
                 .volumes
@@ -3872,31 +4013,58 @@ impl SeisWorkstation {
                 .cloned()
                 .unwrap_or_else(|| self.volumes.active().clone());
             let s = entry.store.survey().clone();
-            let brick = entry.store.read_brick(TrcKeyZSampling::full(&s));
+            let ctx_dummy = seis_ops::ExecContext::default();
+            let recon = seis_runtime::read_recon_volume_full_z(
+                entry.store.as_ref(),
+                &s,
+                3_000_000,
+                &ctx_dummy,
+            )
+            .ok()?;
             let t0 = Instant::now();
-            let res = compute_gsd_rgb(
-                &brick,
-                s.z.step.max(1.0),
-                self.rgb_dialog.freqs_hz,
+            let freqs = self.rgb_dialog.freqs_hz;
+            let [low_band, mid_band, high_band] = compute_gsd_rgb_fused_bricks(
+                &recon.brick,
+                recon.survey.z.step.max(1.0),
+                freqs,
                 self.rgb_dialog.cycles,
                 self.rgb_dialog.phase_deg,
                 self.rgb_dialog.gsd_mode,
                 self.rgb_dialog.max_filter_len,
-                &mut self.engine,
             );
+            let res = SpectralRgbResult {
+                low_band,
+                mid_band,
+                high_band,
+                bands_hz: [
+                    (freqs[0], freqs[0]),
+                    (freqs[1], freqs[1]),
+                    (freqs[2], freqs[2]),
+                ],
+            };
             let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.record_compute_duration("GSD 3-Freq RGB", elapsed_ms);
-            self.spectral_rgb_cache = Some((vid.0, phash, res));
+            self.spectral_rgb_cache = Some((vid.0, phash, recon.strides, res));
         }
-        self.spectral_rgb_cache.as_ref().map(|(_, _, r)| r)
+        self.spectral_rgb_cache
+            .as_ref()
+            .map(|(_, _, strides, r)| (*strides, r))
     }
 
     pub fn pick_horizon_seed_at_hit(&mut self, hit: SlicePickHit) {
         let s = self.volume.survey();
         let il = (hit.il_f.round() as usize).min(s.n_il().saturating_sub(1));
         let xl = (hit.xl_f.round() as usize).min(s.n_xl().saturating_sub(1));
-        let brick = self.volume.read_brick(s.full_sampling());
-        let snapped = HorizonTracker::snap_seed(&brick, il, xl, hit.z_f, &self.tracker_cfg);
+        // Read ONLY the single 1×1×n_z trace brick at (il, xl) (~4 KB instead of 6+ GB full cube!)
+        let trace_brick = self.volume.read_brick(TrcKeyZSampling {
+            il_start: il,
+            il_end: il + 1,
+            xl_start: xl,
+            xl_end: xl + 1,
+            z_start: 0,
+            z_end: s.n_z(),
+        });
+        let snapped = HorizonTracker::snap_seed(&trace_brick, 0, 0, hit.z_f, &self.tracker_cfg);
         let h_idx = self.active_horizon;
         if let Some(tab) = self.active_viz_window_mut()
             && let Some(slot) = tab.vis.horizons.get_mut(h_idx)
@@ -4079,13 +4247,38 @@ impl SeisWorkstation {
             return;
         };
         let survey = self.volume.survey().clone();
-        let brick = self.volume.read_brick(survey.full_sampling());
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            self.volume.as_ref(),
+            &survey,
+            4_200_000,
+            &ctx_dummy,
+        ) else {
+            self.push_toast(ToastLevel::Warning, "Failed to sample polygon ROI");
+            return;
+        };
+        let strides = recon.strides;
+        let eval_poly = if strides == [1, 1, 1] {
+            poly
+        } else {
+            let mut p = poly;
+            for pt in &mut p.vertices {
+                pt[0] /= strides[0] as f32;
+                pt[1] /= strides[1] as f32;
+                pt[2] /= strides[2] as f32;
+            }
+            p
+        };
         let z_range = if self.show_interp_grid_box {
-            Some((self.interp_grid.z_min, self.interp_grid.z_max))
+            Some((
+                self.interp_grid.z_min / strides[2],
+                (self.interp_grid.z_max / strides[2])
+                    .min(recon.survey.n_z().saturating_sub(1)),
+            ))
         } else {
             None
         };
-        match compute_polygon_roi_stats(&brick, &survey, &poly, z_range, None) {
+        match compute_polygon_roi_stats(&recon.brick, &recon.survey, &eval_poly, z_range, None) {
             Ok(st) => {
                 self.push_toast(
                     ToastLevel::Success,
@@ -4119,13 +4312,35 @@ impl SeisWorkstation {
         {
             *slot = true;
         }
-        let brick = self.volume.read_brick(survey.full_sampling());
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            self.volume.as_ref(),
+            &survey,
+            12_000_000,
+            &ctx_dummy,
+        ) else {
+            return;
+        };
+        let strides = recon.strides;
+        let reuse_full = strides == [1, 1, 1];
         let poly_mask = if self.interp_grid_use_polygon_mask {
-            self.polygons.get(self.active_polygon).cloned()
+            self.polygons.get(self.active_polygon).cloned().map(|mut p| {
+                if !reuse_full {
+                    for pt in &mut p.vertices {
+                        pt[0] /= strides[0] as f32;
+                        pt[1] /= strides[1] as f32;
+                        pt[2] /= strides[2] as f32;
+                    }
+                }
+                p
+            })
         } else {
             None
         };
-        let dip_pair = if self.dip_guided_tracking && matches!(mode, GridInterpMode::Track) {
+        let dip_pair = if self.dip_guided_tracking
+            && matches!(mode, GridInterpMode::Track)
+            && reuse_full
+        {
             match (
                 self.volumes.get_by_role(VolumeRole::DipInline),
                 self.volumes.get_by_role(VolumeRole::DipCrossline),
@@ -4143,17 +4358,75 @@ impl SeisWorkstation {
         let t0 = Instant::now();
         let hor = &mut self.horizons[h_idx];
         hor.visible = true;
-        let rep = HorizonTracker::interpret_grid(
-            &brick,
-            hor,
-            self.interp_grid,
-            mode,
-            &self.tracker_cfg,
-            poly_mask.as_ref(),
-            dip_pair.as_ref().map(|(a, b)| (a, b)),
-            self.interp_grid_snap_after_interp,
-            self.interp_grid_smooth_passes,
-        );
+        let rep = if reuse_full {
+            HorizonTracker::interpret_grid(
+                &recon.brick,
+                hor,
+                self.interp_grid,
+                mode,
+                &self.tracker_cfg,
+                poly_mask.as_ref(),
+                dip_pair.as_ref().map(|(a, b)| (a, b)),
+                self.interp_grid_snap_after_interp,
+                self.interp_grid_smooth_passes,
+            )
+        } else {
+            let r_il = recon.survey.n_il();
+            let r_xl = recon.survey.n_xl();
+            let mut eval_h = Horizon3D::new(hor.name.clone(), r_il, r_xl, hor.color);
+            for ri in 0..r_il {
+                let si = (ri * strides[0]).min(hor.n_il.saturating_sub(1));
+                for rx in 0..r_xl {
+                    let sx = (rx * strides[1]).min(hor.n_xl.saturating_sub(1));
+                    if let Some(z) = hor.get(si, sx) {
+                        eval_h.set(ri, rx, z / strides[2] as f32);
+                    }
+                }
+            }
+            for sd in &hor.seeds {
+                eval_h.seeds.push(SeedPoint {
+                    il_idx: (sd.il_idx / strides[0]).min(r_il.saturating_sub(1)),
+                    xl_idx: (sd.xl_idx / strides[1]).min(r_xl.saturating_sub(1)),
+                    z_idx: (sd.z_idx / strides[2] as f32)
+                        .clamp(0.0, recon.survey.n_z().saturating_sub(1) as f32),
+                });
+            }
+            let eval_reg = InterpGridRegion {
+                il_min: self.interp_grid.il_min / strides[0],
+                il_max: (self.interp_grid.il_max / strides[0]).min(r_il.saturating_sub(1)),
+                xl_min: self.interp_grid.xl_min / strides[1],
+                xl_max: (self.interp_grid.xl_max / strides[1]).min(r_xl.saturating_sub(1)),
+                z_min: self.interp_grid.z_min / strides[2],
+                z_max: (self.interp_grid.z_max / strides[2])
+                    .min(recon.survey.n_z().saturating_sub(1)),
+                il_step: (self.interp_grid.il_step / strides[0]).max(1),
+                xl_step: (self.interp_grid.xl_step / strides[1]).max(1),
+            };
+            let rep = HorizonTracker::interpret_grid(
+                &recon.brick,
+                &mut eval_h,
+                eval_reg,
+                mode,
+                &self.tracker_cfg,
+                poly_mask.as_ref(),
+                None,
+                self.interp_grid_snap_after_interp,
+                self.interp_grid_smooth_passes,
+            );
+            let max_z = survey.n_z().saturating_sub(1) as f32;
+            for fi in 0..hor.n_il {
+                let ri = (fi / strides[0]).min(r_il.saturating_sub(1));
+                for fx in 0..hor.n_xl {
+                    let rx = (fx / strides[1]).min(r_xl.saturating_sub(1));
+                    if let Some(z) = eval_h.get(ri, rx) {
+                        hor.set(fi, fx, (z * strides[2] as f32).clamp(0.0, max_z));
+                    } else if matches!(mode, GridInterpMode::Clear) {
+                        hor.z_grid[fi * hor.n_xl + fx] = f32::NAN;
+                    }
+                }
+            }
+            rep
+        };
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let h_name = hor.name.clone();
         self.has_unsaved_changes = true;
@@ -4836,6 +5109,13 @@ impl SeisWorkstation {
         let t0 = Instant::now();
         let raw_entry = self.volumes.primary_raw().clone();
         let survey = raw_entry.store.survey().clone();
+        if survey.total_samples() > 16_000_000 {
+            self.push_toast(
+                ToastLevel::Info,
+                "Large volume detected — use 'GST Dip' in Attributes to stream directly to .sbrk on disk.",
+            );
+            return;
+        }
         let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
         let dip_set = compute_structure_tensor_dip(&brick, &DipConfig::default());
 
@@ -4882,8 +5162,48 @@ impl SeisWorkstation {
         let t0 = Instant::now();
         let raw_entry = self.volumes.primary_raw().clone();
         let survey = raw_entry.store.survey().clone();
-        let brick = raw_entry.store.read_brick(TrcKeyZSampling::full(&survey));
-        let scan = run_autonomous_discovery_scan(&brick, &survey, &self.horizons, &self.wells);
+        let ctx_dummy = seis_ops::ExecContext::default();
+        let Ok(recon) = seis_runtime::read_recon_volume(
+            raw_entry.store.as_ref(),
+            &survey,
+            4_200_000,
+            &ctx_dummy,
+        ) else {
+            return;
+        };
+        let strides = recon.strides;
+        let mut scan = run_autonomous_discovery_scan(
+            &recon.brick,
+            &recon.survey,
+            &self.horizons,
+            &self.wells,
+        );
+        if strides != [1, 1, 1] {
+            let lim = [
+                survey.n_il().saturating_sub(1),
+                survey.n_xl().saturating_sub(1),
+                survey.n_z().saturating_sub(1),
+            ];
+            for gb in &mut scan.geobodies {
+                for k in 0..3 {
+                    gb.bbox_min[k] = (gb.bbox_min[k] * strides[k]).min(lim[k]);
+                    gb.bbox_max[k] =
+                        (gb.bbox_max[k] * strides[k] + strides[k].saturating_sub(1)).min(lim[k]);
+                    gb.centroid_grid[k] =
+                        (gb.centroid_grid[k] * strides[k] as f32).min(lim[k] as f32);
+                }
+                for v in &mut gb.voxels {
+                    v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
+                    v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
+                    v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
+                }
+            }
+            for h in &mut scan.hypotheses {
+                for k in 0..3 {
+                    h.focus_grid[k] = (h.focus_grid[k] * strides[k]).min(lim[k]);
+                }
+            }
+        }
         let nh = scan.hypotheses.len();
         let ng = scan.geobodies.len();
         self.hypotheses = scan.hypotheses;

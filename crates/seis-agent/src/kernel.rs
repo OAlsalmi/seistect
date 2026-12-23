@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use seis_attrib::{
     AttributeDag, AttributeEngine, AttributeKind, DipConfig, GsdMode, VolumeOpParams,
-    compute_amplitude_spectrum, compute_gsd_rgb, compute_structure_tensor_dip, execute_volume_op,
+    compute_amplitude_spectrum, compute_structure_tensor_dip, execute_volume_op,
     resolve_volume_op, tuning_thickness_ms,
 };
 use seis_core::{SliceAxis, TrcKeyZSampling, VolumeBrick};
@@ -1839,23 +1839,47 @@ impl<'a> DomainViewMut<'a> {
             } => {
                 let raw = self.volumes.active().clone();
                 let s = raw.store.survey().clone();
-                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let ctx_dummy = seis_ops::ExecContext::default();
+                let recon = seis_runtime::read_recon_volume_full_z(
+                    raw.store.as_ref(),
+                    &s,
+                    3_000_000,
+                    &ctx_dummy,
+                )
+                .map_err(|e| e.to_string())?;
                 let mode = if correlation {
                     GsdMode::Correlation
                 } else {
                     GsdMode::Convolution
                 };
                 let freqs = [freq_r_hz, freq_g_hz, freq_b_hz];
-                let rgb = compute_gsd_rgb(
-                    &brick,
-                    s.z.step.max(1.0),
+                let [low_band, mid_band, high_band] = seis_attrib::compute_gsd_rgb_fused_bricks(
+                    &recon.brick,
+                    recon.survey.z.step.max(1.0),
                     freqs,
                     cycles,
                     phase_deg,
                     mode,
                     0.5,
-                    self.engine,
                 );
+                let ds_hor = |h: &Horizon3D| -> Horizon3D {
+                    if recon.strides == [1, 1, 1] {
+                        return h.clone();
+                    }
+                    let r_il = recon.survey.n_il();
+                    let r_xl = recon.survey.n_xl();
+                    let mut dh = Horizon3D::new(h.name.clone(), r_il, r_xl, h.color);
+                    for ri in 0..r_il {
+                        let si = (ri * recon.strides[0]).min(h.n_il.saturating_sub(1));
+                        for rx in 0..r_xl {
+                            let sx = (rx * recon.strides[1]).min(h.n_xl.saturating_sub(1));
+                            if let Some(z) = h.get(si, sx) {
+                                dh.set(ri, rx, z / recon.strides[2] as f32);
+                            }
+                        }
+                    }
+                    dh
+                };
 
                 let mean_of = |vals: &[f32]| -> f32 {
                     let mut sum = 0.0f64;
@@ -1870,33 +1894,35 @@ impl<'a> DomainViewMut<'a> {
                 };
 
                 let probe_json = if let Some(hname) = &horizon_name {
-                    let top = self
-                        .horizons
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case(hname))
-                        .ok_or_else(|| format!("Horizon '{hname}' not found"))?;
-                    let probe = if let Some(bname) = &base_horizon_name {
-                        let base = self
-                            .horizons
+                    let top = ds_hor(
+                        self.horizons
                             .iter()
-                            .find(|h| h.name.eq_ignore_ascii_case(bname))
-                            .ok_or_else(|| format!("Base horizon '{bname}' not found"))?;
+                            .find(|h| h.name.eq_ignore_ascii_case(hname))
+                            .ok_or_else(|| format!("Horizon '{hname}' not found"))?,
+                    );
+                    let probe = if let Some(bname) = &base_horizon_name {
+                        let base = ds_hor(
+                            self.horizons
+                                .iter()
+                                .find(|h| h.name.eq_ignore_ascii_case(bname))
+                                .ok_or_else(|| format!("Base horizon '{bname}' not found"))?,
+                        );
                         extract_stratal_rgb_probe(
-                            &rgb.low_band,
-                            &rgb.mid_band,
-                            &rgb.high_band,
-                            top,
-                            base,
+                            &low_band,
+                            &mid_band,
+                            &high_band,
+                            &top,
+                            &base,
                             stratal_alpha,
                             half_window,
                             freqs,
                         )
                     } else {
                         extract_horizon_rgb_probe(
-                            &rgb.low_band,
-                            &rgb.mid_band,
-                            &rgb.high_band,
-                            top,
+                            &low_band,
+                            &mid_band,
+                            &high_band,
+                            &top,
                             half_window,
                             freqs,
                         )
@@ -1912,9 +1938,9 @@ impl<'a> DomainViewMut<'a> {
                 } else {
                     json!({
                         "label": "Full 3D GSD RGB Volumes",
-                        "mean_r": mean_of(&rgb.low_band.data),
-                        "mean_g": mean_of(&rgb.mid_band.data),
-                        "mean_b": mean_of(&rgb.high_band.data),
+                        "mean_r": mean_of(&low_band.data),
+                        "mean_g": mean_of(&mid_band.data),
+                        "mean_b": mean_of(&high_band.data),
                     })
                 };
 
@@ -1956,11 +1982,12 @@ impl<'a> DomainViewMut<'a> {
                     .ok_or_else(|| format!("Well '{well_name}' not found"))?;
                 let raw = self.volumes.active().clone();
                 let s = raw.store.survey().clone();
-                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let (brick, local_survey, local_well) =
+                    seis_runtime::read_well_local_brick(raw.store.as_ref(), &s, w);
                 let rep = run_frequency_sweep_forward_model(
-                    w,
+                    &local_well,
                     &brick,
-                    &s,
+                    &local_survey,
                     freq_min_hz,
                     freq_max_hz,
                     step_hz,
@@ -1998,90 +2025,90 @@ impl<'a> DomainViewMut<'a> {
                     .clone();
                 let raw = self.volumes.active().clone();
                 let s = raw.store.survey().clone();
-                let dt_ms = s.z.step.max(1.0);
-                let brick = raw.store.read_brick(TrcKeyZSampling::full(&s));
+                let ctx_dummy = seis_ops::ExecContext::default();
+                let recon = seis_runtime::read_recon_volume_full_z(
+                    raw.store.as_ref(),
+                    &s,
+                    2_500_000,
+                    &ctx_dummy,
+                )
+                .map_err(|e| e.to_string())?;
+                let dt_ms = recon.survey.z.step.max(1.0);
+                let eval_h = if recon.strides == [1, 1, 1] {
+                    h.clone()
+                } else {
+                    let r_il = recon.survey.n_il();
+                    let r_xl = recon.survey.n_xl();
+                    let mut dh = Horizon3D::new(h.name.clone(), r_il, r_xl, h.color);
+                    for ri in 0..r_il {
+                        let si = (ri * recon.strides[0]).min(h.n_il.saturating_sub(1));
+                        for rx in 0..r_xl {
+                            let sx = (rx * recon.strides[1]).min(h.n_xl.saturating_sub(1));
+                            if let Some(z) = h.get(si, sx) {
+                                dh.set(ri, rx, z / recon.strides[2] as f32);
+                            }
+                        }
+                    }
+                    dh
+                };
 
-                // Extract multi-family attribute suite on the target horizon
+                // Extract multi-family attribute suite on the target horizon (bounded RAM, drop after use!)
                 let m_rms = extract_horizon_attribute(
-                    &brick,
-                    &h,
+                    &recon.brick,
+                    &eval_h,
                     HorizonAttrMode::RmsWindow { half_window: 3 },
                 );
                 let m_ri = extract_horizon_attribute(
-                    &brick,
-                    &h,
+                    &recon.brick,
+                    &eval_h,
                     HorizonAttrMode::ReflectionIntensity {
                         half_window: 3,
                         dt_ms_x10: (dt_ms * 10.0).round().clamp(1.0, 1000.0) as u16,
                     },
                 );
                 let m_maxp = extract_horizon_attribute(
-                    &brick,
-                    &h,
+                    &recon.brick,
+                    &eval_h,
                     HorizonAttrMode::MaxPositive { half_window: 3 },
                 );
                 let m_minn = extract_horizon_attribute(
-                    &brick,
-                    &h,
+                    &recon.brick,
+                    &eval_h,
                     HorizonAttrMode::MinNegative { half_window: 3 },
                 );
 
                 let env_brick = self
                     .engine
-                    .compute_full_brick(&brick, &AttributeKind::Envelope, dt_ms)
+                    .compute_full_brick(&recon.brick, &AttributeKind::Envelope, dt_ms)
                     .0;
-                let m_env = extract_horizon_attribute(&env_brick, &h, HorizonAttrMode::Amplitude);
+                let m_env = extract_horizon_attribute(&env_brick, &eval_h, HorizonAttrMode::Amplitude);
+                drop(env_brick);
 
-                let gsd_c = self
-                    .engine
-                    .compute_full_brick(
-                        &brick,
-                        &AttributeKind::Gsd {
-                            freq_hz: gsd_freq_hz,
-                            cycles: 3.0,
-                            phase_deg: 0.0,
-                            mode: GsdMode::Correlation,
-                            max_filter_len: 0.5,
-                        },
-                        dt_ms,
-                    )
-                    .0;
-                let gsd_lo = self
-                    .engine
-                    .compute_full_brick(
-                        &brick,
-                        &AttributeKind::Gsd {
-                            freq_hz: (gsd_freq_hz - 2.0).max(5.0),
-                            cycles: 3.0,
-                            phase_deg: 0.0,
-                            mode: GsdMode::Correlation,
-                            max_filter_len: 0.5,
-                        },
-                        dt_ms,
-                    )
-                    .0;
-                let gsd_hi = self
-                    .engine
-                    .compute_full_brick(
-                        &brick,
-                        &AttributeKind::Gsd {
-                            freq_hz: (gsd_freq_hz + 2.0).min(120.0),
-                            cycles: 3.0,
-                            phase_deg: 0.0,
-                            mode: GsdMode::Correlation,
-                            max_filter_len: 0.5,
-                        },
-                        dt_ms,
-                    )
-                    .0;
-                let m_gsd = extract_horizon_attribute(&gsd_c, &h, HorizonAttrMode::Amplitude);
-                let m_gsd_lo = extract_horizon_attribute(&gsd_lo, &h, HorizonAttrMode::Amplitude);
-                let m_gsd_hi = extract_horizon_attribute(&gsd_hi, &h, HorizonAttrMode::Amplitude);
+                let [gsd_lo, gsd_mid, gsd_hi] = seis_attrib::compute_gsd_rgb_fused_bricks(
+                    &recon.brick,
+                    dt_ms,
+                    [
+                        (gsd_freq_hz - 2.0).max(5.0),
+                        gsd_freq_hz,
+                        (gsd_freq_hz + 2.0).min(120.0),
+                    ],
+                    3.0,
+                    0.0,
+                    GsdMode::Correlation,
+                    0.5,
+                );
+                let m_gsd_lo =
+                    extract_horizon_attribute(&gsd_lo, &eval_h, HorizonAttrMode::Amplitude);
+                let m_gsd =
+                    extract_horizon_attribute(&gsd_mid, &eval_h, HorizonAttrMode::Amplitude);
+                let m_gsd_hi =
+                    extract_horizon_attribute(&gsd_hi, &eval_h, HorizonAttrMode::Amplitude);
+                drop((gsd_lo, gsd_mid, gsd_hi));
 
                 let sim_brick = self
                     .engine
                     .compute_full_brick(
-                        &brick,
+                        &recon.brick,
                         &AttributeKind::Similarity {
                             il_stepout: 1,
                             xl_stepout: 1,
@@ -2090,7 +2117,8 @@ impl<'a> DomainViewMut<'a> {
                         dt_ms,
                     )
                     .0;
-                let m_sim = extract_horizon_attribute(&sim_brick, &h, HorizonAttrMode::Amplitude);
+                let m_sim = extract_horizon_attribute(&sim_brick, &eval_h, HorizonAttrMode::Amplitude);
+                drop(sim_brick);
 
                 let stability = verify_slice_parameter_stability(
                     format!("GSD {gsd_freq_hz:.0} Hz ±2 Hz"),
@@ -4971,19 +4999,60 @@ impl<'a> DomainViewMut<'a> {
             } => {
                 let raw_store = self.volumes.primary_raw().store.clone();
                 let survey = raw_store.survey().clone();
-                let raw_brick = raw_store.read_brick(TrcKeyZSampling::full(&survey));
-                let coh_brick = self
-                    .volumes
-                    .entries()
-                    .iter()
-                    .find(|e| e.meta.role == VolumeRole::StructureCoherence)
-                    .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)));
-                let dip_brick = self
-                    .volumes
-                    .entries()
-                    .iter()
-                    .find(|e| e.meta.role == VolumeRole::DipMagnitude)
-                    .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)));
+                let ctx_dummy = seis_ops::ExecContext::default();
+                let recon = seis_runtime::read_recon_volume(
+                    raw_store.as_ref(),
+                    &survey,
+                    4_200_000,
+                    &ctx_dummy,
+                )
+                .map_err(|e| e.to_string())?;
+                let strides = recon.strides;
+                let reuse_full = strides == [1, 1, 1];
+                let coh_brick = if reuse_full {
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::StructureCoherence)
+                        .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)))
+                } else {
+                    None
+                };
+                let dip_brick = if reuse_full {
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::DipMagnitude)
+                        .map(|e| e.store.read_brick(TrcKeyZSampling::full(&survey)))
+                } else {
+                    None
+                };
+                let lift_pair = |gb: &mut seis_interp::Geobody3D, st: &mut seis_interp::GeologicalStructure| {
+                    if reuse_full {
+                        return;
+                    }
+                    let lim = [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ];
+                    for k in 0..3 {
+                        gb.bbox_min[k] = (gb.bbox_min[k] * strides[k]).min(lim[k]);
+                        gb.bbox_max[k] =
+                            (gb.bbox_max[k] * strides[k] + strides[k].saturating_sub(1)).min(lim[k]);
+                        gb.centroid_grid[k] =
+                            (gb.centroid_grid[k] * strides[k] as f32).min(lim[k] as f32);
+                        st.roi_min[k] = (st.roi_min[k] * strides[k]).min(lim[k]);
+                        st.roi_max[k] =
+                            (st.roi_max[k] * strides[k] + strides[k].saturating_sub(1)).min(lim[k]);
+                        st.focus_grid[k] = (st.focus_grid[k] * strides[k]).min(lim[k]);
+                    }
+                    for v in &mut gb.voxels {
+                        v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
+                        v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
+                        v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
+                    }
+                };
 
                 let before = self.snapshot();
                 let m = mode.trim().to_ascii_lowercase();
@@ -4995,16 +5064,17 @@ impl<'a> DomainViewMut<'a> {
                     let gb_start = self.geobodies.len();
                     let st_start = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
                     let salts = detect_salt_diapirs(
-                        &raw_brick,
+                        &recon.brick,
                         coh_brick.as_ref(),
                         dip_brick.as_ref(),
-                        &survey,
+                        &recon.survey,
                         min_voxels.unwrap_or(40),
                         max_bodies.unwrap_or(3),
                         gb_start,
                         st_start,
                     );
-                    for (gb, st) in salts {
+                    for (mut gb, mut st) in salts {
+                        lift_pair(&mut gb, &mut st);
                         created.push(json!({
                             "structure_id": st.id,
                             "name": st.name,
@@ -5021,17 +5091,18 @@ impl<'a> DomainViewMut<'a> {
                     let gb_start = self.geobodies.len();
                     let st_start = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
                     let gas = detect_gas_dhi_anomalies(
-                        &raw_brick,
+                        &recon.brick,
                         None,
                         None,
-                        &survey,
+                        &recon.survey,
                         sigma.unwrap_or(2.2),
                         min_voxels.unwrap_or(18),
                         max_bodies.unwrap_or(4),
                         gb_start,
                         st_start,
                     );
-                    for (gb, st) in gas {
+                    for (mut gb, mut st) in gas {
+                        lift_pair(&mut gb, &mut st);
                         created.push(json!({
                             "structure_id": st.id,
                             "name": st.name,

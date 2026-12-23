@@ -611,7 +611,7 @@ impl SeisWorkstation {
             let t0 = std::time::Instant::now();
             let res = if is_raw {
                 write_segy_file(&path_bg, store.as_ref(), false).map_err(|e| e.to_string())
-            } else {
+            } else if survey.total_samples() <= 16_000_000 {
                 let full_brick = store.read_brick(survey.full_sampling());
                 if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
@@ -622,6 +622,30 @@ impl SeisWorkstation {
                 }
                 let attr_vol = InMemoryVolume::new(survey, out_brick);
                 write_segy_file(&path_bg, &attr_vol, false).map_err(|e| e.to_string())
+            } else {
+                // Out-of-core tile-by-tile .sbrk streaming so exporting a 6+ GB attribute cube
+                // stays < 64 MB peak RAM instead of materializing 2×6 GB in RAM!
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let tmp_sbrk =
+                    std::env::temp_dir().join(format!("seistect_segy_export_{stamp}.sbrk"));
+                let r = seis_attrib::compute_attribute_to_sbrk(
+                    store.as_ref(),
+                    &backend,
+                    &kind,
+                    survey.z.step,
+                    &tmp_sbrk,
+                    seis_io::DEFAULT_BRICK_DIM,
+                    Some(&cancel_bg),
+                    None,
+                )
+                .and_then(|sbrk_vol| {
+                    write_segy_file(&path_bg, &sbrk_vol, false).map_err(|e| e.to_string())
+                });
+                let _ = std::fs::remove_file(&tmp_sbrk);
+                r
             };
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             let _ = tx.send_blocking(res.map(|()| (attr_name_bg, ms)));

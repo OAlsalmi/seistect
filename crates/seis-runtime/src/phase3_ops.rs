@@ -857,23 +857,23 @@ impl Operator for AntTrackingOperator {
         let extract_faults = p.get_bool("extract_faults", true);
         let max_faults = p.get_usize("max_faults", 6).clamp(1, 20);
 
-        let survey = ws.survey.clone();
+        let full_survey = ws.survey.clone();
         let s1 = ctx.scope(0.0, 0.25, "Preparing discontinuity field for Ant Tracking");
-        let (brick, src_is_coh) = if req.inputs.contains_key("seismic") {
+        let (brick, eval_survey, recon_strides, src_is_coh) = if req.inputs.contains_key("seismic") {
             let v = resolve_vol(req, ws, "seismic", None)?;
-            (v.store.read_brick(TrcKeyZSampling::full(&survey)), invert)
+            let r = crate::extra_ops::read_recon_volume(v.store.as_ref(), &full_survey, 4_200_000, ctx)?;
+            (r.brick, r.survey, r.strides, invert)
         } else if let Some(coh) = ws.volume_by_role(VolumeRole::StructureCoherence) {
-            (
-                coh.store.read_brick(TrcKeyZSampling::full(&survey)),
-                !coh.meta.name.to_ascii_lowercase().contains("likelihood")
-                    && !coh.meta.name.to_ascii_lowercase().contains("enhanced")
-                    && invert,
-            )
+            let r = crate::extra_ops::read_recon_volume(coh.store.as_ref(), &full_survey, 4_200_000, ctx)?;
+            let inv_flag = !coh.meta.name.to_ascii_lowercase().contains("likelihood")
+                && !coh.meta.name.to_ascii_lowercase().contains("enhanced")
+                && invert;
+            (r.brick, r.survey, r.strides, inv_flag)
         } else {
             let raw = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
-            let b = raw.store.read_brick(TrcKeyZSampling::full(&survey));
-            let dip = compute_structure_tensor_dip(&b, &DipConfig::default());
-            (dip.coherence, true)
+            let r = crate::extra_ops::read_recon_volume(raw.store.as_ref(), &full_survey, 4_200_000, ctx)?;
+            let dip = compute_structure_tensor_dip(&r.brick, &DipConfig::default());
+            (dip.coherence, r.survey, r.strides, true)
         };
         ctx.check_cancelled()?;
         s1.finish();
@@ -1044,7 +1044,7 @@ impl Operator for AntTrackingOperator {
             };
             let found = extract_fault_surfaces(
                 &inv_coh,
-                &survey,
+                &eval_survey,
                 &FaultExtractParams {
                     max_faults,
                     start_structure_id: ws.next_structure_id(),
@@ -1052,7 +1052,9 @@ impl Operator for AntTrackingOperator {
                 },
             );
             extracted_count = found.len();
-            for (f, st) in found {
+            for (mut f, mut st) in found {
+                crate::extra_ops::lift_fault_to_full(&mut f, recon_strides, &full_survey);
+                crate::extra_ops::lift_structure_to_full(&mut st, recon_strides, &full_survey);
                 delta.upsert_faults.push(f);
                 delta.upsert_structures.push(st);
             }
@@ -1062,22 +1064,24 @@ impl Operator for AntTrackingOperator {
             .output_name
             .clone()
             .unwrap_or_else(|| "Ant Track Pheromone".to_string());
-        let (store, sbrk_path, storage_label) =
-            write_brick_to_storage(ant_brick, survey, &out_name, ctx)?;
+        if recon_strides == [1, 1, 1] {
+            let (store, sbrk_path, storage_label) =
+                write_brick_to_storage(ant_brick, full_survey, &out_name, ctx)?;
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: "ant_track".into(),
+                name: out_name.clone(),
+                role: VolumeRole::StructureCoherence,
+                storage_label,
+                provenance: format!("Ant Tracking ({accepted_tracks} tracks, {extracted_count} faults)"),
+                store,
+                sbrk_path,
+                default_colormap: ColormapPreset::Turbo,
+                symmetric: false,
+            });
+        }
         s3.finish();
 
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        delta.upsert_volumes.push(DeltaVolumeOutput {
-            port_key: "ant_track".into(),
-            name: out_name.clone(),
-            role: VolumeRole::StructureCoherence,
-            storage_label,
-            provenance: format!("Ant Tracking ({accepted_tracks} tracks, {extracted_count} faults)"),
-            store,
-            sbrk_path,
-            default_colormap: ColormapPreset::Turbo,
-            symmetric: false,
-        });
         delta.elapsed_ms = ms;
         delta.provenance_summary = format!(
             "Ant Tracking: {accepted_tracks} planar tracks, {extracted_count} fault surface(s) ({ms:.0} ms)"

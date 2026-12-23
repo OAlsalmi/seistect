@@ -472,7 +472,8 @@ impl Operator for TrackHorizonOperator {
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?
             .store
             .clone();
-        let brick = store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = crate::extra_ops::read_recon_volume(store.as_ref(), &ws.survey, 12_000_000, ctx)?;
+        let strides = recon.strides;
         ctx.check_cancelled()?;
         load_scope.finish();
 
@@ -482,25 +483,67 @@ impl Operator for TrackHorizonOperator {
             min_correlation: min_corr,
             ..Default::default()
         };
-        let snapped = HorizonTracker::snap_seed(&brick, seed_il, seed_xl, seed_z, &cfg);
-        let mut hor = ws
-            .horizon_by_name(&name)
-            .cloned()
-            .unwrap_or_else(|| {
+        let r_seed_il = (seed_il / strides[0]).min(recon.survey.n_il().saturating_sub(1));
+        let r_seed_xl = (seed_xl / strides[1]).min(recon.survey.n_xl().saturating_sub(1));
+        let r_seed_z = (seed_z / strides[2] as f32).clamp(0.0, recon.survey.n_z().saturating_sub(1) as f32);
+        let snapped_r = HorizonTracker::snap_seed(&recon.brick, r_seed_il, r_seed_xl, r_seed_z, &cfg);
+        let snapped = (snapped_r * strides[2] as f32).clamp(0.0, ws.survey.n_z().saturating_sub(1) as f32);
+
+        let mut eval_hor = if strides == [1, 1, 1] {
+            ws.horizon_by_name(&name).cloned().unwrap_or_else(|| {
                 Horizon3D::new(&name, ws.survey.n_il(), ws.survey.n_xl(), [0.22, 0.85, 0.62, 1.0])
-            });
-        hor.seeds.push(SeedPoint {
-            il_idx: seed_il,
-            xl_idx: seed_xl,
-            z_idx: snapped,
+            })
+        } else {
+            ws.horizon_by_name(&name)
+                .map(|h| crate::extra_ops::downsample_horizon_to_recon(h, strides, &recon.survey))
+                .unwrap_or_else(|| {
+                    Horizon3D::new(
+                        &name,
+                        recon.survey.n_il(),
+                        recon.survey.n_xl(),
+                        [0.22, 0.85, 0.62, 1.0],
+                    )
+                })
+        };
+        eval_hor.seeds.push(SeedPoint {
+            il_idx: r_seed_il,
+            xl_idx: r_seed_xl,
+            z_idx: snapped_r,
         });
+        let eval_faults: Vec<seis_interp::FaultSurface> = if strides == [1, 1, 1] {
+            ws.faults.clone()
+        } else {
+            ws.faults
+                .iter()
+                .map(|f| {
+                    let mut fc = f.clone();
+                    for st in &mut fc.sticks {
+                        for pt in &mut st.points {
+                            pt[0] /= strides[0] as f32;
+                            pt[1] /= strides[1] as f32;
+                            pt[2] /= strides[2] as f32;
+                        }
+                    }
+                    fc
+                })
+                .collect()
+        };
         let tracked =
-            HorizonTracker::track_from_seeds_with_faults(&brick, &mut hor, &ws.faults, &cfg);
+            HorizonTracker::track_from_seeds_with_faults(&recon.brick, &mut eval_hor, &eval_faults, &cfg);
         ctx.check_cancelled()?;
         track_scope.finish();
 
         let qc_scope = ctx.scope(0.9, 1.0, format!("Verifying {name} oracle"));
-        let oracle = verify_horizon_oracle(&hor, &brick, &ws.survey, &ws.wells, &ws.horizons);
+        let eval_others: Vec<Horizon3D> = if strides == [1, 1, 1] {
+            ws.horizons.clone()
+        } else {
+            ws.horizons
+                .iter()
+                .map(|h| crate::extra_ops::downsample_horizon_to_recon(h, strides, &recon.survey))
+                .collect()
+        };
+        let oracle = verify_horizon_oracle(&eval_hor, &recon.brick, &recon.survey, &ws.wells, &eval_others);
+        let hor = crate::extra_ops::lift_horizon_to_full(eval_hor, strides, &ws.survey);
         qc_scope.finish();
 
         let pick_count = hor.pick_count();
@@ -1778,12 +1821,57 @@ impl Operator for DiscoveryScanOperator {
             .primary_raw_volume()
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
         let load_scope = ctx.scope(0.0, 0.35, "Loading seismic for Discovery Scan");
-        let brick = primary.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = crate::extra_ops::read_recon_volume(primary.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
+        let strides = recon.strides;
         ctx.check_cancelled()?;
         load_scope.finish();
 
         let scan_scope = ctx.scope(0.35, 1.0, "Running Autonomous Discovery Scan");
-        let scan = run_autonomous_discovery_scan(&brick, &ws.survey, &ws.horizons, &ws.wells);
+        let eval_horizons: Vec<Horizon3D> = if strides == [1, 1, 1] {
+            ws.horizons.clone()
+        } else {
+            ws.horizons
+                .iter()
+                .map(|h| crate::extra_ops::downsample_horizon_to_recon(h, strides, &recon.survey))
+                .collect()
+        };
+        let eval_wells: Vec<seis_interp::WellBore> = if strides == [1, 1, 1] {
+            ws.wells.clone()
+        } else {
+            ws.wells
+                .iter()
+                .map(|w| {
+                    let mut wc = w.clone();
+                    for pt in &mut wc.trajectory {
+                        pt[0] /= strides[0] as f32;
+                        pt[1] /= strides[1] as f32;
+                        pt[2] /= strides[2] as f32;
+                    }
+                    wc
+                })
+                .collect()
+        };
+        let mut scan = run_autonomous_discovery_scan(
+            &recon.brick,
+            &recon.survey,
+            &eval_horizons,
+            &eval_wells,
+        );
+        if strides != [1, 1, 1] {
+            let lim = [
+                ws.survey.n_il().saturating_sub(1),
+                ws.survey.n_xl().saturating_sub(1),
+                ws.survey.n_z().saturating_sub(1),
+            ];
+            for gb in &mut scan.geobodies {
+                crate::extra_ops::lift_geobody_to_full(gb, strides, &ws.survey);
+            }
+            for hyp in &mut scan.hypotheses {
+                for k in 0..3 {
+                    hyp.focus_grid[k] = (hyp.focus_grid[k] * strides[k]).min(lim[k]);
+                }
+            }
+        }
         ctx.check_cancelled()?;
         scan_scope.finish();
 

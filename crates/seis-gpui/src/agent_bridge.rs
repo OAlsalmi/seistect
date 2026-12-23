@@ -8,15 +8,27 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use seis_agent::{
-    AgentCommand, DomainViewMut, LiveBridgeListener, LiveBridgeRequest, LiveBridgeResponse,
-    LiveBridgeShutdown, LoopbackHttpMcpServer, MutationFlags, ProvenanceEntry,
+    AgentCommand, CartographicMapStyle, DomainViewMut, LiveBridgeListener, LiveBridgeRequest,
+    LiveBridgeResponse, LiveBridgeShutdown, LoopbackHttpMcpServer, MutationFlags, ProvenanceEntry,
     build_operator_request_from_json, catalog_entry_to_json, default_socket_path,
-    parse_backend_kind, parse_op_category, render_section_probe_png, serve_connection,
+    parse_backend_kind, parse_op_category, render_cartographic_surface_map_png,
+    render_crossplot_probe_png, render_section_probe_annotated_png, render_section_probe_png,
+    render_well_composite_probe_png, serve_connection,
 };
-use seis_attrib::{AttributeKind, GsdMode, tuning_thickness_ms};
+use seis_attrib::{
+    AttributeKind, ComputeBackend, GsdMode, RustCpuBackend, compute_gsd_rgb_fused_bricks,
+    tuning_thickness_ms,
+};
 use seis_core::{ColormapPreset, SliceAxis, TrcKeyZSampling};
-use seis_interp::{extract_horizon_rgb_probe, extract_stratal_rgb_probe};
-use seis_io::{SharedVolume, VolumeId};
+use seis_interp::{
+    DhiDetectContext, Horizon3D, HorizonAttrMode, HorizonTracker, InterpGridRegion, SeedPoint,
+    TrackEvent, TrackerConfig, compute_isopach, detect_gas_dhi_anomalies_gated,
+    detect_salt_diapirs, evaluate_attribute_qc_stop_gate, extract_horizon_attribute,
+    extract_horizon_azimuth_map, extract_horizon_curvature_map, extract_horizon_dip_map,
+    extract_horizon_rgb_probe, extract_horizon_structure_map, extract_stratal_rgb_probe,
+    verify_slice_parameter_stability,
+};
+use seis_io::{SharedVolume, VolumeId, VolumeRole};
 use seis_render::VolumeOpacityMode;
 use serde_json::json;
 
@@ -1004,8 +1016,15 @@ impl SeisWorkstation {
                     Some((req_id, call.reply_tx)),
                     move |ctx| {
                         let t_bg = Instant::now();
-                        let s0 = ctx.scope(0.0, 0.15, "Loading volume for GSD RGB Probe");
-                        let brick = store.read_brick(TrcKeyZSampling::full(&survey));
+                        let s0 = ctx.scope(0.0, 0.20, "Streaming volume for GSD RGB Probe");
+                        // Preserve 100% native vertical Z Nyquist while capping RAM to ~12 MB even on 6+ GB cubes
+                        let recon = seis_runtime::read_recon_volume_full_z(
+                            store.as_ref(),
+                            &survey,
+                            3_000_000,
+                            ctx,
+                        )?;
+                        let _ = &backend;
                         ctx.check_cancelled()?;
                         s0.finish();
 
@@ -1014,36 +1033,46 @@ impl SeisWorkstation {
                         } else {
                             GsdMode::Convolution
                         };
-                        let dt_ms = survey.z.step.max(1.0);
-                        let run_band = |freq_hz: f32| {
-                            backend.compute_brick(
-                                &brick,
-                                &AttributeKind::Gsd {
-                                    freq_hz,
-                                    cycles: cycles_c,
-                                    phase_deg: phase_c,
-                                    mode,
-                                    max_filter_len: 0.5,
-                                },
-                                dt_ms,
-                            )
-                        };
-                        let s1 = ctx.scope(0.15, 0.40, format!("GSD Red {:.0} Hz", freqs[0]));
-                        let low_band = run_band(freqs[0]);
+                        let dt_ms = recon.survey.z.step.max(1.0);
+                        let s1 = ctx.scope(
+                            0.20,
+                            0.88,
+                            format!(
+                                "Fused FFT GSD RGB ({:.0}/{:.0}/{:.0} Hz)",
+                                freqs[0], freqs[1], freqs[2]
+                            ),
+                        );
+                        let [low_band, mid_band, high_band] = compute_gsd_rgb_fused_bricks(
+                            &recon.brick,
+                            dt_ms,
+                            freqs,
+                            cycles_c,
+                            phase_c,
+                            mode,
+                            0.5,
+                        );
                         ctx.check_cancelled()?;
                         s1.finish();
 
-                        let s2 = ctx.scope(0.40, 0.65, format!("GSD Green {:.0} Hz", freqs[1]));
-                        let mid_band = run_band(freqs[1]);
-                        ctx.check_cancelled()?;
-                        s2.finish();
-
-                        let s3 = ctx.scope(0.65, 0.90, format!("GSD Blue {:.0} Hz", freqs[2]));
-                        let high_band = run_band(freqs[2]);
-                        ctx.check_cancelled()?;
-                        s3.finish();
-
-                        let s4 = ctx.scope(0.90, 1.0, "Summarizing RGB Probe");
+                        let s4 = ctx.scope(0.88, 1.0, "Summarizing RGB Probe");
+                        let ds_hor = |h: &Horizon3D| -> Horizon3D {
+                            if recon.strides == [1, 1, 1] {
+                                return h.clone();
+                            }
+                            let r_il = recon.survey.n_il();
+                            let r_xl = recon.survey.n_xl();
+                            let mut dh = Horizon3D::new(h.name.clone(), r_il, r_xl, h.color);
+                            for ri in 0..r_il {
+                                let si = (ri * recon.strides[0]).min(h.n_il.saturating_sub(1));
+                                for rx in 0..r_xl {
+                                    let sx = (rx * recon.strides[1]).min(h.n_xl.saturating_sub(1));
+                                    if let Some(z) = h.get(si, sx) {
+                                        dh.set(ri, rx, z / recon.strides[2] as f32);
+                                    }
+                                }
+                            }
+                            dh
+                        };
                         let mean_of = |vals: &[f32]| -> f32 {
                             let mut sum = 0.0f64;
                             let mut cnt = 0usize;
@@ -1057,13 +1086,15 @@ impl SeisWorkstation {
                         };
 
                         let probe_json = if let Some(ref top) = top_hor {
+                            let top_r = ds_hor(top);
                             let probe = if let Some(ref base) = base_hor {
+                                let base_r = ds_hor(base);
                                 extract_stratal_rgb_probe(
                                     &low_band,
                                     &mid_band,
                                     &high_band,
-                                    top,
-                                    base,
+                                    &top_r,
+                                    &base_r,
                                     stratal_alpha_c,
                                     half_window_c,
                                     freqs,
@@ -1073,7 +1104,7 @@ impl SeisWorkstation {
                                     &low_band,
                                     &mid_band,
                                     &high_band,
-                                    top,
+                                    &top_r,
                                     half_window_c,
                                     freqs,
                                 )
@@ -1677,6 +1708,1200 @@ impl SeisWorkstation {
                     self.agent_activity = None;
                     self.push_toast(ToastLevel::Error, format!("Verify framework rejected: {err}"));
                 }
+                cx.notify();
+                return;
+            }
+            AgentCommand::DetectSaltAndDhi {
+                mode,
+                sigma,
+                min_voxels,
+                max_bodies,
+            } => {
+                let m = mode.trim().to_ascii_lowercase();
+                let want_salt = m == "salt" || m == "both" || m == "all";
+                let want_gas = m == "gas" || m == "dhi" || m == "both" || m == "all";
+                let raw_store = self.volumes.primary_raw().store.clone();
+                let survey = raw_store.survey().clone();
+                let coh_store = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::StructureCoherence)
+                    .map(|e| e.store.clone());
+                let dip_mag_store = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::DipMagnitude)
+                    .map(|e| e.store.clone());
+                let dip_il_store = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::DipInline)
+                    .map(|e| e.store.clone());
+                let dip_xl_store = self
+                    .volumes
+                    .entries()
+                    .iter()
+                    .find(|e| e.meta.role == VolumeRole::DipCrossline)
+                    .map(|e| e.store.clone());
+                let closures: Vec<seis_interp::Polygon3D> = self
+                    .polygons
+                    .iter()
+                    .filter(|p| p.category.eq_ignore_ascii_case("Closure"))
+                    .cloned()
+                    .collect();
+                let next_gb0 = self.geobodies.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+                let next_st0 = self.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let sigma_v = sigma.unwrap_or(2.2);
+                let min_vox_salt = min_voxels.unwrap_or(40);
+                let min_vox_gas = min_voxels.unwrap_or(18);
+                let max_b_salt = max_bodies.unwrap_or(3);
+                let max_b_gas = max_bodies.unwrap_or(4);
+                let full_roi = (
+                    [0, 0, 0],
+                    [
+                        survey.n_il().saturating_sub(1),
+                        survey.n_xl().saturating_sub(1),
+                        survey.n_z().saturating_sub(1),
+                    ],
+                );
+                self.set_agent_canvas_activity(
+                    "detect_salt_and_dhi",
+                    format!("{actor} · Scanning Salt & Gas DHI anomalies…"),
+                    None,
+                    Some(full_roi),
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "detect_salt_and_dhi".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.detect.salt_and_dhi"),
+                    format!("[{actor}] Salt & DHI Detection ({mode})"),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let t_bg = Instant::now();
+                        let s0 = ctx.scope(0.0, 0.25, "Streaming volume for Salt & DHI scan");
+                        let recon = seis_runtime::read_recon_volume(
+                            raw_store.as_ref(),
+                            &survey,
+                            4_200_000,
+                            ctx,
+                        )?;
+                        let strides = recon.strides;
+                        let reuse_full = strides == [1, 1, 1];
+                        let coh_b = if reuse_full {
+                            coh_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&survey)))
+                        } else {
+                            None
+                        };
+                        let dip_mag_b = if reuse_full {
+                            dip_mag_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&survey)))
+                        } else {
+                            None
+                        };
+                        let dip_il_b = if reuse_full {
+                            dip_il_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&survey)))
+                        } else {
+                            None
+                        };
+                        let dip_xl_b = if reuse_full {
+                            dip_xl_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&survey)))
+                        } else {
+                            None
+                        };
+                        ctx.check_cancelled()?;
+                        s0.finish();
+
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.detect.salt_and_dhi"),
+                            "Salt & DHI Detection",
+                            seis_ops::SafetyTier::InterpretationEdit,
+                        );
+                        let mut created = Vec::new();
+                        let mut next_gb = next_gb0;
+                        let mut next_st = next_st0;
+
+                        let lift_gb_st =
+                            |gb: &mut seis_interp::Geobody3D, st: &mut seis_interp::GeologicalStructure| {
+                                if strides == [1, 1, 1] {
+                                    return;
+                                }
+                                let lim = [
+                                    survey.n_il().saturating_sub(1),
+                                    survey.n_xl().saturating_sub(1),
+                                    survey.n_z().saturating_sub(1),
+                                ];
+                                for k in 0..3 {
+                                    gb.bbox_min[k] = (gb.bbox_min[k] * strides[k]).min(lim[k]);
+                                    gb.bbox_max[k] =
+                                        (gb.bbox_max[k] * strides[k] + strides[k].saturating_sub(1))
+                                            .min(lim[k]);
+                                    gb.centroid_grid[k] =
+                                        (gb.centroid_grid[k] * strides[k] as f32).min(lim[k] as f32);
+                                    st.roi_min[k] = (st.roi_min[k] * strides[k]).min(lim[k]);
+                                    st.roi_max[k] =
+                                        (st.roi_max[k] * strides[k] + strides[k].saturating_sub(1))
+                                            .min(lim[k]);
+                                    st.focus_grid[k] = (st.focus_grid[k] * strides[k]).min(lim[k]);
+                                }
+                                for v in &mut gb.voxels {
+                                    v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
+                                    v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
+                                    v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
+                                }
+                            };
+
+                        if want_salt {
+                            let s1 = ctx.scope(0.25, 0.60, "Detecting salt diapirs");
+                            let salts = detect_salt_diapirs(
+                                &recon.brick,
+                                coh_b.as_ref(),
+                                dip_mag_b.as_ref(),
+                                &recon.survey,
+                                min_vox_salt,
+                                max_b_salt,
+                                next_gb,
+                                next_st,
+                            );
+                            next_gb += salts.len();
+                            next_st += salts.len();
+                            for (mut gb, mut st) in salts {
+                                lift_gb_st(&mut gb, &mut st);
+                                created.push(json!({
+                                    "structure_id": st.id,
+                                    "name": st.name,
+                                    "kind": st.kind,
+                                    "confidence": st.confidence,
+                                    "focus_grid": st.focus_grid,
+                                    "summary": st.summary,
+                                }));
+                                delta.upsert_geobodies.push(gb);
+                                delta.upsert_structures.push(st);
+                            }
+                            ctx.check_cancelled()?;
+                            s1.finish();
+                        }
+                        if want_gas {
+                            let s2 = ctx.scope(0.60, 1.0, "Detecting gas bright-spot DHIs");
+                            let dhi_ctx = DhiDetectContext {
+                                dip_il: dip_il_b.as_ref(),
+                                dip_xl: dip_xl_b.as_ref(),
+                                closures: if reuse_full { &closures } else { &[] },
+                                include_hard_lithology: false,
+                            };
+                            let gas = detect_gas_dhi_anomalies_gated(
+                                &recon.brick,
+                                None,
+                                None,
+                                &dhi_ctx,
+                                &recon.survey,
+                                sigma_v,
+                                min_vox_gas,
+                                max_b_gas,
+                                next_gb,
+                                next_st,
+                            );
+                            for (mut gb, mut st) in gas {
+                                lift_gb_st(&mut gb, &mut st);
+                                created.push(json!({
+                                    "structure_id": st.id,
+                                    "name": st.name,
+                                    "kind": st.kind,
+                                    "confidence": st.confidence,
+                                    "focus_grid": st.focus_grid,
+                                    "summary": st.summary,
+                                }));
+                                delta.upsert_geobodies.push(gb);
+                                delta.upsert_structures.push(st);
+                            }
+                            ctx.check_cancelled()?;
+                            s2.finish();
+                        }
+
+                        let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                        let n = created.len();
+                        delta.elapsed_ms = ms;
+                        delta.provenance_summary =
+                            format!("Detected {n} salt/DHI structure(s) ({ms:.0} ms)");
+                        delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+                        delta.ui_hints.reveal_new_interp_objects = n > 0;
+                        delta.report_json = json!({
+                            "execution_mode": "live_desktop",
+                            "detected_count": n,
+                            "structures": created,
+                            "recon_strides": strides,
+                            "elapsed_ms": ms,
+                        });
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::SeismicStructureScan {
+                volume_id,
+                structure_kind,
+                mode,
+                sigma,
+                min_voxels,
+                max_bodies,
+                polygon_name,
+                ..
+            } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert(
+                    "structure_kind",
+                    seis_ops::ParamValue::String(structure_kind.clone()),
+                );
+                params.insert("mode", seis_ops::ParamValue::Enum(mode.clone()));
+                if let Some(sg) = *sigma {
+                    params.insert("sigma", seis_ops::ParamValue::Float(sg));
+                }
+                if let Some(mv) = *min_voxels {
+                    params.insert("min_voxels", seis_ops::ParamValue::Int(mv as i64));
+                }
+                if let Some(mb) = *max_bodies {
+                    params.insert("max_bodies", seis_ops::ParamValue::Int(mb as i64));
+                }
+                let mut req = seis_runtime::OperatorRequest::new("seis.detect.structure_scan")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                if let Some(vid) = *volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                if let Some(pname) = polygon_name {
+                    req = req.with_input(
+                        "polygon",
+                        seis_runtime::InputBinding::Polygon {
+                            name: pname.clone(),
+                        },
+                    );
+                }
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "seismic_structure_scan".into(),
+                };
+                self.set_agent_canvas_activity(
+                    "seismic_structure_scan",
+                    format!("{actor} · Scanning {structure_kind} structures…"),
+                    None,
+                    None,
+                    true,
+                );
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Structure Scan ({structure_kind})")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("Structure scan rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::ExtractGeobodies {
+                volume_id,
+                threshold_sigma,
+                min_voxels,
+                max_bodies,
+            } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert("threshold", seis_ops::ParamValue::Float(*threshold_sigma));
+                params.insert("min_voxels", seis_ops::ParamValue::Int(*min_voxels as i64));
+                params.insert("max_bodies", seis_ops::ParamValue::Int(*max_bodies as i64));
+                let mut req = seis_runtime::OperatorRequest::new("seis.detect.extract_geobodies")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                if let Some(vid) = *volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "extract_geobodies".into(),
+                };
+                self.set_agent_canvas_activity(
+                    "extract_geobodies",
+                    format!("{actor} · Extracting 3D geobodies…"),
+                    None,
+                    None,
+                    true,
+                );
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Extract 3D Geobodies")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("Extract geobodies rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::VerifyHorizonOracle { horizon_name } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert(
+                    "horizon_name",
+                    seis_ops::ParamValue::String(horizon_name.clone()),
+                );
+                let req = seis_runtime::OperatorRequest::new("seis.qc.verify_horizon")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "verify_horizon".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Horizon QC ({horizon_name})")),
+                    cx,
+                ) {
+                    self.push_toast(ToastLevel::Error, format!("Verify horizon rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::VerifyWellTieOracle {
+                well_name,
+                wavelet_hz,
+            } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert("well_name", seis_ops::ParamValue::String(well_name.clone()));
+                params.insert("wavelet_hz", seis_ops::ParamValue::Float(*wavelet_hz));
+                let req = seis_runtime::OperatorRequest::new("seis.qc.verify_well_tie")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "verify_well_tie".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Well-Tie QC ({well_name})")),
+                    cx,
+                ) {
+                    self.push_toast(ToastLevel::Error, format!("Verify well tie rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::ExtractHorizonAttribute {
+                horizon_name,
+                mode,
+                half_window,
+            } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert(
+                    "horizon_name",
+                    seis_ops::ParamValue::String(horizon_name.clone()),
+                );
+                params.insert("mode", seis_ops::ParamValue::Enum(mode.clone()));
+                params.insert("half_window", seis_ops::ParamValue::Int(*half_window as i64));
+                let req = seis_runtime::OperatorRequest::new("seis.surface.horizon_attribute")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "extract_horizon_attribute".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Horizon Attribute ({horizon_name})")),
+                    cx,
+                ) {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("Horizon attribute rejected: {err}"),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::RunFrequencyForwardModel {
+                well_name,
+                freq_min_hz,
+                freq_max_hz,
+                step_hz,
+            } => {
+                let mut params = seis_ops::ParamMap::new();
+                params.insert("well_name", seis_ops::ParamValue::String(well_name.clone()));
+                params.insert("freq_min_hz", seis_ops::ParamValue::Float(*freq_min_hz));
+                params.insert("freq_max_hz", seis_ops::ParamValue::Float(*freq_max_hz));
+                params.insert("step_hz", seis_ops::ParamValue::Float(*step_hz));
+                let req = seis_runtime::OperatorRequest::new("seis.qc.frequency_sweep")
+                    .with_params(params)
+                    .with_backend_policy(self.op_backend_policy);
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "run_frequency_forward_model".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Frequency Forward Model ({well_name})")),
+                    cx,
+                ) {
+                    self.push_toast(ToastLevel::Error, format!("Forward model rejected: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::CheckAttributeQcGate {
+                horizon_name,
+                corr_threshold,
+                gsd_freq_hz,
+            } => {
+                let Some(hor) = self
+                    .horizons
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(horizon_name))
+                    .cloned()
+                else {
+                    let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                        req_id,
+                        format!("Horizon '{horizon_name}' not found"),
+                    ));
+                    return;
+                };
+                let store = self.volumes.active().store.clone();
+                let survey = store.survey().clone();
+                let corr_thr = *corr_threshold;
+                let gsd_hz = *gsd_freq_hz;
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "check_attribute_qc_gate".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.qc.attribute_stop_gate"),
+                    format!("[{actor}] Attribute QC Gate ({})", hor.name),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let t_bg = Instant::now();
+                        let s0 = ctx.scope(0.0, 0.20, "Streaming volume for Attribute QC Gate");
+                        let recon = seis_runtime::read_recon_volume_full_z(
+                            store.as_ref(),
+                            &survey,
+                            2_500_000,
+                            ctx,
+                        )?;
+                        let dt_ms = recon.survey.z.step.max(1.0);
+                        let eval_h = if recon.strides == [1, 1, 1] {
+                            hor.clone()
+                        } else {
+                            let r_il = recon.survey.n_il();
+                            let r_xl = recon.survey.n_xl();
+                            let mut dh = Horizon3D::new(hor.name.clone(), r_il, r_xl, hor.color);
+                            for ri in 0..r_il {
+                                let si = (ri * recon.strides[0]).min(hor.n_il.saturating_sub(1));
+                                for rx in 0..r_xl {
+                                    let sx = (rx * recon.strides[1]).min(hor.n_xl.saturating_sub(1));
+                                    if let Some(z) = hor.get(si, sx) {
+                                        dh.set(ri, rx, z / recon.strides[2] as f32);
+                                    }
+                                }
+                            }
+                            dh
+                        };
+                        ctx.check_cancelled()?;
+                        s0.finish();
+
+                        let s1 = ctx.scope(0.20, 0.55, "Extracting amplitude & envelope suite");
+                        let m_rms = extract_horizon_attribute(
+                            &recon.brick,
+                            &eval_h,
+                            HorizonAttrMode::RmsWindow { half_window: 3 },
+                        );
+                        let m_ri = extract_horizon_attribute(
+                            &recon.brick,
+                            &eval_h,
+                            HorizonAttrMode::ReflectionIntensity {
+                                half_window: 3,
+                                dt_ms_x10: (dt_ms * 10.0).round().clamp(1.0, 1000.0) as u16,
+                            },
+                        );
+                        let m_maxp = extract_horizon_attribute(
+                            &recon.brick,
+                            &eval_h,
+                            HorizonAttrMode::MaxPositive { half_window: 3 },
+                        );
+                        let m_minn = extract_horizon_attribute(
+                            &recon.brick,
+                            &eval_h,
+                            HorizonAttrMode::MinNegative { half_window: 3 },
+                        );
+                        let env_brick =
+                            RustCpuBackend.compute_brick(&recon.brick, &AttributeKind::Envelope, dt_ms);
+                        let m_env =
+                            extract_horizon_attribute(&env_brick, &eval_h, HorizonAttrMode::Amplitude);
+                        drop(env_brick);
+                        ctx.check_cancelled()?;
+                        s1.finish();
+
+                        let s2 = ctx.scope(0.55, 0.85, "Fused GSD stability & similarity QC");
+                        let [gsd_lo, gsd_mid, gsd_hi] = compute_gsd_rgb_fused_bricks(
+                            &recon.brick,
+                            dt_ms,
+                            [(gsd_hz - 2.0).max(5.0), gsd_hz, (gsd_hz + 2.0).min(120.0)],
+                            3.0,
+                            0.0,
+                            GsdMode::Correlation,
+                            0.5,
+                        );
+                        let m_gsd_lo =
+                            extract_horizon_attribute(&gsd_lo, &eval_h, HorizonAttrMode::Amplitude);
+                        let m_gsd =
+                            extract_horizon_attribute(&gsd_mid, &eval_h, HorizonAttrMode::Amplitude);
+                        let m_gsd_hi =
+                            extract_horizon_attribute(&gsd_hi, &eval_h, HorizonAttrMode::Amplitude);
+                        drop((gsd_lo, gsd_mid, gsd_hi));
+                        ctx.check_cancelled()?;
+
+                        let sim_brick = RustCpuBackend.compute_brick(
+                            &recon.brick,
+                            &AttributeKind::Similarity {
+                                il_stepout: 1,
+                                xl_stepout: 1,
+                                z_half_window: 4,
+                            },
+                            dt_ms,
+                        );
+                        let m_sim =
+                            extract_horizon_attribute(&sim_brick, &eval_h, HorizonAttrMode::Amplitude);
+                        drop(sim_brick);
+                        s2.finish();
+
+                        let stability = verify_slice_parameter_stability(
+                            format!("GSD {gsd_hz:.0} Hz ±2 Hz"),
+                            &m_gsd,
+                            &m_gsd_lo,
+                            &m_gsd_hi,
+                            0.70,
+                        );
+                        let rep = evaluate_attribute_qc_stop_gate(
+                            &[
+                                ("RMS", &m_rms),
+                                ("ReflectionIntensity", &m_ri),
+                                ("MaxPositive", &m_maxp),
+                                ("MinNegative", &m_minn),
+                                ("Envelope", &m_env),
+                                ("GSD", &m_gsd),
+                                ("Similarity", &m_sim),
+                            ],
+                            corr_thr,
+                            Some(stability),
+                        );
+                        let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.qc.attribute_stop_gate"),
+                            "Attribute QC Stop-Gate",
+                            seis_ops::SafetyTier::ReadOnly,
+                        );
+                        delta.elapsed_ms = ms;
+                        delta.provenance_summary = format!(
+                            "QC Stop-Gate on '{}': passed={}, retained {}/{} independent attrs ({ms:.0} ms)",
+                            hor.name,
+                            rep.passed,
+                            rep.retained_attributes.len(),
+                            rep.attribute_names.len()
+                        );
+                        delta.report_json = serde_json::to_value(rep).unwrap_or_else(|_| json!({}));
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::RenderVisualProbe {
+                kind,
+                index,
+                output_path,
+                volume_id,
+                horizon_name,
+                x_curve,
+                y_curve,
+            } => {
+                let entry = match *volume_id {
+                    Some(id) => match self.volumes.get(VolumeId(id)) {
+                        Some(e) => e.clone(),
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("VolumeId({id}) not found"),
+                            ));
+                            return;
+                        }
+                    },
+                    None => self.volumes.active().clone(),
+                };
+                let kind_c = kind.clone();
+                let idx_c = *index;
+                let out_path_c = PathBuf::from(output_path);
+                let h_name_c = horizon_name.clone();
+                let x_c = x_curve.clone();
+                let y_c = y_curve.clone();
+                let horizons_snap = self.horizons.clone();
+                let faults_snap = self.faults.clone();
+                let geobodies_snap = self.geobodies.clone();
+                let polygons_snap = self.polygons.clone();
+                let wells_snap = self.wells.clone();
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "render_visual_probe".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.qc.visual_probe"),
+                    format!("[{actor}] Visual Probe ({kind_c})"),
+                    seis_ops::JobClass::InteractiveFast,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let t_bg = Instant::now();
+                        let resolve_h = |name: Option<&str>| -> Result<&Horizon3D, seis_ops::OpError> {
+                            if let Some(n) = name {
+                                horizons_snap
+                                    .iter()
+                                    .find(|h| h.name.eq_ignore_ascii_case(n))
+                                    .ok_or_else(|| {
+                                        seis_ops::OpError::MissingInput(format!("Horizon '{n}' not found"))
+                                    })
+                            } else {
+                                horizons_snap
+                                    .iter()
+                                    .find(|h| h.visible && h.pick_count() > 0)
+                                    .or_else(|| horizons_snap.iter().find(|h| h.pick_count() > 0))
+                                    .ok_or_else(|| {
+                                        seis_ops::OpError::MissingInput(
+                                            "No interpreted horizon available for map probe".into(),
+                                        )
+                                    })
+                            }
+                        };
+                        let s = entry.store.survey();
+                        let map_err = |e: String| seis_ops::OpError::Validation(e);
+                        let meta = match kind_c.to_ascii_lowercase().as_str() {
+                            "inline" => render_section_probe_annotated_png(
+                                entry.store.as_ref(),
+                                SliceAxis::Inline,
+                                idx_c,
+                                &horizons_snap,
+                                &faults_snap,
+                                &geobodies_snap,
+                                &polygons_snap,
+                                &wells_snap,
+                                entry.meta.role.default_colormap(),
+                                entry.meta.role.is_symmetric(),
+                                None,
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            "crossline" => render_section_probe_annotated_png(
+                                entry.store.as_ref(),
+                                SliceAxis::Crossline,
+                                idx_c,
+                                &horizons_snap,
+                                &faults_snap,
+                                &geobodies_snap,
+                                &polygons_snap,
+                                &wells_snap,
+                                entry.meta.role.default_colormap(),
+                                entry.meta.role.is_symmetric(),
+                                None,
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            "zslice" => render_section_probe_annotated_png(
+                                entry.store.as_ref(),
+                                SliceAxis::ZSlice,
+                                idx_c,
+                                &horizons_snap,
+                                &faults_snap,
+                                &geobodies_snap,
+                                &polygons_snap,
+                                &wells_snap,
+                                entry.meta.role.default_colormap(),
+                                entry.meta.role.is_symmetric(),
+                                None,
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            "horizon_structure" | "structure" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let map = extract_horizon_structure_map(h, s);
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(h),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: ColormapPreset::Roma,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "horizon_dip" | "dip" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let map = extract_horizon_dip_map(h, s, 5.0);
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(h),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: ColormapPreset::Viridis,
+                                        light_contour_ink: true,
+                                        relief_strength: 0.50,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "horizon_azimuth" | "azimuth" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let map = extract_horizon_azimuth_map(h, s, 5.0);
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(h),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: ColormapPreset::Spectrum,
+                                        relief_strength: 0.45,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "horizon_curvature" | "curvature" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let map = extract_horizon_curvature_map(h, s, 5.0);
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(h),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: ColormapPreset::SeismicRwb,
+                                        relief_strength: 0.50,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "horizon_rms" | "horizon_amp" | "horizon_amplitude" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let is_amp = kind_c.eq_ignore_ascii_case("horizon_amp")
+                                    || kind_c.eq_ignore_ascii_case("horizon_amplitude");
+                                let mode = if is_amp {
+                                    HorizonAttrMode::Amplitude
+                                } else {
+                                    HorizonAttrMode::RmsWindow { half_window: 4 }
+                                };
+                                let map = seis_runtime::extract_horizon_attribute_streaming_store(
+                                    entry.store.as_ref(),
+                                    s,
+                                    h,
+                                    mode,
+                                    ctx,
+                                )?;
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(h),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: if is_amp {
+                                            ColormapPreset::SeismicRwb
+                                        } else {
+                                            ColormapPreset::Turbo
+                                        },
+                                        relief_strength: 0.52,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "isopach" => {
+                                if horizons_snap.len() < 2 {
+                                    return Err(seis_ops::OpError::MissingInput(
+                                        "Isopach probe requires at least 2 horizons".into(),
+                                    ));
+                                }
+                                let (map, _) =
+                                    compute_isopach(&horizons_snap[0], &horizons_snap[1], s);
+                                render_cartographic_surface_map_png(
+                                    &map,
+                                    s,
+                                    Some(&horizons_snap[0]),
+                                    &faults_snap,
+                                    &wells_snap,
+                                    &CartographicMapStyle {
+                                        colormap: ColormapPreset::Terrain,
+                                        relief_strength: 0.55,
+                                        ..CartographicMapStyle::default()
+                                    },
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?
+                            }
+                            "well_composite" => render_well_composite_probe_png(
+                                entry.store.as_ref(),
+                                &wells_snap,
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            "crossplot" => render_crossplot_probe_png(
+                                &wells_snap,
+                                x_c.as_deref().unwrap_or("GR"),
+                                y_c.as_deref().unwrap_or("RHOB"),
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            other => {
+                                return Err(seis_ops::OpError::InvalidParam {
+                                    key: "kind".into(),
+                                    message: format!("Unknown visual probe kind '{other}'"),
+                                });
+                            }
+                        };
+                        let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.qc.visual_probe"),
+                            "Visual Probe",
+                            seis_ops::SafetyTier::ReadOnly,
+                        );
+                        delta.elapsed_ms = ms;
+                        delta.provenance_summary =
+                            format!("Rendered {} probe -> {}", meta.kind, meta.path);
+                        delta.report_json =
+                            serde_json::to_value(&meta).unwrap_or_else(|_| json!({}));
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::InterpretGrid {
+                horizon_name,
+                mode,
+                volume_id,
+                il_min,
+                il_max,
+                xl_min,
+                xl_max,
+                z_min,
+                z_max,
+                il_step,
+                xl_step,
+                polygon_name,
+                seeds,
+                event,
+                min_correlation,
+                max_dip,
+                dip_guided,
+                snap_after_interpolate,
+                smooth_passes,
+                show_grid_box,
+            } => {
+                let entry = match *volume_id {
+                    Some(id) => match self.volumes.get(VolumeId(id)) {
+                        Some(e) => e.clone(),
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("VolumeId({id}) not found"),
+                            ));
+                            return;
+                        }
+                    },
+                    None => self.volumes.active().clone(),
+                };
+                let s = entry.store.survey().clone();
+                let poly_opt = polygon_name.as_deref().and_then(|pn| {
+                    self.polygons
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(pn))
+                        .cloned()
+                });
+                let base_region = poly_opt
+                    .as_ref()
+                    .and_then(|p| InterpGridRegion::from_polygon(p, &s, 8))
+                    .unwrap_or_else(|| InterpGridRegion::full_survey(&s));
+                let region = InterpGridRegion {
+                    il_min: il_min.unwrap_or(base_region.il_min),
+                    il_max: il_max.unwrap_or(base_region.il_max),
+                    xl_min: xl_min.unwrap_or(base_region.xl_min),
+                    xl_max: xl_max.unwrap_or(base_region.xl_max),
+                    z_min: z_min.unwrap_or(base_region.z_min),
+                    z_max: z_max.unwrap_or(base_region.z_max),
+                    il_step: il_step.unwrap_or(1).max(1),
+                    xl_step: xl_step.unwrap_or(1).max(1),
+                }
+                .clamped(s.n_il(), s.n_xl(), s.n_z());
+                self.interp_grid = region;
+                if let Some(sb) = *show_grid_box {
+                    self.show_interp_grid_box = sb;
+                }
+                let h_name_c = horizon_name.clone();
+                let mode_c = mode.clone();
+                let seeds_c = seeds.clone();
+                let event_c = event.clone();
+                let min_corr_c = min_correlation.unwrap_or(0.68).clamp(0.25, 0.99);
+                let max_dip_c = max_dip.unwrap_or(4).clamp(1, 16);
+                let dip_guided_c = dip_guided.unwrap_or(false);
+                let snap_after_c = snap_after_interpolate.unwrap_or(true);
+                let smooth_c = smooth_passes.unwrap_or(0);
+                let existing_hor = self
+                    .horizons
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(&h_name_c))
+                    .cloned();
+                let n_hors = self.horizons.len();
+                let faults_snap = self.faults.clone();
+                let dip_il_store = if dip_guided_c {
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::DipInline)
+                        .map(|e| e.store.clone())
+                } else {
+                    None
+                };
+                let dip_xl_store = if dip_guided_c {
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .find(|e| e.meta.role == VolumeRole::DipCrossline)
+                        .map(|e| e.store.clone())
+                } else {
+                    None
+                };
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "interpret_grid".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.interp.interpret_grid"),
+                    format!("[{actor}] Interpret Grid ({h_name_c})"),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let t_bg = Instant::now();
+                        let track_event = match event_c
+                            .as_deref()
+                            .unwrap_or("peak")
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "trough" | "negative" | "-" => TrackEvent::Trough,
+                            "zero_pos" | "zero_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+                            "zero_neg" | "zero_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+                            _ => TrackEvent::Peak,
+                        };
+                        let cfg = TrackerConfig {
+                            event: track_event,
+                            min_correlation: min_corr_c,
+                            max_dip_samples: max_dip_c,
+                            ..Default::default()
+                        };
+                        let recon = seis_runtime::read_recon_volume(
+                            entry.store.as_ref(),
+                            &s,
+                            12_000_000,
+                            ctx,
+                        )?;
+                        let strides = recon.strides;
+                        let reuse_full = strides == [1, 1, 1];
+                        let dip_pair = if dip_guided_c && reuse_full {
+                            let d_il = dip_il_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&s)));
+                            let d_xl = dip_xl_store
+                                .as_ref()
+                                .map(|st| st.read_brick(TrcKeyZSampling::full(&s)));
+                            d_il.zip(d_xl)
+                        } else {
+                            None
+                        };
+                        let cols: [[f32; 4]; 5] = [
+                            [1.0, 0.78, 0.22, 0.96],
+                            [0.35, 0.78, 1.0, 0.92],
+                            [0.34, 0.92, 0.62, 0.92],
+                            [0.98, 0.45, 0.72, 0.92],
+                            [0.78, 0.56, 1.0, 0.92],
+                        ];
+                        let mut hor = existing_hor.unwrap_or_else(|| {
+                            Horizon3D::new(h_name_c.clone(), s.n_il(), s.n_xl(), cols[n_hors % 5])
+                        });
+                        if let Some(ref seed_list) = seeds_c {
+                            for pt in seed_list {
+                                let si = (pt[0].round().max(0.0) as usize)
+                                    .min(s.n_il().saturating_sub(1));
+                                let sx = (pt[1].round().max(0.0) as usize)
+                                    .min(s.n_xl().saturating_sub(1));
+                                let sz = pt[2].clamp(0.0, s.n_z().saturating_sub(1) as f32);
+                                hor.seeds.push(SeedPoint {
+                                    il_idx: si,
+                                    xl_idx: sx,
+                                    z_idx: sz,
+                                });
+                            }
+                        }
+                        let mut eval_hor = if reuse_full {
+                            hor.clone()
+                        } else {
+                            let r_il = recon.survey.n_il();
+                            let r_xl = recon.survey.n_xl();
+                            let mut dh = Horizon3D::new(hor.name.clone(), r_il, r_xl, hor.color);
+                            for ri in 0..r_il {
+                                let si = (ri * strides[0]).min(hor.n_il.saturating_sub(1));
+                                for rx in 0..r_xl {
+                                    let sx = (rx * strides[1]).min(hor.n_xl.saturating_sub(1));
+                                    if let Some(z) = hor.get(si, sx) {
+                                        dh.set(ri, rx, z / strides[2] as f32);
+                                    }
+                                }
+                            }
+                            for sd in &hor.seeds {
+                                dh.seeds.push(SeedPoint {
+                                    il_idx: (sd.il_idx / strides[0]).min(r_il.saturating_sub(1)),
+                                    xl_idx: (sd.xl_idx / strides[1]).min(r_xl.saturating_sub(1)),
+                                    z_idx: sd.z_idx / strides[2] as f32,
+                                });
+                            }
+                            dh
+                        };
+                        let eval_reg = InterpGridRegion {
+                            il_min: region.il_min / strides[0],
+                            il_max: (region.il_max / strides[0])
+                                .min(recon.survey.n_il().saturating_sub(1)),
+                            xl_min: region.xl_min / strides[1],
+                            xl_max: (region.xl_max / strides[1])
+                                .min(recon.survey.n_xl().saturating_sub(1)),
+                            z_min: region.z_min / strides[2],
+                            z_max: (region.z_max / strides[2])
+                                .min(recon.survey.n_z().saturating_sub(1)),
+                            il_step: (region.il_step / strides[0]).max(1),
+                            xl_step: (region.xl_step / strides[1]).max(1),
+                        };
+                        let gmode = seis_interp::GridInterpMode::parse(&mode_c).ok_or_else(|| {
+                            seis_ops::OpError::InvalidParam {
+                                key: "mode".into(),
+                                message: format!(
+                                    "Unknown grid interpretation mode '{mode_c}'. Use: track, snap_window, interpolate, smooth, clear"
+                                ),
+                            }
+                        })?;
+                        let rep = HorizonTracker::interpret_grid_with_faults(
+                            &recon.brick,
+                            &mut eval_hor,
+                            &faults_snap,
+                            eval_reg,
+                            gmode,
+                            &cfg,
+                            poly_opt.as_ref().filter(|_| reuse_full),
+                            dip_pair.as_ref().map(|(a, b)| (a, b)),
+                            snap_after_c,
+                            smooth_c,
+                        );
+                        // Lift back to full survey if strided
+                        let final_hor = if reuse_full {
+                            eval_hor
+                        } else {
+                            let mut dst = hor;
+                            let r_il = eval_hor.n_il;
+                            let r_xl = eval_hor.n_xl;
+                            for fi in 0..dst.n_il {
+                                let ri = (fi / strides[0]).min(r_il.saturating_sub(1));
+                                for fx in 0..dst.n_xl {
+                                    let rx = (fx / strides[1]).min(r_xl.saturating_sub(1));
+                                    if let Some(z) = eval_hor.get(ri, rx) {
+                                        dst.set(
+                                            fi,
+                                            fx,
+                                            (z * strides[2] as f32)
+                                                .clamp(0.0, s.n_z().saturating_sub(1) as f32),
+                                        );
+                                    }
+                                }
+                            }
+                            dst
+                        };
+                        let ms = t_bg.elapsed().as_secs_f32() * 1000.0;
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.interp.interpret_grid"),
+                            "Interpret Grid",
+                            seis_ops::SafetyTier::InterpretationEdit,
+                        );
+                        delta.upsert_horizons.push(final_hor);
+                        delta.elapsed_ms = ms;
+                        delta.provenance_summary = format!(
+                            "Grid-interpreted '{h_name_c}' ({mode_c}, {} picks, {ms:.0} ms)",
+                            rep.total_horizon_picks
+                        );
+                        delta.ui_hints.select_horizon_name = Some(h_name_c.clone());
+                        delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+                        delta.report_json = json!({
+                            "execution_mode": "live_desktop",
+                            "horizon": h_name_c,
+                            "report": rep,
+                            "recon_strides": strides,
+                            "elapsed_ms": ms,
+                        });
+                        Ok(delta)
+                    },
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -3244,83 +4469,6 @@ impl SeisWorkstation {
                     );
                     self.sync_camera_to_3d_tabs();
                     self.mark_frame_dirty();
-                }
-                res
-            }
-
-            AgentCommand::InterpretGrid {
-                horizon_name,
-                mode,
-                volume_id,
-                il_min,
-                il_max,
-                xl_min,
-                xl_max,
-                z_min,
-                z_max,
-                il_step,
-                xl_step,
-                polygon_name,
-                seeds,
-                event,
-                min_correlation,
-                max_dip,
-                dip_guided,
-                snap_after_interpolate,
-                smooth_passes,
-                show_grid_box,
-            } => {
-                let res = self.domain_view_mut().execute(
-                    &actor,
-                    AgentCommand::InterpretGrid {
-                        horizon_name,
-                        mode,
-                        volume_id,
-                        il_min,
-                        il_max,
-                        xl_min,
-                        xl_max,
-                        z_min,
-                        z_max,
-                        il_step,
-                        xl_step,
-                        polygon_name,
-                        seeds,
-                        event,
-                        min_correlation,
-                        max_dip,
-                        dip_guided,
-                        snap_after_interpolate,
-                        smooth_passes,
-                        show_grid_box,
-                    },
-                    "live_desktop",
-                );
-                if let Ok((ref val, _)) = res {
-                    if let Some(rep) = val.get("report") {
-                        let il_r = rep["il_range"].as_array();
-                        let xl_r = rep["xl_range"].as_array();
-                        let z_r = rep["z_range"].as_array();
-                        if let (Some(ir), Some(xr), Some(zr)) = (il_r, xl_r, z_r)
-                            && ir.len() == 2
-                            && xr.len() == 2
-                            && zr.len() == 2
-                        {
-                            self.interp_grid = seis_interp::InterpGridRegion {
-                                il_min: ir[0].as_u64().unwrap_or(0) as usize,
-                                il_max: ir[1].as_u64().unwrap_or(0) as usize,
-                                xl_min: xr[0].as_u64().unwrap_or(0) as usize,
-                                xl_max: xr[1].as_u64().unwrap_or(0) as usize,
-                                z_min: zr[0].as_u64().unwrap_or(0) as usize,
-                                z_max: zr[1].as_u64().unwrap_or(0) as usize,
-                                il_step: rep["il_step"].as_u64().unwrap_or(1) as usize,
-                                xl_step: rep["xl_step"].as_u64().unwrap_or(1) as usize,
-                            };
-                        }
-                    }
-                    if let Some(show_box) = show_grid_box {
-                        self.show_interp_grid_box = show_box;
-                    }
                 }
                 res
             }

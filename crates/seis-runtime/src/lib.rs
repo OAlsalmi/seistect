@@ -14,9 +14,10 @@ pub use extra_ops::{
     DetectGasDhiOperator, DetectHorizonClosuresOperator, DetectSaltDiapirsOperator,
     ExtractChannelsOperator, ExtractFaultSurfacesOperator, ExtractGeobodiesOperator,
     FrequencyForwardModelOperator, FullSurveyAutoPipelineOperator, HorizonAttributeMapOperator,
-    HorizonIsopachOperator, MakeHorizonSurfaceOperator, SpectrumQcOperator, StructureScanOperator,
-    VerifyHorizonOracleOperator, VerifyRgtOracleOperator, VerifyWellTieOracleOperator,
-    register_extra_operators,
+    HorizonIsopachOperator, MakeHorizonSurfaceOperator, ReconVolume, SpectrumQcOperator,
+    StructureScanOperator, VerifyHorizonOracleOperator, VerifyRgtOracleOperator,
+    VerifyWellTieOracleOperator, extract_horizon_attribute_streaming_store, read_recon_volume,
+    read_recon_volume_full_z, read_well_local_brick, register_extra_operators,
 };
 pub use job_manager::{JobEvent, JobId, JobManager, JobOrigin, JobRecord, JobStatus};
 pub use operator::{
@@ -1845,5 +1846,126 @@ mod tests {
             "expected auto well-top tie with EXP-1 markers: {}",
             full.report_json
         );
+    }
+
+    #[test]
+    fn bounded_memory_streaming_helpers_preserve_accuracy_and_voxel_budgets() {
+        let vol: Arc<dyn VolumeStore> = Arc::new(generate_synthetic_volume(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 20,
+            n_z: 32,
+            ..Default::default()
+        }));
+        let survey = vol.survey().clone();
+        let full_brick = vol.read_brick(seis_core::TrcKeyZSampling::full(&survey));
+        let ctx = seis_ops::ExecContext::default();
+
+        // 1. Single-inline streaming read_recon_volume respects max_voxels and matches full brick
+        //    (with 3-tap binomial anti-aliasing when s_z >= 2)
+        let recon = read_recon_volume(vol.as_ref(), &survey, 2_000, &ctx).expect("recon ok");
+        assert!(recon.brick.data.len() <= 2_000);
+        assert!(recon.strides[0] >= 1 && recon.strides[1] >= 1 && recon.strides[2] >= 1);
+        for ri in 0..recon.survey.n_il() {
+            for rx in 0..recon.survey.n_xl() {
+                for rz in 0..recon.survey.n_z() {
+                    let si = ri * recon.strides[0];
+                    let sx = rx * recon.strides[1];
+                    let sz = rz * recon.strides[2];
+                    let expected = if recon.strides[2] >= 2 {
+                        let zm = sz.saturating_sub(1);
+                        let zp = (sz + 1).min(survey.n_z() - 1);
+                        0.25 * full_brick.get(si, sx, zm)
+                            + 0.50 * full_brick.get(si, sx, sz)
+                            + 0.25 * full_brick.get(si, sx, zp)
+                    } else {
+                        full_brick.get(si, sx, sz)
+                    };
+                    let got = recon.brick.get(ri, rx, rz);
+                    assert!(
+                        (expected - got).abs() < 1e-6,
+                        "recon mismatch at ({ri},{rx},{rz}): {expected} vs {got}"
+                    );
+                }
+            }
+        }
+
+        // 2. read_recon_volume_full_z preserves 100% native Z sampling (strides[2] == 1) bit-for-bit
+        let recon_z =
+            read_recon_volume_full_z(vol.as_ref(), &survey, 2_000, &ctx).expect("recon_z ok");
+        assert_eq!(recon_z.strides[2], 1);
+        assert_eq!(recon_z.survey.n_z(), survey.n_z());
+        assert!(recon_z.brick.data.len() <= 2_000);
+        for ri in 0..recon_z.survey.n_il() {
+            for rx in 0..recon_z.survey.n_xl() {
+                for rz in 0..recon_z.survey.n_z() {
+                    let expected =
+                        full_brick.get(ri * recon_z.strides[0], rx * recon_z.strides[1], rz);
+                    let got = recon_z.brick.get(ri, rx, rz);
+                    assert!(
+                        (expected - got).abs() < 1e-6,
+                        "recon_z mismatch at ({ri},{rx},{rz}): {expected} vs {got}"
+                    );
+                }
+            }
+        }
+
+        // 3. read_well_local_brick extracts exact local sub-brick around wellbore trajectory
+        let well = seis_interp::WellBore {
+            name: "TEST-W1".into(),
+            color: [1.0, 0.8, 0.2, 1.0],
+            visible: true,
+            trajectory: vec![
+                [10.0, 8.0, 0.0],
+                [12.0, 9.0, (survey.n_z() - 1) as f32],
+            ],
+            z_values: vec![
+                survey.z.start,
+                survey.z.start + (survey.n_z() - 1) as f32 * survey.z.step,
+            ],
+            logs: Vec::new(),
+            markers: Vec::new(),
+        };
+        let (local_brick, local_survey, local_well) =
+            read_well_local_brick(vol.as_ref(), &survey, &well);
+        assert_eq!(local_survey.n_z(), survey.n_z());
+        let wi = local_well.trajectory[0][0].round() as usize;
+        let wx = local_well.trajectory[0][1].round() as usize;
+        assert!(
+            (local_brick.get(wi, wx, 10) - full_brick.get(10, 8, 10)).abs() < 1e-6,
+            "local well brick must be bit-exact"
+        );
+
+        // 4. Streaming horizon attribute extraction matches in-memory extract_horizon_attribute bit-for-bit
+        let mut hor = seis_interp::Horizon3D::new("H_Test", 24, 20, [0.2, 0.9, 0.5, 1.0]);
+        for il in 1..23 {
+            for xl in 1..19 {
+                hor.set(il, xl, 12.25 + 0.1 * (il as f32) - 0.05 * (xl as f32));
+            }
+        }
+        for mode in [
+            seis_interp::HorizonAttrMode::Amplitude,
+            seis_interp::HorizonAttrMode::RmsWindow { half_window: 3 },
+            seis_interp::HorizonAttrMode::MaxAbsWindow { half_window: 2 },
+            seis_interp::HorizonAttrMode::MeanPositive { half_window: 3 },
+            seis_interp::HorizonAttrMode::MaxPositive { half_window: 2 },
+            seis_interp::HorizonAttrMode::MinNegative { half_window: 2 },
+            seis_interp::HorizonAttrMode::ReflectionIntensity {
+                half_window: 2,
+                dt_ms_x10: 40,
+            },
+        ] {
+            let ref_map = seis_interp::extract_horizon_attribute(&full_brick, &hor, mode);
+            let stream_map =
+                extract_horizon_attribute_streaming_store(vol.as_ref(), &survey, &hor, mode, &ctx)
+                    .expect("streaming horizon attribute ok");
+            assert_eq!(ref_map.valid_count, stream_map.valid_count);
+            for (a, b) in ref_map.values.iter().zip(stream_map.values.iter()) {
+                if a.is_nan() {
+                    assert!(b.is_nan());
+                } else {
+                    assert!((a - b).abs() < 1e-5, "mode {mode:?} mismatch: {a} vs {b}");
+                }
+            }
+        }
     }
 }

@@ -702,6 +702,14 @@ impl SeisWorkstation {
         if matches!(entry.meta.backing, VolumeBacking::Memory) {
             return Ok(format!("'{}' is already in RAM", entry.meta.name));
         }
+        const MAX_PIN_RAM_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB safety cap
+        if entry.cube_bytes() > MAX_PIN_RAM_BYTES {
+            return Err(format!(
+                "'{}' is {} — too large to pin safely in RAM (limit 1 GiB); keeping disk-backed .sbrk streaming",
+                entry.meta.name,
+                format_bytes(entry.cube_bytes())
+            ));
+        }
         let s = entry.store.survey().clone();
         let brick = entry.store.read_brick(s.full_sampling());
         let mem = Arc::new(InMemoryVolume::new(s, brick));

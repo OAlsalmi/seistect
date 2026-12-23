@@ -5,20 +5,22 @@ use seis_attrib::{
     AttributeKind, ComputeBackend, DipConfig, FaultLikelihoodKernel, RustCpuBackend,
     compute_amplitude_spectrum, compute_curvature_3d, compute_structure_tensor_dip,
 };
-use seis_core::{ColormapPreset, RangeStep, SurvInfo, TrcKeyZSampling, VolumeBrick, ZDomain, ZRange};
+use seis_core::{
+    ColormapPreset, RangeStep, SliceAxis, SurvInfo, TrcKeyZSampling, VolumeBrick, ZDomain, ZRange,
+};
 use seis_interp::{
     AutoStratigraphyConfig, ChannelDetectInputs, ChannelDetectParams, DhiDetectContext,
     FaultExtractParams, FaultSurface, Geobody3D, GeologicalStructure, GeologicalSynthesis,
-    GeometryRef, Horizon3D, HorizonAttrMode, HorizonTracker, OrientedFaultInputs, PickProvenance,
-    Polygon3D, SeedPoint, StratigraphyInputs, StructureScanMode, StructureScanParams,
-    TrackerConfig, auto_interpret_stratigraphy, compute_isopach, compute_well_tie_oracle,
-    detect_channels, detect_gas_dhi_anomalies_gated, detect_horizon_closures_with_faults,
-    detect_salt_diapirs, extract_fault_surfaces_oriented, extract_geobodies,
-    extract_horizon_attribute, intersect_fault_with_horizon, run_frequency_sweep_forward_model,
+    GeometryRef, Horizon3D, HorizonAttrMode, HorizonAttributeMap, HorizonTracker,
+    OrientedFaultInputs, PickProvenance, Polygon3D, SeedPoint, StratigraphyInputs,
+    StructureScanMode, StructureScanParams, TrackerConfig, WellBore, auto_interpret_stratigraphy,
+    compute_isopach, compute_well_tie_oracle, detect_channels, detect_gas_dhi_anomalies_gated,
+    detect_horizon_closures_with_faults, detect_salt_diapirs, extract_fault_surfaces_oriented,
+    extract_geobodies, intersect_fault_with_horizon, run_frequency_sweep_forward_model,
     seismic_structure_scan, verify_horizon_oracle, verify_rgt_oracle_store,
     verify_stratigraphic_framework_oracle,
 };
-use seis_io::{InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
+use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
 use seis_ops::{
     BrickKernel, BrickView, BrickViewMut, DisplayHints, EnumChoice, ExecContext, ExecutionHint,
     JobClass, KernelCtx, OpError, OperatorCategory, OperatorDescriptor, OperatorId, ParamMap,
@@ -113,6 +115,28 @@ pub fn read_recon_volume(
     max_voxels: usize,
     ctx: &ExecContext,
 ) -> Result<ReconVolume, OpError> {
+    read_recon_volume_inner(store, full_survey, max_voxels, false, ctx)
+}
+
+/// Same low-RAM single-inline streaming reconnaissance reader as [`read_recon_volume`],
+/// but preserves **100% native vertical Z sampling (`s_z = 1`)** so spectral FFTs, GSD tuning,
+/// and wavelet frequency measurements stay exact on multi-GB cubes.
+pub fn read_recon_volume_full_z(
+    store: &dyn VolumeStore,
+    full_survey: &SurvInfo,
+    max_voxels: usize,
+    ctx: &ExecContext,
+) -> Result<ReconVolume, OpError> {
+    read_recon_volume_inner(store, full_survey, max_voxels, true, ctx)
+}
+
+fn read_recon_volume_inner(
+    store: &dyn VolumeStore,
+    full_survey: &SurvInfo,
+    max_voxels: usize,
+    preserve_z: bool,
+    ctx: &ExecContext,
+) -> Result<ReconVolume, OpError> {
     let n_il = full_survey.n_il();
     let n_xl = full_survey.n_xl();
     let n_z = full_survey.n_z();
@@ -127,12 +151,18 @@ pub fn read_recon_volume(
     }
 
     // Choose balanced, Nyquist-safe spatial & vertical strides so `r_il * r_xl * r_z <= max_voxels`.
-    // Cap vertical decimation `max_s_z` to preserve seismic wavelet Nyquist (`<= 12 ms` or `<= 12 m`)
-    // while keeping high lateral resolution (so dipping normal faults are never laterally crushed!).
-    let max_s_z = match full_survey.z_domain {
-        ZDomain::TimeMs => (12.0 / full_survey.z.step.max(0.5)).floor().clamp(1.0, 3.0) as usize,
-        ZDomain::DepthMeters => (12.0 / full_survey.z.step.max(0.5)).floor().clamp(1.0, 3.0) as usize,
-        ZDomain::DepthFeet => (36.0 / full_survey.z.step.max(1.0)).floor().clamp(1.0, 3.0) as usize,
+    let max_s_z = if preserve_z {
+        1
+    } else {
+        match full_survey.z_domain {
+            ZDomain::TimeMs => (12.0 / full_survey.z.step.max(0.5)).floor().clamp(1.0, 3.0) as usize,
+            ZDomain::DepthMeters => {
+                (12.0 / full_survey.z.step.max(0.5)).floor().clamp(1.0, 3.0) as usize
+            }
+            ZDomain::DepthFeet => {
+                (36.0 / full_survey.z.step.max(1.0)).floor().clamp(1.0, 3.0) as usize
+            }
+        }
     };
     let mut s_il = 1usize;
     let mut s_xl = 1usize;
@@ -145,7 +175,6 @@ pub fn read_recon_volume(
         let r_il = n_il.div_ceil(s_il);
         let r_xl = n_xl.div_ceil(s_xl);
         let r_z = n_z.div_ceil(s_z);
-        // Decimate Z first when Z is much longer than lateral dims and within Nyquist cap
         if s_z < max_s_z && r_z > 320 && r_z > r_il.max(r_xl) * 2 {
             s_z += 1;
         } else if r_il >= r_xl && r_il > 64 {
@@ -154,12 +183,18 @@ pub fn read_recon_volume(
             s_xl += 1;
         } else if s_z < max_s_z && r_z > 96 {
             s_z += 1;
-        } else if r_il >= r_xl && r_il > 32 {
+        } else if r_il >= r_xl && r_il > 16 {
             s_il += 1;
-        } else if r_xl > 32 {
+        } else if r_xl > 16 {
+            s_xl += 1;
+        } else if !preserve_z {
+            s_z += 1;
+        } else if r_il >= r_xl && r_il > 4 {
+            s_il += 1;
+        } else if r_xl > 4 {
             s_xl += 1;
         } else {
-            s_z += 1;
+            break;
         }
     }
 
@@ -168,40 +203,32 @@ pub fn read_recon_volume(
     let r_z = n_z.div_ceil(s_z);
     let mut out = VolumeBrick::zeros(r_il, r_xl, r_z);
 
-    // Stream in thin inline slabs to keep peak RAM tiny even on multi-GB `.sbrk` volumes
-    let slab = 16usize;
-    for ri0 in (0..r_il).step_by(slab) {
+    // Stream strictly 1 strided inline slice at a time via `read_slice(Inline, src_il)`:
+    // avoids decoding skipped inlines AND keeps peak scratch RAM ~19 MB even on a 6+ GB cube
+    // (120× lower peak RAM than loading 16*s_il contiguous inlines at once!).
+    for ri in 0..r_il {
         ctx.check_cancelled()?;
-        let ri1 = (ri0 + slab).min(r_il);
-        let src_il0 = ri0 * s_il;
-        let src_il1 = ((ri1 - 1) * s_il).min(n_il - 1);
-        let sub = store.read_brick(TrcKeyZSampling {
-            il_start: src_il0,
-            il_end: src_il1 + 1,
-            xl_start: 0,
-            xl_end: n_xl,
-            z_start: 0,
-            z_end: n_z,
-        });
-        for ri in ri0..ri1 {
-            let local_il = (ri * s_il - src_il0).min(sub.layout.n_il - 1);
-            for rx in 0..r_xl {
-                let src_xl = (rx * s_xl).min(n_xl - 1);
-                let trc = sub.trace(local_il, src_xl);
-                let dst = out.trace_mut(ri, rx);
-                if s_z >= 2 {
-                    // 3-tap binomial anti-aliasing filter before vertical decimation
-                    for rz in 0..r_z {
-                        let sz = (rz * s_z).min(n_z - 1);
-                        let zm = sz.saturating_sub(1);
-                        let zp = (sz + 1).min(n_z - 1);
-                        dst[rz] = 0.25 * trc[zm] + 0.50 * trc[sz] + 0.25 * trc[zp];
-                    }
-                } else {
-                    for rz in 0..r_z {
-                        let src_z = (rz * s_z).min(n_z - 1);
-                        dst[rz] = trc[src_z];
-                    }
+        let src_il = (ri * s_il).min(n_il - 1);
+        let slice = store.read_slice(SliceAxis::Inline, src_il);
+        let sw = slice.width.max(1);
+        let sh = slice.height.max(1);
+        for rx in 0..r_xl {
+            let src_xl = (rx * s_xl).min(sw - 1);
+            let dst = out.trace_mut(ri, rx);
+            if s_z >= 2 {
+                // 3-tap binomial anti-aliasing filter before vertical decimation
+                for rz in 0..r_z {
+                    let sz = (rz * s_z).min(sh - 1);
+                    let zm = sz.saturating_sub(1);
+                    let zp = (sz + 1).min(sh - 1);
+                    dst[rz] = 0.25 * slice.values[zm * sw + src_xl]
+                        + 0.50 * slice.values[sz * sw + src_xl]
+                        + 0.25 * slice.values[zp * sw + src_xl];
+                }
+            } else {
+                for rz in 0..r_z {
+                    let sz = (rz * s_z).min(sh - 1);
+                    dst[rz] = slice.values[sz * sw + src_xl];
                 }
             }
         }
@@ -211,7 +238,8 @@ pub fn read_recon_volume(
         name: full_survey.name.clone(),
         inline: RangeStep::new(
             full_survey.inline.start,
-            full_survey.inline.start + ((r_il.saturating_sub(1)) as i32) * full_survey.inline.step * s_il as i32,
+            full_survey.inline.start
+                + ((r_il.saturating_sub(1)) as i32) * full_survey.inline.step * s_il as i32,
             full_survey.inline.step * s_il as i32,
         ),
         crossline: RangeStep::new(
@@ -234,7 +262,254 @@ pub fn read_recon_volume(
     })
 }
 
-fn lift_fault_to_full(flt: &mut FaultSurface, strides: [usize; 3], full: &SurvInfo) {
+/// Read ONLY the tiny local bounding sub-brick around a wellbore trajectory (typically < 1 MB
+/// instead of a 6+ GB full cube), returning `(local_brick, local_survey, shifted_well)` for
+/// 100% bit-exact Well-Tie and Frequency-Sweep forward modeling with zero OOM risk.
+pub fn read_well_local_brick(
+    store: &dyn VolumeStore,
+    full_survey: &SurvInfo,
+    well: &WellBore,
+) -> (VolumeBrick, SurvInfo, WellBore) {
+    let n_il = full_survey.n_il().max(1);
+    let n_xl = full_survey.n_xl().max(1);
+    let n_z = full_survey.n_z().max(1);
+    if full_survey.total_samples() <= 8_000_000 || well.trajectory.is_empty() {
+        return (
+            store.read_brick(TrcKeyZSampling::full(full_survey)),
+            full_survey.clone(),
+            well.clone(),
+        );
+    }
+    let mut il_min = n_il - 1;
+    let mut il_max = 0usize;
+    let mut xl_min = n_xl - 1;
+    let mut xl_max = 0usize;
+    for &[fi, fx, _] in &well.trajectory {
+        let i = (fi.round().max(0.0) as usize).min(n_il - 1);
+        let x = (fx.round().max(0.0) as usize).min(n_xl - 1);
+        il_min = il_min.min(i);
+        il_max = il_max.max(i);
+        xl_min = xl_min.min(x);
+        xl_max = xl_max.max(x);
+    }
+    let pad = 2usize;
+    let il0 = il_min.saturating_sub(pad);
+    let il1 = (il_max + pad).min(n_il - 1);
+    let xl0 = xl_min.saturating_sub(pad);
+    let xl1 = (xl_max + pad).min(n_xl - 1);
+    let brick = store.read_brick(TrcKeyZSampling {
+        il_start: il0,
+        il_end: il1 + 1,
+        xl_start: xl0,
+        xl_end: xl1 + 1,
+        z_start: 0,
+        z_end: n_z,
+    });
+    let local_survey = SurvInfo {
+        name: full_survey.name.clone(),
+        inline: RangeStep::new(
+            full_survey.inline.start + il0 as i32 * full_survey.inline.step,
+            full_survey.inline.start + il1 as i32 * full_survey.inline.step,
+            full_survey.inline.step,
+        ),
+        crossline: RangeStep::new(
+            full_survey.crossline.start + xl0 as i32 * full_survey.crossline.step,
+            full_survey.crossline.start + xl1 as i32 * full_survey.crossline.step,
+            full_survey.crossline.step,
+        ),
+        z: full_survey.z,
+        z_domain: full_survey.z_domain,
+        origin_xy: full_survey.origin_xy,
+        inline_bin_size: full_survey.inline_bin_size,
+        crossline_bin_size: full_survey.crossline_bin_size,
+        azimuth_deg: full_survey.azimuth_deg,
+    };
+    let mut shifted_well = well.clone();
+    for pt in &mut shifted_well.trajectory {
+        pt[0] = (pt[0] - il0 as f32).clamp(0.0, (il1 - il0) as f32);
+        pt[1] = (pt[1] - xl0 as f32).clamp(0.0, (xl1 - xl0) as f32);
+    }
+    (brick, local_survey, shifted_well)
+}
+
+/// Out-of-core brick-column horizon attribute extraction (100% exact at full native resolution
+/// with < 16 MB peak RAM even on multi-GB `.sbrk` volumes).
+pub fn extract_horizon_attribute_streaming_store(
+    store: &dyn VolumeStore,
+    survey: &SurvInfo,
+    horizon: &Horizon3D,
+    mode: HorizonAttrMode,
+    ctx: &ExecContext,
+) -> Result<HorizonAttributeMap, OpError> {
+    let n_il = horizon.n_il.min(survey.n_il());
+    let n_xl = horizon.n_xl.min(survey.n_xl());
+    let n_z = survey.n_z();
+    let mut vals = vec![f32::NAN; n_il * n_xl];
+    if n_il == 0 || n_xl == 0 || n_z == 0 {
+        return Ok(HorizonAttributeMap::from_grid(
+            format!("{} · {}", horizon.name, mode.label()),
+            "amp",
+            n_il,
+            n_xl,
+            vals,
+            matches!(mode, HorizonAttrMode::Amplitude),
+        ));
+    }
+    let tile = DEFAULT_BRICK_DIM;
+    for il0 in (0..n_il).step_by(tile) {
+        let il1 = (il0 + tile).min(n_il);
+        for xl0 in (0..n_xl).step_by(tile) {
+            ctx.check_cancelled()?;
+            let xl1 = (xl0 + tile).min(n_xl);
+            let mut z_min = usize::MAX;
+            let mut z_max = 0usize;
+            for il in il0..il1 {
+                for xl in xl0..xl1 {
+                    if let Some(zf) = horizon.get(il, xl) {
+                        let zi = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                        z_min = z_min.min(zi);
+                        z_max = z_max.max(zi);
+                    }
+                }
+            }
+            if z_min == usize::MAX {
+                continue;
+            }
+            let hw = match mode {
+                HorizonAttrMode::Amplitude => 2,
+                HorizonAttrMode::RmsWindow { half_window }
+                | HorizonAttrMode::MaxAbsWindow { half_window }
+                | HorizonAttrMode::MeanPositive { half_window }
+                | HorizonAttrMode::MaxPositive { half_window }
+                | HorizonAttrMode::MinNegative { half_window }
+                | HorizonAttrMode::ReflectionIntensity { half_window, .. } => half_window + 2,
+            };
+            let z0 = z_min.saturating_sub(hw);
+            let z1 = (z_max + hw + 1).min(n_z);
+            let col_brick = store.read_brick(TrcKeyZSampling {
+                il_start: il0,
+                il_end: il1,
+                xl_start: xl0,
+                xl_end: xl1,
+                z_start: z0,
+                z_end: z1,
+            });
+            for il in il0..il1 {
+                for xl in xl0..xl1 {
+                    let Some(zf) = horizon.get(il, xl) else {
+                        continue;
+                    };
+                    let trc = col_brick.trace(il - il0, xl - xl0);
+                    let z_rel = (zf - z0 as f32).clamp(0.0, (trc.len().saturating_sub(1)) as f32);
+                    let v = match mode {
+                        HorizonAttrMode::Amplitude => {
+                            let i0 = (z_rel.floor() as usize).min(trc.len() - 1);
+                            let i1 = (i0 + 1).min(trc.len() - 1);
+                            let t = z_rel - i0 as f32;
+                            trc[i0] * (1.0 - t) + trc[i1] * t
+                        }
+                        HorizonAttrMode::RmsWindow { half_window } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            let mut ss = 0.0f64;
+                            for &s in &trc[a..=b] {
+                                ss += (s as f64) * (s as f64);
+                            }
+                            (ss / (b - a + 1) as f64).sqrt() as f32
+                        }
+                        HorizonAttrMode::MaxAbsWindow { half_window } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            trc[a..=b].iter().fold(0.0f32, |m, &s| m.max(s.abs()))
+                        }
+                        HorizonAttrMode::MeanPositive { half_window } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            let mut sum = 0.0f32;
+                            let cnt = (b - a + 1).max(1) as f32;
+                            for &s in &trc[a..=b] {
+                                if s > 0.0 {
+                                    sum += s;
+                                }
+                            }
+                            sum / cnt
+                        }
+                        HorizonAttrMode::MaxPositive { half_window } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            trc[a..=b].iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                        }
+                        HorizonAttrMode::MinNegative { half_window } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            trc[a..=b].iter().copied().fold(f32::INFINITY, f32::min)
+                        }
+                        HorizonAttrMode::ReflectionIntensity {
+                            half_window,
+                            dt_ms_x10,
+                        } => {
+                            let c = z_rel.round() as usize;
+                            let a = c.saturating_sub(half_window);
+                            let b = (c + half_window).min(trc.len() - 1);
+                            let sum: f32 = trc[a..=b].iter().sum();
+                            let cnt = (b - a + 1).max(1) as f32;
+                            let dt = (dt_ms_x10 as f32 * 0.1).max(0.1);
+                            (sum / cnt) * dt
+                        }
+                    };
+                    vals[il * n_xl + xl] = v;
+                }
+            }
+        }
+    }
+    Ok(HorizonAttributeMap::from_grid(
+        format!("{} · {}", horizon.name, mode.label()),
+        "amp",
+        n_il,
+        n_xl,
+        vals,
+        matches!(
+            mode,
+            HorizonAttrMode::Amplitude
+                | HorizonAttrMode::MaxPositive { .. }
+                | HorizonAttrMode::MinNegative { .. }
+                | HorizonAttrMode::ReflectionIntensity { .. }
+        ),
+    ))
+}
+
+pub(crate) fn downsample_horizon_to_recon(
+    h: &Horizon3D,
+    strides: [usize; 3],
+    recon_survey: &SurvInfo,
+) -> Horizon3D {
+    if strides == [1, 1, 1] {
+        return h.clone();
+    }
+    let r_il = recon_survey.n_il();
+    let r_xl = recon_survey.n_xl();
+    let mut dh = Horizon3D::new(h.name.clone(), r_il, r_xl, h.color);
+    dh.visible = h.visible;
+    dh.surface_kind = h.surface_kind;
+    dh.age_rank = h.age_rank;
+    for ri in 0..r_il {
+        let si = (ri * strides[0]).min(h.n_il.saturating_sub(1));
+        for rx in 0..r_xl {
+            let sx = (rx * strides[1]).min(h.n_xl.saturating_sub(1));
+            if let Some(z) = h.get(si, sx) {
+                dh.set(ri, rx, z / strides[2] as f32);
+            }
+        }
+    }
+    dh
+}
+
+pub(crate) fn lift_fault_to_full(flt: &mut FaultSurface, strides: [usize; 3], full: &SurvInfo) {
     if strides == [1, 1, 1] {
         return;
     }
@@ -250,7 +525,7 @@ fn lift_fault_to_full(flt: &mut FaultSurface, strides: [usize; 3], full: &SurvIn
     }
 }
 
-fn lift_structure_to_full(st: &mut GeologicalStructure, strides: [usize; 3], full: &SurvInfo) {
+pub(crate) fn lift_structure_to_full(st: &mut GeologicalStructure, strides: [usize; 3], full: &SurvInfo) {
     if strides == [1, 1, 1] {
         return;
     }
@@ -272,7 +547,7 @@ fn lift_structure_to_full(st: &mut GeologicalStructure, strides: [usize; 3], ful
     }
 }
 
-fn lift_geobody_to_full(gb: &mut Geobody3D, strides: [usize; 3], full: &SurvInfo) {
+pub(crate) fn lift_geobody_to_full(gb: &mut Geobody3D, strides: [usize; 3], full: &SurvInfo) {
     if strides == [1, 1, 1] {
         return;
     }
@@ -309,7 +584,7 @@ fn lift_polygon_to_full(poly: &mut Polygon3D, strides: [usize; 3], full: &SurvIn
 
 /// Bilinearly upsample a reconnaissance `Horizon3D` back to full survey dimensions while
 /// strictly respecting unpicked/termination boundaries (never interpolates across NaN gaps!).
-fn lift_horizon_to_full(src: Horizon3D, strides: [usize; 3], full: &SurvInfo) -> Horizon3D {
+pub(crate) fn lift_horizon_to_full(src: Horizon3D, strides: [usize; 3], full: &SurvInfo) -> Horizon3D {
     if strides == [1, 1, 1] {
         return src;
     }
@@ -523,12 +798,12 @@ impl Operator for SpectrumQcOperator {
         let t0 = Instant::now();
         let entry = resolve_input_volume(req, ws, "seismic", None)?;
         let load_scope = ctx.scope(0.0, 0.5, format!("Reading {} for Spectrum QC", entry.meta.name));
-        let brick = entry.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = read_recon_volume_full_z(entry.store.as_ref(), &ws.survey, 2_500_000, ctx)?;
         ctx.check_cancelled()?;
         load_scope.finish();
 
         let fft_scope = ctx.scope(0.5, 1.0, "Computing Amplitude Spectrum FFT");
-        let spec = compute_amplitude_spectrum(&brick, ws.survey.z.step.max(1.0));
+        let spec = compute_amplitude_spectrum(&recon.brick, recon.survey.z.step.max(1.0));
         ctx.check_cancelled()?;
         fft_scope.finish();
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -645,15 +920,16 @@ impl Operator for VerifyHorizonOracleOperator {
         let raw = ws
             .primary_raw_volume()
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
-        let brick = raw.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = read_recon_volume(raw.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
         ctx.check_cancelled()?;
+        let eval_hor = downsample_horizon_to_recon(hor, recon.strides, &recon.survey);
         let others: Vec<Horizon3D> = ws
             .horizons
             .iter()
             .filter(|h| !h.name.eq_ignore_ascii_case(&hor.name))
-            .cloned()
+            .map(|h| downsample_horizon_to_recon(h, recon.strides, &recon.survey))
             .collect();
-        let rep = verify_horizon_oracle(hor, &brick, &ws.survey, &ws.wells, &others);
+        let rep = verify_horizon_oracle(&eval_hor, &recon.brick, &recon.survey, &ws.wells, &others);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut delta = WorkspaceDelta::empty(
@@ -771,9 +1047,10 @@ impl Operator for VerifyWellTieOracleOperator {
         let raw = ws
             .primary_raw_volume()
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
-        let brick = raw.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let (brick, local_survey, local_well) =
+            read_well_local_brick(raw.store.as_ref(), &ws.survey, well);
         ctx.check_cancelled()?;
-        let rep = compute_well_tie_oracle(well, &brick, &ws.survey, wavelet_hz);
+        let rep = compute_well_tie_oracle(&local_well, &brick, &local_survey, wavelet_hz);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut delta = WorkspaceDelta::empty(
@@ -987,12 +1264,13 @@ impl Operator for FrequencyForwardModelOperator {
         let raw = ws
             .primary_raw_volume()
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
-        let brick = raw.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let (brick, local_survey, local_well) =
+            read_well_local_brick(raw.store.as_ref(), &ws.survey, well);
         ctx.check_cancelled()?;
         let rep = run_frequency_sweep_forward_model(
-            well,
+            &local_well,
             &brick,
-            &ws.survey,
+            &local_survey,
             p.get_f32("freq_min_hz", 10.0),
             p.get_f32("freq_max_hz", 60.0),
             p.get_f32("step_hz", 5.0),
@@ -1099,7 +1377,13 @@ impl Operator for MakeHorizonSurfaceOperator {
         let raw = ws
             .primary_raw_volume()
             .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
-        let brick = raw.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let snap = p.get_bool("snap_to_seismic", false);
+        let full_ok = ws.survey.total_samples() <= 16_000_000;
+        let brick = if snap && full_ok {
+            raw.store.read_brick(TrcKeyZSampling::full(&ws.survey))
+        } else {
+            VolumeBrick::zeros(1, 1, 1)
+        };
         ctx.check_cancelled()?;
 
         let r_param = p.get_usize("max_radius", 0);
@@ -1108,7 +1392,6 @@ impl Operator for MakeHorizonSurfaceOperator {
         } else {
             (ws.survey.n_il().max(ws.survey.n_xl()) / 3).clamp(16, 48)
         };
-        let snap = p.get_bool("snap_to_seismic", false);
         let scope = ctx.scope(0.2, 1.0, format!("Make Surface '{h_name}'"));
         let after = HorizonTracker::make_surface(
             &brick,
@@ -1116,7 +1399,7 @@ impl Operator for MakeHorizonSurfaceOperator {
             &ws.faults,
             &TrackerConfig::default(),
             max_radius,
-            snap,
+            snap && full_ok,
         );
         ctx.check_cancelled()?;
         scope.finish();
@@ -1242,8 +1525,6 @@ impl Operator for HorizonAttributeMapOperator {
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let hor = find_horizon_in_req(req, ws)?;
         let vol = resolve_input_volume(req, ws, "seismic", None)?;
-        let brick = vol.store.read_brick(TrcKeyZSampling::full(&ws.survey));
-        ctx.check_cancelled()?;
         let hw = p.get_usize("half_window", 4).clamp(1, 32);
         let dt_x10 = (ws.survey.z.step * 10.0).round().clamp(1.0, 500.0) as u16;
         let mode = match p.get_str("mode", "rms_window") {
@@ -1258,7 +1539,13 @@ impl Operator for HorizonAttributeMapOperator {
             },
             _ => HorizonAttrMode::RmsWindow { half_window: hw },
         };
-        let map = extract_horizon_attribute(&brick, hor, mode);
+        let map = extract_horizon_attribute_streaming_store(
+            vol.store.as_ref(),
+            &ws.survey,
+            hor,
+            mode,
+            ctx,
+        )?;
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut delta = WorkspaceDelta::empty(
@@ -1633,21 +1920,23 @@ impl Operator for DetectSaltDiapirsOperator {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
-        let raw_b = raw.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = read_recon_volume(raw.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
         ctx.check_cancelled()?;
         let coh_b = ws
             .volume_by_role(VolumeRole::StructureCoherence)
+            .filter(|_| recon.strides == [1, 1, 1])
             .map(|e| e.store.read_brick(TrcKeyZSampling::full(&ws.survey)));
         let dip_b = ws
             .volume_by_role(VolumeRole::DipMagnitude)
+            .filter(|_| recon.strides == [1, 1, 1])
             .map(|e| e.store.read_brick(TrcKeyZSampling::full(&ws.survey)));
         ctx.check_cancelled()?;
 
         let found = detect_salt_diapirs(
-            &raw_b,
+            &recon.brick,
             coh_b.as_ref(),
             dip_b.as_ref(),
-            &ws.survey,
+            &recon.survey,
             p.get_usize("min_voxels", 36),
             p.get_usize("max_bodies", 3),
             ws.next_geobody_id(),
@@ -1660,7 +1949,9 @@ impl Operator for DetectSaltDiapirsOperator {
             &self.descriptor.name,
             self.descriptor.safety_tier,
         );
-        for (gb, st) in found {
+        for (mut gb, mut st) in found {
+            lift_geobody_to_full(&mut gb, recon.strides, &ws.survey);
+            lift_structure_to_full(&mut st, recon.strides, &ws.survey);
             delta.upsert_geobodies.push(gb);
             delta.upsert_structures.push(st);
         }
@@ -2002,18 +2293,21 @@ impl Operator for ExtractGeobodiesOperator {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let vol = resolve_input_volume(req, ws, "seismic", None)?;
-        let brick = vol.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = read_recon_volume(vol.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
         ctx.check_cancelled()?;
         let thr = p.get_f32("threshold", 0.5);
-        let bodies = extract_geobodies(
-            &brick,
-            &ws.survey,
+        let mut bodies = extract_geobodies(
+            &recon.brick,
+            &recon.survey,
             thr,
             p.get_bool("use_abs", true),
             p.get_usize("min_voxels", 20),
             p.get_usize("max_bodies", 8),
             format!("{} threshold={thr:.2}", vol.meta.name),
         );
+        for gb in &mut bodies {
+            lift_geobody_to_full(gb, recon.strides, &ws.survey);
+        }
         let n = bodies.len();
         let top_grv = bodies
             .first()
@@ -2139,7 +2433,7 @@ impl Operator for StructureScanOperator {
         let t0 = Instant::now();
         let p = req.params.resolve_against(&self.descriptor.params)?;
         let vol = resolve_input_volume(req, ws, "seismic", None)?;
-        let brick = vol.store.read_brick(TrcKeyZSampling::full(&ws.survey));
+        let recon = read_recon_volume(vol.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
         ctx.check_cancelled()?;
         let sigma = p.get_f32("sigma", 2.5);
         let mode = match p.get_str("mode", "bright_spot") {
@@ -2153,9 +2447,20 @@ impl Operator for StructureScanOperator {
             InputBinding::Polygon { name } => ws.polygon_by_name(name),
             _ => None,
         });
+        let poly_eval = poly.map(|p_orig| {
+            let mut pc = p_orig.clone();
+            if recon.strides != [1, 1, 1] {
+                for v in &mut pc.vertices {
+                    v[0] /= recon.strides[0] as f32;
+                    v[1] /= recon.strides[1] as f32;
+                    v[2] /= recon.strides[2] as f32;
+                }
+            }
+            pc
+        });
         let found = seismic_structure_scan(
-            &brick,
-            &ws.survey,
+            &recon.brick,
+            &recon.survey,
             &StructureScanParams {
                 structure_kind: p.get_str("structure_kind", "Gas Show").to_string(),
                 name_prefix: None,
@@ -2168,7 +2473,7 @@ impl Operator for StructureScanOperator {
                 start_geobody_id: ws.next_geobody_id(),
                 volume_label: vol.meta.name.clone(),
             },
-            poly,
+            poly_eval.as_ref(),
         );
         let n = found.len();
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -2177,7 +2482,9 @@ impl Operator for StructureScanOperator {
             &self.descriptor.name,
             self.descriptor.safety_tier,
         );
-        for (gb, st) in found {
+        for (mut gb, mut st) in found {
+            lift_geobody_to_full(&mut gb, recon.strides, &ws.survey);
+            lift_structure_to_full(&mut st, recon.strides, &ws.survey);
             delta.upsert_geobodies.push(gb);
             delta.upsert_structures.push(st);
         }

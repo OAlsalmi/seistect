@@ -748,11 +748,51 @@ impl SeisWorkstation {
         let kind = info.to_attribute_kind(Some(params));
 
         let survey = self.volume.survey().clone();
-        let full_brick = self.volume.read_brick(survey.full_sampling());
-        let voxels = full_brick.layout.len();
-        let (out_brick, ms) = self.engine.compute_full_brick(&full_brick, &kind, survey.z.step);
-        let new_vol: std::sync::Arc<dyn seis_io::VolumeStore> =
-            std::sync::Arc::new(InMemoryVolume::new(survey, out_brick));
+        let voxels = survey.total_samples();
+        let t0 = std::time::Instant::now();
+        let (new_vol, ms): (std::sync::Arc<dyn seis_io::VolumeStore>, f32) =
+            if voxels <= 16_000_000 {
+                let full_brick = self.volume.read_brick(survey.full_sampling());
+                let (out_brick, ms) =
+                    self.engine.compute_full_brick(&full_brick, &kind, survey.z.step);
+                (std::sync::Arc::new(InMemoryVolume::new(survey, out_brick)), ms)
+            } else {
+                // Out-of-core tile-by-tile .sbrk streaming so baking a custom Mojo kernel
+                // on a 6+ GB volume never materializes full cubes in RAM!
+                let base_dir = if self.project.is_unassigned() {
+                    std::env::temp_dir().join("seistect_mojo_bake")
+                } else {
+                    self.project.volumes_dir()
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let out_sbrk = base_dir.join(format!("mojo_bake_{stamp}.sbrk"));
+                let backend = self.engine.backend_arc();
+                match seis_attrib::compute_attribute_to_sbrk(
+                    self.volume.as_ref(),
+                    &backend,
+                    &kind,
+                    survey.z.step,
+                    &out_sbrk,
+                    seis_io::DEFAULT_BRICK_DIM,
+                    None,
+                    None,
+                ) {
+                    Ok(sbrk_vol) => (
+                        std::sync::Arc::new(sbrk_vol),
+                        t0.elapsed().as_secs_f32() * 1000.0,
+                    ),
+                    Err(e) => {
+                        self.push_toast(
+                            crate::state::ToastLevel::Error,
+                            format!("Mojo bake failed: {e}"),
+                        );
+                        return;
+                    }
+                }
+            };
 
         // Preserve original survey once so the user can always revert after single or chained bakes.
         if self.original_volume_backup.is_none() {

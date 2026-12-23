@@ -13,8 +13,7 @@ use seis_interp::{
     chain_2d_segments, compute_horizon_hillshade, compute_isopach, detect_rgt_is_physical,
     extract_horizon_azimuth_map, extract_horizon_curvature_map, extract_horizon_dip_map,
     extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
-    extract_proportional_stratal_slice, extract_stratal_rgb_probe, percentile_clip_range,
-    render_surface_map_crop_rgba,
+    extract_stratal_rgb_probe, percentile_clip_range, render_surface_map_crop_rgba,
 };
 use seis_io::{DEFAULT_BRICK_DIM, extract_random_line};
 
@@ -6307,46 +6306,249 @@ impl SeisWorkstation {
                 .unwrap_or_else(|| RgbaImage::new(rw as u32, rh as u32))
         };
 
-        // Resolve the 3 unstretched source bricks according to explicit RgbSourceMode
+        // Stream RGB channels directly from disk (.sbrk slices / 64x64 columns) or bounded GSD cache
         if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
             let cfg = self.rgb_dialog.clone();
-            let (r_brick, g_brick, b_brick, src_summary) =
-                if cfg.source_mode == RgbSourceMode::ExistingVolumes {
-                    let load_vol = |vid| {
-                        let e = self
-                            .volumes
-                            .get(vid)
-                            .cloned()
-                            .unwrap_or_else(|| self.volumes.active().clone());
-                        let s = e.store.survey().clone();
-                        (e.meta.name, e.store.read_brick(TrcKeyZSampling::full(&s)))
-                    };
-                    let (nr, br) = load_vol(cfg.vol_r_id);
-                    let (ng, bg) = load_vol(cfg.vol_g_id);
-                    let (nb, bb) = load_vol(cfg.vol_b_id);
-                    (br, bg, bb, format!("R:{nr} · G:{ng} · B:{nb}"))
-                } else {
-                    let Some(rgb_res) = self.ensure_spectral_rgb_cache() else {
-                        return None;
-                    };
-                    let mstr = match cfg.gsd_mode {
-                        seis_attrib::GsdMode::Correlation => "Corr",
-                        seis_attrib::GsdMode::Convolution => "Conv",
-                    };
+
+            if cfg.source_mode == RgbSourceMode::ExistingVolumes {
+                let get_entry = |vid| {
+                    self.volumes
+                        .get(vid)
+                        .cloned()
+                        .unwrap_or_else(|| self.volumes.active().clone())
+                };
+                let er = get_entry(cfg.vol_r_id);
+                let eg = get_entry(cfg.vol_g_id);
+                let eb = get_entry(cfg.vol_b_id);
+                let src_summary = format!("R:{} · G:{} · B:{}", er.meta.name, eg.meta.name, eb.meta.name);
+                let sr = er.store.survey();
+                let sg = eg.store.survey();
+                let sb = eb.store.survey();
+                let n_il = sr.n_il().min(sg.n_il()).min(sb.n_il());
+                let n_xl = sr.n_xl().min(sg.n_xl()).min(sb.n_xl());
+                let n_z = sr.n_z().min(sg.n_z()).min(sb.n_z());
+
+                if mode == Map2DMode::SpectralRgb {
+                    let zc = self.z_idx.min(n_z.saturating_sub(1));
+                    let s = self.volume.survey().clone();
+                    let z_phys = s.z.value_at(zc);
+                    let z_unit = s.z_domain.unit_label();
+                    // O(1) planar Z-slice reads (~4 MB instead of 18 GB full cubes!)
+                    let sl_r = er.store.read_slice(SliceAxis::ZSlice, zc);
+                    let sl_g = eg.store.read_slice(SliceAxis::ZSlice, zc);
+                    let sl_b = eb.store.read_slice(SliceAxis::ZSlice, zc);
+                    let mut r_grid = vec![0.0f32; n_il * n_xl];
+                    let mut g_grid = vec![0.0f32; n_il * n_xl];
+                    let mut b_grid = vec![0.0f32; n_il * n_xl];
+                    for il in 0..n_il {
+                        for xl in 0..n_xl {
+                            let idx = il * n_xl + xl;
+                            r_grid[idx] = sl_r.values[il * sl_r.width + xl];
+                            g_grid[idx] = sl_g.values[il * sl_g.width + xl];
+                            b_grid[idx] = sl_b.values[il * sl_b.width + xl];
+                        }
+                    }
+                    let rgba = render_rgb_grids(
+                        n_il,
+                        n_xl,
+                        &r_grid,
+                        &g_grid,
+                        &b_grid,
+                        cfg.clip_pct,
+                        cfg.scaling_mode,
+                        cfg.log_scale,
+                    );
+                    let summary = format!("Z={z_phys:.0} {z_unit} · {src_summary}");
+                    let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+                    let cache = self.tab_cache_mut(tab_id);
+                    cache.map_attr_summary = summary.clone();
+                    cache.map_attr_image = Some(ri.clone());
+                    cache.map_attr_uv = uv_crop;
+                    cache.map_attr_cache_key = Some(key);
+                    if is_active_tab {
+                        self.map_attr_summary = summary;
+                        self.map_attr_image = Some(ri.clone());
+                        self.map_attr_cache_key = Some(key);
+                    }
+                    return Some((ri, uv_crop));
+                }
+
+                // Streaming 64x64 brick-column Horizon / Stratal RGB extraction (< 16 MB peak RAM!)
+                let smooth_passes = if cfg.smooth_horizon { 3 } else { 0 };
+                let prep_h = |h: &seis_interp::Horizon3D| {
+                    if cfg.smooth_horizon || cfg.fill_horizon_gaps {
+                        h.smoothed_filled(smooth_passes, cfg.fill_horizon_gaps)
+                    } else {
+                        h.clone()
+                    }
+                };
+                let (z_map, label) = if cfg.geometry == RgbProbeGeometry::ProportionalStratal
+                    && self.horizons.len() >= 2
+                {
+                    let h0 = prep_h(&self.horizons[cfg.top_horizon_idx.min(self.horizons.len() - 1)]);
+                    let h1 = prep_h(&self.horizons[cfg.base_horizon_idx.min(self.horizons.len() - 1)]);
+                    let a = cfg.stratal_alpha.clamp(0.0, 1.0);
+                    let mut zm = vec![f32::NAN; n_il * n_xl];
+                    for il in 0..n_il.min(h0.n_il).min(h1.n_il) {
+                        for xl in 0..n_xl.min(h0.n_xl).min(h1.n_xl) {
+                            if let (Some(zu), Some(zl)) = (h0.get(il, xl), h1.get(il, xl)) {
+                                zm[il * n_xl + xl] = zu + a * (zl - zu);
+                            }
+                        }
+                    }
                     (
-                        rgb_res.low_band.clone(),
-                        rgb_res.mid_band.clone(),
-                        rgb_res.high_band.clone(),
+                        zm,
                         format!(
-                            "GSD ({mstr} {:.0}c {:+.0}°) · R:{:.0} G:{:.0} B:{:.0} Hz",
-                            cfg.cycles,
-                            cfg.phase_deg,
-                            cfg.freqs_hz[0],
-                            cfg.freqs_hz[1],
-                            cfg.freqs_hz[2]
+                            "Stratal Probe RGB ({:.0}% {}→{}, ±{} smp)",
+                            a * 100.0,
+                            h0.name,
+                            h1.name,
+                            cfg.probe_half_window
                         ),
                     )
+                } else if let Some(h_raw) = self
+                    .horizons
+                    .get(cfg.horizon_idx.min(self.horizons.len().saturating_sub(1)))
+                {
+                    let h = prep_h(h_raw);
+                    let mut zm = vec![f32::NAN; n_il * n_xl];
+                    for il in 0..n_il.min(h.n_il) {
+                        for xl in 0..n_xl.min(h.n_xl) {
+                            if let Some(z) = h.get(il, xl) {
+                                zm[il * n_xl + xl] = z;
+                            }
+                        }
+                    }
+                    (
+                        zm,
+                        format!("Horizon Probe RGB ({}, ±{} smp)", h.name, cfg.probe_half_window),
+                    )
+                } else {
+                    let msg =
+                        "Pick >= 1 horizon or click 'Edit Blend...' to choose Planar Z-Slice"
+                            .to_string();
+                    self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
+                    if is_active_tab {
+                        self.map_attr_summary = msg;
+                    }
+                    return None;
                 };
+
+                let mut r_grid = vec![f32::NAN; n_il * n_xl];
+                let mut g_grid = vec![f32::NAN; n_il * n_xl];
+                let mut b_grid = vec![f32::NAN; n_il * n_xl];
+                let mut valid_count = 0usize;
+                let hw = cfg.probe_half_window;
+                let tile = seis_io::DEFAULT_BRICK_DIM;
+                let sample_rms_rel = |trc: &[f32], z_rel: f32, half_w: usize| -> f32 {
+                    if trc.is_empty() {
+                        return 0.0;
+                    }
+                    let zc = z_rel.clamp(0.0, (trc.len() - 1) as f32);
+                    if half_w == 0 {
+                        let i0 = (zc.floor() as usize).min(trc.len() - 1);
+                        let i1 = (i0 + 1).min(trc.len() - 1);
+                        let t = zc - i0 as f32;
+                        trc[i0] * (1.0 - t) + trc[i1] * t
+                    } else {
+                        let c = zc.round() as usize;
+                        let lo = c.saturating_sub(half_w);
+                        let hi = (c + half_w).min(trc.len() - 1);
+                        let mut ss = 0.0f64;
+                        for &v in &trc[lo..=hi] {
+                            ss += (v as f64) * (v as f64);
+                        }
+                        (ss / (hi - lo + 1) as f64).sqrt() as f32
+                    }
+                };
+                for il0 in (0..n_il).step_by(tile) {
+                    let il1 = (il0 + tile).min(n_il);
+                    for xl0 in (0..n_xl).step_by(tile) {
+                        let xl1 = (xl0 + tile).min(n_xl);
+                        let mut z_min = usize::MAX;
+                        let mut z_max = 0usize;
+                        for il in il0..il1 {
+                            for xl in xl0..xl1 {
+                                let zf = z_map[il * n_xl + xl];
+                                if zf.is_finite() {
+                                    let zi = zf.round().clamp(0.0, (n_z - 1) as f32) as usize;
+                                    z_min = z_min.min(zi);
+                                    z_max = z_max.max(zi);
+                                }
+                            }
+                        }
+                        if z_min == usize::MAX {
+                            continue;
+                        }
+                        let z0 = z_min.saturating_sub(hw + 2);
+                        let z1 = (z_max + hw + 3).min(n_z);
+                        let samp = TrcKeyZSampling {
+                            il_start: il0,
+                            il_end: il1,
+                            xl_start: xl0,
+                            xl_end: xl1,
+                            z_start: z0,
+                            z_end: z1,
+                        };
+                        let cr = er.store.read_brick(samp);
+                        let cg = eg.store.read_brick(samp);
+                        let cb = eb.store.read_brick(samp);
+                        for il in il0..il1 {
+                            for xl in xl0..xl1 {
+                                let idx = il * n_xl + xl;
+                                let zf = z_map[idx];
+                                if !zf.is_finite() {
+                                    continue;
+                                }
+                                let zr = zf - z0 as f32;
+                                r_grid[idx] = sample_rms_rel(cr.trace(il - il0, xl - xl0), zr, hw);
+                                g_grid[idx] = sample_rms_rel(cg.trace(il - il0, xl - xl0), zr, hw);
+                                b_grid[idx] = sample_rms_rel(cb.trace(il - il0, xl - xl0), zr, hw);
+                                valid_count += 1;
+                            }
+                        }
+                    }
+                }
+                let rgba = render_rgb_grids(
+                    n_il,
+                    n_xl,
+                    &r_grid,
+                    &g_grid,
+                    &b_grid,
+                    cfg.clip_pct,
+                    cfg.scaling_mode,
+                    cfg.log_scale,
+                );
+                let summary = format!("{label} · {src_summary} ({valid_count} pts)");
+                let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+                let cache = self.tab_cache_mut(tab_id);
+                cache.map_attr_summary = summary.clone();
+                cache.map_attr_image = Some(ri.clone());
+                cache.map_attr_uv = uv_crop;
+                cache.map_attr_cache_key = Some(key);
+                if is_active_tab {
+                    self.map_attr_summary = summary;
+                    self.map_attr_image = Some(ri.clone());
+                    self.map_attr_cache_key = Some(key);
+                }
+                return Some((ri, uv_crop));
+            }
+
+            // On-the-fly GSD cache (bounded <= 3M voxels with native Z Nyquist, ~36 MB max RAM)
+            let Some((rgb_strides, rgb_res)) = self.ensure_spectral_rgb_cache() else {
+                return None;
+            };
+            let mstr = match cfg.gsd_mode {
+                seis_attrib::GsdMode::Correlation => "Corr",
+                seis_attrib::GsdMode::Convolution => "Conv",
+            };
+            let src_summary = format!(
+                "GSD ({mstr} {:.0}c {:+.0}°) · R:{:.0} G:{:.0} B:{:.0} Hz",
+                cfg.cycles, cfg.phase_deg, cfg.freqs_hz[0], cfg.freqs_hz[1], cfg.freqs_hz[2]
+            );
+            let r_brick = rgb_res.low_band.clone();
+            let g_brick = rgb_res.mid_band.clone();
+            let b_brick = rgb_res.high_band.clone();
 
             if mode == Map2DMode::SpectralRgb {
                 let z_idx = self.z_idx;
@@ -6363,7 +6565,7 @@ impl SeisWorkstation {
                     .n_xl
                     .min(g_brick.layout.n_xl)
                     .min(b_brick.layout.n_xl);
-                let zc = z_idx.min(
+                let zc = (z_idx / rgb_strides[2].max(1)).min(
                     r_brick
                         .layout
                         .n_z
@@ -6410,10 +6612,27 @@ impl SeisWorkstation {
             // Frequency-Safe Horizon / Proportional Stratal RGB Probe using explicit user choices
             let smooth_passes = if cfg.smooth_horizon { 3 } else { 0 };
             let prep_h = |h: &seis_interp::Horizon3D| {
-                if cfg.smooth_horizon || cfg.fill_horizon_gaps {
+                let base = if cfg.smooth_horizon || cfg.fill_horizon_gaps {
                     h.smoothed_filled(smooth_passes, cfg.fill_horizon_gaps)
                 } else {
                     h.clone()
+                };
+                if rgb_strides == [1, 1, 1] {
+                    base
+                } else {
+                    let r_il = r_brick.layout.n_il;
+                    let r_xl = r_brick.layout.n_xl;
+                    let mut dh = seis_interp::Horizon3D::new(base.name.clone(), r_il, r_xl, base.color);
+                    for ri in 0..r_il {
+                        let si = (ri * rgb_strides[0]).min(base.n_il.saturating_sub(1));
+                        for rx in 0..r_xl {
+                            let sx = (rx * rgb_strides[1]).min(base.n_xl.saturating_sub(1));
+                            if let Some(z) = base.get(si, sx) {
+                                dh.set(ri, rx, z / rgb_strides[2].max(1) as f32);
+                            }
+                        }
+                    }
+                    dh
                 }
             };
             let probe = if cfg.geometry == RgbProbeGeometry::ProportionalStratal
@@ -6669,14 +6888,43 @@ impl SeisWorkstation {
                         true,
                     )
                 } else if self.horizons.len() >= 2 {
-                    let raw_brick = self.volume.read_brick(TrcKeyZSampling::full(&survey));
-                    let alpha = self.z_idx as f32 / survey.n_z().saturating_sub(1).max(1) as f32;
-                    extract_proportional_stratal_slice(
-                        &raw_brick,
-                        &self.horizons[0],
-                        &self.horizons[1],
-                        alpha,
+                    // Out-of-core 64x64 brick-column proportional stratal slice (< 16 MB peak RAM!)
+                    let a = (self.z_idx as f32 / survey.n_z().saturating_sub(1).max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let upper = &self.horizons[0];
+                    let lower = &self.horizons[1];
+                    let n_il = survey.n_il().min(upper.n_il).min(lower.n_il);
+                    let n_xl = survey.n_xl().min(upper.n_xl).min(lower.n_xl);
+                    let n_z = survey.n_z();
+                    let mut synth_h =
+                        seis_interp::Horizon3D::new("ProportionalStratal", n_il, n_xl, [1.0; 4]);
+                    for il in 0..n_il {
+                        for xl in 0..n_xl {
+                            if let (Some(zu), Some(zl)) = (upper.get(il, xl), lower.get(il, xl)) {
+                                synth_h.set(il, xl, (zu + a * (zl - zu)).clamp(0.0, (n_z - 1) as f32));
+                            }
+                        }
+                    }
+                    let ctx_dummy = seis_ops::ExecContext::default();
+                    let mut map = seis_runtime::extract_horizon_attribute_streaming_store(
+                        self.volume.as_ref(),
+                        &survey,
+                        &synth_h,
+                        HorizonAttrMode::Amplitude,
+                        &ctx_dummy,
                     )
+                    .unwrap_or_else(|_| {
+                        HorizonAttributeMap::from_grid(
+                            format!("Proportional Stratal ({:.0}%)", a * 100.0),
+                            "amp",
+                            n_il,
+                            n_xl,
+                            vec![f32::NAN; n_il * n_xl],
+                            true,
+                        )
+                    });
+                    map.name = format!("Proportional Stratal ({:.0}%)", a * 100.0);
+                    map
                 } else {
                     let msg = "Run Flattener or pick 2 horizons for Stratal slice".to_string();
                     self.tab_cache_mut(tab_id).map_attr_summary = msg.clone();
