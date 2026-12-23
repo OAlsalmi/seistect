@@ -940,7 +940,7 @@ impl SeismicRenderer {
 
         let bbox_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bbox_verts"),
-            size: (256 * std::mem::size_of::<LineVertex>()) as u64,
+            size: (2048 * std::mem::size_of::<LineVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1670,9 +1670,14 @@ impl SeismicRenderer {
             );
         }
 
-        // Survey wireframe bounding box + RGB axis triad at origin corner.
+        // Survey wireframe bounding box + PaleoScan/Petrel 3D coordinate grid cage + axis ticks.
         let h = survey.scene_half_extents(z_exaggeration);
-        let verts = build_bbox_lines(h);
+        let mut verts = build_bbox_lines(h, survey);
+        // Keep vertex count within fixed 2048-vertex buffer capacity (even pair count for LineList).
+        if verts.len() > 2048 {
+            verts.truncate(2048);
+        }
+        verts.truncate(verts.len() & !1);
         self.bbox_vertex_count = verts.len() as u32;
         queue.write_buffer(&self.bbox_vertex_buffer, 0, bytemuck::cast_slice(&verts));
     }
@@ -2306,92 +2311,208 @@ fn make_quad(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3) -> [SliceVertex; 6] {
     [v00, v10, v11, v00, v11, v01]
 }
 
-fn build_bbox_lines(h: Vec3) -> Vec<LineVertex> {
-    let c = [0.48, 0.54, 0.62, 0.85];
+fn nice_ticks_3d(
+    full_min: f32,
+    full_max: f32,
+    target_major: usize,
+    integer_only: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let full_span = full_max - full_min;
+    if !full_span.is_finite() || full_span.abs() < 1e-6 {
+        return (Vec::new(), Vec::new());
+    }
+    let lo = full_min.min(full_max);
+    let hi = full_min.max(full_max);
+    let span = (hi - lo).max(1e-6);
+    let raw_step = span / (target_major.max(2) as f32);
+    let exp = 10f32.powf(raw_step.log10().floor());
+    let mant = raw_step / exp;
+    let (mult, mut minor_divs): (f32, i64) = if mant <= 1.25 {
+        (1.0, 5)
+    } else if mant <= 2.2 {
+        (2.0, 4)
+    } else if mant <= 3.5 {
+        (2.5, 5)
+    } else if mant <= 7.0 {
+        (5.0, 5)
+    } else {
+        (10.0, 5)
+    };
+    let mut major_step = mult * exp;
+    if integer_only {
+        major_step = major_step.round().max(1.0);
+        if major_step < 4.0 {
+            minor_divs = 1;
+        } else if (major_step as i64) % 5 == 0 {
+            minor_divs = 5;
+        } else if (major_step as i64) % 4 == 0 {
+            minor_divs = 4;
+        } else if (major_step as i64) % 2 == 0 {
+            minor_divs = 2;
+        } else {
+            minor_divs = 1;
+        }
+    }
+
+    let k0 = (lo / major_step).ceil() as i64;
+    let k1 = (hi / major_step).floor() as i64;
+    let mut major = Vec::new();
+    if k1 >= k0 && (k1 - k0) <= 32 {
+        for k in k0..=k1 {
+            let val = k as f32 * major_step;
+            let u = (val - full_min) / full_span;
+            if (-1e-4..=1.0001).contains(&u) {
+                major.push(u.clamp(0.0, 1.0));
+            }
+        }
+    }
+    let mut minor = Vec::new();
+    if minor_divs > 1 {
+        let minor_step = major_step / (minor_divs as f32);
+        let mk0 = (lo / minor_step).ceil() as i64;
+        let mk1 = (hi / minor_step).floor() as i64;
+        if mk1 >= mk0 && (mk1 - mk0) <= 96 {
+            for mk in mk0..=mk1 {
+                if mk.rem_euclid(minor_divs) == 0 {
+                    continue;
+                }
+                let val = mk as f32 * minor_step;
+                let u = (val - full_min) / full_span;
+                if (-1e-4..=1.0001).contains(&u) {
+                    minor.push(u.clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+    (major, minor)
+}
+
+fn build_bbox_lines(h: Vec3, survey: &SurvInfo) -> Vec<LineVertex> {
+    let frame_top = [0.46, 0.54, 0.65, 0.78];
+    let frame_bot = [0.58, 0.67, 0.80, 0.92];
+    let frame_vert = [0.48, 0.56, 0.68, 0.82];
     let p = [
-        [-h.x, -h.y, -h.z],
-        [h.x, -h.y, -h.z],
-        [h.x, h.y, -h.z],
-        [-h.x, h.y, -h.z],
-        [-h.x, -h.y, h.z],
-        [h.x, -h.y, h.z],
-        [h.x, h.y, h.z],
-        [-h.x, h.y, h.z],
+        [-h.x, -h.y, -h.z], // 0: bot NW
+        [h.x, -h.y, -h.z],  // 1: bot NE
+        [h.x, h.y, -h.z],   // 2: top NE
+        [-h.x, h.y, -h.z],  // 3: top NW
+        [-h.x, -h.y, h.z],  // 4: bot SW
+        [h.x, -h.y, h.z],   // 5: bot SE
+        [h.x, h.y, h.z],    // 6: top SE
+        [-h.x, h.y, h.z],   // 7: top SW
     ];
-    let edges = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    let mut out = Vec::with_capacity(30);
-    for (a, b) in edges {
-        out.push(LineVertex { pos: p[a], color: c });
-        out.push(LineVertex { pos: p[b], color: c });
+    let mut out = Vec::with_capacity(512);
+    let mut push_seg = |a: [f32; 3], b: [f32; 3], color: [f32; 4]| {
+        out.push(LineVertex { pos: a, color });
+        out.push(LineVertex { pos: b, color });
+    };
+
+    // Bottom datum frame (slightly crisper for visual grounding)
+    for (a, b) in [(0, 1), (4, 5), (0, 4), (1, 5)] {
+        push_seg(p[a], p[b], frame_bot);
+    }
+    // Top frame
+    for (a, b) in [(2, 3), (6, 7), (3, 7), (2, 6)] {
+        push_seg(p[a], p[b], frame_top);
+    }
+    // Vertical depth pillars
+    for (a, b) in [(0, 3), (1, 2), (4, 7), (5, 6)] {
+        push_seg(p[a], p[b], frame_vert);
     }
 
     // Highlighted axis origin triad at top-north-west corner (-hx, +hy, -hz):
     let o = [-h.x, h.y, -h.z];
     // Crossline (+X): emerald green
-    out.push(LineVertex {
-        pos: o,
-        color: [0.25, 0.90, 0.45, 1.0],
-    });
-    out.push(LineVertex {
-        pos: [-h.x + h.x * 0.55, h.y, -h.z],
-        color: [0.25, 0.90, 0.45, 1.0],
-    });
+    push_seg(o, [-h.x + h.x * 0.45, h.y, -h.z], [0.25, 0.90, 0.45, 1.0]);
     // Inline (+Z): coral red
-    out.push(LineVertex {
-        pos: o,
-        color: [0.95, 0.35, 0.30, 1.0],
-    });
-    out.push(LineVertex {
-        pos: [-h.x, h.y, -h.z + h.z * 0.55],
-        color: [0.95, 0.35, 0.30, 1.0],
-    });
+    push_seg(o, [-h.x, h.y, -h.z + h.z * 0.45], [0.95, 0.35, 0.30, 1.0]);
     // Z / Time (-Y downward): sky blue
-    out.push(LineVertex {
-        pos: o,
-        color: [0.25, 0.65, 0.98, 1.0],
-    });
-    out.push(LineVertex {
-        pos: [-h.x, h.y - h.y * 0.55, -h.z],
-        color: [0.25, 0.65, 0.98, 1.0],
-    });
+    push_seg(o, [-h.x, h.y - h.y * 0.45, -h.z], [0.25, 0.65, 0.98, 1.0]);
 
-    // Subtle floor reference grid under the survey box for crisp 3D spatial grounding.
-    let grid_c = [0.26, 0.31, 0.39, 0.35];
+    // Physically-snapped PaleoScan / Petrel nice-interval 3D Coordinate Grid Cage
+    let (xl_maj, xl_min) = nice_ticks_3d(
+        survey.crossline.start as f32,
+        survey.crossline.stop as f32,
+        6,
+        true,
+    );
+    let (il_maj, il_min) = nice_ticks_3d(
+        survey.inline.start as f32,
+        survey.inline.stop as f32,
+        6,
+        true,
+    );
+    let (z_maj, z_min) = nice_ticks_3d(survey.z.start, survey.z.stop(), 5, false);
+
     let grid_y = -h.y - 0.002;
-    let divs = 8;
-    for i in 1..divs {
-        let f = -1.0 + 2.0 * (i as f32 / divs as f32);
-        let gx = f * h.x;
-        let gz = f * h.z;
-        out.push(LineVertex {
-            pos: [gx, grid_y, -h.z],
-            color: grid_c,
-        });
-        out.push(LineVertex {
-            pos: [gx, grid_y, h.z],
-            color: grid_c,
-        });
-        out.push(LineVertex {
-            pos: [-h.x, grid_y, gz],
-            color: grid_c,
-        });
-        out.push(LineVertex {
-            pos: [h.x, grid_y, gz],
-            color: grid_c,
-        });
+    let minor_floor = [0.22, 0.28, 0.38, 0.20];
+    let major_floor = [0.38, 0.47, 0.60, 0.46];
+    let tick_len_h = h.x.min(h.z) * 0.036;
+    let tick_len_v = tick_len_h * 0.85;
+    let xl_tick_col = [0.30, 0.84, 0.52, 0.78];
+    let il_tick_col = [0.92, 0.42, 0.38, 0.78];
+    let z_tick_col = [0.38, 0.70, 0.96, 0.74];
+    let z_minor_col = [0.36, 0.48, 0.64, 0.36];
+    let back_wall_col = [0.24, 0.31, 0.42, 0.18];
+
+    // Floor minor XL & IL gridlines
+    for &u in &xl_min {
+        if u > 0.01 && u < 0.99 {
+            let gx = (u * 2.0 - 1.0) * h.x;
+            push_seg([gx, grid_y, -h.z], [gx, grid_y, h.z], minor_floor);
+        }
+    }
+    for &u in &il_min {
+        if u > 0.01 && u < 0.99 {
+            let gz = (u * 2.0 - 1.0) * h.z;
+            push_seg([-h.x, grid_y, gz], [h.x, grid_y, gz], minor_floor);
+        }
+    }
+
+    // Floor major XL gridlines + outward XL datum ticks along both front (+Z) & back (-Z) edges
+    for &u in &xl_maj {
+        let gx = (u * 2.0 - 1.0) * h.x;
+        if u > 0.01 && u < 0.99 {
+            push_seg([gx, grid_y, -h.z], [gx, grid_y, h.z], major_floor);
+        }
+        push_seg([gx, grid_y, h.z], [gx, grid_y, h.z + tick_len_h], xl_tick_col);
+        push_seg([gx, grid_y, -h.z], [gx, grid_y, -h.z - tick_len_h], xl_tick_col);
+    }
+
+    // Floor major IL gridlines + outward IL datum ticks along both left (-X) & right (+X) edges
+    for &u in &il_maj {
+        let gz = (u * 2.0 - 1.0) * h.z;
+        if u > 0.01 && u < 0.99 {
+            push_seg([-h.x, grid_y, gz], [h.x, grid_y, gz], major_floor);
+        }
+        push_seg([-h.x, grid_y, gz], [-h.x - tick_len_h, grid_y, gz], il_tick_col);
+        push_seg([h.x, grid_y, gz], [h.x + tick_len_h, grid_y, gz], il_tick_col);
+    }
+
+    // Depth/TWT major ticks on all 4 vertical pillars + subtle back-wall horizontal elevation lines
+    for &uz in &z_maj {
+        let gy = (1.0 - uz * 2.0) * h.y;
+        for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let px = sx * h.x;
+            let pz = sz * h.z;
+            push_seg([px, gy, pz], [px + sx * tick_len_v, gy, pz], z_tick_col);
+            push_seg([px, gy, pz], [px, gy, pz + sz * tick_len_v], z_tick_col);
+        }
+        // Subtle horizon-reference depth hairlines on the NW back walls (x = -h.x and z = -h.z)
+        if uz > 0.02 && uz < 0.98 {
+            push_seg([-h.x, gy, -h.z], [h.x, gy, -h.z], back_wall_col);
+            push_seg([-h.x, gy, -h.z], [-h.x, gy, h.z], back_wall_col);
+        }
+    }
+    // Delicate minor ticks along the 4 vertical Z pillars
+    for &uz in &z_min {
+        let gy = (1.0 - uz * 2.0) * h.y;
+        let t_min = tick_len_v * 0.5;
+        for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let px = sx * h.x;
+            let pz = sz * h.z;
+            push_seg([px, gy, pz], [px + sx * t_min, gy, pz], z_minor_col);
+        }
     }
 
     out

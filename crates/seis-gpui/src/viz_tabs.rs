@@ -540,6 +540,9 @@ pub struct VizWindow {
     pub section_axis: SliceAxis,
     pub section_wiggles: bool,
     pub section_overlays: bool,
+    /// Show precision nice-interval coordinate gridlines & ticks on 2D seismic sections.
+    #[serde(default = "default_true")]
+    pub section_show_grid: bool,
     pub section_well_composite: bool,
     /// Show the synchronized `A — A'` arbitrary cross-section traverse inside this `Section2D` tab.
     #[serde(default)]
@@ -642,6 +645,7 @@ impl VizWindow {
             section_axis: SliceAxis::Inline,
             section_wiggles: false,
             section_overlays: true,
+            section_show_grid: true,
             section_well_composite: false,
             section_arbitrary_line: false,
             map_mode: Map2DMode::ZSlice,

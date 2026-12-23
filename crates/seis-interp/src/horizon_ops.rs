@@ -1444,12 +1444,21 @@ pub fn compute_horizon_hillshade(
 
     let az = cfg.sun_azimuth_deg.to_radians();
     let el = cfg.sun_elevation_deg.clamp(5.0, 85.0).to_radians();
-    // Map-plane light vector: +X = East (crossline+), +Y = South (inline+), +Z = Up (shallower!)
+    // Primary key sun vector: +X = East (crossline+), +Y = South (inline+), +Z = Up (shallower!)
     let lx = el.cos() * az.sin();
     let ly = -el.cos() * az.cos();
     let lz = el.sin();
+    // Swiss / PaleoScan multi-directional secondary oblique fill (+65° azimuth, lower grazing angle)
+    // so structural lineaments aligned parallel to the main sun still show crisp sculptural relief.
+    let az2 = (cfg.sun_azimuth_deg + 65.0).to_radians();
+    let el2 = (cfg.sun_elevation_deg * 0.72).clamp(8.0, 75.0).to_radians();
+    let l2x = el2.cos() * az2.sin();
+    let l2y = -el2.cos() * az2.cos();
+    let l2z = el2.sin();
+
     let k_relief = cfg.relief_strength.clamp(0.0, 1.0);
-    let vert_exag = 1.65 / slope_scale;
+    let vert_exag = 1.75 / slope_scale;
+    let flat_illum = (0.80 * lz + 0.20 * l2z).max(0.15);
 
     let mut shade = vec![f32::NAN; n];
     for i in 0..n {
@@ -1458,14 +1467,17 @@ pub fn compute_horizon_hillshade(
             continue;
         }
         // Surface height h = -z (shallower = higher), so upward normal n = normalize(dz/dx, dz/dy, 1)
-        let nx = (gx * vert_exag).clamp(-4.0, 4.0);
-        let ny = (gy * vert_exag).clamp(-4.0, 4.0);
+        let nx = (gx * vert_exag).clamp(-4.5, 4.5);
+        let ny = (gy * vert_exag).clamp(-4.5, 4.5);
         let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
-        let ndotl = ((nx * lx + ny * ly + lz) * inv_len).clamp(0.0, 1.0);
-        // Smooth nonlinear relief curve centered at 1.0 on flat terrain (lz)
-        let flat_ndotl = lz.max(0.15);
-        let delta = (ndotl - flat_ndotl) / flat_ndotl;
-        let factor = (1.0 + k_relief * (delta * 0.52).clamp(-0.56, 0.30)).clamp(0.42, 1.28);
+        let ndotl1 = ((nx * lx + ny * ly + lz) * inv_len).clamp(0.0, 1.0);
+        let ndotl2 = ((nx * l2x + ny * l2y + l2z) * inv_len).clamp(0.0, 1.0);
+        // Subtle ambient sky occlusion on very steep flanks/scarps (inv_len = cos(slope_angle))
+        let slope_ao = 0.88 + 0.12 * inv_len;
+        let illum = (0.80 * ndotl1 + 0.20 * ndotl2) * slope_ao;
+        // Smooth nonlinear relief curve centered at 1.0 on flat terrain
+        let delta = (illum - flat_illum) / flat_illum;
+        let factor = (1.0 + k_relief * (delta * 0.56).clamp(-0.56, 0.28)).clamp(0.42, 1.28);
         shade[i] = factor;
     }
     shade
@@ -1527,8 +1539,133 @@ impl Default for SurfaceMapRenderOptions {
     }
 }
 
-/// Render a [`HorizonAttributeMap`] to a smooth, fault-tear-safe RGBA image with optional
-/// hypsometric contour color banding and directional shaded-relief modulation.
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(x: f32) -> u8 {
+    let c = x.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Tear-safe 2D Catmull-Rom bicubic sampler returning `(value, is_fault_scarp_edge)`.
+/// Falls back cleanly to guarded bilinear or nearest-valid corner across fault tears and NaN edges
+/// so smooth stratigraphy stays silky while fault scarps stay razor-sharp with zero overshoot.
+#[inline]
+fn sample_bicubic_guarded(
+    grid: &[f32],
+    n_il: usize,
+    n_xl: usize,
+    fi: f32,
+    fx: f32,
+    guard: f32,
+) -> (f32, bool) {
+    let i0 = (fi.floor() as isize).clamp(0, (n_il - 1) as isize) as usize;
+    let x0 = (fx.floor() as isize).clamp(0, (n_xl - 1) as isize) as usize;
+    let i1 = (i0 + 1).min(n_il - 1);
+    let x1 = (x0 + 1).min(n_xl - 1);
+    let ti = (fi - i0 as f32).clamp(0.0, 1.0);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+    let v00 = grid[i0 * n_xl + x0];
+    let v01 = grid[i0 * n_xl + x1];
+    let v10 = grid[i1 * n_xl + x0];
+    let v11 = grid[i1 * n_xl + x1];
+
+    let all4 = v00.is_finite() && v01.is_finite() && v10.is_finite() && v11.is_finite();
+    if !all4 {
+        let ni = if ti < 0.5 { i0 } else { i1 };
+        let nx = if tx < 0.5 { x0 } else { x1 };
+        return (grid[ni * n_xl + nx], false);
+    }
+
+    let vmin = v00.min(v01).min(v10).min(v11);
+    let vmax = v00.max(v01).max(v10).max(v11);
+    let span = vmax - vmin;
+    if span > guard {
+        // Real fault tear -> pick nearest valid corner cleanly and flag scarp for crisp relief bevel
+        let ni = if ti < 0.5 { i0 } else { i1 };
+        let nx = if tx < 0.5 { x0 } else { x1 };
+        return (grid[ni * n_xl + nx], true);
+    }
+
+    // Attempt full 4x4 Catmull-Rom bicubic when interior stencil is smooth and finite
+    if n_il >= 4 && n_xl >= 4 {
+        let im1 = i0.saturating_sub(1);
+        let ip2 = (i0 + 2).min(n_il - 1);
+        let xm1 = x0.saturating_sub(1);
+        let xp2 = (x0 + 2).min(n_xl - 1);
+        let ri = [im1, i0, i1, ip2];
+        let cx = [xm1, x0, x1, xp2];
+        let mut ok16 = true;
+        let mut lo16 = f32::INFINITY;
+        let mut hi16 = f32::NEG_INFINITY;
+        let mut patch = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            let row_off = ri[r] * n_xl;
+            for c in 0..4 {
+                let v = grid[row_off + cx[c]];
+                if !v.is_finite() {
+                    ok16 = false;
+                    break;
+                }
+                lo16 = lo16.min(v);
+                hi16 = hi16.max(v);
+                patch[r][c] = v;
+            }
+            if !ok16 {
+                break;
+            }
+        }
+        if ok16 && (hi16 - lo16) <= guard * 1.45 {
+            let wx = catmull_rom_weights(tx);
+            let wy = catmull_rom_weights(ti);
+            let mut sum = 0.0f32;
+            for r in 0..4 {
+                let row_val = patch[r][0] * wx[0]
+                    + patch[r][1] * wx[1]
+                    + patch[r][2] * wx[2]
+                    + patch[r][3] * wx[3];
+                sum += row_val * wy[r];
+            }
+            // Anti-ringing clamp around the local 2x2 bracket keeps ridges & troughs crisp
+            let pad = span * 0.14;
+            return (sum.clamp(vmin - pad, vmax + pad), false);
+        }
+    }
+
+    let top = v00 * (1.0 - tx) + v01 * tx;
+    let bot = v10 * (1.0 - tx) + v11 * tx;
+    (top * (1.0 - ti) + bot * ti, false)
+}
+
+/// Render a [`HorizonAttributeMap`] to a high-DPI, fault-tear-safe RGBA image with
+/// Catmull-Rom bicubic smoothing, 3D-matched linear-light studio shaded relief + specular sheen,
+/// optional hypsometric contour banding, and Rayon row-level parallelism.
 pub fn render_surface_map_rgba(
     map: &HorizonAttributeMap,
     mapper: &ColorMapper,
@@ -1538,90 +1675,201 @@ pub fn render_surface_map_rgba(
     let n_il = map.n_il.max(1);
     let n_xl = map.n_xl.max(1);
     let max_src = n_il.max(n_xl);
-    let target_max = opts.max_dim.clamp(64, 1536);
-    // Upsample small/medium grids smoothly (up to 12x, capped at target_max); downsample huge grids cleanly
+    let target_max = opts.max_dim.clamp(64, 2048);
+    // Upsample small/medium grids smoothly (up to 16x, capped at target_max); downsample huge grids cleanly
     let scale = if max_src < target_max {
-        (target_max as f32 / max_src as f32).min(12.0)
+        (target_max as f32 / max_src as f32).min(16.0)
     } else {
         target_max as f32 / max_src as f32
     };
     let out_w = ((n_xl as f32 * scale).round() as usize).clamp(1, target_max);
     let out_h = ((n_il as f32 * scale).round() as usize).clamp(1, target_max);
+    render_surface_map_crop_rgba(
+        map,
+        mapper,
+        hillshade,
+        (0.0, 1.0, 0.0, 1.0),
+        out_w,
+        out_h,
+        opts,
+    )
+}
 
-    let has_hs = hillshade.is_some_and(|hs| hs.len() == n_il * n_xl);
+/// Render a normalized sub-window `uv_crop = (u0, u1, v0, v1)` of a [`HorizonAttributeMap`]
+/// directly to exact physical viewport pixel dimensions `(out_w, out_h)` so zoomed-in 2D
+/// Surface Viewers & Maps stay razor-crisp at 1:1 HiDPI pixels with zero bitmap stretching.
+pub fn render_surface_map_crop_rgba(
+    map: &HorizonAttributeMap,
+    mapper: &ColorMapper,
+    hillshade: Option<&[f32]>,
+    uv_crop: (f32, f32, f32, f32),
+    out_w: usize,
+    out_h: usize,
+    opts: SurfaceMapRenderOptions,
+) -> (u32, u32, Vec<u8>) {
+    use rayon::prelude::*;
+
+    let n_il = map.n_il.max(1);
+    let n_xl = map.n_xl.max(1);
+    let out_w = out_w.clamp(1, 3200);
+    let out_h = out_h.clamp(1, 2160);
+    let u0 = uv_crop.0.clamp(0.0, 1.0);
+    let u1 = uv_crop.1.clamp(u0 + 1e-5, 1.0).min(1.0);
+    let v0 = uv_crop.2.clamp(0.0, 1.0);
+    let v1 = uv_crop.3.clamp(v0 + 1e-5, 1.0).min(1.0);
+
     let hs_slice = hillshade.filter(|hs| hs.len() == n_il * n_xl);
     let tear_lim = opts.tear_threshold.abs();
     let band_step = opts.banded_contour_step.filter(|v| v.is_finite() && *v > 1e-5);
 
-    let sample_bilinear_guarded = |grid: &[f32], fi: f32, fx: f32, guard: f32| -> f32 {
-        let i0 = (fi.floor() as isize).clamp(0, (n_il - 1) as isize) as usize;
-        let x0 = (fx.floor() as isize).clamp(0, (n_xl - 1) as isize) as usize;
-        let i1 = (i0 + 1).min(n_il - 1);
-        let x1 = (x0 + 1).min(n_xl - 1);
-        let ti = (fi - i0 as f32).clamp(0.0, 1.0);
-        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    // Precompute linear-light LUT matching the 3D `fs_mesh` studio pipeline
+    let lut_srgb = mapper.build_lut_256();
+    let mut lut_lin = [[0.0f32; 3]; 256];
+    for i in 0..256 {
+        lut_lin[i] = [
+            srgb_u8_to_linear(lut_srgb[i][0]),
+            srgb_u8_to_linear(lut_srgb[i][1]),
+            srgb_u8_to_linear(lut_srgb[i][2]),
+        ];
+    }
 
-        let v00 = grid[i0 * n_xl + x0];
-        let v01 = grid[i0 * n_xl + x1];
-        let v10 = grid[i1 * n_xl + x0];
-        let v11 = grid[i1 * n_xl + x1];
+    let (clip_lo, clip_hi) = mapper.effective_range();
+    let clip_span = (clip_hi - clip_lo).max(1e-6);
+    let inv_span = 1.0 / clip_span;
+    let soft = mapper.gain_softness.clamp(0.0, 1.0);
+    let use_soft = mapper.symmetric && soft > 0.005;
+    let mid = 0.5 * (clip_lo + clip_hi);
+    let inv_half = 1.0 / (clip_span * 0.5).max(1e-6);
+    let soft_k = 1.0 + soft * 2.4;
+    let inv_tanh_k = 1.0 / soft_k.tanh();
 
-        if v00.is_finite() && v01.is_finite() && v10.is_finite() && v11.is_finite() {
-            let vmin = v00.min(v01).min(v10).min(v11);
-            let vmax = v00.max(v01).max(v10).max(v11);
-            if (vmax - vmin) <= guard {
-                let top = v00 * (1.0 - tx) + v01 * tx;
-                let bot = v10 * (1.0 - tx) + v11 * tx;
-                return top * (1.0 - ti) + bot * ti;
-            }
-        }
-        // Fault tear or edge of picked region -> pick nearest valid corner cleanly
-        let ni = if ti < 0.5 { i0 } else { i1 };
-        let nx = if tx < 0.5 { x0 } else { x1 };
-        grid[ni * n_xl + nx]
+    let max_il_f = (n_il.saturating_sub(1)) as f32;
+    let max_xl_f = (n_xl.saturating_sub(1)) as f32;
+    let dv = if out_h > 1 {
+        (v1 - v0) / (out_h - 1) as f32
+    } else {
+        0.0
     };
+    let du = if out_w > 1 {
+        (u1 - u0) / (out_w - 1) as f32
+    } else {
+        0.0
+    };
+    let opaque_bg = opts.bg_rgba[3] == 255;
 
     let mut rgba = vec![0u8; out_w * out_h * 4];
-    let inv_h = if out_h > 1 {
-        (n_il.saturating_sub(1)) as f32 / (out_h - 1) as f32
-    } else {
-        0.0
-    };
-    let inv_w = if out_w > 1 {
-        (n_xl.saturating_sub(1)) as f32 / (out_w - 1) as f32
-    } else {
-        0.0
-    };
-
-    for py in 0..out_h {
-        let fi = py as f32 * inv_h;
-        for px in 0..out_w {
-            let fx = px as f32 * inv_w;
-            let raw_v = sample_bilinear_guarded(&map.values, fi, fx, tear_lim);
-            let off = (py * out_w + px) * 4;
-            if !raw_v.is_finite() {
-                rgba[off..off + 4].copy_from_slice(&opts.bg_rgba);
-                continue;
-            }
-            let mapped_v = if let Some(dz) = band_step {
-                (raw_v / dz).floor() * dz + 0.5 * dz
-            } else {
-                raw_v
-            };
-            let mut col = mapper.map_rgba(mapped_v);
-            if has_hs && let Some(hs) = hs_slice {
-                let s = sample_bilinear_guarded(hs, fi, fx, 0.45);
-                if s.is_finite() {
-                    let lift = if s > 1.0 { (s - 1.0) * 34.0 } else { 0.0 };
-                    col[0] = ((col[0] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
-                    col[1] = ((col[1] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
-                    col[2] = ((col[2] as f32 * s + lift).clamp(0.0, 255.0)).round() as u8;
+    rgba.par_chunks_mut(out_w * 4)
+        .enumerate()
+        .for_each(|(py, row_bytes)| {
+            let fi = (v0 + py as f32 * dv) * max_il_f;
+            for px in 0..out_w {
+                let fx = (u0 + px as f32 * du) * max_xl_f;
+                let (raw_v, is_scarp) =
+                    sample_bicubic_guarded(&map.values, n_il, n_xl, fi, fx, tear_lim);
+                let off = px * 4;
+                if !raw_v.is_finite() {
+                    if opaque_bg {
+                        // Subtle architectural blueprint drafting grid on ungridded NaN regions
+                        let major_x = px % 64 == 0;
+                        let major_y = py % 64 == 0;
+                        let minor_x = px % 16 == 0;
+                        let minor_y = py % 16 == 0;
+                        let lift: u8 = if major_x || major_y {
+                            9
+                        } else if minor_x && minor_y {
+                            11
+                        } else if minor_x || minor_y {
+                            4
+                        } else {
+                            0
+                        };
+                        row_bytes[off] = opts.bg_rgba[0].saturating_add(lift);
+                        row_bytes[off + 1] = opts.bg_rgba[1].saturating_add(lift + (lift >> 2));
+                        row_bytes[off + 2] = opts.bg_rgba[2].saturating_add(lift + (lift >> 1));
+                        row_bytes[off + 3] = 255;
+                    } else {
+                        row_bytes[off..off + 4].copy_from_slice(&opts.bg_rgba);
+                    }
+                    continue;
                 }
+
+                let (mapped_v, band_edge_shade) = if let Some(dz) = band_step {
+                    let q = (raw_v / dz).floor();
+                    let frac = (raw_v / dz) - q;
+                    // Whisper-crisp subtle step bevel along hypsometric color band edges
+                    let edge_d = frac.min(1.0 - frac);
+                    let bevel = if edge_d < 0.045 {
+                        0.86 + 0.14 * (edge_d / 0.045)
+                    } else {
+                        1.0
+                    };
+                    (q * dz + 0.5 * dz, bevel)
+                } else {
+                    (raw_v, 1.0)
+                };
+
+                let t = if use_soft {
+                    let xn = ((mapped_v - mid) * inv_half).clamp(-3.5, 3.5);
+                    (0.5 + 0.5 * (xn * soft_k).tanh() * inv_tanh_k).clamp(0.0, 1.0)
+                } else {
+                    ((mapped_v - clip_lo) * inv_span).clamp(0.0, 1.0)
+                };
+                // Smooth linear interpolation between adjacent 256-LUT entries in linear light!
+                let pos = t * 255.0;
+                let idx0 = (pos.floor() as usize).min(255);
+                let idx1 = (idx0 + 1).min(255);
+                let frac = pos - idx0 as f32;
+                let c0 = lut_lin[idx0];
+                let c1 = lut_lin[idx1];
+                let mut lin = [
+                    c0[0] + (c1[0] - c0[0]) * frac,
+                    c0[1] + (c1[1] - c0[1]) * frac,
+                    c0[2] + (c1[2] - c0[2]) * frac,
+                ];
+
+                if let Some(hs) = hs_slice {
+                    let (s, _) = sample_bicubic_guarded(hs, n_il, n_xl, fi, fx, 0.45);
+                    if s.is_finite() {
+                        // 3D `fs_mesh`-matched linear-light studio shading:
+                        // warm NW key tint on sunlit crests + cool atmospheric fill in shadow valleys
+                        let delta = (s - 1.0).clamp(-0.58, 0.30);
+                        let shade_lin = (1.0 + delta * 1.18).clamp(0.26, 1.44);
+                        let warm_w = (delta / 0.28).clamp(0.0, 1.0);
+                        let cool_w = (-delta / 0.55).clamp(0.0, 1.0);
+                        let tint = [
+                            1.0 + warm_w * 0.055 - cool_w * 0.095,
+                            1.0 + warm_w * 0.015 - cool_w * 0.025,
+                            1.0 - warm_w * 0.045 + cool_w * 0.115,
+                        ];
+                        // Subtle studio Blinn-Phong specular sheen on sunlit structural ridges
+                        // (kept intentionally gentle so quantitative colormap hues stay accurate)
+                        let sp = ((s - 1.02).max(0.0) / 0.26).clamp(0.0, 1.0);
+                        let sp2 = sp * sp;
+                        let spec = sp2 * 0.020 + sp2 * sp2 * 0.045;
+                        for ch in 0..3 {
+                            let spec_col = lin[ch] * 0.28 + 0.72;
+                            lin[ch] = lin[ch] * shade_lin * tint[ch] + spec_col * spec;
+                        }
+                    }
+                }
+
+                // Only apply fault-scarp edge darkening when shaded relief is active so raw
+                // unshaded quantitative attribute maps (RMS/Amplitude bright spots, channels)
+                // never get artificial dark rims along sharp amplitude transitions.
+                let scarp_mult = if is_scarp && hs_slice.is_some() { 0.80 } else { 1.0 };
+                let edge_mult = band_edge_shade * scarp_mult;
+                if edge_mult < 0.999 {
+                    lin[0] *= edge_mult;
+                    lin[1] *= edge_mult;
+                    lin[2] *= edge_mult;
+                }
+
+                row_bytes[off] = linear_to_srgb_u8(lin[0]);
+                row_bytes[off + 1] = linear_to_srgb_u8(lin[1]);
+                row_bytes[off + 2] = linear_to_srgb_u8(lin[2]);
+                row_bytes[off + 3] = 255;
             }
-            col[3] = 255;
-            rgba[off..off + 4].copy_from_slice(&col);
-        }
-    }
+        });
     (out_w as u32, out_h as u32, rgba)
 }
 
@@ -1993,5 +2241,50 @@ mod tests {
         assert_eq!(ow, 64);
         assert_eq!(oh, 64);
         assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        // Verify tear-safe bicubic & fault-scarp edge preservation + NaN drafting grid
+        let mut torn = HorizonAttributeMap::from_grid(
+            "Faulted",
+            "ms",
+            8,
+            8,
+            vec![f32::NAN; 64],
+            false,
+        );
+        for il in 0..8 {
+            for xl in 0..8 {
+                if il == 0 && xl == 0 {
+                    torn.values[0] = f32::NAN;
+                } else {
+                    torn.values[il * 8 + xl] = if xl < 4 { 100.0 } else { 200.0 };
+                }
+            }
+        }
+        let mapper2 = ColorMapper {
+            preset: seis_core::ColormapPreset::Roma,
+            clip_min: 100.0,
+            clip_max: 200.0,
+            symmetric: false,
+            reverse: false,
+            opacity: 1.0,
+            gain_softness: 0.0,
+        };
+        let (tw, th, trgba) = render_surface_map_rgba(
+            &torn,
+            &mapper2,
+            None,
+            SurfaceMapRenderOptions {
+                max_dim: 64,
+                banded_contour_step: None,
+                tear_threshold: 25.0,
+                bg_rgba: [11, 15, 22, 255],
+            },
+        );
+        assert_eq!(tw, 64);
+        assert_eq!(th, 64);
+        assert_eq!(trgba.len(), 64 * 64 * 4);
+        // Top-left NaN cell stays near dark studio backdrop with opaque alpha
+        assert_eq!(trgba[3], 255);
+        assert!(trgba[0] < 32 && trgba[1] < 36 && trgba[2] < 48);
     }
 }

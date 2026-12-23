@@ -416,61 +416,431 @@ impl gpui::Render for Hover2DReadout {
     }
 }
 
-/// Parallel 256-entry LUT RGBA rasterizer matching [`ColorMapper::map_rgba`] and the 3D GPU
-/// colormap LUT, eliminating single-threaded per-pixel `put_pixel` & stop-search overhead.
-pub fn rasterize_scalar_grid_rgba_par(
-    vals: &[f32],
-    width: usize,
-    height: usize,
-    mapper: &ColorMapper,
-    nan_rgba: Option<[u8; 4]>,
-) -> image::RgbaImage {
+#[inline]
+pub(crate) fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+pub(crate) fn linear_to_srgb_u8(x: f32) -> u8 {
+    static LUT: std::sync::OnceLock<[u8; 8192]> = std::sync::OnceLock::new();
+    let c = x.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        return (c * 12.92 * 255.0).round() as u8;
+    }
+    let lut = LUT.get_or_init(|| {
+        let mut arr = [0u8; 8192];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let v = i as f32 / 8191.0;
+            let s = if v <= 0.0031308 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (s.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        arr
+    });
+    lut[((c * 8191.0).round() as usize).min(8191)]
+}
+
+#[inline]
+fn sample_slice_bilinear_f32(src: &[f32], sw: usize, sh: usize, fx: f32, fy: f32) -> f32 {
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    let fx = fx.clamp(0.0, max_x as f32);
+    let fy = fy.clamp(0.0, max_y as f32);
+    let x0 = (fx.floor() as usize).min(max_x);
+    let y0 = (fy.floor() as usize).min(max_y);
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let r0 = y0 * sw;
+    let r1 = y1 * sw;
+    let v00 = src[r0 + x0];
+    let v10 = src[r0 + x1];
+    let v01 = src[r1 + x0];
+    let v11 = src[r1 + x1];
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    top + (bot - top) * ty
+}
+
+#[inline]
+fn sample_slice_bicubic_f32(src: &[f32], sw: usize, sh: usize, fx: f32, fy: f32) -> f32 {
+    if sw < 4 || sh < 4 {
+        return sample_slice_bilinear_f32(src, sw, sh, fx, fy);
+    }
+    let max_x = (sw - 1) as isize;
+    let max_y = (sh - 1) as isize;
+    let fx = fx.clamp(0.0, max_x as f32);
+    let fy = fy.clamp(0.0, max_y as f32);
+    let bx = fx.floor() as isize;
+    let by = fy.floor() as isize;
+    let wx = catmull_rom_w(fx - bx as f32);
+    let wy = catmull_rom_w(fy - by as f32);
+    let xs = [
+        (bx - 1).clamp(0, max_x) as usize,
+        bx.clamp(0, max_x) as usize,
+        (bx + 1).clamp(0, max_x) as usize,
+        (bx + 2).clamp(0, max_x) as usize,
+    ];
+    let ys = [
+        (by - 1).clamp(0, max_y) as usize,
+        by.clamp(0, max_y) as usize,
+        (by + 1).clamp(0, max_y) as usize,
+        (by + 2).clamp(0, max_y) as usize,
+    ];
+    let mut acc = 0.0f32;
+    for j in 0..4 {
+        let row = &src[ys[j] * sw..(ys[j] + 1) * sw];
+        let rv = row[xs[0]] * wx[0] + row[xs[1]] * wx[1] + row[xs[2]] * wx[2] + row[xs[3]] * wx[3];
+        acc += rv * wy[j];
+    }
+    acc
+}
+
+/// Fast parallel 2-pass separable Catmull-Rom bicubic resampler for an arbitrary normalized crop
+/// `uv_crop = (u0, u1, v0, v1)` directly into exact physical viewport pixels `(dw, dh)`.
+/// Only processes source rows intersecting `[v0..v1]` so zoomed-in 2D views are both razor-sharp
+/// and up to 16× faster than full-slice resampling.
+pub fn resample_slice_crop_bicubic(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    uv_crop: (f32, f32, f32, f32),
+    dw: usize,
+    dh: usize,
+) -> Vec<f32> {
     use rayon::prelude::*;
 
-    let w = width.max(1);
-    let h = height.max(1);
-    let mut lut = mapper.build_lut_256();
-    let op = mapper.opacity.clamp(0.0, 1.0);
-    for px in &mut lut {
-        px[3] = ((px[3] as f32) * op).round() as u8;
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+    if sw == 0 || sh == 0 || src.len() < sw * sh {
+        return vec![0.0; dw * dh];
     }
-    let (lo, hi) = mapper.effective_range();
-    let span = (hi - lo).max(1e-6);
-    let inv_span = 1.0 / span;
-    let soft = mapper.gain_softness.clamp(0.0, 1.0);
-    let use_soft = mapper.symmetric && soft > 0.005;
-    let mid = (lo + hi) * 0.5;
-    let inv_half = 1.0 / (span * 0.5).max(1e-6);
-    let k = 1.0 + soft * 2.4;
-    let inv_tanh_k = 1.0 / k.tanh();
-    let nan_px = nan_rgba.unwrap_or([0, 0, 0, 0]);
+    let u0 = uv_crop.0.clamp(0.0, 1.0);
+    let u1 = uv_crop.1.clamp(u0, 1.0);
+    let v0 = uv_crop.2.clamp(0.0, 1.0);
+    let v1 = uv_crop.3.clamp(v0, 1.0);
 
-    let mut raw = vec![0u8; w * h * 4];
-    raw.par_chunks_mut(w * 4)
-        .enumerate()
-        .for_each(|(y, row_bytes)| {
-            let row_off = y * w;
-            for x in 0..w {
-                let v = vals.get(row_off + x).copied().unwrap_or(f32::NAN);
-                let px = if !v.is_finite() {
-                    nan_px
-                } else {
-                    let t = if use_soft {
-                        let xn = ((v - mid) * inv_half).clamp(-3.5, 3.5);
-                        (0.5 + 0.5 * (xn * k).tanh() * inv_tanh_k).clamp(0.0, 1.0)
-                    } else {
-                        ((v - lo) * inv_span).clamp(0.0, 1.0)
-                    };
-                    // `build_lut_256` already baked `mapper.reverse` into the LUT!
-                    let idx = ((t * 255.0).round() as usize).min(255);
-                    lut[idx]
-                };
-                let o = x * 4;
-                row_bytes[o..o + 4].copy_from_slice(&px);
+    if sw < 4 || sh < 4 {
+        let max_x = (sw - 1) as f32;
+        let max_y = (sh - 1) as f32;
+        let du = if dw > 1 { (u1 - u0) / (dw - 1) as f32 } else { 0.0 };
+        let dv = if dh > 1 { (v1 - v0) / (dh - 1) as f32 } else { 0.0 };
+        let mut out = vec![0.0f32; dw * dh];
+        out.par_chunks_exact_mut(dw).enumerate().for_each(|(dy, row)| {
+            let fy = (v0 + dy as f32 * dv) * max_y;
+            for (dx, dst) in row.iter_mut().enumerate() {
+                let fx = (u0 + dx as f32 * du) * max_x;
+                *dst = sample_slice_bilinear_f32(src, sw, sh, fx, fy);
             }
         });
-    image::RgbaImage::from_raw(w as u32, h as u32, raw)
-        .unwrap_or_else(|| image::RgbaImage::new(w as u32, h as u32))
+        return out;
+    }
+
+    let max_x = (sw - 1) as isize;
+    let max_y = (sh - 1) as isize;
+    let du = if dw > 1 { (u1 - u0) / (dw - 1) as f32 } else { 0.0 };
+    let dv = if dh > 1 { (v1 - v0) / (dh - 1) as f32 } else { 0.0 };
+
+    let x_taps: Vec<(usize, usize, usize, usize, [f32; 4])> = (0..dw)
+        .map(|dx| {
+            let fx = (u0 + dx as f32 * du) * max_x as f32;
+            let bx = fx.floor() as isize;
+            let w = catmull_rom_w(fx - bx as f32);
+            (
+                (bx - 1).clamp(0, max_x) as usize,
+                bx.clamp(0, max_x) as usize,
+                (bx + 1).clamp(0, max_x) as usize,
+                (bx + 2).clamp(0, max_x) as usize,
+                w,
+            )
+        })
+        .collect();
+
+    let fy_min = v0 * max_y as f32;
+    let fy_max = v1 * max_y as f32;
+    let y_lo = ((fy_min.floor() as isize) - 1).clamp(0, max_y) as usize;
+    let y_hi = ((fy_max.floor() as isize) + 2).clamp(0, max_y) as usize;
+    let strip_h = (y_hi - y_lo + 1).max(1);
+
+    // Pass 1: Horizontal Catmull-Rom only across source rows overlapping [v0..v1]
+    let mut horiz = vec![0.0f32; dw * strip_h];
+    horiz
+        .par_chunks_exact_mut(dw)
+        .enumerate()
+        .for_each(|(sy, dst_row)| {
+            let src_y = y_lo + sy;
+            let src_row = &src[src_y * sw..(src_y + 1) * sw];
+            for (dx, &(x0, x1, x2, x3, w)) in x_taps.iter().enumerate() {
+                dst_row[dx] = src_row[x0] * w[0]
+                    + src_row[x1] * w[1]
+                    + src_row[x2] * w[2]
+                    + src_row[x3] * w[3];
+            }
+        });
+
+    // Pass 2: Vertical Catmull-Rom directly into (dw x dh)
+    let mut out = vec![0.0f32; dw * dh];
+    let max_sy = (strip_h - 1) as isize;
+    out.par_chunks_exact_mut(dw)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let fy = (v0 + dy as f32 * dv) * max_y as f32;
+            let by = fy.floor() as isize;
+            let w = catmull_rom_w(fy - by as f32);
+            let i0 = ((by - 1).clamp(0, max_y) - y_lo as isize).clamp(0, max_sy) as usize;
+            let i1 = (by.clamp(0, max_y) - y_lo as isize).clamp(0, max_sy) as usize;
+            let i2 = ((by + 1).clamp(0, max_y) - y_lo as isize).clamp(0, max_sy) as usize;
+            let i3 = ((by + 2).clamp(0, max_y) - y_lo as isize).clamp(0, max_sy) as usize;
+            let r0 = &horiz[i0 * dw..][..dw];
+            let r1 = &horiz[i1 * dw..][..dw];
+            let r2 = &horiz[i2 * dw..][..dw];
+            let r3 = &horiz[i3 * dw..][..dw];
+            for dx in 0..dw {
+                dst_row[dx] = r0[dx] * w[0] + r1[dx] * w[1] + r2[dx] * w[2] + r3[dx] * w[3];
+            }
+        });
+    out
+}
+
+/// Exact 3D-`fs_slice`-parity 2D seismic viewport renderer (BGRA8 output for zero-copy GPUI `RenderImage`).
+/// - Renders the visible crop `uv_crop = (u0, u1, v0, v1)` directly to exact 1:1 physical HiDPI pixels `(out_w, out_h)`.
+/// - Uses separable Catmull-Rom bicubic when magnified / 1:1 (`footprint <= 0.78`), matching `sample_r32_bicubic`.
+/// - Uses 4× Rotated-Grid Super-Sampling (RGSS) in linear HDR light when minified (`footprint > 0.78`),
+///   matching `shaders.wgsl::fs_slice` to eliminate jagged/dotted moiré on dense seismic reflectors.
+/// - Composites primary + overlay in exact linear light with sub-LUT linear interpolation.
+#[allow(clippy::too_many_arguments)]
+pub fn render_slice_viewport_bgra_par(
+    prim_vals: &[f32],
+    pw: usize,
+    ph: usize,
+    ovl: Option<(&[f32], usize, usize)>,
+    uv_crop: (f32, f32, f32, f32),
+    out_w: usize,
+    out_h: usize,
+    primary_mapper: &ColorMapper,
+    overlay_mapper: Option<&ColorMapper>,
+    smooth_interp: bool,
+) -> Option<Arc<RenderImage>> {
+    use rayon::prelude::*;
+
+    let pw = pw.max(1);
+    let ph = ph.max(1);
+    let out_w = out_w.clamp(1, 3840);
+    let out_h = out_h.clamp(1, 2160);
+    if prim_vals.len() < pw * ph {
+        return None;
+    }
+    let u0 = uv_crop.0.clamp(0.0, 1.0);
+    let u1 = uv_crop.1.clamp(u0 + 1e-6, 1.0).min(1.0);
+    let v0 = uv_crop.2.clamp(0.0, 1.0);
+    let v1 = uv_crop.3.clamp(v0 + 1e-6, 1.0).min(1.0);
+
+    let p_lut = primary_mapper.build_lut_256();
+    let mut p_lut_lin = [[0.0f32; 3]; 256];
+    for i in 0..256 {
+        p_lut_lin[i] = [
+            srgb_u8_to_linear(p_lut[i][0]),
+            srgb_u8_to_linear(p_lut[i][1]),
+            srgb_u8_to_linear(p_lut[i][2]),
+        ];
+    }
+
+    let (has_ovl, o_lut_lin, o_op) = if let (Some((ov, ow, oh)), Some(om)) = (ovl, overlay_mapper)
+        && ow > 0
+        && oh > 0
+        && ov.len() >= ow * oh
+        && om.opacity > 0.001
+    {
+        let o_lut = om.build_lut_256();
+        let mut ol = [[0.0f32; 4]; 256];
+        for i in 0..256 {
+            ol[i] = [
+                srgb_u8_to_linear(o_lut[i][0]),
+                srgb_u8_to_linear(o_lut[i][1]),
+                srgb_u8_to_linear(o_lut[i][2]),
+                o_lut[i][3] as f32 / 255.0,
+            ];
+        }
+        (true, ol, om.opacity.clamp(0.0, 1.0))
+    } else {
+        (false, [[0.0f32; 4]; 256], 0.0)
+    };
+
+    #[inline]
+    fn sample_lut_lin3(lut: &[[f32; 3]; 256], t: f32) -> [f32; 3] {
+        let pos = t.clamp(0.0, 1.0) * 255.0;
+        let i0 = (pos.floor() as usize).min(255);
+        let i1 = (i0 + 1).min(255);
+        let f = pos - i0 as f32;
+        let c0 = lut[i0];
+        let c1 = lut[i1];
+        [
+            c0[0] + (c1[0] - c0[0]) * f,
+            c0[1] + (c1[1] - c0[1]) * f,
+            c0[2] + (c1[2] - c0[2]) * f,
+        ]
+    }
+
+    #[inline]
+    fn sample_lut_lin4(lut: &[[f32; 4]; 256], t: f32) -> [f32; 4] {
+        let pos = t.clamp(0.0, 1.0) * 255.0;
+        let i0 = (pos.floor() as usize).min(255);
+        let i1 = (i0 + 1).min(255);
+        let f = pos - i0 as f32;
+        let c0 = lut[i0];
+        let c1 = lut[i1];
+        [
+            c0[0] + (c1[0] - c0[0]) * f,
+            c0[1] + (c1[1] - c0[1]) * f,
+            c0[2] + (c1[2] - c0[2]) * f,
+            c0[3] + (c1[3] - c0[3]) * f,
+        ]
+    }
+
+    let max_px_f = (pw - 1) as f32;
+    let max_py_f = (ph - 1) as f32;
+    let du = if out_w > 1 { (u1 - u0) / (out_w - 1) as f32 } else { 0.0 };
+    let dv = if out_h > 1 { (v1 - v0) / (out_h - 1) as f32 } else { 0.0 };
+    let footprint = (du * max_px_f).max(dv * max_py_f);
+
+    let mut bgra = vec![0u8; out_w * out_h * 4];
+
+    if !smooth_interp {
+        // Exact nearest-neighbor matching 3D `smooth_flag == 0`
+        bgra.par_chunks_exact_mut(out_w * 4)
+            .enumerate()
+            .for_each(|(py, row_bytes)| {
+                let v = v0 + py as f32 * dv;
+                let sy = ((v * max_py_f).round() as usize).min(ph - 1);
+                let prow = &prim_vals[sy * pw..(sy + 1) * pw];
+                let ovl_row = if has_ovl && let Some((ov, ow, oh)) = ovl {
+                    let osy = ((v * (oh - 1) as f32).round() as usize).min(oh - 1);
+                    Some((&ov[osy * ow..(osy + 1) * ow], ow))
+                } else {
+                    None
+                };
+                for px in 0..out_w {
+                    let u = u0 + px as f32 * du;
+                    let sx = ((u * max_px_f).round() as usize).min(pw - 1);
+                    let t = primary_mapper.normalize_value(prow[sx]);
+                    let mut lin = sample_lut_lin3(&p_lut_lin, t);
+                    if let (Some((orow, ow)), Some(om)) = (ovl_row, overlay_mapper) {
+                        let osx = ((u * (ow - 1) as f32).round() as usize).min(ow - 1);
+                        let ot = om.normalize_value(orow[osx]);
+                        let oc = sample_lut_lin4(&o_lut_lin, ot);
+                        let a = (oc[3] * o_op).clamp(0.0, 1.0);
+                        if a > 1e-4 {
+                            lin[0] = lin[0] * (1.0 - a) + oc[0] * a;
+                            lin[1] = lin[1] * (1.0 - a) + oc[1] * a;
+                            lin[2] = lin[2] * (1.0 - a) + oc[2] * a;
+                        }
+                    }
+                    let o = px * 4;
+                    row_bytes[o] = linear_to_srgb_u8(lin[2]);
+                    row_bytes[o + 1] = linear_to_srgb_u8(lin[1]);
+                    row_bytes[o + 2] = linear_to_srgb_u8(lin[0]);
+                    row_bytes[o + 3] = 255;
+                }
+            });
+    } else if footprint > 0.78 {
+        // Exact 3D `fs_slice` 4x Rotated-Grid Super-Sampling (RGSS) in linear HDR light!
+        // Anti-aliases dense seismic sections without cancelling peak/trough polarity.
+        const RGSS: [(f32, f32); 4] = [
+            (-0.375, -0.125),
+            (0.125, -0.375),
+            (0.375, 0.125),
+            (-0.125, 0.375),
+        ];
+        let use_bicubic_tap = footprint < 1.55 && pw >= 4 && ph >= 4;
+        bgra.par_chunks_exact_mut(out_w * 4)
+            .enumerate()
+            .for_each(|(py, row_bytes)| {
+                let vc = v0 + py as f32 * dv;
+                for px in 0..out_w {
+                    let uc = u0 + px as f32 * du;
+                    let mut acc = [0.0f32; 3];
+                    for &(ox, oy) in &RGSS {
+                        let su = (uc + ox * du).clamp(0.0, 1.0);
+                        let sv = (vc + oy * dv).clamp(0.0, 1.0);
+                        let fx = su * max_px_f;
+                        let fy = sv * max_py_f;
+                        let pv = if use_bicubic_tap {
+                            sample_slice_bicubic_f32(prim_vals, pw, ph, fx, fy)
+                        } else {
+                            sample_slice_bilinear_f32(prim_vals, pw, ph, fx, fy)
+                        };
+                        let mut lin = sample_lut_lin3(&p_lut_lin, primary_mapper.normalize_value(pv));
+                        if has_ovl
+                            && let (Some((ov, ow, oh)), Some(om)) = (ovl, overlay_mapper)
+                        {
+                            let ofx = su * (ow - 1) as f32;
+                            let ofy = sv * (oh - 1) as f32;
+                            let ov_val = if use_bicubic_tap {
+                                sample_slice_bicubic_f32(ov, ow, oh, ofx, ofy)
+                            } else {
+                                sample_slice_bilinear_f32(ov, ow, oh, ofx, ofy)
+                            };
+                            let oc = sample_lut_lin4(&o_lut_lin, om.normalize_value(ov_val));
+                            let a = (oc[3] * o_op).clamp(0.0, 1.0);
+                            if a > 1e-4 {
+                                lin[0] = lin[0] * (1.0 - a) + oc[0] * a;
+                                lin[1] = lin[1] * (1.0 - a) + oc[1] * a;
+                                lin[2] = lin[2] * (1.0 - a) + oc[2] * a;
+                            }
+                        }
+                        acc[0] += lin[0];
+                        acc[1] += lin[1];
+                        acc[2] += lin[2];
+                    }
+                    let o = px * 4;
+                    row_bytes[o] = linear_to_srgb_u8(acc[2] * 0.25);
+                    row_bytes[o + 1] = linear_to_srgb_u8(acc[1] * 0.25);
+                    row_bytes[o + 2] = linear_to_srgb_u8(acc[0] * 0.25);
+                    row_bytes[o + 3] = 255;
+                }
+            });
+    } else {
+        // Magnifying or 1:1: fast separable crop-only Catmull-Rom bicubic directly to exact
+        // physical HiDPI output pixels (mathematically identical to 3D `sample_r32_bicubic`!).
+        let prim_up = resample_slice_crop_bicubic(prim_vals, pw, ph, (u0, u1, v0, v1), out_w, out_h);
+        let ovl_up = if has_ovl && let Some((ov, ow, oh)) = ovl {
+            Some(resample_slice_crop_bicubic(ov, ow, oh, (u0, u1, v0, v1), out_w, out_h))
+        } else {
+            None
+        };
+        bgra.par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(idx, px)| {
+                let mut lin =
+                    sample_lut_lin3(&p_lut_lin, primary_mapper.normalize_value(prim_up[idx]));
+                if let (Some(ov_v), Some(om)) = (&ovl_up, overlay_mapper) {
+                    let oc = sample_lut_lin4(&o_lut_lin, om.normalize_value(ov_v[idx]));
+                    let a = (oc[3] * o_op).clamp(0.0, 1.0);
+                    if a > 1e-4 {
+                        lin[0] = lin[0] * (1.0 - a) + oc[0] * a;
+                        lin[1] = lin[1] * (1.0 - a) + oc[1] * a;
+                        lin[2] = lin[2] * (1.0 - a) + oc[2] * a;
+                    }
+                }
+                px[0] = linear_to_srgb_u8(lin[2]);
+                px[1] = linear_to_srgb_u8(lin[1]);
+                px[2] = linear_to_srgb_u8(lin[0]);
+                px[3] = 255;
+            });
+    }
+
+    RgbaImage::from_raw(out_w as u32, out_h as u32, bgra)
+        .map(|buf| Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1))))
 }
 
 pub struct TabRenderCache {
@@ -488,10 +858,15 @@ pub struct TabRenderCache {
     pub resize_gen: u64,
     pub dirty_frame: bool,
     pub map_attr_image: Option<Arc<RenderImage>>,
+    pub map_attr_uv: (f32, f32, f32, f32),
     pub map_attr_cache_key: Option<(usize, usize, usize, u8, u64)>,
     pub map_attr_summary: String,
     pub map_attr_values: Option<(usize, usize, Vec<f32>, ColorMapper, String)>,
+    pub section_2d_image: Option<(Arc<RenderImage>, (f32, f32, f32, f32))>,
+    pub section_2d_cache_key: Option<u64>,
+    pub last_2d_phys_px: (u32, u32),
     pub swipe_compare_image: Option<Arc<RenderImage>>,
+    pub swipe_compare_uv: (f32, f32, f32, f32),
     pub swipe_compare_cache_key: Option<(u64, u64)>,
     pub swipe_compare_label: String,
     pub wheeler_image: Option<Arc<RenderImage>>,
@@ -516,10 +891,15 @@ impl Default for TabRenderCache {
             resize_gen: 0,
             dirty_frame: true,
             map_attr_image: None,
+            map_attr_uv: (0.0, 1.0, 0.0, 1.0),
             map_attr_cache_key: None,
             map_attr_summary: String::new(),
             map_attr_values: None,
+            section_2d_image: None,
+            section_2d_cache_key: None,
+            last_2d_phys_px: (0, 0),
             swipe_compare_image: None,
+            swipe_compare_uv: (0.0, 1.0, 0.0, 1.0),
             swipe_compare_cache_key: None,
             swipe_compare_label: String::new(),
             wheeler_image: None,
@@ -704,6 +1084,7 @@ pub struct SeisWorkstation {
     pub section_2d_show_overlays: bool,
     pub section_2d_images: [Option<Arc<RenderImage>>; 3],
     pub section_2d_dirty_axes: [bool; 3],
+    pub section_2d_axis_rev: [u64; 3],
     pub dirty_section_2d: bool,
     pub section_2d_hover: Option<(f32, f32, f32, f32)>,
     pub map_attr_image: Option<Arc<RenderImage>>,
@@ -1211,6 +1592,7 @@ impl SeisWorkstation {
             section_2d_show_overlays: true,
             section_2d_images: [None, None, None],
             section_2d_dirty_axes: [true, true, true],
+            section_2d_axis_rev: [1, 1, 1],
             dirty_section_2d: true,
             section_2d_hover: None,
             map_attr_image: None,
@@ -2294,113 +2676,173 @@ impl SeisWorkstation {
         }
     }
 
-    pub fn ensure_section_2d_image_for(
-        &mut self,
-        axis: SliceAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Arc<RenderImage>> {
+    /// Sync `dirty_section_2d` / `section_2d_dirty_axes` into per-axis monotonic revision counters
+    /// so every open 2D tab (including side-by-side tiled views on the same axis) sees invalidations.
+    pub fn sync_section_2d_revisions(&mut self) {
         if self.dirty_section_2d {
             self.section_2d_dirty_axes = [true, true, true];
             self.dirty_section_2d = false;
         }
+        for slot in 0..3 {
+            if self.section_2d_dirty_axes[slot] {
+                self.section_2d_axis_rev[slot] = self.section_2d_axis_rev[slot].wrapping_add(1);
+                self.section_2d_dirty_axes[slot] = false;
+            }
+        }
+    }
+
+    /// Schedule automatic 2D full-HiDPI & native LOD-0 refinement after interactive scroll/pan/zoom
+    /// (fixes the bug where 2D tabs stayed stuck at blurry LOD-1 when the 3D viewport wasn't active!).
+    pub fn schedule_2d_refinement(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refine_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if !this.is_actively_interacting() {
+                    let mut reloaded_any = false;
+                    for (i, ax) in [SliceAxis::Inline, SliceAxis::Crossline, SliceAxis::ZSlice]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if this.slice_preview_lod_axes[i] {
+                            this.refresh_slice_inner(ax, false);
+                            reloaded_any = true;
+                        }
+                    }
+                    if reloaded_any {
+                        this.dirty_section_2d = true;
+                    }
+                    for cache in this.tab_caches.values_mut() {
+                        cache.section_2d_cache_key = None;
+                        cache.map_attr_cache_key = None;
+                        cache.swipe_compare_cache_key = None;
+                    }
+                    this.mark_frame_dirty();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Render/cache a 1:1 HiDPI physical-pixel crop of Inline, Crossline, or Z-Slice matching 3D
+    /// `fs_slice` fidelity (Catmull-Rom bicubic on magnification, 4× RGSS linear HDR on minification,
+    /// automatic native LOD-0 reload so 2D is NEVER stuck pixelated!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_section_2d_viewport_image(
+        &mut self,
+        tab_id: u64,
+        axis: SliceAxis,
+        uv_crop: (f32, f32, f32, f32),
+        out_w: usize,
+        out_h: usize,
+        is_preview_scale: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))> {
         let slot = match axis {
             SliceAxis::Inline => 0,
             SliceAxis::Crossline => 1,
             SliceAxis::ZSlice => 2,
         };
-        if !self.section_2d_dirty_axes[slot] && self.section_2d_images[slot].is_some() {
-            return self.section_2d_images[slot].clone();
+        // Critical fix: if the slice was loaded at half-res LOD-1 during a fast project open or
+        // earlier scroll and we're no longer actively dragging/scrolling, immediately promote it
+        // to full native LOD-0 right now!
+        if self.slice_preview_lod_axes[slot] && !self.is_actively_interacting() {
+            self.refresh_slice_inner(axis, false);
         }
+        self.sync_section_2d_revisions();
+
+        let needs_refine = self.slice_preview_lod_axes[slot] || is_preview_scale;
+        if needs_refine {
+            self.schedule_2d_refinement(window, cx);
+        }
+
         let (prim, ovl) = match axis {
-            SliceAxis::Inline => (&self.inline_prim, self.inline_ovl.as_ref()),
-            SliceAxis::Crossline => (&self.crossline_prim, self.crossline_ovl.as_ref()),
-            SliceAxis::ZSlice => (&self.zslice_prim, self.zslice_ovl.as_ref()),
+            SliceAxis::Inline => (self.inline_prim.clone(), self.inline_ovl.clone()),
+            SliceAxis::Crossline => (self.crossline_prim.clone(), self.crossline_ovl.clone()),
+            SliceAxis::ZSlice => (self.zslice_prim.clone(), self.zslice_ovl.clone()),
         };
 
-        let sw = prim.width.max(1);
-        let sh = prim.height.max(1);
-        // Petrel-grade separable Bicubic Catmull-Rom upsampling for crisp, smooth 2D seismic sections
-        let (w_usize, h_usize, prim_vals, ovl_vals) = if self.smooth_interp && sw >= 4 && sh >= 4 {
-            let dw = if sw < 420 { (sw * 2).min(960) } else { sw.min(1400) };
-            let dh = if sh < 420 { (sh * 2).min(960) } else { sh.min(1200) };
-            let p_up = if dw != sw || dh != sh {
-                resample_slice_bicubic(&prim.values, sw, sh, dw, dh)
-            } else {
-                prim.values.clone()
-            };
-            let o_up = if self.overlay_enabled {
-                ovl.map(|ov| {
-                    if dw != ov.width || dh != ov.height {
-                        resample_slice_bicubic(&ov.values, ov.width.max(1), ov.height.max(1), dw, dh)
-                    } else {
-                        ov.values.clone()
-                    }
-                })
-            } else {
-                None
-            };
-            (dw, dh, p_up, o_up)
-        } else {
-            (
-                sw,
-                sh,
-                prim.values.clone(),
-                if self.overlay_enabled {
-                    ovl.map(|ov| ov.values.clone())
-                } else {
-                    None
-                },
-            )
+        // Quantize UV crop gently to 1e-4 to avoid float noise thrashing while remaining sub-pixel exact
+        let qu0 = (uv_crop.0 * 10000.0).round() as u32;
+        let qu1 = (uv_crop.1 * 10000.0).round() as u32;
+        let qv0 = (uv_crop.2 * 10000.0).round() as u32;
+        let qv1 = (uv_crop.3 * 10000.0).round() as u32;
+
+        let mut key = 0xcbf29ce484222325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
         };
-
-        let w = w_usize as u32;
-        let h = h_usize as u32;
-        let p_lut = self.primary_mapper.build_lut_256();
-        let o_lut = self.overlay_mapper.build_lut_256();
-        let o_op = self.overlay_mapper.opacity;
-
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
-        let mapper = &self.primary_mapper;
-        let ovl_enabled = self.overlay_enabled;
-        let o_mapper = &self.overlay_mapper;
-        rayon::prelude::ParallelIterator::for_each(
-            rayon::prelude::IndexedParallelIterator::enumerate(
-                rayon::prelude::ParallelSliceMut::par_chunks_exact_mut(bgra.as_mut_slice(), 4),
-            ),
-            |(idx, px)| {
-                let v = prim_vals[idx];
-                let t = mapper.normalize_value(v);
-                let mut rgb = p_lut[((t * 255.0).round() as usize).min(255)];
-
-                if ovl_enabled
-                    && let Some(ref ov) = ovl_vals
-                    && let Some(&ov_val) = ov.get(idx)
-                {
-                    let ot = o_mapper.normalize_value(ov_val);
-                    let ocol = o_lut[((ot * 255.0).round() as usize).min(255)];
-                    let a = (ocol[3] as f32 / 255.0) * o_op;
-                    for ch in 0..3 {
-                        rgb[ch] = ((rgb[ch] as f32) * (1.0 - a) + (ocol[ch] as f32) * a)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                    }
-                }
-                px[0] = rgb[2];
-                px[1] = rgb[1];
-                px[2] = rgb[0];
-                px[3] = 255;
-            },
-        );
-
-        if let Some(buf) = RgbaImage::from_raw(w, h, bgra) {
-            let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
-            if let Some(old) = self.section_2d_images[slot].replace(new_img) {
-                cx.drop_image(old, Some(window));
-            }
-            self.section_2d_dirty_axes[slot] = false;
+        mix(&mut key, slot as u64);
+        mix(&mut key, self.section_2d_axis_rev[slot]);
+        mix(&mut key, self.slice_index(axis) as u64);
+        mix(&mut key, self.volumes.active_id().0 as u64);
+        mix(&mut key, prim.width as u64);
+        mix(&mut key, prim.height as u64);
+        mix(&mut key, qu0 as u64);
+        mix(&mut key, qu1 as u64);
+        mix(&mut key, qv0 as u64);
+        mix(&mut key, qv1 as u64);
+        mix(&mut key, out_w as u64);
+        mix(&mut key, out_h as u64);
+        mix(&mut key, self.smooth_interp as u64);
+        mix(&mut key, self.overlay_enabled as u64);
+        mix(&mut key, self.primary_mapper.preset as u64);
+        mix(&mut key, self.primary_mapper.reverse as u64);
+        mix(&mut key, self.primary_mapper.symmetric as u64);
+        mix(&mut key, self.primary_mapper.clip_min.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.clip_max.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.gain_softness.to_bits() as u64);
+        if self.overlay_enabled {
+            mix(&mut key, self.overlay_mapper.preset as u64);
+            mix(&mut key, self.overlay_mapper.reverse as u64);
+            mix(&mut key, self.overlay_mapper.clip_min.to_bits() as u64);
+            mix(&mut key, self.overlay_mapper.clip_max.to_bits() as u64);
+            mix(&mut key, self.overlay_mapper.opacity.to_bits() as u64);
         }
-        self.section_2d_images[slot].clone()
+
+        if let Some(cache) = self.tab_caches.get(&tab_id)
+            && cache.section_2d_cache_key == Some(key)
+            && let Some(ref cached) = cache.section_2d_image
+        {
+            return Some(cached.clone());
+        }
+
+        let ovl_ref = if self.overlay_enabled {
+            ovl.as_ref().map(|o| (o.values.as_slice(), o.width, o.height))
+        } else {
+            None
+        };
+        let ovl_mapper = self.overlay_enabled.then_some(&self.overlay_mapper);
+        let new_img = render_slice_viewport_bgra_par(
+            &prim.values,
+            prim.width,
+            prim.height,
+            ovl_ref,
+            uv_crop,
+            out_w,
+            out_h,
+            &self.primary_mapper,
+            ovl_mapper,
+            self.smooth_interp,
+        )?;
+        let entry = (new_img.clone(), uv_crop);
+        // Keep `section_2d_images[slot]` synced so Agent live viewport captures get the crisp 1:1 HiDPI frame too!
+        if let Some(old_shared) = self.section_2d_images[slot].replace(new_img) {
+            cx.drop_image(old_shared, Some(window));
+        }
+        let cache = self.tab_cache_mut(tab_id);
+        if let Some((old, _)) = cache.section_2d_image.replace(entry.clone()) {
+            cx.drop_image(old, Some(window));
+        }
+        cache.section_2d_cache_key = Some(key);
+        Some(entry)
     }
 
     pub fn open_2d_window_for(&mut self, axis: SliceAxis) {

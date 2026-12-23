@@ -796,6 +796,7 @@ impl SeisWorkstation {
 
         // Floating Zed-glass HUD overlays directly on the 3D scene
         container = container
+            .child(self.render_3d_bbox_axis_labels(tab_idx, tab_id))
             .child(self.render_3d_contour_annotations(tab_idx, tab_id))
             .child(self.render_3d_structure_callouts(tab_idx, tab_id, cx))
             .child(self.render_hud_top_left(cx))
@@ -2024,6 +2025,187 @@ impl SeisWorkstation {
         bar.into_any_element()
     }
 
+    /// Projected PaleoScan / Petrel / OpendTect 3D Survey Bounding-Box Coordinate Tick Labels.
+    /// Automatically attaches XL, IL, and Depth/TWT ticks to the camera-facing exterior cube edges
+    /// with screen-space collision culling so labels stay crisp and legible from every orbit angle.
+    fn render_3d_bbox_axis_labels(&self, tab_idx: usize, tab_id: u64) -> AnyElement {
+        if !self.show_bbox {
+            return div().into_any_element();
+        }
+        let b = self
+            .tab_caches
+            .get(&tab_id)
+            .map(|c| c.viewport_bounds.get())
+            .unwrap_or_else(|| self.viewport_bounds.get());
+        let vw = f32::from(b.size.width);
+        let vh = f32::from(b.size.height);
+        if vw < 120.0 || vh < 120.0 {
+            return div().into_any_element();
+        }
+
+        let survey = self.volume.survey();
+        let h = survey.scene_half_extents(self.z_exaggeration);
+        let cam = self.rendered_camera_for_3d_tab(tab_idx, tab_id);
+        let aspect = vw / vh;
+        let vp = cam.view_proj(aspect);
+        let eye = cam.eye();
+
+        let project = |world: glam::Vec3| -> Option<(f32, f32)> {
+            let clip = vp * glam::Vec4::new(world.x, world.y, world.z, 1.0);
+            if clip.w <= 0.05 {
+                return None;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x < -0.95
+                || ndc.x > 0.95
+                || ndc.y < -0.92
+                || ndc.y > 0.92
+                || ndc.z < 0.0
+                || ndc.z > 1.0
+            {
+                return None;
+            }
+            let sx = (ndc.x * 0.5 + 0.5) * vw;
+            let sy = (0.5 - ndc.y * 0.5) * vh;
+            if sx < 24.0 || sx > vw - 66.0 || sy < 52.0 || sy > vh - 38.0 {
+                return None;
+            }
+            Some((sx, sy))
+        };
+
+        let mut placed: Vec<(f32, f32)> = Vec::new();
+        let mut ticks_out: Vec<(f32, f32, String, u32, bool)> = Vec::new();
+        let mut emit_tick = |sx: f32, sy: f32, txt: String, col_hex: u32, is_header: bool| {
+            let overlaps = placed
+                .iter()
+                .any(|&(px_x, px_y)| (px_x - sx).abs() < 46.0 && (px_y - sy).abs() < 16.0);
+            if overlaps {
+                return;
+            }
+            placed.push((sx, sy));
+            ticks_out.push((sx, sy, txt, col_hex, is_header));
+        };
+
+        let tick_out = h.x.min(h.z) * 0.075;
+        let xl_edge_z = if eye.z >= 0.0 { h.z + tick_out } else { -h.z - tick_out };
+        let il_edge_x = if eye.x >= 0.0 { h.x + tick_out } else { -h.x - tick_out };
+
+        // Crossline ticks along the camera-facing bottom XL edge
+        let xl_ticks = crate::view_2d::compute_nice_grid_ticks(
+            survey.crossline.start as f32,
+            survey.crossline.stop as f32,
+            0.0,
+            1.0,
+            6,
+            true,
+        );
+        for (i, &(u, val)) in xl_ticks.major.iter().enumerate() {
+            let gx = (u * 2.0 - 1.0) * h.x;
+            if let Some((sx, sy)) = project(glam::Vec3::new(gx, -h.y - 0.008, xl_edge_z)) {
+                let lbl = if i == 0 {
+                    format!("XL {}", crate::view_2d::format_axis_tick(val, xl_ticks.major_step))
+                } else {
+                    crate::view_2d::format_axis_tick(val, xl_ticks.major_step)
+                };
+                emit_tick(sx, sy, lbl, ACCENT_CROSSLINE, i == 0);
+            }
+        }
+
+        // Inline ticks along the camera-facing bottom IL edge
+        let il_ticks = crate::view_2d::compute_nice_grid_ticks(
+            survey.inline.start as f32,
+            survey.inline.stop as f32,
+            0.0,
+            1.0,
+            6,
+            true,
+        );
+        for (i, &(u, val)) in il_ticks.major.iter().enumerate() {
+            let gz = (u * 2.0 - 1.0) * h.z;
+            if let Some((sx, sy)) = project(glam::Vec3::new(il_edge_x, -h.y - 0.008, gz)) {
+                let lbl = if i == 0 {
+                    format!("IL {}", crate::view_2d::format_axis_tick(val, il_ticks.major_step))
+                } else {
+                    crate::view_2d::format_axis_tick(val, il_ticks.major_step)
+                };
+                emit_tick(sx, sy, lbl, ACCENT_INLINE, i == 0);
+            }
+        }
+
+        // Pick the leftmost screen-space vertical Z pillar so depth/TWT ticks sit cleanly on the cube exterior!
+        let corners = [
+            (-1.0f32, -1.0f32),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+        ];
+        let best_pillar = corners
+            .iter()
+            .filter_map(|&(sx_s, sz_s)| {
+                let mid_p = glam::Vec3::new(sx_s * h.x, 0.0, sz_s * h.z);
+                project(mid_p).map(|(px_s, _)| (px_s, sx_s, sz_s))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+
+        if let Some((_, psx, psz)) = best_pillar {
+            let z_unit = survey.z_domain.unit_label();
+            let z_ticks = crate::view_2d::compute_nice_grid_ticks(
+                survey.z.start,
+                survey.z.stop(),
+                0.0,
+                1.0,
+                5,
+                false,
+            );
+            for (i, &(uz, val)) in z_ticks.major.iter().enumerate() {
+                let gy = (1.0 - uz * 2.0) * h.y;
+                let world = glam::Vec3::new(
+                    psx * (h.x + tick_out * 0.9),
+                    gy,
+                    psz * (h.z + tick_out * 0.9),
+                );
+                if let Some((sx, sy)) = project(world) {
+                    let num = crate::view_2d::format_axis_tick(val, z_ticks.major_step);
+                    let lbl = if i == 0 {
+                        format!("{num} {z_unit}")
+                    } else {
+                        num
+                    };
+                    emit_tick(sx - 12.0, sy, lbl, ACCENT_ZSLICE, i == 0);
+                }
+            }
+        }
+
+        let mut layer = div().absolute().inset_0();
+        for (sx, sy, txt, col_hex, is_header) in ticks_out {
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(sx - 20.0))
+                    .top(px(sy - 7.5))
+                    .px(px(4.))
+                    .py(px(0.5))
+                    .rounded(px(3.))
+                    .bg(rgba(0x080c14c8))
+                    .border_1()
+                    .border_color(rgba((col_hex << 8) | if is_header { 0x88 } else { 0x38 }))
+                    .text_size(px(if is_header { 8.5 } else { 8.0 }))
+                    .font_weight(if is_header {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_header {
+                        rgb(col_hex)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .child(txt),
+            );
+        }
+        layer.into_any_element()
+    }
+
     /// Projected 3D cartographic elevation annotations placed cleanly along each contour level
     /// of every visible 3D horizon grid (major index contours with physical units + minor contours
     /// wherever screen-space clearance permits; pointer-transparent so orbiting & picking stay fluid).
@@ -2700,11 +2882,14 @@ impl SeisWorkstation {
             .map(|s| format!("Slice: {}", s.name))
             .unwrap_or_else(|| "Primary Seismic (3D & 2D)".to_string());
 
-        let mut list = div().flex().flex_col().gap(px(5.));
+        let mut list = div().flex().flex_col().gap(px(4.));
         let all_presets = [
+            ColormapPreset::PetrelRwb,
             ColormapPreset::SeismicRwb,
             ColormapPreset::SeismicBwr,
             ColormapPreset::Grayscale,
+            ColormapPreset::Roma,
+            ColormapPreset::Terrain,
             ColormapPreset::Spectrum,
             ColormapPreset::Viridis,
             ColormapPreset::Turbo,

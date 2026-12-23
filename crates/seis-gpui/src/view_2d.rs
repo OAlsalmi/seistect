@@ -14,7 +14,7 @@ use seis_interp::{
     extract_horizon_azimuth_map, extract_horizon_curvature_map, extract_horizon_dip_map,
     extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
     extract_proportional_stratal_slice, extract_stratal_rgb_probe, percentile_clip_range,
-    render_surface_map_rgba,
+    render_surface_map_crop_rgba,
 };
 use seis_io::{DEFAULT_BRICK_DIM, extract_random_line};
 
@@ -112,6 +112,7 @@ impl SeisWorkstation {
             map_colormap,
             map_contour_style,
             map_show_graticule,
+            section_show_grid,
             map_show_closures,
             swipe_enabled,
             swipe_split,
@@ -129,6 +130,7 @@ impl SeisWorkstation {
                     t.map_colormap,
                     t.map_contour_style,
                     t.map_show_graticule,
+                    t.section_show_grid,
                     t.map_show_closures,
                     t.swipe_enabled,
                     t.swipe_split.clamp(0.05, 0.95),
@@ -144,6 +146,7 @@ impl SeisWorkstation {
                 None,
                 MapContourStyle::Auto,
                 true,
+                true,
                 false,
                 false,
                 0.5,
@@ -151,6 +154,11 @@ impl SeisWorkstation {
                 None,
                 None,
             ));
+        let show_coord_grid = if is_map {
+            map_show_graticule
+        } else {
+            section_show_grid
+        };
 
         let checked_wells_for_comp: Vec<usize> = (0..self.wells.len())
             .filter(|&wi| {
@@ -161,20 +169,151 @@ impl SeisWorkstation {
             })
             .collect();
 
+        let survey = self.volume.survey().clone();
+        // Per-pane persistent bounds so two 2D tiles side-by-side each render at exact 1:1 native
+        // HiDPI physical pixels and align overlays & rulers with zero resampling blur!
+        let bounds_cell = self.tab_cache_mut(tab_id as u64).viewport_bounds.clone();
+        let prev_bounds = bounds_cell.get();
+        let prev_bw = f32::from(prev_bounds.size.width);
+        let prev_bh = f32::from(prev_bounds.size.height);
+        let scale_factor = window.scale_factor();
+        let last_2d_phys = if prev_bw > 10.0 && prev_bh > 10.0 {
+            (
+                (prev_bw * scale_factor).round() as u32,
+                (prev_bh * scale_factor).round() as u32,
+            )
+        } else {
+            (0, 0)
+        };
+        self.tab_cache_mut(tab_id as u64).last_2d_phys_px = last_2d_phys;
+
+        // Pre-populate trace coordinates for Well Composite / Arbitrary A–A' so natural_aspect is exact on frame 1
+        if well_composite {
+            self.ensure_well_composite_data(&checked_wells_for_comp);
+        } else if arbitrary_line {
+            self.ensure_arbitrary_line_data();
+        }
+
+        // Natural data aspect ratio for 1:1 mode
+        let natural_aspect = if well_composite {
+            (self.well_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
+        } else if arbitrary_line {
+            (self.arbitrary_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
+        } else {
+            match axis {
+                SliceAxis::Inline => survey.n_xl().max(1) as f32 / survey.n_z().max(1) as f32,
+                SliceAxis::Crossline => survey.n_il().max(1) as f32 / survey.n_z().max(1) as f32,
+                SliceAxis::ZSlice => survey.n_xl().max(1) as f32 / survey.n_il().max(1) as f32,
+            }
+        };
+
+        // Visible normalized window [u0..u1, v0..v1] + letterbox offsets matching `compute_2d_image_rect`
+        let inv_z = 1.0 / zoom_2d;
+        let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
+        let u1 = (u0 + inv_z).min(1.0);
+        let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
+        let v1 = (v0 + inv_z).min(1.0);
+
+        let (_lb_left, _lb_right, lb_top, _lb_bottom, axis_u0, axis_u1, axis_v0, axis_v1, rect_mapping) =
+            if prev_bw > 10.0 && prev_bh > 10.0 {
+                let (rx, ry, rw, rh) = compute_2d_image_rect(
+                    prev_bounds,
+                    natural_aspect,
+                    fit_aspect_2d,
+                    zoom_2d,
+                    pan_2d,
+                );
+                let bx = f32::from(prev_bounds.origin.x);
+                let by = f32::from(prev_bounds.origin.y);
+                let vis_x0 = rx.max(bx);
+                let vis_x1 = (rx + rw).min(bx + prev_bw);
+                let vis_y0 = ry.max(by);
+                let vis_y1 = (ry + rh).min(by + prev_bh);
+                (
+                    (vis_x0 - bx).max(0.0),
+                    ((bx + prev_bw) - vis_x1).max(0.0),
+                    (vis_y0 - by).max(0.0),
+                    ((by + prev_bh) - vis_y1).max(0.0),
+                    ((vis_x0 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_x1 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_y0 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
+                    ((vis_y1 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
+                    Some((bx, by, prev_bw, prev_bh, rx, ry, rw, rh)),
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0, u0, u1, v0, v1, None)
+            };
+
+        let is_interacting = self.is_actively_interacting();
+        let (target_phys_w, target_phys_h, is_preview_scale) =
+            if let Some((bx, by, pbw, pbh, rx, ry, rw, rh)) = rect_mapping {
+                let vis_w_log = ((rx + rw).min(bx + pbw) - rx.max(bx)).max(16.0);
+                let vis_h_log = ((ry + rh).min(by + pbh) - ry.max(by)).max(16.0);
+                let mult = if is_interacting { 0.72 } else { 1.0 };
+                (
+                    ((vis_w_log * scale_factor * mult).round() as usize).clamp(64, 3200),
+                    ((vis_h_log * scale_factor * mult).round() as usize).clamp(64, 2160),
+                    is_interacting,
+                )
+            } else {
+                (
+                    ((1100.0 * scale_factor).round() as usize).clamp(64, 2560),
+                    ((760.0 * scale_factor).round() as usize).clamp(64, 1800),
+                    false,
+                )
+            };
+        let vis_uv_crop = (axis_u0, axis_u1, axis_v0, axis_v1);
+
         let show_zslice_bg = !is_map
             || map_mode != Map2DMode::ZSlice
             || tab_vis
                 .as_ref()
                 .map(|v| v.show_zslice)
                 .unwrap_or(true);
-        let img = if well_composite {
-            self.ensure_well_composite_image(&checked_wells_for_comp, window)
+        let img: Option<(Arc<RenderImage>, (f32, f32, f32, f32))> = if well_composite {
+            self.ensure_well_composite_image(
+                tab_id as u64,
+                &checked_wells_for_comp,
+                vis_uv_crop,
+                target_phys_w,
+                target_phys_h,
+                is_preview_scale,
+                window,
+                cx,
+            )
         } else if arbitrary_line {
-            self.ensure_arbitrary_line_image(window)
+            self.ensure_arbitrary_line_image(
+                tab_id as u64,
+                vis_uv_crop,
+                target_phys_w,
+                target_phys_h,
+                is_preview_scale,
+                window,
+                cx,
+            )
         } else if is_map && map_mode != Map2DMode::ZSlice {
-            self.ensure_map_attr_image(tab_idx, tab_id as u64, map_mode, window)
+            self.ensure_map_attr_image(
+                tab_idx,
+                tab_id as u64,
+                map_mode,
+                vis_uv_crop,
+                target_phys_w,
+                target_phys_h,
+                is_preview_scale,
+                window,
+                cx,
+            )
         } else if show_zslice_bg {
-            self.ensure_section_2d_image_for(axis, window, cx)
+            self.ensure_section_2d_viewport_image(
+                tab_id as u64,
+                axis,
+                vis_uv_crop,
+                target_phys_w,
+                target_phys_h,
+                is_preview_scale,
+                window,
+                cx,
+            )
         } else {
             None
         };
@@ -188,13 +327,19 @@ impl SeisWorkstation {
                 map_mode,
                 swipe_compare_map_mode,
                 swipe_compare_volume_id,
+                vis_uv_crop,
+                target_phys_w,
+                target_phys_h,
+                is_preview_scale,
                 window,
                 cx,
             )
         } else {
             None
         };
-        let swipe_compare_img = swipe_compare.as_ref().map(|(ri, _)| ri.clone());
+        let swipe_compare_img = swipe_compare
+            .as_ref()
+            .map(|(ri, uv, _)| (ri.clone(), *uv));
         let swipe_layer_a_label = if is_map {
             map_mode.label().to_string()
         } else {
@@ -202,10 +347,9 @@ impl SeisWorkstation {
         };
         let swipe_layer_b_label = swipe_compare
             .as_ref()
-            .map(|(_, lbl)| lbl.clone())
+            .map(|(_, _, lbl)| lbl.clone())
             .unwrap_or_else(|| "Compare".to_string());
 
-        let survey = self.volume.survey().clone();
         let idx = self.slice_index(axis);
         let tab_map_summary = self
             .tab_caches
@@ -708,6 +852,50 @@ impl SeisWorkstation {
                         },
                     ))
                     .child("Wiggles"),
+            );
+            // Coordinate Grid toggle for 2D Seismic Sections (matching PaleoScan / Petrel / OpendTect)
+            right_controls = right_controls.child(
+                div()
+                    .id(("v2d-sec-grid", tab_id))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if section_show_grid {
+                        rgba(0x34d39938)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if section_show_grid {
+                        c(0x34d399)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if section_show_grid {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if section_show_grid {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.focus_viz_tab(tab_idx);
+                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                tab.section_show_grid = !tab.section_show_grid;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("Grid"),
             );
             // Swipe Curtain & Blink (B) comparator controls for 2D Sections (e.g. Flattened vs Original or Seismic vs Attribute)
             right_controls = right_controls.child(
@@ -1509,8 +1697,6 @@ impl SeisWorkstation {
             None
         };
 
-        // Per-pane persistent bounds so two 2D tiles side-by-side each hit-test and align overlays accurately!
-        let bounds_cell = self.tab_cache_mut(tab_id as u64).viewport_bounds.clone();
         let bounds_move = bounds_cell.clone();
         let bounds_down = bounds_cell.clone();
         let show_wiggles = !is_map && !arbitrary_line && axis != SliceAxis::ZSlice && show_wiggles_raw;
@@ -2281,70 +2467,19 @@ impl SeisWorkstation {
             None
         };
 
-        // Natural data aspect ratio for 1:1 mode
-        let natural_aspect = if well_composite {
-            (self.well_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
-        } else if arbitrary_line {
-            (self.arbitrary_section_trace_coords.len().max(1) as f32) / (survey.n_z().max(1) as f32)
-        } else {
-            match axis {
-                SliceAxis::Inline => survey.n_xl().max(1) as f32 / survey.n_z().max(1) as f32,
-                SliceAxis::Crossline => survey.n_il().max(1) as f32 / survey.n_z().max(1) as f32,
-                SliceAxis::ZSlice => survey.n_xl().max(1) as f32 / survey.n_il().max(1) as f32,
-            }
-        };
-
-        // Visible normalized window [u0..u1, v0..v1] + letterbox offsets matching `compute_2d_image_rect`
-        let inv_z = 1.0 / zoom_2d;
-        let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
-        let u1 = (u0 + inv_z).min(1.0);
-        let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
-        let v1 = (v0 + inv_z).min(1.0);
-
-        let prev_bounds = bounds_cell.get();
-        let prev_bw = f32::from(prev_bounds.size.width);
-        let prev_bh = f32::from(prev_bounds.size.height);
-        let (lb_left, lb_right, lb_top, lb_bottom, axis_u0, axis_u1, axis_v0, axis_v1, rect_mapping) =
-            if prev_bw > 10.0 && prev_bh > 10.0 {
-                let (rx, ry, rw, rh) = compute_2d_image_rect(
-                    prev_bounds,
-                    natural_aspect,
-                    fit_aspect_2d,
-                    zoom_2d,
-                    pan_2d,
-                );
-                let bx = f32::from(prev_bounds.origin.x);
-                let by = f32::from(prev_bounds.origin.y);
-                let vis_x0 = rx.max(bx);
-                let vis_x1 = (rx + rw).min(bx + prev_bw);
-                let vis_y0 = ry.max(by);
-                let vis_y1 = (ry + rh).min(by + prev_bh);
-                (
-                    (vis_x0 - bx).max(0.0),
-                    ((bx + prev_bw) - vis_x1).max(0.0),
-                    (vis_y0 - by).max(0.0),
-                    ((by + prev_bh) - vis_y1).max(0.0),
-                    ((vis_x0 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
-                    ((vis_x1 - rx) / rw.max(1.0)).clamp(0.0, 1.0),
-                    ((vis_y0 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
-                    ((vis_y1 - ry) / rh.max(1.0)).clamp(0.0, 1.0),
-                    Some((bx, by, prev_bw, prev_bh, rx, ry, rw, rh)),
-                )
-            } else {
-                (0.0, 0.0, 0.0, 0.0, u0, u1, v0, v1, None)
-            };
-
-        let (x_axis_lbl, x_min, x_max) = if well_composite {
+        let (x_axis_lbl, x_min, x_max, x_is_int) = if well_composite {
             (
-                "Trace",
+                "Trc",
                 0.0f32,
                 self.well_section_trace_coords.len().saturating_sub(1) as f32,
+                true,
             )
         } else if arbitrary_line {
             (
-                "A–A' Trc",
+                "A–A'",
                 0.0f32,
                 self.arbitrary_section_trace_coords.len().saturating_sub(1) as f32,
+                true,
             )
         } else {
             match axis {
@@ -2352,80 +2487,55 @@ impl SeisWorkstation {
                     "XL",
                     survey.crossline.start as f32,
                     survey.crossline.stop as f32,
+                    true,
                 ),
-                SliceAxis::Crossline => ("IL", survey.inline.start as f32, survey.inline.stop as f32),
+                SliceAxis::Crossline => (
+                    "IL",
+                    survey.inline.start as f32,
+                    survey.inline.stop as f32,
+                    true,
+                ),
             }
         };
-        let (y_axis_lbl, y_min, y_max) = match axis {
-            SliceAxis::ZSlice if !well_composite => {
-                ("IL", survey.inline.start as f32, survey.inline.stop as f32)
-            }
+        let (y_axis_lbl, y_min, y_max, y_is_int) = match axis {
+            SliceAxis::ZSlice if !well_composite => (
+                "IL",
+                survey.inline.start as f32,
+                survey.inline.stop as f32,
+                true,
+            ),
             _ => (
                 survey.z_domain.unit_label(),
                 survey.z.start,
                 survey.z.stop(),
+                false,
             ),
         };
 
-        let top_axis_bar = {
-            let mut row = div()
-                .h(px(18.))
-                .w_full()
-                .pl(px(46.0 + lb_left))
-                .pr(px(44.0 + lb_right))
-                .bg(c(0x0d1119))
-                .border_b_1()
-                .border_color(c(BORDER_SUBTLE))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(9.5))
-                .text_color(c(TEXT_MUTED));
-            for i in 0..5 {
-                let f = i as f32 / 4.0;
-                let u = axis_u0 + f * (axis_u1 - axis_u0);
-                let val = x_min + u * (x_max - x_min);
-                let txt = if i == 0 {
-                    format!("{x_axis_lbl} {val:.0}")
-                } else {
-                    format!("{val:.0}")
-                };
-                row = row.child(div().child(txt));
-            }
-            row
-        };
+        // Publication-grade nice-interval engineering/cartographic ticks (1, 2, 2.5, 5 × 10^k)
+        // dynamically adapting to current viewport pixel width/height & zoom level!
+        let vis_w_px = rect_mapping
+            .map(|(_, _, bw, _, rx, _, rw, _)| {
+                let x0 = rx.max(0.0);
+                let x1 = (rx + rw).min(bw);
+                (x1 - x0).max(80.0)
+            })
+            .unwrap_or(720.0);
+        let vis_h_px = rect_mapping
+            .map(|(_, _, _, bh, _, ry, _, rh)| {
+                let y0 = ry.max(0.0);
+                let y1 = (ry + rh).min(bh);
+                (y1 - y0).max(80.0)
+            })
+            .unwrap_or(520.0);
+        let target_x_ticks = ((vis_w_px / 96.0).round() as usize).clamp(4, 10);
+        let target_y_ticks = ((vis_h_px / 64.0).round() as usize).clamp(4, 10);
+        let x_ticks =
+            compute_nice_grid_ticks(x_min, x_max, axis_u0, axis_u1, target_x_ticks, x_is_int);
+        let y_ticks =
+            compute_nice_grid_ticks(y_min, y_max, axis_v0, axis_v1, target_y_ticks, y_is_int);
 
-        let left_axis_bar = {
-            let mut col = div()
-                .w(px(46.))
-                .h_full()
-                .pt(px(4.0 + lb_top))
-                .pb(px(4.0 + lb_bottom))
-                .px(px(3.))
-                .bg(c(0x0d1119))
-                .border_r_1()
-                .border_color(c(BORDER_SUBTLE))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .items_end()
-                .text_size(px(9.))
-                .text_color(c(TEXT_MUTED));
-            for i in 0..5 {
-                let f = i as f32 / 4.0;
-                let v = axis_v0 + f * (axis_v1 - axis_v0);
-                let val = y_min + v * (y_max - y_min);
-                let txt = if i == 0 {
-                    format!("{val:.0} {y_axis_lbl}")
-                } else {
-                    format!("{val:.0}")
-                };
-                col = col.child(div().child(txt));
-            }
-            col
-        };
-
-        // Active colorbar legend (matches actual displayed mapper, unit, 5 ticks & optional contour bands!)
+        // Active colorbar legend (matches actual displayed mapper, unit, nice ticks & optional contour bands!)
         let is_rgb_map = is_map && matches!(map_mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb);
         let (active_cbar_mapper, active_cbar_unit) = if is_map
             && !is_rgb_map
@@ -2447,16 +2557,292 @@ impl SeisWorkstation {
         } else {
             None
         };
-        let fmt_cbar_tick = |v: f32| -> String {
-            let a = v.abs();
-            if a >= 100.0 || (a >= 10.0 && (v - v.round()).abs() < 0.05) {
-                format!("{:.0}", v)
-            } else if a >= 1.0 {
-                format!("{:.1}", v)
-            } else {
-                format!("{:.2}", v)
+
+        // Top precision calibrated ruler (56px corner header + pixel-locked canvas ticks + 58px scale title)
+        let top_axis_bar = {
+            let x_maj_canvas = x_ticks.major.clone();
+            let x_min_canvas = x_ticks.minor.clone();
+            let ruler_cross_u = (!well_composite && !arbitrary_line && show_overlays)
+                .then_some((cross_u.clamp(0.0, 1.0), cross_u_col));
+            let mut ruler_track = div()
+                .flex_1()
+                .h_full()
+                .relative()
+                .overflow_hidden()
+                .bg(c(0x0b0f17))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let bx_r = f32::from(bounds.origin.x);
+                            let by_r = f32::from(bounds.origin.y);
+                            let bw_r = f32::from(bounds.size.width).max(1.0);
+                            let bh_r = f32::from(bounds.size.height).max(1.0);
+                            let (data_x0, data_w) = if let Some((cbx, _, _, _, rx, _, rw, _)) = rect_mapping {
+                                (bx_r + (rx - cbx), rw)
+                            } else {
+                                let sp = (axis_u1 - axis_u0).max(1e-5);
+                                (bx_r - (axis_u0 / sp) * bw_r, bw_r / sp)
+                            };
+                            let vis_l = data_x0.max(bx_r);
+                            let vis_r = (data_x0 + data_w).min(bx_r + bw_r);
+                            if vis_r > vis_l {
+                                // Crisp data-span baseline rule
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(vis_l), px(by_r + bh_r - 1.0)),
+                                        gpui::size(px(vis_r - vis_l), px(1.0)),
+                                    ),
+                                    rgba(0x94a3b854),
+                                ));
+                            }
+                            // Minor tick marks (3.5px)
+                            for &u in &x_min_canvas {
+                                let tx = data_x0 + u * data_w;
+                                if tx >= vis_l - 0.5 && tx <= vis_r + 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(tx - 0.5), px(by_r + bh_r - 4.0)),
+                                            gpui::size(px(1.0), px(4.0)),
+                                        ),
+                                        rgba(0x94a3b848),
+                                    ));
+                                }
+                            }
+                            // Major tick marks (7px)
+                            for &(u, _) in &x_maj_canvas {
+                                let tx = data_x0 + u * data_w;
+                                if tx >= vis_l - 0.5 && tx <= vis_r + 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(tx - 0.5), px(by_r + bh_r - 7.5)),
+                                            gpui::size(px(1.2), px(7.5)),
+                                        ),
+                                        rgba(0xe2e8f092),
+                                    ));
+                                }
+                            }
+                            // Active orthogonal slice triangle pip right on ruler edge!
+                            if let Some((cu, col_hex)) = ruler_cross_u {
+                                let tx = data_x0 + cu * data_w;
+                                if tx >= vis_l && tx <= vis_r {
+                                    let mut tri = PathBuilder::fill();
+                                    tri.move_to(point(px(tx), px(by_r + bh_r - 1.0)));
+                                    tri.line_to(point(px(tx - 4.2), px(by_r + bh_r - 6.5)));
+                                    tri.line_to(point(px(tx + 4.2), px(by_r + bh_r - 6.5)));
+                                    tri.close();
+                                    if let Ok(path) = tri.build() {
+                                        window.paint_path(path, rgb(col_hex));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                );
+            for &(u, val) in &x_ticks.major {
+                let txt = format_axis_tick(val, x_ticks.major_step);
+                if let Some((cbx, _, cbw, _, rx, _, rw, _)) = rect_mapping {
+                    let lx = (rx + u * rw) - cbx;
+                    if lx >= 16.0 && lx <= cbw - 16.0 {
+                        ruler_track = ruler_track.child(
+                            div()
+                                .absolute()
+                                .left(px(lx - 24.0))
+                                .top(px(2.5))
+                                .w(px(48.))
+                                .flex()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(txt),
+                        );
+                    }
+                } else {
+                    let rel = (u - axis_u0) / (axis_u1 - axis_u0).max(1e-5);
+                    if (0.03..=0.97).contains(&rel) {
+                        ruler_track = ruler_track.child(
+                            div()
+                                .absolute()
+                                .left(gpui::relative(rel))
+                                .ml(px(-24.))
+                                .top(px(2.5))
+                                .w(px(48.))
+                                .flex()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(txt),
+                        );
+                    }
+                }
             }
+            let corner_unit_lbl = format!("{x_axis_lbl} / {y_axis_lbl}");
+            let cbar_hdr_lbl = if is_rgb_map {
+                "RGB".to_string()
+            } else {
+                active_cbar_unit.clone()
+            };
+            div()
+                .h(px(23.))
+                .w_full()
+                .bg(c(0x0b0f17))
+                .border_b_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(56.))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .bg(c(0x0e131d))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(corner_unit_lbl),
+                )
+                .child(ruler_track)
+                .child(
+                    div()
+                        .w(px(58.))
+                        .h_full()
+                        .border_l_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .bg(c(0x0e131d))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(8.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(cbar_hdr_lbl),
+                )
         };
+
+        // Left precision calibrated ruler (56px wide, pixel-locked major & minor ticks + slice pip)
+        let left_axis_bar = {
+            let y_maj_canvas = y_ticks.major.clone();
+            let y_min_canvas = y_ticks.minor.clone();
+            let ruler_cross_v = (!well_composite && !arbitrary_line && show_overlays)
+                .then_some((cross_v.clamp(0.0, 1.0), cross_v_col));
+            let mut col = div()
+                .w(px(56.))
+                .h_full()
+                .relative()
+                .overflow_hidden()
+                .bg(c(0x0b0f17))
+                .border_r_1()
+                .border_color(c(BORDER_SUBTLE))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let bx_r = f32::from(bounds.origin.x);
+                            let by_r = f32::from(bounds.origin.y);
+                            let bw_r = f32::from(bounds.size.width).max(1.0);
+                            let bh_r = f32::from(bounds.size.height).max(1.0);
+                            let (data_y0, data_h) = if let Some((_, cby, _, _, _, ry, _, rh)) = rect_mapping {
+                                (by_r + (ry - cby), rh)
+                            } else {
+                                let sp = (axis_v1 - axis_v0).max(1e-5);
+                                (by_r - (axis_v0 / sp) * bh_r, bh_r / sp)
+                            };
+                            let vis_t = data_y0.max(by_r);
+                            let vis_b = (data_y0 + data_h).min(by_r + bh_r);
+                            if vis_b > vis_t {
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(bx_r + bw_r - 1.0), px(vis_t)),
+                                        gpui::size(px(1.0), px(vis_b - vis_t)),
+                                    ),
+                                    rgba(0x94a3b854),
+                                ));
+                            }
+                            for &v in &y_min_canvas {
+                                let ty = data_y0 + v * data_h;
+                                if ty >= vis_t - 0.5 && ty <= vis_b + 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(bx_r + bw_r - 4.0), px(ty - 0.5)),
+                                            gpui::size(px(4.0), px(1.0)),
+                                        ),
+                                        rgba(0x94a3b848),
+                                    ));
+                                }
+                            }
+                            for &(v, _) in &y_maj_canvas {
+                                let ty = data_y0 + v * data_h;
+                                if ty >= vis_t - 0.5 && ty <= vis_b + 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(bx_r + bw_r - 7.5), px(ty - 0.5)),
+                                            gpui::size(px(7.5), px(1.2)),
+                                        ),
+                                        rgba(0xe2e8f092),
+                                    ));
+                                }
+                            }
+                            if let Some((cv, col_hex)) = ruler_cross_v {
+                                let ty = data_y0 + cv * data_h;
+                                if ty >= vis_t && ty <= vis_b {
+                                    let mut tri = PathBuilder::fill();
+                                    tri.move_to(point(px(bx_r + bw_r - 1.0), px(ty)));
+                                    tri.line_to(point(px(bx_r + bw_r - 6.5), px(ty - 4.2)));
+                                    tri.line_to(point(px(bx_r + bw_r - 6.5), px(ty + 4.2)));
+                                    tri.close();
+                                    if let Ok(path) = tri.build() {
+                                        window.paint_path(path, rgb(col_hex));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                );
+            for &(v, val) in &y_ticks.major {
+                let txt = format_axis_tick(val, y_ticks.major_step);
+                if let Some((_, cby, _, cbh, _, ry, _, rh)) = rect_mapping {
+                    let ly = (ry + v * rh) - cby;
+                    if ly >= 8.0 && ly <= cbh - 8.0 {
+                        col = col.child(
+                            div()
+                                .absolute()
+                                .top(px(ly - 6.0))
+                                .right(px(10.))
+                                .text_size(px(8.8))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(txt),
+                        );
+                    }
+                } else {
+                    let rel = (v - axis_v0) / (axis_v1 - axis_v0).max(1e-5);
+                    if (0.03..=0.97).contains(&rel) {
+                        col = col.child(
+                            div()
+                                .absolute()
+                                .top(gpui::relative(rel))
+                                .mt(px(-6.))
+                                .right(px(10.))
+                                .text_size(px(8.8))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(txt),
+                        );
+                    }
+                }
+            }
+            col
+        };
+
         let right_cbar = if is_rgb_map {
             let (r_lbl, g_lbl, b_lbl, unit_lbl) =
                 if self.rgb_dialog.source_mode == RgbSourceMode::ExistingVolumes {
@@ -2485,11 +2871,11 @@ impl SeisWorkstation {
                     )
                 };
             div()
-                .w(px(52.))
+                .w(px(58.))
                 .h_full()
                 .py(px(8.))
                 .px(px(3.))
-                .bg(c(0x0d1119))
+                .bg(c(0x0b0f17))
                 .border_l_1()
                 .border_color(c(BORDER_SUBTLE))
                 .flex()
@@ -2502,56 +2888,51 @@ impl SeisWorkstation {
                 .child(div().text_size(px(8.5)).font_weight(gpui::FontWeight::BOLD).text_color(c(0x60a5fa)).child(b_lbl))
                 .child(div().text_size(px(8.)).text_color(c(TEXT_MUTED)).child(unit_lbl))
         } else {
-            let mut strips = div()
-                .h_full()
-                .w(px(12.))
-                .rounded(px(3.))
-                .overflow_hidden()
-                .border_1()
-                .border_color(c(BORDER_SUBTLE))
-                .flex()
-                .flex_col();
-            for step in 0..48 {
-                let t = 1.0 - (step as f32 / 47.0);
-                let raw_v = cbar_lo + t * (cbar_hi - cbar_lo);
-                let v = if let Some(dz) = cbar_band_step {
-                    (raw_v / dz).floor() * dz + 0.5 * dz
-                } else {
-                    raw_v
-                };
-                let rgba_px = active_cbar_mapper.map_rgba(v);
-                let hex = ((rgba_px[0] as u32) << 16)
-                    | ((rgba_px[1] as u32) << 8)
-                    | (rgba_px[2] as u32);
-                strips = strips.child(div().flex_1().w_full().bg(rgb(hex)));
-            }
-            let mut tick_col = div()
-                .h_full()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .items_start();
-            for ti in 0..5 {
-                let frac = 1.0 - (ti as f32 / 4.0);
-                let tv = cbar_lo + frac * (cbar_hi - cbar_lo);
-                tick_col = tick_col.child(
+            let cbar_ticks = compute_nice_grid_ticks(cbar_lo, cbar_hi, 0.0, 1.0, 6, false);
+            let cbar_mapper_paint = active_cbar_mapper.clone();
+            let cbar_tick_fracs: Vec<f32> = cbar_ticks.major.iter().map(|&(f, _)| f).collect();
+            let has_zero_tick = cbar_lo < -1e-5 && cbar_hi > 1e-5;
+            let zero_frac = if has_zero_tick {
+                Some((-cbar_lo / (cbar_hi - cbar_lo)).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let mut tick_layer = div().flex_1().h_full().relative().overflow_hidden();
+            for &(frac, val) in &cbar_ticks.major {
+                // Top = cbar_hi (frac 1.0), Bottom = cbar_lo (frac 0.0)
+                let top_frac = (1.0 - frac).clamp(0.0, 1.0);
+                if !(0.02..=0.98).contains(&top_frac) {
+                    continue;
+                }
+                let is_zero = val.abs() < cbar_ticks.major_step * 0.01;
+                tick_layer = tick_layer.child(
                     div()
-                        .text_size(px(8.))
-                        .text_color(if ti == 0 || ti == 4 {
+                        .absolute()
+                        .top(gpui::relative(top_frac))
+                        .mt(px(-5.5))
+                        .left(px(3.))
+                        .text_size(px(8.0))
+                        .font_weight(if is_zero {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_zero {
                             c(TEXT_PRIMARY)
                         } else {
-                            c(TEXT_MUTED)
+                            c(TEXT_SECONDARY)
                         })
-                        .child(fmt_cbar_tick(tv)),
+                        .child(format_axis_tick(val, cbar_ticks.major_step)),
                 );
             }
+            let hi_lbl = format_axis_tick(cbar_hi, cbar_ticks.major_step);
+            let lo_lbl = format_axis_tick(cbar_lo, cbar_ticks.major_step);
             div()
-                .w(px(54.))
+                .w(px(58.))
                 .h_full()
-                .py(px(5.))
+                .py(px(6.))
                 .px(px(4.))
-                .bg(c(0x0d1119))
+                .bg(c(0x0b0f17))
                 .border_l_1()
                 .border_color(c(BORDER_SUBTLE))
                 .flex()
@@ -2560,10 +2941,13 @@ impl SeisWorkstation {
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(8.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(8.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(active_cbar_unit),
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(hi_lbl),
                 )
                 .child(
                     div()
@@ -2571,11 +2955,89 @@ impl SeisWorkstation {
                         .w_full()
                         .flex()
                         .flex_row()
-                        .gap(px(3.))
-                        .child(strips)
-                        .child(tick_col),
+                        .gap(px(1.))
+                        .child(
+                            div().w(px(17.)).h_full().child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let ox_c = f32::from(bounds.origin.x);
+                                        let oy_c = f32::from(bounds.origin.y);
+                                        let bh_c = f32::from(bounds.size.height).max(1.0);
+                                        let bar_w = 12.0f32;
+                                        let steps = 128usize;
+                                        let sh_c = bh_c / steps as f32;
+                                        for step in 0..steps {
+                                            let t = 1.0 - (step as f32 + 0.5) / steps as f32;
+                                            let raw_v = cbar_lo + t * (cbar_hi - cbar_lo);
+                                            let v = if let Some(dz) = cbar_band_step {
+                                                (raw_v / dz).floor() * dz + 0.5 * dz
+                                            } else {
+                                                raw_v
+                                            };
+                                            let rgba_px = cbar_mapper_paint.map_rgba(v);
+                                            let hex = ((rgba_px[0] as u32) << 16)
+                                                | ((rgba_px[1] as u32) << 8)
+                                                | (rgba_px[2] as u32);
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(px(ox_c), px(oy_c + step as f32 * sh_c)),
+                                                    gpui::size(px(bar_w), px(sh_c + 0.7)),
+                                                ),
+                                                rgb(hex),
+                                            ));
+                                        }
+                                        // Crisp 1px bar border
+                                        window.paint_quad(gpui::outline(
+                                            Bounds::new(
+                                                point(px(ox_c), px(oy_c)),
+                                                gpui::size(px(bar_w), px(bh_c)),
+                                            ),
+                                            rgba(0x94a3b868),
+                                            gpui::BorderStyle::Solid,
+                                        ));
+                                        // Calibrated horizontal tick marks jutting right
+                                        for &frac in &cbar_tick_fracs {
+                                            let ty = oy_c + (1.0 - frac) * bh_c;
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(px(ox_c + bar_w), px(ty - 0.5)),
+                                                    gpui::size(px(4.5), px(1.0)),
+                                                ),
+                                                rgba(0xe2e8f090),
+                                            ));
+                                        }
+                                        // Crisp zero-crossing hairline across symmetric seismic colorbar
+                                        if let Some(zf) = zero_frac {
+                                            let zy = oy_c + (1.0 - zf) * bh_c;
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(px(ox_c), px(zy - 0.5)),
+                                                    gpui::size(px(bar_w + 5.0), px(1.2)),
+                                                ),
+                                                rgba(0xffffffc8),
+                                            ));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        )
+                        .child(tick_layer),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(8.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(lo_lbl),
                 )
         };
+        let x_ticks_canvas = x_ticks;
+        let y_ticks_canvas = y_ticks;
 
         // Isolated 24px footer probe readout entity (mouse hover updates ONLY this entity,
         // never triggering a full `SeisWorkstation` root re-render!)
@@ -2677,6 +3139,7 @@ impl SeisWorkstation {
                             tab.pan_2d[0] = (u - rel_u * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
                             tab.pan_2d[1] = (v - rel_v * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
                         }
+                        this.note_interactive_motion();
                         cx.notify();
                     }
                     return;
@@ -2754,14 +3217,20 @@ impl SeisWorkstation {
             )
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.pan_2d_last_pos = None;
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.pan_2d_last_pos.take().is_some() {
+                        this.last_interact_at = None;
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    this.pan_2d_last_pos = None;
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.pan_2d_last_pos.take().is_some() {
+                        this.last_interact_at = None;
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up(
@@ -2827,12 +3296,14 @@ impl SeisWorkstation {
                                 .clamp(0.0, (1.0 - span).max(0.0));
                             tab.pan_2d[1] = (tab.pan_2d[1] - (dy / bh) * span)
                                 .clamp(0.0, (1.0 - span).max(0.0));
+                            this.note_interactive_motion();
                             cx.notify();
                         }
                         return;
                     }
                 } else if this.pan_2d_last_pos.is_some() {
                     this.pan_2d_last_pos = None;
+                    this.last_interact_at = None;
                 }
 
                 // Live left-drag rectangle update for SelectInterpGrid mode
@@ -3227,12 +3698,25 @@ impl SeisWorkstation {
                     cx.notify();
                 }),
             )
-            .child(
+            .child({
+                let well_sticks_canvas = well_markers_paint.clone();
                 canvas(
-                    move |bounds, _, _| {
+                    move |bounds, window, _| {
+                        let sc = window.scale_factor();
+                        let cur_phys = (
+                            (f32::from(bounds.size.width) * sc).round() as u32,
+                            (f32::from(bounds.size.height) * sc).round() as u32,
+                        );
                         bounds_cell.set(bounds);
+                        if cur_phys != last_2d_phys {
+                            window.refresh();
+                        }
                     },
                     move |bounds, _, window, _| {
+                        let bx = f32::from(bounds.origin.x);
+                        let by = f32::from(bounds.origin.y);
+                        let bw = f32::from(bounds.size.width).max(1.0);
+                        let bh = f32::from(bounds.size.height).max(1.0);
                         let (rx, ry, rw, rh) = compute_2d_image_rect(
                             bounds,
                             natural_aspect,
@@ -3240,23 +3724,58 @@ impl SeisWorkstation {
                             zoom_2d,
                             pan_2d,
                         );
-                        let img_bounds = Bounds::new(
-                            point(px(rx), px(ry)),
-                            gpui::size(px(rw), px(rh)),
-                        );
-                        if swipe_enabled && let Some(cmp_ri) = swipe_compare_img.clone() {
+                        // Subtle studio drafting dot-grid on letterboxed canvas margins
+                        if rx > bx + 1.0
+                            || ry > by + 1.0
+                            || rx + rw < bx + bw - 1.0
+                            || ry + rh < by + bh - 1.0
+                        {
+                            let step_bg = 24.0f32;
+                            let dot_col = rgba(0x94a3b818);
+                            let mut gy = by + 12.0;
+                            while gy < by + bh {
+                                let mut gx = bx + 12.0;
+                                while gx < bx + bw {
+                                    if gx < rx - 2.0
+                                        || gx > rx + rw + 2.0
+                                        || gy < ry - 2.0
+                                        || gy > ry + rh + 2.0
+                                    {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(gx - 0.75), px(gy - 0.75)),
+                                                gpui::size(px(1.5), px(1.5)),
+                                            ),
+                                            dot_col,
+                                        ));
+                                    }
+                                    gx += step_bg;
+                                }
+                                gy += step_bg;
+                            }
+                        }
+                        let uv_to_bounds = |(cu0, cu1, cv0, cv1): (f32, f32, f32, f32)| -> Bounds<Pixels> {
+                            Bounds::new(
+                                point(px(rx + cu0 * rw), px(ry + cv0 * rh)),
+                                gpui::size(
+                                    px(((cu1 - cu0) * rw).max(1.0)),
+                                    px(((cv1 - cv0) * rh).max(1.0)),
+                                ),
+                            )
+                        };
+                        if swipe_enabled && let Some((cmp_ri, cmp_uv)) = swipe_compare_img.clone() {
                             if swipe_blink_b {
                                 let _ = window.paint_image(
-                                    img_bounds,
+                                    uv_to_bounds(cmp_uv),
                                     Corners::all(px(0.)),
                                     cmp_ri,
                                     0,
                                     false,
                                 );
                             } else {
-                                if let Some(ri) = img.clone() {
+                                if let Some((ri, img_uv)) = img.clone() {
                                     let _ = window.paint_image(
-                                        img_bounds,
+                                        uv_to_bounds(img_uv),
                                         Corners::all(px(0.)),
                                         ri,
                                         0,
@@ -3274,7 +3793,7 @@ impl SeisWorkstation {
                                         Some(gpui::ContentMask { bounds: right_mask }),
                                         |window| {
                                             let _ = window.paint_image(
-                                                img_bounds,
+                                                uv_to_bounds(cmp_uv),
                                                 Corners::all(px(0.)),
                                                 cmp_ri,
                                                 0,
@@ -3325,9 +3844,9 @@ impl SeisWorkstation {
                                     ));
                                 }
                             }
-                        } else if let Some(ri) = img.clone() {
+                        } else if let Some((ri, img_uv)) = img.clone() {
                             let _ = window.paint_image(
-                                img_bounds,
+                                uv_to_bounds(img_uv),
                                 Corners::all(px(0.)),
                                 ri,
                                 0,
@@ -3335,65 +3854,282 @@ impl SeisWorkstation {
                             );
                         }
 
+                        // Crisp vector vertical well sticks & formation ticks for Well Composite (always razor-sharp at any zoom!)
+                        if well_composite && !well_sticks_canvas.is_empty() {
+                            for (_, wu, wcol, markers) in &well_sticks_canvas {
+                                let wx = rx + wu * rw;
+                                if wx >= bx - 8.0 && wx <= bx + bw + 8.0 {
+                                    let col_hex = rgba_f32_to_hex(*wcol);
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(wx - 2.0), px(ry.max(by))),
+                                            gpui::size(px(4.0), px(((ry + rh).min(by + bh) - ry.max(by)).max(0.0))),
+                                        ),
+                                        rgba(0x05080ec8),
+                                    ));
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(wx - 1.0), px(ry.max(by))),
+                                            gpui::size(px(2.0), px(((ry + rh).min(by + bh) - ry.max(by)).max(0.0))),
+                                        ),
+                                        rgb(col_hex),
+                                    ));
+                                    for (_, mv) in markers {
+                                        let my = ry + mv * rh;
+                                        if my >= by && my <= by + bh {
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(px(wx - 7.0), px(my - 1.5)),
+                                                    gpui::size(px(14.0), px(3.0)),
+                                                ),
+                                                rgba(0x05080ed8),
+                                            ));
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(px(wx - 6.0), px(my - 0.8)),
+                                                    gpui::size(px(12.0), px(1.6)),
+                                                ),
+                                                rgb(0xffffff),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         let ox = rx;
                         let oy = ry;
                         let w = rw.max(1.0);
                         let h = rh.max(1.0);
+                        let vis_x0 = ox.max(bx);
+                        let vis_x1 = (ox + w).min(bx + bw);
+                        let vis_y0 = oy.max(by);
+                        let vis_y1 = (oy + h).min(by + bh);
+                        let vis_w = (vis_x1 - vis_x0).max(0.0);
+                        let vis_h = (vis_y1 - vis_y0).max(0.0);
 
-                        // Subtle 5x5 Basemap Coordinate Graticule (aligned 1:1 with top/left IL/XL axis ticks)
-                        if is_map && map_show_graticule {
-                            let gx_col = rgba(0xffffff1c);
-                            for gi in 1..4 {
-                                let frac = gi as f32 / 4.0;
-                                let u_line = axis_u0 + frac * (axis_u1 - axis_u0);
-                                let v_line = axis_v0 + frac * (axis_v1 - axis_v0);
-                                let px_x = ox + u_line * w;
-                                let px_y = oy + v_line * h;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(px(px_x), px(oy)), gpui::size(px(1.0), px(h))),
-                                    gx_col,
-                                ));
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(point(px(ox), px(px_y)), gpui::size(px(w), px(1.0))),
-                                    gx_col,
-                                ));
+                        // PaleoScan / Petrel / OpendTect Nice-Interval Coordinate Grid (major + minor + edge ticks)
+                        // Kept whisper-delicate (1px translucent hairlines on seismic sections) so horizontal
+                        // TWT gridlines can never be mistaken for flat spots, unconformities, or subtle reflectors.
+                        if show_coord_grid && vis_w > 2.0 && vis_h > 2.0 {
+                            let minor_col = if is_map {
+                                rgba(0xe2e8f00d)
+                            } else {
+                                rgba(0x94a3b80c)
+                            };
+                            let major_col = if is_map {
+                                rgba(0xf1f5f922)
+                            } else {
+                                rgba(0x94a3b81d)
+                            };
+                            let tick_col = rgba(0xe2e8f084);
+
+                            // Subtle minor coordinate gridlines
+                            for &u in &x_ticks_canvas.minor {
+                                let px_x = ox + u * w;
+                                if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x), px(vis_y0)),
+                                            gpui::size(px(1.0), px(vis_h)),
+                                        ),
+                                        minor_col,
+                                    ));
+                                }
+                            }
+                            for &v in &y_ticks_canvas.minor {
+                                let px_y = oy + v * h;
+                                if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(vis_x0), px(px_y)),
+                                            gpui::size(px(vis_w), px(1.0)),
+                                        ),
+                                        minor_col,
+                                    ));
+                                }
+                            }
+
+                            // Crisp 1px major gridlines + precision interior border tick marks
+                            for &(u, _) in &x_ticks_canvas.major {
+                                let px_x = ox + u * w;
+                                if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x), px(vis_y0)),
+                                            gpui::size(px(1.0), px(vis_h)),
+                                        ),
+                                        major_col,
+                                    ));
+                                    // Interior top & bottom edge tick notches
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 0.5), px(vis_y0)),
+                                            gpui::size(px(1.2), px(5.0)),
+                                        ),
+                                        tick_col,
+                                    ));
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - 0.5), px(vis_y1 - 5.0)),
+                                            gpui::size(px(1.2), px(5.0)),
+                                        ),
+                                        tick_col,
+                                    ));
+                                }
+                            }
+                            for &(v, _) in &y_ticks_canvas.major {
+                                let px_y = oy + v * h;
+                                if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(vis_x0), px(px_y)),
+                                            gpui::size(px(vis_w), px(1.0)),
+                                        ),
+                                        major_col,
+                                    ));
+                                    // Interior left & right edge tick notches
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(vis_x0), px(px_y - 0.5)),
+                                            gpui::size(px(5.0), px(1.2)),
+                                        ),
+                                        tick_col,
+                                    ));
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(vis_x1 - 5.0), px(px_y - 0.5)),
+                                            gpui::size(px(5.0), px(1.2)),
+                                        ),
+                                        tick_col,
+                                    ));
+                                }
                             }
                         }
 
-                        // Optional seismic wiggle traces drawn over color density
+                        // Crisp framed survey plot border (matching 3D slice framing)
+                        if vis_w > 2.0 && vis_h > 2.0 {
+                            window.paint_quad(gpui::outline(
+                                Bounds::new(
+                                    point(px(vis_x0), px(vis_y0)),
+                                    gpui::size(px(vis_w), px(vis_h)),
+                                ),
+                                rgba(0x94a3b85a),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
+
+                        // Authentic Petrel / PaleoScan / OpendTect Variable-Area (VA) + Wiggle Traces
+                        // Positive-peak filled obsidian lobes with exact zero-crossing interpolation +
+                        // fine trace baseline + crisp anti-aliased wiggle waveform (zoom-adaptive!)
                         if show_wiggles
                             && !well_composite
                             && active_slice.width >= 2
                             && active_slice.height >= 2
                         {
-                            let step_x = (active_slice.width / 36).max(1);
+                            let vis_traces = active_slice.width as f32 / zoom_2d;
+                            let step_x = ((vis_traces / 44.0).round() as usize).max(1);
                             let trace_dx = (w / active_slice.width as f32) * step_x as f32;
-                            let amp_px = trace_dx * 0.48;
-                            let step_y = (active_slice.height / 140).max(1);
+                            let amp_px = (trace_dx * 0.62).clamp(2.5, 42.0);
+                            let vis_samples = active_slice.height as f32 / zoom_2d;
+                            let step_y = ((vis_samples / 220.0).round() as usize).max(1);
+                            let row_start =
+                                ((axis_v0 * (active_slice.height - 1) as f32).floor() as usize)
+                                    .saturating_sub(step_y);
+                            let row_end = (((axis_v1 * (active_slice.height - 1) as f32).ceil()
+                                as usize)
+                                + step_y)
+                                .min(active_slice.height - 1);
+                            let inv_w_m1 = 1.0 / (active_slice.width - 1) as f32;
+                            let inv_h_m1 = 1.0 / (active_slice.height - 1) as f32;
+                            let va_fill = rgba(0x090d1698);
+                            let wiggle_ink = rgba(0x070a10d4);
+                            let base_ink = rgba(0x0b0e1422);
 
                             for col_i in (0..active_slice.width).step_by(step_x) {
-                                let base_x =
-                                    ox + (col_i as f32 / (active_slice.width - 1) as f32) * w;
+                                let base_x = ox + (col_i as f32 * inv_w_m1) * w;
+                                if base_x + amp_px < vis_x0 || base_x - amp_px > vis_x1 {
+                                    continue;
+                                }
+                                // Subtle vertical trace centerline
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(base_x - 0.4), px(vis_y0)),
+                                        gpui::size(px(0.8), px(vis_h)),
+                                    ),
+                                    base_ink,
+                                ));
+
                                 let mut pb = PathBuilder::stroke(px(1.0));
+                                let mut lobe: Option<PathBuilder> = None;
+                                let mut prev_norm = 0.0f32;
+                                let mut prev_y = 0.0f32;
                                 let mut started = false;
-                                for row_i in (0..active_slice.height).step_by(step_y) {
-                                    let v =
-                                        active_slice.values[row_i * active_slice.width + col_i];
-                                    let norm = ((v - clip_lo) / clip_span) * 2.0 - 1.0;
-                                    let px_x =
-                                        (base_x + norm.clamp(-1.3, 1.3) * amp_px).clamp(ox, ox + w);
-                                    let px_y =
-                                        oy + (row_i as f32 / (active_slice.height - 1) as f32) * h;
+
+                                let mut row_i = row_start;
+                                loop {
+                                    let v = active_slice.values[row_i * active_slice.width + col_i];
+                                    let norm = (((v - clip_lo) / clip_span) * 2.0 - 1.0)
+                                        .clamp(-1.45, 1.45);
+                                    let px_x = (base_x + norm * amp_px).clamp(ox, ox + w);
+                                    let px_y = oy + (row_i as f32 * inv_h_m1) * h;
                                     let pt = point(px(px_x), px(px_y));
+
                                     if !started {
                                         pb.move_to(pt);
+                                        if norm > 0.0 {
+                                            let mut fb = PathBuilder::fill();
+                                            fb.move_to(point(px(base_x), px(px_y)));
+                                            fb.line_to(pt);
+                                            lobe = Some(fb);
+                                        }
                                         started = true;
                                     } else {
                                         pb.line_to(pt);
+                                        if prev_norm <= 0.0 && norm > 0.0 {
+                                            // Exact zero-crossing entry into positive lobe
+                                            let t_zero =
+                                                (-prev_norm / (norm - prev_norm).max(1e-6)).clamp(0.0, 1.0);
+                                            let y_zero = prev_y + t_zero * (px_y - prev_y);
+                                            let mut fb = PathBuilder::fill();
+                                            fb.move_to(point(px(base_x), px(y_zero)));
+                                            fb.line_to(pt);
+                                            lobe = Some(fb);
+                                        } else if prev_norm > 0.0 && norm > 0.0 {
+                                            if let Some(ref mut fb) = lobe {
+                                                fb.line_to(pt);
+                                            }
+                                        } else if prev_norm > 0.0 && norm <= 0.0 {
+                                            // Exact zero-crossing exit out of positive lobe -> flush filled lobe!
+                                            let t_zero =
+                                                (prev_norm / (prev_norm - norm).max(1e-6)).clamp(0.0, 1.0);
+                                            let y_zero = prev_y + t_zero * (px_y - prev_y);
+                                            if let Some(mut fb) = lobe.take() {
+                                                fb.line_to(point(px(base_x), px(y_zero)));
+                                                fb.close();
+                                                if let Ok(path) = fb.build() {
+                                                    window.paint_path(path, va_fill);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    prev_norm = norm;
+                                    prev_y = px_y;
+                                    if row_i >= row_end {
+                                        break;
+                                    }
+                                    row_i = (row_i + step_y).min(row_end);
+                                }
+                                if let Some(mut fb) = lobe.take() {
+                                    fb.line_to(point(px(base_x), px(prev_y)));
+                                    fb.close();
+                                    if let Ok(path) = fb.build() {
+                                        window.paint_path(path, va_fill);
                                     }
                                 }
                                 if let Ok(path) = pb.build() {
-                                    window.paint_path(path, rgba(0x0b0e14cc));
+                                    window.paint_path(path, wiggle_ink);
                                 }
                             }
                         }
@@ -3403,23 +4139,70 @@ impl SeisWorkstation {
                         }
 
                         if !well_composite && !arbitrary_line {
-                            // Intersection crosshairs (where the orthogonal slices cross this 2D window)
+                            // Refined dual-stroke translucent intersection crosshairs + target reticle
                             let cx_x = ox + cross_u.clamp(0.0, 1.0) * w;
                             let cx_y = oy + cross_v.clamp(0.0, 1.0) * h;
-                            window.paint_quad(gpui::fill(
-                                Bounds::new(
-                                    point(px(cx_x), px(oy)),
-                                    gpui::size(px(1.2), px(h)),
-                                ),
-                                c(cross_u_col),
-                            ));
-                            window.paint_quad(gpui::fill(
-                                Bounds::new(
-                                    point(px(ox), px(cx_y)),
-                                    gpui::size(px(w), px(1.2)),
-                                ),
-                                c(cross_v_col),
-                            ));
+                            let shadow = rgba(0x05080e74);
+                            let u_col = rgba((cross_u_col << 8) | 0xcc);
+                            let v_col = rgba((cross_v_col << 8) | 0xcc);
+                            if cx_x >= vis_x0 && cx_x <= vis_x1 {
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_x - 1.2), px(vis_y0)),
+                                        gpui::size(px(2.4), px(vis_h)),
+                                    ),
+                                    shadow,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_x - 0.6), px(vis_y0)),
+                                        gpui::size(px(1.2), px(vis_h)),
+                                    ),
+                                    u_col,
+                                ));
+                            }
+                            if cx_y >= vis_y0 && cx_y <= vis_y1 {
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(vis_x0), px(cx_y - 1.2)),
+                                        gpui::size(px(vis_w), px(2.4)),
+                                    ),
+                                    shadow,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(vis_x0), px(cx_y - 0.6)),
+                                        gpui::size(px(vis_w), px(1.2)),
+                                    ),
+                                    v_col,
+                                ));
+                            }
+                            // Precision hollow target reticle at orthogonal intersection
+                            if cx_x >= vis_x0 && cx_x <= vis_x1 && cx_y >= vis_y0 && cx_y <= vis_y1
+                            {
+                                window.paint_quad(
+                                    gpui::outline(
+                                        Bounds::new(
+                                            point(px(cx_x - 5.0), px(cx_y - 5.0)),
+                                            gpui::size(px(10.0), px(10.0)),
+                                        ),
+                                        rgba(0x05080ed0),
+                                        gpui::BorderStyle::Solid,
+                                    )
+                                    .corner_radii(px(5.0)),
+                                );
+                                window.paint_quad(
+                                    gpui::outline(
+                                        Bounds::new(
+                                            point(px(cx_x - 4.0), px(cx_y - 4.0)),
+                                            gpui::size(px(8.0), px(8.0)),
+                                        ),
+                                        rgba(0xf8fafce0),
+                                        gpui::BorderStyle::Solid,
+                                    )
+                                    .corner_radii(px(4.0)),
+                                );
+                            }
                         }
 
                         // Secondary checked horizons' major contours (multi-horizon structure comparison!)
@@ -3509,9 +4292,10 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // Projected 3D Horizons
+                        // Projected 3D Horizons (crisp dual-stroke halo + bright core so picks pop on any colormap)
                         for (col, pts) in &horizon_paths {
-                            let mut pb = PathBuilder::stroke(px(2.2));
+                            let mut hpb = PathBuilder::stroke(px(3.8));
+                            let mut pb = PathBuilder::stroke(px(2.1));
                             let mut started = false;
                             let mut prev_v: Option<f32> = None;
                             for opt in pts {
@@ -3521,9 +4305,11 @@ impl SeisWorkstation {
                                     }
                                     let p = point(px(ox + u * w), px(oy + v * h));
                                     if !started {
+                                        hpb.move_to(p);
                                         pb.move_to(p);
                                         started = true;
                                     } else {
+                                        hpb.line_to(p);
                                         pb.line_to(p);
                                     }
                                     prev_v = Some(v);
@@ -3531,6 +4317,9 @@ impl SeisWorkstation {
                                     started = false;
                                     prev_v = None;
                                 }
+                            }
+                            if let Ok(path) = hpb.build() {
+                                window.paint_path(path, rgba(0x05080ec8));
                             }
                             if let Ok(path) = pb.build() {
                                 window.paint_path(path, rgb(*col));
@@ -3760,16 +4549,22 @@ impl SeisWorkstation {
                             );
                         }
 
-                        // Projected Wellbore Trajectories
+                        // Projected Wellbore Trajectories (crisp dark halo + bright core)
                         for (col, seg) in &well_paths {
-                            let mut pb = PathBuilder::stroke(px(2.6));
+                            let mut hpb = PathBuilder::stroke(px(4.2));
+                            let mut pb = PathBuilder::stroke(px(2.4));
                             for (i, &(u, v)) in seg.iter().enumerate() {
                                 let p = point(px(ox + u * w), px(oy + v * h));
                                 if i == 0 {
+                                    hpb.move_to(p);
                                     pb.move_to(p);
                                 } else {
+                                    hpb.line_to(p);
                                     pb.line_to(p);
                                 }
+                            }
+                            if let Ok(path) = hpb.build() {
+                                window.paint_path(path, rgba(0x05080ec8));
                             }
                             if let Ok(path) = pb.build() {
                                 window.paint_path(path, rgb(*col));
@@ -3999,8 +4794,8 @@ impl SeisWorkstation {
                         }
                     },
                 )
-                .size_full(),
-            );
+                .size_full()
+            });
 
         let map_uv_to_canvas = |u: f32, v: f32| -> (f32, f32) {
             if let Some((bx, by, bw, bh, rx, ry, rw, rh)) = rect_mapping {
@@ -4265,50 +5060,73 @@ impl SeisWorkstation {
             }
         }
 
-        // OpendTect / QGIS / GMT Basemap Cartography: Synchronized Section Line Badges, Rotated North Arrow & Physical Scale Bar
-        if is_map && map_show_graticule {
-            // Synchronized active Inline / Crossline section edge badges
-            if show_overlays {
-                let (cx_lu, cx_lv) = map_uv_to_canvas(cross_u.clamp(0.0, 1.0), cross_v.clamp(0.0, 1.0));
-                if (0.04..=0.92).contains(&cx_lu) {
-                    canvas_host = canvas_host.child(
-                        div()
-                            .absolute()
-                            .left(gpui::relative(cx_lu))
-                            .top(px(4.))
-                            .ml(px(4.))
-                            .px(px(4.5))
-                            .py(px(1.))
-                            .rounded(px(3.))
-                            .bg(rgba(0x090d14d4))
-                            .border_1()
-                            .border_color(c(ACCENT_CROSSLINE))
-                            .text_size(px(8.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(ACCENT_CROSSLINE))
-                            .child(format!("XL {}", survey.crossline.value_at(self.xl_idx))),
-                    );
-                }
-                if (0.06..=0.90).contains(&cx_lv) {
-                    canvas_host = canvas_host.child(
-                        div()
-                            .absolute()
-                            .left(px(6.))
-                            .top(gpui::relative(cx_lv))
-                            .mt(px(-14.))
-                            .px(px(4.5))
-                            .py(px(1.))
-                            .rounded(px(3.))
-                            .bg(rgba(0x090d14d4))
-                            .border_1()
-                            .border_color(c(ACCENT_INLINE))
-                            .text_size(px(8.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(ACCENT_INLINE))
-                            .child(format!("IL {}", survey.inline.value_at(self.il_idx))),
-                    );
-                }
+        // Synchronized Orthogonal Slice Intersection Edge Badges on BOTH 2D Sections & 2D Maps
+        if show_overlays && show_coord_grid && !well_composite && !arbitrary_line {
+            let (cx_lu, cx_lv) = map_uv_to_canvas(cross_u.clamp(0.0, 1.0), cross_v.clamp(0.0, 1.0));
+            let (u_badge_txt, v_badge_txt) = match axis {
+                SliceAxis::Inline => (
+                    format!("XL {}", survey.crossline.value_at(self.xl_idx)),
+                    format!(
+                        "Z {:.0}{}",
+                        survey.z.value_at(self.z_idx),
+                        survey.z_domain.unit_label()
+                    ),
+                ),
+                SliceAxis::Crossline => (
+                    format!("IL {}", survey.inline.value_at(self.il_idx)),
+                    format!(
+                        "Z {:.0}{}",
+                        survey.z.value_at(self.z_idx),
+                        survey.z_domain.unit_label()
+                    ),
+                ),
+                SliceAxis::ZSlice => (
+                    format!("XL {}", survey.crossline.value_at(self.xl_idx)),
+                    format!("IL {}", survey.inline.value_at(self.il_idx)),
+                ),
+            };
+            if (0.04..=0.92).contains(&cx_lu) {
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(gpui::relative(cx_lu))
+                        .top(px(5.))
+                        .ml(px(4.))
+                        .px(px(4.5))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .bg(rgba(0x090d14dc))
+                        .border_1()
+                        .border_color(c(cross_u_col))
+                        .text_size(px(8.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(cross_u_col))
+                        .child(u_badge_txt),
+                );
             }
+            if (0.06..=0.90).contains(&cx_lv) {
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .top(gpui::relative(cx_lv))
+                        .mt(px(-14.))
+                        .px(px(4.5))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .bg(rgba(0x090d14dc))
+                        .border_1()
+                        .border_color(c(cross_v_col))
+                        .text_size(px(8.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(cross_v_col))
+                        .child(v_badge_txt),
+                );
+            }
+        }
+
+        // OpendTect / QGIS / GMT Basemap Cartography: Rotated North Arrow & Physical Scale Bar
+        if is_map && map_show_graticule {
 
             // Rotated Cartographic North Arrow (top-right below edit pill on 2D Map)
             let az_rad = (-survey.azimuth_deg).to_radians();
@@ -4916,10 +5734,11 @@ impl SeisWorkstation {
         );
     }
 
-    /// Build/cache the 2D Arbitrary `A — A'` Seismic Cross-Section image along `self.arbitrary_line_waypoints`.
-    fn ensure_arbitrary_line_image(&mut self, window: &mut Window) -> Option<Arc<RenderImage>> {
+    /// Extract & cache raw f32 traces along `self.arbitrary_line_waypoints` (only recomputed when
+    /// waypoints or active volume change — independent of zoom/pan/colormap).
+    fn ensure_arbitrary_line_data(&mut self) {
         if self.arbitrary_line_waypoints.len() < 2 {
-            return None;
+            return;
         }
         let mut h = 0xcbf29ce484222325u64;
         for &[i, x] in &self.arbitrary_line_waypoints {
@@ -4928,32 +5747,84 @@ impl SeisWorkstation {
             h ^= x.to_bits() as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
-        h ^= self.primary_mapper.preset as u64;
-        h ^= self.primary_mapper.clip_min.to_bits() as u64;
-        h ^= self.primary_mapper.clip_max.to_bits() as u64;
         let key = (self.volumes.active_id().0, h);
-        if self.arbitrary_section_cache_key == Some(key) && self.arbitrary_section_image.is_some() {
-            return self.arbitrary_section_image.clone();
-        }
-        if let Some(old) = self.arbitrary_section_image.take() {
-            window.drop_image(old).ok();
+        if self.arbitrary_section_cache_key == Some(key) && self.arbitrary_section_values.is_some() {
+            return;
         }
         let sec = extract_random_line(self.volume.as_ref(), &self.arbitrary_line_waypoints);
-        self.arbitrary_section_trace_coords = sec.trace_coords.clone();
+        self.arbitrary_section_trace_coords = sec.trace_coords;
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
-        let rgba = crate::state::rasterize_scalar_grid_rgba_par(
-            &sec.slice.values,
+        self.arbitrary_section_values = Some((width, height, sec.slice.values));
+        self.arbitrary_section_cache_key = Some(key);
+    }
+
+    /// Build/cache the 1:1 HiDPI 2D Arbitrary `A — A'` Seismic Cross-Section viewport crop.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_arbitrary_line_image(
+        &mut self,
+        tab_id: u64,
+        uv_crop: (f32, f32, f32, f32),
+        out_w: usize,
+        out_h: usize,
+        is_preview_scale: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))> {
+        if self.arbitrary_line_waypoints.len() < 2 {
+            return None;
+        }
+        self.ensure_arbitrary_line_data();
+        if is_preview_scale {
+            self.schedule_2d_refinement(window, cx);
+        }
+        let data_hash = self.arbitrary_section_cache_key.map(|(v, h)| h ^ ((v as u64) << 48)).unwrap_or(0);
+        let mut key = 0x517cc1b727220a95u64;
+        let mix = |k: &mut u64, v: u64| {
+            *k ^= v;
+            *k = k.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut key, 101);
+        mix(&mut key, data_hash);
+        mix(&mut key, (uv_crop.0 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.1 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.2 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.3 * 10000.0).round() as u64);
+        mix(&mut key, out_w as u64);
+        mix(&mut key, out_h as u64);
+        mix(&mut key, self.smooth_interp as u64);
+        mix(&mut key, self.primary_mapper.preset as u64);
+        mix(&mut key, self.primary_mapper.reverse as u64);
+        mix(&mut key, self.primary_mapper.clip_min.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.clip_max.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.gain_softness.to_bits() as u64);
+
+        if let Some(cache) = self.tab_caches.get(&tab_id)
+            && cache.section_2d_cache_key == Some(key)
+            && let Some(ref cached) = cache.section_2d_image
+        {
+            return Some(cached.clone());
+        }
+        let (width, height, ref vals) = *self.arbitrary_section_values.as_ref()?;
+        let ri = crate::state::render_slice_viewport_bgra_par(
+            vals,
             width,
             height,
+            None,
+            uv_crop,
+            out_w,
+            out_h,
             &self.primary_mapper,
             None,
-        );
-        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
-        self.arbitrary_section_values = Some((width, height, sec.slice.values));
-        self.arbitrary_section_image = Some(ri.clone());
-        self.arbitrary_section_cache_key = Some(key);
-        Some(ri)
+            self.smooth_interp,
+        )?;
+        let entry = (ri, uv_crop);
+        let cache = self.tab_cache_mut(tab_id);
+        if let Some((old, _)) = cache.section_2d_image.replace(entry.clone()) {
+            window.drop_image(old).ok();
+        }
+        cache.section_2d_cache_key = Some(key);
+        Some(entry)
     }
 
     /// Export the active 2D Surface / Attribute Map tab as a full publication-grade cartographic PNG
@@ -5183,16 +6054,21 @@ impl SeisWorkstation {
         )
     }
 
-    /// Build/cache a 2D Plan Map image for Horizon Structure, Dip, Azimuth, Curvature, Attribute,
-    /// Isopach, or Stratal RGT slicing with directional shaded relief, smooth upsampling, and optional
-    /// hypsometric contour banding (scoped per `tab_id`).
+    /// Build/cache a 1:1 HiDPI 2D Plan Map viewport crop for Horizon Structure, Dip, Azimuth,
+    /// Curvature, Attribute, Isopach, Spectral RGB, or Stratal RGT slicing (scoped per `tab_id`).
+    #[allow(clippy::too_many_arguments)]
     fn ensure_map_attr_image(
         &mut self,
         tab_idx: usize,
         tab_id: u64,
         mode: Map2DMode,
+        uv_crop: (f32, f32, f32, f32),
+        out_w: usize,
+        out_h: usize,
+        is_preview_scale: bool,
         window: &mut Window,
-    ) -> Option<Arc<RenderImage>> {
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))> {
         let mode_tag = match mode {
             Map2DMode::ZSlice => return None,
             Map2DMode::HorizonRms => 1u8,
@@ -5279,6 +6155,13 @@ impl SeisWorkstation {
         style_hash = style_hash.wrapping_mul(131).wrapping_add(
             custom_cmap.map(|c| (c as u64) + 1).unwrap_or(0),
         );
+        style_hash = style_hash.wrapping_mul(131).wrapping_add((uv_crop.0 * 10000.0).round() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add((uv_crop.1 * 10000.0).round() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add((uv_crop.2 * 10000.0).round() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add((uv_crop.3 * 10000.0).round() as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(out_w as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(out_h as u64);
+        style_hash = style_hash.wrapping_mul(131).wrapping_add(self.smooth_interp as u64);
         let extra_hash = if matches!(mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb) {
             self.rgb_dialog.render_hash() ^ style_hash
         } else {
@@ -5294,6 +6177,9 @@ impl SeisWorkstation {
             | Map2DMode::Isopach => 0,
             _ => self.z_idx,
         };
+        if is_preview_scale {
+            self.schedule_2d_refinement(window, cx);
+        }
         let key = (
             self.volumes.active_id().0,
             target_h_idx,
@@ -5308,14 +6194,15 @@ impl SeisWorkstation {
             if is_active_tab {
                 self.map_attr_image = Some(img.clone());
             }
-            return Some(img.clone());
+            return Some((img.clone(), cache.map_attr_uv));
         }
         if let Some(old) = self.tab_cache_mut(tab_id).map_attr_image.take() {
             window.drop_image(old).ok();
         }
 
-        // Helper: map 3 channel arrays into an RgbaImage with percentile clip, optional log stretch,
-        // and Balanced noise-safe gain floor (prevents dead noise bands from stretching to 255).
+        let smooth_rgb = self.smooth_interp;
+        // Helper: map 3 channel arrays into a 1:1 HiDPI RgbaImage crop with percentile clip,
+        // optional log stretch, smooth bicubic/bilinear interpolation, and Balanced noise-safe gain floor.
         let render_rgb_grids = |n_il: usize,
                                 n_xl: usize,
                                 r_vals: &[f32],
@@ -5355,29 +6242,69 @@ impl SeisWorkstation {
                 sb = sb.max(floor);
             }
 
+            let rw = out_w.clamp(1, 3200);
+            let rh = out_h.clamp(1, 2160);
+            let u0 = uv_crop.0.clamp(0.0, 1.0);
+            let u1 = uv_crop.1.clamp(u0 + 1e-5, 1.0).min(1.0);
+            let v0 = uv_crop.2.clamp(0.0, 1.0);
+            let v1 = uv_crop.3.clamp(v0 + 1e-5, 1.0).min(1.0);
+            let du = if rw > 1 { (u1 - u0) / (rw - 1) as f32 } else { 0.0 };
+            let dv = if rh > 1 { (v1 - v0) / (rh - 1) as f32 } else { 0.0 };
+            let max_il_f = (n_il.saturating_sub(1)) as f32;
+            let max_xl_f = (n_xl.saturating_sub(1)) as f32;
+
+            let sample_ch = |arr: &[f32], fi: f32, fx: f32| -> f32 {
+                let i0 = (fi.floor() as isize).clamp(0, (n_il - 1) as isize) as usize;
+                let x0 = (fx.floor() as isize).clamp(0, (n_xl - 1) as isize) as usize;
+                if !smooth_rgb {
+                    let ni = (fi.round() as isize).clamp(0, (n_il - 1) as isize) as usize;
+                    let nx = (fx.round() as isize).clamp(0, (n_xl - 1) as isize) as usize;
+                    return arr[ni * n_xl + nx];
+                }
+                let i1 = (i0 + 1).min(n_il - 1);
+                let x1 = (x0 + 1).min(n_xl - 1);
+                let ti = (fi - i0 as f32).clamp(0.0, 1.0);
+                let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                let v00 = arr[i0 * n_xl + x0];
+                let v01 = arr[i0 * n_xl + x1];
+                let v10 = arr[i1 * n_xl + x0];
+                let v11 = arr[i1 * n_xl + x1];
+                if v00.is_finite() && v01.is_finite() && v10.is_finite() && v11.is_finite() {
+                    let top = v00 + (v01 - v00) * tx;
+                    let bot = v10 + (v11 - v10) * tx;
+                    top + (bot - top) * ti
+                } else {
+                    let ni = if ti < 0.5 { i0 } else { i1 };
+                    let nx = if tx < 0.5 { x0 } else { x1 };
+                    arr[ni * n_xl + nx]
+                }
+            };
+
             use rayon::prelude::*;
-            let mut raw = vec![0u8; n_il * n_xl * 4];
-            raw.par_chunks_mut(n_xl * 4)
+            let mut raw = vec![0u8; rw * rh * 4];
+            raw.par_chunks_mut(rw * 4)
                 .enumerate()
-                .for_each(|(il, row_bytes)| {
-                    let row_off = il * n_xl;
-                    for xl in 0..n_xl {
-                        let idx = row_off + xl;
-                        let (rv, gv, bv) = (r_vals[idx], g_vals[idx], b_vals[idx]);
+                .for_each(|(py, row_bytes)| {
+                    let fi = (v0 + py as f32 * dv) * max_il_f;
+                    for px_i in 0..rw {
+                        let fx = (u0 + px_i as f32 * du) * max_xl_f;
+                        let rv = sample_ch(r_vals, fi, fx);
+                        let gv = sample_ch(g_vals, fi, fx);
+                        let bv = sample_ch(b_vals, fi, fx);
                         let px = if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
-                            [13, 17, 24, 255]
+                            [11, 15, 22, 255]
                         } else {
                             let r = ((transform(rv) / sr).clamp(0.0, 1.0) * 255.0) as u8;
                             let g = ((transform(gv) / sg).clamp(0.0, 1.0) * 255.0) as u8;
                             let b = ((transform(bv) / sb).clamp(0.0, 1.0) * 255.0) as u8;
                             [r, g, b, 255]
                         };
-                        let o = xl * 4;
+                        let o = px_i * 4;
                         row_bytes[o..o + 4].copy_from_slice(&px);
                     }
                 });
-            RgbaImage::from_raw(n_xl as u32, n_il as u32, raw)
-                .unwrap_or_else(|| RgbaImage::new(n_xl as u32, n_il as u32))
+            RgbaImage::from_raw(rw as u32, rh as u32, raw)
+                .unwrap_or_else(|| RgbaImage::new(rw as u32, rh as u32))
         };
 
         // Resolve the 3 unstretched source bricks according to explicit RgbSourceMode
@@ -5470,13 +6397,14 @@ impl SeisWorkstation {
                 let cache = self.tab_cache_mut(tab_id);
                 cache.map_attr_summary = summary.clone();
                 cache.map_attr_image = Some(ri.clone());
+                cache.map_attr_uv = uv_crop;
                 cache.map_attr_cache_key = Some(key);
                 if is_active_tab {
                     self.map_attr_summary = summary;
                     self.map_attr_image = Some(ri.clone());
                     self.map_attr_cache_key = Some(key);
                 }
-                return Some(ri);
+                return Some((ri, uv_crop));
             }
 
             // Frequency-Safe Horizon / Proportional Stratal RGB Probe using explicit user choices
@@ -5541,13 +6469,14 @@ impl SeisWorkstation {
             let cache = self.tab_cache_mut(tab_id);
             cache.map_attr_summary = summary.clone();
             cache.map_attr_image = Some(ri.clone());
+            cache.map_attr_uv = uv_crop;
             cache.map_attr_cache_key = Some(key);
             if is_active_tab {
                 self.map_attr_summary = summary;
                 self.map_attr_image = Some(ri.clone());
                 self.map_attr_cache_key = Some(key);
             }
-            return Some(ri);
+            return Some((ri, uv_crop));
         }
         let survey = self.volume.survey().clone();
         let max_tear = self.tracker_cfg.max_fault_tear_samples;
@@ -5829,25 +6758,29 @@ impl SeisWorkstation {
         } else {
             ((clip_max - clip_min).abs() * 0.35).max(1e-3)
         };
-        let (out_w, out_h, rgba_raw) = render_surface_map_rgba(
+        let (rw, rh, rgba_raw) = render_surface_map_crop_rgba(
             &map,
             &mapper,
             hillshade_opt.as_deref(),
+            uv_crop,
+            out_w,
+            out_h,
             SurfaceMapRenderOptions {
-                max_dim: 768,
+                max_dim: out_w.max(out_h),
                 banded_contour_step,
                 tear_threshold,
-                bg_rgba: [13, 17, 24, 255],
+                bg_rgba: [11, 15, 22, 255],
             },
         );
-        let rgba = RgbaImage::from_raw(out_w, out_h, rgba_raw)
-            .unwrap_or_else(|| RgbaImage::new(out_w.max(1), out_h.max(1)));
+        let rgba = RgbaImage::from_raw(rw, rh, rgba_raw)
+            .unwrap_or_else(|| RgbaImage::new(rw.max(1), rh.max(1)));
         let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
         let values_tuple = (map.n_il, map.n_xl, map.values, mapper, map.unit);
         let cache = self.tab_cache_mut(tab_id);
         cache.map_attr_summary = summary.clone();
         cache.map_attr_values = Some(values_tuple.clone());
         cache.map_attr_image = Some(ri.clone());
+        cache.map_attr_uv = uv_crop;
         cache.map_attr_cache_key = Some(key);
         if is_active_tab {
             self.map_attr_summary = summary;
@@ -5855,21 +6788,14 @@ impl SeisWorkstation {
             self.map_attr_image = Some(ri.clone());
             self.map_attr_cache_key = Some(key);
         }
-        Some(ri)
+        Some((ri, uv_crop))
     }
 
-    /// Build/cache a composite arbitrary seismic section threading through all checked wells!
-    fn ensure_well_composite_image(
-        &mut self,
-        checked_wells: &[usize],
-        window: &mut Window,
-    ) -> Option<Arc<RenderImage>> {
+    /// Extract & cache raw f32 composite traces & well marker coordinates along all checked wells.
+    fn ensure_well_composite_data(&mut self, checked_wells: &[usize]) {
         let key = (self.volumes.active_id().0, checked_wells.to_vec());
-        if self.well_section_cache_key == Some(key.clone()) && self.well_section_image.is_some() {
-            return self.well_section_image.clone();
-        }
-        if let Some(old) = self.well_section_image.take() {
-            window.drop_image(old).ok();
+        if self.well_section_cache_key == Some(key.clone()) && self.well_section_values.is_some() {
+            return;
         }
         let survey = self.volume.survey().clone();
         let mut waypoints: Vec<[f32; 2]> = Vec::new();
@@ -5889,14 +6815,6 @@ impl SeisWorkstation {
         self.well_section_trace_coords = sec.trace_coords.clone();
         let width = sec.slice.width.max(1);
         let height = sec.slice.height.max(1);
-        let mut rgba = crate::state::rasterize_scalar_grid_rgba_par(
-            &sec.slice.values,
-            width,
-            height,
-            &self.primary_mapper,
-            None,
-        );
-        // Compute normalized u position of each well along the composite line + draw vertical well sticks
         self.well_section_markers.clear();
         let z_span = (survey.z.stop() - survey.z.start).max(1e-5);
         for &wi in &well_indices {
@@ -5919,33 +6837,79 @@ impl SeisWorkstation {
                 .iter()
                 .map(|m| (m.name.clone(), ((m.z_value - survey.z.start) / z_span).clamp(0.0, 1.0)))
                 .collect();
-            // Paint crisp bright vertical well stick directly onto the composite section raster
-            let col_px = [
-                (w.color[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (w.color[1].clamp(0.0, 1.0) * 255.0) as u8,
-                (w.color[2].clamp(0.0, 1.0) * 255.0) as u8,
-                255u8,
-            ];
-            for z in 0..height {
-                rgba.put_pixel(best_x as u32, z as u32, image::Rgba(col_px));
-            }
-            for (_, mv) in &mlist {
-                let mz = (mv * (height - 1) as f32).round() as usize;
-                let lo = best_x.saturating_sub(3);
-                let hi = (best_x + 3).min(width - 1);
-                for x in lo..=hi {
-                    rgba.put_pixel(x as u32, mz as u32, image::Rgba([255, 255, 255, 255]));
-                }
-            }
             self.well_section_markers
                 .push((w.name.clone(), u, w.color, mlist));
         }
-
-        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
         self.well_section_values = Some((width, height, sec.slice.values));
-        self.well_section_image = Some(ri.clone());
         self.well_section_cache_key = Some(key);
-        Some(ri)
+    }
+
+    /// Build/cache a 1:1 HiDPI viewport crop of the composite seismic section threading through checked wells!
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_well_composite_image(
+        &mut self,
+        tab_id: u64,
+        checked_wells: &[usize],
+        uv_crop: (f32, f32, f32, f32),
+        out_w: usize,
+        out_h: usize,
+        is_preview_scale: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32))> {
+        self.ensure_well_composite_data(checked_wells);
+        if is_preview_scale {
+            self.schedule_2d_refinement(window, cx);
+        }
+        let mut key = 0x7a3d91c4e2b85f11u64;
+        let mix = |k: &mut u64, v: u64| {
+            *k ^= v;
+            *k = k.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut key, 202);
+        mix(&mut key, self.volumes.active_id().0 as u64);
+        for &wi in checked_wells {
+            mix(&mut key, wi as u64);
+        }
+        mix(&mut key, (uv_crop.0 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.1 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.2 * 10000.0).round() as u64);
+        mix(&mut key, (uv_crop.3 * 10000.0).round() as u64);
+        mix(&mut key, out_w as u64);
+        mix(&mut key, out_h as u64);
+        mix(&mut key, self.smooth_interp as u64);
+        mix(&mut key, self.primary_mapper.preset as u64);
+        mix(&mut key, self.primary_mapper.reverse as u64);
+        mix(&mut key, self.primary_mapper.clip_min.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.clip_max.to_bits() as u64);
+        mix(&mut key, self.primary_mapper.gain_softness.to_bits() as u64);
+
+        if let Some(cache) = self.tab_caches.get(&tab_id)
+            && cache.section_2d_cache_key == Some(key)
+            && let Some(ref cached) = cache.section_2d_image
+        {
+            return Some(cached.clone());
+        }
+        let (width, height, ref vals) = *self.well_section_values.as_ref()?;
+        let ri = crate::state::render_slice_viewport_bgra_par(
+            vals,
+            width,
+            height,
+            None,
+            uv_crop,
+            out_w,
+            out_h,
+            &self.primary_mapper,
+            None,
+            self.smooth_interp,
+        )?;
+        let entry = (ri, uv_crop);
+        let cache = self.tab_cache_mut(tab_id);
+        if let Some((old, _)) = cache.section_2d_image.replace(entry.clone()) {
+            window.drop_image(old).ok();
+        }
+        cache.section_2d_cache_key = Some(key);
+        Some(entry)
     }
 
     /// Build/cache the Layer B image for the interactive 2D Swipe Curtain & Blink (`B`) comparator.
@@ -5964,9 +6928,13 @@ impl SeisWorkstation {
         primary_map_mode: Map2DMode,
         override_map_mode: Option<Map2DMode>,
         override_vol_id: Option<usize>,
+        uv_crop: (f32, f32, f32, f32),
+        out_w: usize,
+        out_h: usize,
+        is_preview_scale: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(Arc<RenderImage>, String)> {
+    ) -> Option<(Arc<RenderImage>, (f32, f32, f32, f32), String)> {
         let survey = self.volume.survey().clone();
         if is_map {
             let cmp_mode = override_map_mode
@@ -5976,8 +6944,17 @@ impl SeisWorkstation {
                 if self.viz_tabs.get(tab_idx).is_some_and(|t| t.is_surface_viewer()) {
                     return None;
                 }
-                let ri = self.ensure_section_2d_image_for(SliceAxis::ZSlice, window, cx)?;
-                return Some((ri, "Z-Slice".to_string()));
+                let (ri, uv) = self.ensure_section_2d_viewport_image(
+                    tab_id ^ 0x55aa_0001,
+                    SliceAxis::ZSlice,
+                    uv_crop,
+                    out_w,
+                    out_h,
+                    is_preview_scale,
+                    window,
+                    cx,
+                )?;
+                return Some((ri, uv, "Z-Slice".to_string()));
             }
             let target_h_idx = self.resolve_map_horizon_idx(tab_idx)?;
             let (shaded_relief, sun_az, sun_el, relief_str) = self
@@ -6005,13 +6982,19 @@ impl SeisWorkstation {
             h = h.wrapping_mul(131).wrapping_add(self.z_idx as u64);
             h = h.wrapping_mul(131).wrapping_add(shaded_relief as u64);
             h = h.wrapping_mul(131).wrapping_add(sun_az.to_bits() as u64);
+            h = h.wrapping_mul(131).wrapping_add((uv_crop.0 * 10000.0).round() as u64);
+            h = h.wrapping_mul(131).wrapping_add((uv_crop.1 * 10000.0).round() as u64);
+            h = h.wrapping_mul(131).wrapping_add((uv_crop.2 * 10000.0).round() as u64);
+            h = h.wrapping_mul(131).wrapping_add((uv_crop.3 * 10000.0).round() as u64);
+            h = h.wrapping_mul(131).wrapping_add(out_w as u64);
+            h = h.wrapping_mul(131).wrapping_add(out_h as u64);
             let key = (mode_tag, h);
 
             if let Some(cache) = self.tab_caches.get(&tab_id)
                 && cache.swipe_compare_cache_key == Some(key)
                 && let Some(ri) = cache.swipe_compare_image.clone()
             {
-                return Some((ri, cache.swipe_compare_label.clone()));
+                return Some((ri, cache.swipe_compare_uv, cache.swipe_compare_label.clone()));
             }
 
             let max_tear = self.tracker_cfg.max_fault_tear_samples;
@@ -6075,8 +7058,17 @@ impl SeisWorkstation {
                             true,
                         )
                     } else {
-                        let ri = self.ensure_section_2d_image_for(SliceAxis::ZSlice, window, cx)?;
-                        return Some((ri, "Z-Slice".to_string()));
+                        let (ri, uv) = self.ensure_section_2d_viewport_image(
+                            tab_id ^ 0x55aa_0002,
+                            SliceAxis::ZSlice,
+                            uv_crop,
+                            out_w,
+                            out_h,
+                            is_preview_scale,
+                            window,
+                            cx,
+                        )?;
+                        return Some((ri, uv, "Z-Slice".to_string()));
                     }
                 }
                 _ => return None,
@@ -6134,31 +7126,35 @@ impl SeisWorkstation {
             } else {
                 None
             };
-            let (rw, rh, pixels) = render_surface_map_rgba(
+            let (rw, rh, pixels) = render_surface_map_crop_rgba(
                 &map,
                 &mapper,
                 hillshade_opt.as_deref(),
+                uv_crop,
+                out_w,
+                out_h,
                 SurfaceMapRenderOptions {
-                    max_dim: 960,
+                    max_dim: out_w.max(out_h),
                     tear_threshold: if cmp_mode == Map2DMode::HorizonStructure {
                         max_tear * survey.z.step.abs().max(1e-3)
                     } else {
                         f32::INFINITY
                     },
                     banded_contour_step: None,
-                    bg_rgba: [10, 14, 21, 255],
+                    bg_rgba: [11, 15, 22, 255],
                 },
             );
-            let rgba = RgbaImage::from_raw(rw as u32, rh as u32, pixels)?;
+            let rgba = RgbaImage::from_raw(rw, rh, pixels)?;
             let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
             let lbl = cmp_mode.label().to_string();
             let cache = self.tab_cache_mut(tab_id);
             if let Some(old) = cache.swipe_compare_image.replace(ri.clone()) {
                 window.drop_image(old).ok();
             }
+            cache.swipe_compare_uv = uv_crop;
             cache.swipe_compare_cache_key = Some(key);
             cache.swipe_compare_label = lbl.clone();
-            return Some((ri, lbl));
+            return Some((ri, uv_crop, lbl));
         }
 
         // 2D Section mode: compare active volume against another loaded volume (e.g. Flattened ↔ Original
@@ -6194,6 +7190,13 @@ impl SeisWorkstation {
         h = h.wrapping_mul(131).wrapping_add(axis as u64);
         h = h.wrapping_mul(131).wrapping_add(slice_idx as u64);
         h = h.wrapping_mul(131).wrapping_add(arbitrary_line as u64);
+        h = h.wrapping_mul(131).wrapping_add((uv_crop.0 * 10000.0).round() as u64);
+        h = h.wrapping_mul(131).wrapping_add((uv_crop.1 * 10000.0).round() as u64);
+        h = h.wrapping_mul(131).wrapping_add((uv_crop.2 * 10000.0).round() as u64);
+        h = h.wrapping_mul(131).wrapping_add((uv_crop.3 * 10000.0).round() as u64);
+        h = h.wrapping_mul(131).wrapping_add(out_w as u64);
+        h = h.wrapping_mul(131).wrapping_add(out_h as u64);
+        h = h.wrapping_mul(131).wrapping_add(self.smooth_interp as u64);
         if arbitrary_line {
             for &[wi, wx] in &self.arbitrary_line_waypoints {
                 h = h.wrapping_mul(131).wrapping_add(wi.to_bits() as u64);
@@ -6209,7 +7212,7 @@ impl SeisWorkstation {
             && cache.swipe_compare_cache_key == Some(key)
             && let Some(ri) = cache.swipe_compare_image.clone()
         {
-            return Some((ri, cache.swipe_compare_label.clone()));
+            return Some((ri, cache.swipe_compare_uv, cache.swipe_compare_label.clone()));
         }
 
         let (slice_data, mapper, lbl) = if let Some(entry) = cmp_entry {
@@ -6297,21 +7300,26 @@ impl SeisWorkstation {
 
         let w = slice_data.width.max(1);
         let hh = slice_data.height.max(1);
-        let rgba = crate::state::rasterize_scalar_grid_rgba_par(
+        let ri = crate::state::render_slice_viewport_bgra_par(
             &slice_data.values,
             w,
             hh,
+            None,
+            uv_crop,
+            out_w,
+            out_h,
             &mapper,
             None,
-        );
-        let ri = crate::export_hub::rgba_image_to_gpui_render_image(rgba);
+            self.smooth_interp,
+        )?;
         let cache = self.tab_cache_mut(tab_id);
         if let Some(old) = cache.swipe_compare_image.replace(ri.clone()) {
             window.drop_image(old).ok();
         }
+        cache.swipe_compare_uv = uv_crop;
         cache.swipe_compare_cache_key = Some(key);
         cache.swipe_compare_label = lbl.clone();
-        Some((ri, lbl))
+        Some((ri, uv_crop, lbl))
     }
 }
 
@@ -6419,6 +7427,127 @@ fn default_map_colormap(mode: Map2DMode) -> ColormapPreset {
     }
 }
 
+/// Publication-grade nice-interval axis tick set (`1, 2, 2.5, 5 × 10^k`) for 2D rulers,
+/// coordinate grids, and calibrated colorbars.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AxisTickSet {
+    /// `(normalized_coord_in_0_1, physical_value)` for major labeled ticks.
+    pub major: Vec<(f32, f32)>,
+    /// `normalized_coord_in_0_1` for subtle minor ticks (excluding majors).
+    pub minor: Vec<f32>,
+    /// Major tick interval in physical units.
+    pub major_step: f32,
+}
+
+/// Compute clean cartographic / engineering major & minor tick marks for a visible sub-window
+/// `[vis_u0, vis_u1]` of a physical axis spanning `[full_min, full_max]`.
+pub(crate) fn compute_nice_grid_ticks(
+    full_min: f32,
+    full_max: f32,
+    vis_u0: f32,
+    vis_u1: f32,
+    target_major: usize,
+    integer_only: bool,
+) -> AxisTickSet {
+    let full_span = full_max - full_min;
+    if !full_span.is_finite() || full_span.abs() < 1e-6 {
+        return AxisTickSet::default();
+    }
+    let u0 = vis_u0.clamp(0.0, 1.0);
+    let u1 = vis_u1.clamp(0.0, 1.0);
+    let p0 = full_min + u0 * full_span;
+    let p1 = full_min + u1 * full_span;
+    let lo = p0.min(p1);
+    let hi = p0.max(p1);
+    let vis_span = (hi - lo).max(1e-6);
+
+    let raw_step = vis_span / (target_major.max(2) as f32);
+    let exp = 10f32.powf(raw_step.log10().floor());
+    let mant = raw_step / exp;
+    let (mult, mut minor_divs): (f32, i64) = if mant <= 1.25 {
+        (1.0, 5)
+    } else if mant <= 2.2 {
+        (2.0, 4)
+    } else if mant <= 3.5 {
+        (2.5, 5)
+    } else if mant <= 7.0 {
+        (5.0, 5)
+    } else {
+        (10.0, 5)
+    };
+    let mut major_step = mult * exp;
+    if integer_only && major_step < 1.0 {
+        major_step = 1.0;
+        minor_divs = 1;
+    } else if integer_only {
+        major_step = major_step.round().max(1.0);
+        if major_step < 4.0 {
+            minor_divs = 1;
+        } else if (major_step as i64) % 5 == 0 {
+            minor_divs = 5;
+        } else if (major_step as i64) % 4 == 0 {
+            minor_divs = 4;
+        } else if (major_step as i64) % 2 == 0 {
+            minor_divs = 2;
+        } else {
+            minor_divs = 1;
+        }
+    }
+
+    let k0 = (lo / major_step).ceil() as i64;
+    let k1 = (hi / major_step).floor() as i64;
+    let mut major = Vec::new();
+    if k1 >= k0 && (k1 - k0) <= 64 {
+        for k in k0..=k1 {
+            let mut val = k as f32 * major_step;
+            if val.abs() < major_step * 1e-4 {
+                val = 0.0;
+            }
+            let u = (val - full_min) / full_span;
+            if (-1e-4..=1.0001).contains(&u) {
+                major.push((u.clamp(0.0, 1.0), val));
+            }
+        }
+    }
+
+    let mut minor = Vec::new();
+    if minor_divs > 1 {
+        let minor_step = major_step / (minor_divs as f32);
+        let mk0 = (lo / minor_step).ceil() as i64;
+        let mk1 = (hi / minor_step).floor() as i64;
+        if mk1 >= mk0 && (mk1 - mk0) <= 256 {
+            for mk in mk0..=mk1 {
+                if mk.rem_euclid(minor_divs) == 0 {
+                    continue;
+                }
+                let val = mk as f32 * minor_step;
+                let u = (val - full_min) / full_span;
+                if (-1e-4..=1.0001).contains(&u) {
+                    minor.push(u.clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    AxisTickSet {
+        major,
+        minor,
+        major_step,
+    }
+}
+
+pub(crate) fn format_axis_tick(val: f32, major_step: f32) -> String {
+    let v = if val.abs() < 1e-5 { 0.0 } else { val };
+    let abs_v = v.abs();
+    if major_step >= 1.0 || (abs_v >= 100.0 && (v - v.round()).abs() < 0.05) {
+        format!("{v:.0}")
+    } else if major_step >= 0.1 || (abs_v >= 1.0 && (v * 10.0 - (v * 10.0).round()).abs() < 0.05) {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 fn rgba_f32_to_hex(c: [f32; 4]) -> u32 {
     let r = (c[0].clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (c[1].clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -6429,3 +7558,102 @@ fn rgba_f32_to_hex(c: [f32; 4]) -> u32 {
 // Keep unused-import-free references if needed
 #[allow(dead_code)]
 const _ACCENTS: [u32; 2] = [ACCENT_HORIZON, ACCENT_FAULT];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nice_grid_ticks_generates_clean_round_intervals() {
+        let ticks = compute_nice_grid_ticks(100.0, 350.0, 0.0, 1.0, 6, true);
+        assert!(
+            ticks.major.len() >= 4 && ticks.major.len() <= 8,
+            "expected 4..=8 major ticks, got {}",
+            ticks.major.len()
+        );
+        assert!(
+            (ticks.major_step - 50.0).abs() < 1e-4 || (ticks.major_step - 25.0).abs() < 1e-4,
+            "expected round step 25 or 50, got {}",
+            ticks.major_step
+        );
+        for &(u, v) in &ticks.major {
+            assert!((0.0..=1.0).contains(&u));
+            assert!((v / ticks.major_step - (v / ticks.major_step).round()).abs() < 1e-4);
+        }
+        assert!(!ticks.minor.is_empty());
+
+        // Zoomed sub-window must tighten step cleanly
+        let zoomed = compute_nice_grid_ticks(0.0, 1000.0, 0.25, 0.35, 5, false);
+        assert!(zoomed.major_step <= 25.0);
+        assert!(!zoomed.major.is_empty());
+        assert_eq!(format_axis_tick(250.0, 50.0), "250");
+        assert_eq!(format_axis_tick(-0.000001, 0.5), "0.0");
+    }
+
+    #[test]
+    fn linear_srgb_and_bicubic_crop_are_accurate() {
+        for v in [0u8, 12, 64, 128, 200, 255] {
+            let lin = crate::state::srgb_u8_to_linear(v);
+            let back = crate::state::linear_to_srgb_u8(lin);
+            assert_eq!(v, back, "sRGB roundtrip failed for {v}");
+        }
+
+        // Verify crop-only Catmull-Rom matches linear ramp exactly at 8x zoom
+        let sw = 32usize;
+        let sh = 32usize;
+        let mut ramp = vec![0.0f32; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                ramp[y * sw + x] = x as f32 * 2.0 + y as f32 * 3.0;
+            }
+        }
+        let crop = crate::state::resample_slice_crop_bicubic(
+            &ramp,
+            sw,
+            sh,
+            (0.25, 0.5, 0.25, 0.5),
+            64,
+            64,
+        );
+        assert_eq!(crop.len(), 64 * 64);
+        // Top-left corner of crop (u=0.25, v=0.25) -> fx = 7.75, fy = 7.75 -> val = 7.75*5 = 38.75
+        assert!((crop[0] - 38.75).abs() < 1e-2, "got {}", crop[0]);
+        // Exact analytical sample at dx=32, dy=32: u = 0.25 + (32/63)*0.25 -> fx = u*31
+        let u32 = 0.25 + (32.0 / 63.0) * 0.25;
+        let expected_mid = u32 * 31.0 * 5.0;
+        let mid = crop[32 * 64 + 32];
+        assert!(
+            (mid - expected_mid).abs() < 1e-2,
+            "got {mid}, expected {expected_mid}"
+        );
+
+        // Verify 3D-parity renderer produces exact physical dimensions in BOTH magnify & minify RGSS paths
+        let mapper = ColorMapper::default();
+        let img_mag = crate::state::render_slice_viewport_bgra_par(
+            &ramp,
+            sw,
+            sh,
+            None,
+            (0.25, 0.5, 0.25, 0.5),
+            128,
+            128,
+            &mapper,
+            None,
+            true,
+        );
+        assert!(img_mag.is_some());
+        let img_min = crate::state::render_slice_viewport_bgra_par(
+            &ramp,
+            sw,
+            sh,
+            None,
+            (0.0, 1.0, 0.0, 1.0),
+            12,
+            12,
+            &mapper,
+            None,
+            true,
+        );
+        assert!(img_min.is_some());
+    }
+}

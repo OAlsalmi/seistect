@@ -44,8 +44,8 @@ pub use horizon_ops::{
     extract_horizon_contours, extract_horizon_curvature_map, extract_horizon_dip_map,
     extract_horizon_level_contours, extract_horizon_rgb_probe, extract_horizon_structure_map,
     extract_proportional_stratal_slice, extract_rgt_stratal_slice, extract_stratal_rgb_probe,
-    percentile_clip_range, recommend_contour_interval, render_surface_map_rgba,
-    smooth_contour_polyline_chaikin,
+    percentile_clip_range, recommend_contour_interval, render_surface_map_crop_rgba,
+    render_surface_map_rgba, smooth_contour_polyline_chaikin,
 };
 pub use hypothesis::{
     DiscoveryScanResult, EvidenceItem, FindingStatus, GeologicalHypothesis,
