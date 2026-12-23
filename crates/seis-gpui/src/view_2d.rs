@@ -3381,7 +3381,7 @@ impl SeisWorkstation {
             "Amp"
         };
         let fallback_probe = format!(
-            "2D {} View  ·  {}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
+            "2D {} View  ·  {}   |   Click: Jump · Scroll: Zoom · Ctrl+Scroll: Step · R-Drag: Pan",
             if well_composite { "Well Composite" } else { axis.label() },
             self.primary_attrib.display_name()
         );
@@ -3456,55 +3456,54 @@ impl SeisWorkstation {
                     ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
                     ScrollDelta::Pixels(p) => (f32::from(p.y) / 28.0, f32::from(p.y)),
                 };
-                if ev.modifiers.alt || ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
-                    // Zoom / Stretch to cursor!
-                    // Alt+Scroll = V-Stretch, Alt+Shift+Scroll = H-Stretch, Ctrl/Shift+Scroll = uniform Zoom
-                    let b = bounds_scroll.get();
-                    if let Some((u, v)) =
-                        screen_to_2d_uv(b, ev.position, natural_aspect, fit_aspect_2d, zoom_xy, pan_2d)
-                    {
-                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
-                            let factor = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
-                            let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
-                            let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
-                            let rel_u = ((u - tab.pan_2d[0]) * old_zx).clamp(0.0, 1.0);
-                            let rel_v = ((v - tab.pan_2d[1]) * old_zy).clamp(0.0, 1.0);
-                            if ev.modifiers.alt && ev.modifiers.shift {
-                                tab.stretch_x_2d = (tab.stretch_x_2d * factor).clamp(1.0, 16.0);
-                            } else if ev.modifiers.alt {
-                                tab.stretch_y_2d = (tab.stretch_y_2d * factor).clamp(1.0, 16.0);
-                            } else {
-                                tab.zoom_2d = (tab.zoom_2d * factor).clamp(1.0, 16.0);
-                            }
-                            let new_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
-                            let new_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
-                            let new_sx = 1.0 / new_zx;
-                            let new_sy = 1.0 / new_zy;
-                            tab.pan_2d[0] = (u - rel_u * new_sx).clamp(0.0, (1.0 - new_sx).max(0.0));
-                            tab.pan_2d[1] = (v - rel_v * new_sy).clamp(0.0, (1.0 - new_sy).max(0.0));
+                if ev.modifiers.control || ev.modifiers.platform {
+                    // Ctrl+Scroll: step slice / change data (trackpad-friendly accumulator)
+                    if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                        if dy_lines.abs() > 0.01 {
+                            this.nudge_slice(axis, if dy_lines > 0.0 { 1 } else { -1 });
+                            this.note_interactive_motion();
+                            cx.notify();
                         }
-                        this.note_interactive_motion();
-                        cx.notify();
+                    } else {
+                        this.scroll_2d_accum += dy_px;
+                        let step_thresh = 24.0;
+                        if this.scroll_2d_accum.abs() >= step_thresh {
+                            let steps = (this.scroll_2d_accum / step_thresh).trunc() as isize;
+                            this.scroll_2d_accum -= steps as f32 * step_thresh;
+                            this.nudge_slice(axis, steps);
+                            this.note_interactive_motion();
+                            cx.notify();
+                        }
                     }
                     return;
                 }
-                // Trackpad-friendly slice step accumulator
-                if matches!(ev.delta, ScrollDelta::Lines(_)) {
-                    if dy_lines.abs() > 0.01 {
-                        this.nudge_slice(axis, if dy_lines > 0.0 { 1 } else { -1 });
-                        this.note_interactive_motion();
-                        cx.notify();
+                // Plain Scroll: Zoom to cursor! (Alt+Scroll = V-Stretch, Alt+Shift+Scroll = H-Stretch)
+                let b = bounds_scroll.get();
+                if let Some((u, v)) =
+                    screen_to_2d_uv(b, ev.position, natural_aspect, fit_aspect_2d, zoom_xy, pan_2d)
+                {
+                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                        let factor = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                        let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                        let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                        let rel_u = ((u - tab.pan_2d[0]) * old_zx).clamp(0.0, 1.0);
+                        let rel_v = ((v - tab.pan_2d[1]) * old_zy).clamp(0.0, 1.0);
+                        if ev.modifiers.alt && ev.modifiers.shift {
+                            tab.stretch_x_2d = (tab.stretch_x_2d * factor).clamp(1.0, 16.0);
+                        } else if ev.modifiers.alt {
+                            tab.stretch_y_2d = (tab.stretch_y_2d * factor).clamp(1.0, 16.0);
+                        } else {
+                            tab.zoom_2d = (tab.zoom_2d * factor).clamp(1.0, 16.0);
+                        }
+                        let new_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                        let new_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                        let new_sx = 1.0 / new_zx;
+                        let new_sy = 1.0 / new_zy;
+                        tab.pan_2d[0] = (u - rel_u * new_sx).clamp(0.0, (1.0 - new_sx).max(0.0));
+                        tab.pan_2d[1] = (v - rel_v * new_sy).clamp(0.0, (1.0 - new_sy).max(0.0));
                     }
-                } else {
-                    this.scroll_2d_accum += dy_px;
-                    let step_thresh = 24.0;
-                    if this.scroll_2d_accum.abs() >= step_thresh {
-                        let steps = (this.scroll_2d_accum / step_thresh).trunc() as isize;
-                        this.scroll_2d_accum -= steps as f32 * step_thresh;
-                        this.nudge_slice(axis, steps);
-                        this.note_interactive_motion();
-                        cx.notify();
-                    }
+                    this.note_interactive_motion();
+                    cx.notify();
                 }
             }))
             .on_mouse_down(
@@ -3822,7 +3821,7 @@ impl SeisWorkstation {
                     if changed {
                         this.section_2d_hover = Some((il_f, xl_f, z_f, val));
                         let readout = format!(
-                            "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  {probe_val_label} {:+.3}   |   Click: Jump · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan",
+                            "IL {:.0}  ·  XL {:.0}  ·  Z {:.1} {}  ·  {probe_val_label} {:+.3}   |   Click: Jump · Scroll: Zoom · Ctrl+Scroll: Step · R-Drag: Pan",
                             s.inline.start as f32 + il_f * s.inline.step as f32,
                             s.crossline.start as f32 + xl_f * s.crossline.step as f32,
                             s.z.start + z_f * s.z.step,

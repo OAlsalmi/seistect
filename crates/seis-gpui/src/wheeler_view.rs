@@ -17,8 +17,10 @@ use crate::theme::{
 };
 use crate::widgets::{icon_action_button, step_btn};
 
-/// Fast single-slice Chronostratigraphic Wheeler binning directly from two 2D slices
-/// (Raw + RGT) — avoids reading two full 3D bricks on the UI thread!
+/// Fast single-slice Chronostratigraphic Wheeler mapping directly from two 2D slices
+/// (Raw + RGT) using continuous per-trace linear interpolation in RGT space:
+/// - Eliminates forward-splatting Moiré / fake contour bands whenever `d(RGT)/dz > bin_step`,
+/// - Preserves genuine unconformity / erosion hiatus gaps where `ΔRGT` jumps sharply.
 fn build_wheeler_from_slices(
     raw_slice: &seis_core::SliceData,
     rgt_slice: &seis_core::SliceData,
@@ -40,22 +42,93 @@ fn build_wheeler_from_slices(
         rgt_max = 1.0;
     }
     let span = (rgt_max - rgt_min).max(1e-6);
+    let n_gt_m1 = (n_gt - 1) as f32;
+    let bin_step = span / n_gt_m1.max(1.0);
+
+    // Estimate median positive vertical RGT step across the slice to distinguish
+    // normal continuous deposition from genuine unconformity / erosion hiatus jumps.
+    let mut pos_steps: Vec<f32> = Vec::with_capacity(4096);
+    let x_step = (width / 64).max(1);
+    let z_step = (height / 64).max(1);
+    for x in (0..width).step_by(x_step) {
+        for z in (0..height.saturating_sub(1)).step_by(z_step) {
+            let r0 = rgt_slice.values[z * rgt_slice.width + x];
+            let r1 = rgt_slice.values[(z + 1) * rgt_slice.width + x];
+            if r0.is_finite() && r1.is_finite() {
+                let d = r1 - r0;
+                if d > 1e-6 {
+                    pos_steps.push(d);
+                }
+            }
+        }
+    }
+    let median_drgt = if pos_steps.is_empty() {
+        bin_step
+    } else {
+        let mid = pos_steps.len() / 2;
+        pos_steps.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        pos_steps[mid].max(1e-6)
+    };
+    let hiatus_jump = (median_drgt * 4.5).max(bin_step * 4.5);
 
     let mut sums = vec![0.0f32; n_gt * width];
     let mut counts = vec![0u32; n_gt * width];
 
-    for z in 0..height {
-        for x in 0..width {
-            let amp = raw_slice.values[z * raw_slice.width + x];
-            let rgt = rgt_slice.values[z * rgt_slice.width + x];
-            if !amp.is_finite() || !rgt.is_finite() {
+    for x in 0..width {
+        if height == 1 {
+            let amp = raw_slice.values[x];
+            let rgt = rgt_slice.values[x];
+            if amp.is_finite() && rgt.is_finite() {
+                let gt = (((rgt - rgt_min) / span).clamp(0.0, 1.0) * n_gt_m1).round() as usize;
+                let dst = gt.min(n_gt - 1) * width + x;
+                sums[dst] += amp;
+                counts[dst] += 1;
+            }
+            continue;
+        }
+        for z in 0..(height - 1) {
+            let a0 = raw_slice.values[z * raw_slice.width + x];
+            let a1 = raw_slice.values[(z + 1) * raw_slice.width + x];
+            let r0 = rgt_slice.values[z * rgt_slice.width + x];
+            let r1 = rgt_slice.values[(z + 1) * rgt_slice.width + x];
+            if !a0.is_finite() || !a1.is_finite() || !r0.is_finite() || !r1.is_finite() {
                 continue;
             }
-            let frac = ((rgt - rgt_min) / span).clamp(0.0, 1.0);
-            let gt = ((frac * (n_gt - 1) as f32).round() as usize).min(n_gt - 1);
-            let dst = gt * width + x;
-            sums[dst] += amp;
-            counts[dst] += 1;
+            let dr = r1 - r0;
+            let g0 = (((r0 - rgt_min) / span).clamp(0.0, 1.0)) * n_gt_m1;
+            let g1 = (((r1 - rgt_min) / span).clamp(0.0, 1.0)) * n_gt_m1;
+            if dr > 0.0 && dr <= hiatus_jump {
+                // Continuous deposition: linearly interpolate across every integer RGT bin spanned
+                let lo = (g0.ceil() as isize).clamp(0, (n_gt - 1) as isize) as usize;
+                let hi = (g1.floor() as isize).clamp(0, (n_gt - 1) as isize) as usize;
+                let dg = (g1 - g0).max(1e-6);
+                if lo <= hi {
+                    for gt in lo..=hi {
+                        let t = ((gt as f32 - g0) / dg).clamp(0.0, 1.0);
+                        let dst = gt * width + x;
+                        sums[dst] += a0 + t * (a1 - a0);
+                        counts[dst] += 1;
+                    }
+                } else {
+                    // Sub-bin condensed segment: accumulate into nearest bin
+                    let gt = (0.5 * (g0 + g1)).round().clamp(0.0, n_gt_m1) as usize;
+                    let dst = gt * width + x;
+                    sums[dst] += 0.5 * (a0 + a1);
+                    counts[dst] += 1;
+                }
+            } else {
+                // Genuine unconformity / hiatus jump or zero-thickness pinchout: stamp endpoints only
+                let gt0 = g0.round().clamp(0.0, n_gt_m1) as usize;
+                let dst0 = gt0 * width + x;
+                sums[dst0] += a0;
+                counts[dst0] += 1;
+                if z + 1 == height - 1 {
+                    let gt1 = g1.round().clamp(0.0, n_gt_m1) as usize;
+                    let dst1 = gt1 * width + x;
+                    sums[dst1] += a1;
+                    counts[dst1] += 1;
+                }
+            }
         }
     }
 
@@ -101,14 +174,14 @@ impl SeisWorkstation {
         let rgt_entry = self.active_rgt_entry().cloned();
         let has_rgt = rgt_entry.is_some();
 
-        let cmap_tag = match self.wheeler_cmap {
+        let cmap_tag = (match self.wheeler_cmap {
             ColormapPreset::ArStandard => 0u8,
             ColormapPreset::SeismicRwb => 1u8,
             ColormapPreset::SeismicBwr => 2u8,
             ColormapPreset::Grayscale => 3u8,
             ColormapPreset::Turbo => 4u8,
             _ => 5u8,
-        };
+        }) | if self.primary_mapper.reverse { 0x80 } else { 0 };
 
         let is_active_tab = tab_idx == self.active_viz_tab;
         let tab_id_u64 = tab_id as u64;
@@ -135,9 +208,13 @@ impl SeisWorkstation {
                         clip_min: -clip_b,
                         clip_max: clip_b,
                         symmetric: true,
-                        reverse: false,
+                        reverse: self.primary_mapper.reverse,
                         opacity: 1.0,
-                        gain_softness: 0.30,
+                        gain_softness: if self.wheeler_cmap == ColormapPreset::ArStandard {
+                            0.0
+                        } else {
+                            0.30
+                        },
                     };
                     let rgba = {
                         use rayon::prelude::*;
@@ -146,12 +223,6 @@ impl SeisWorkstation {
                         for px in &mut lut {
                             px[3] = ((px[3] as f32) * op).round() as u8;
                         }
-                        let (lo, hi) = mapper.effective_range();
-                        let span = (hi - lo).max(1e-6);
-                        let mid = (lo + hi) * 0.5;
-                        let inv_half = 1.0 / (span * 0.5).max(1e-6);
-                        let k = 1.0 + mapper.gain_softness.clamp(0.0, 1.0) * 2.4;
-                        let inv_tanh_k = 1.0 / k.tanh();
                         let mut raw = vec![0u8; w * n_gt * 4];
                         raw.par_chunks_mut(w * 4)
                             .enumerate()
@@ -160,9 +231,7 @@ impl SeisWorkstation {
                                 for x in 0..w {
                                     let v = vals[row_off + x];
                                     let px_rgba = if v.is_finite() {
-                                        let xn = ((v - mid) * inv_half).clamp(-3.5, 3.5);
-                                        let t = (0.5 + 0.5 * (xn * k).tanh() * inv_tanh_k)
-                                            .clamp(0.0, 1.0);
+                                        let t = mapper.normalize_value(v);
                                         lut[((t * 255.0).round() as usize).min(255)]
                                     } else if (x + gt) % 6 == 0 {
                                         [28, 36, 48, 255]
@@ -521,15 +590,15 @@ impl SeisWorkstation {
                 };
                 if amp_v.is_finite() {
                     format!(
-                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · Amp {amp_v:+.3}   |   Scroll: Step Slice · Ctrl+Scroll: Zoom · Click: Sync Cross-Slice"
+                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · Amp {amp_v:+.3}   |   Scroll: Zoom · Ctrl+Scroll: Step Slice · Click: Sync Cross-Slice"
                     )
                 } else {
                     format!(
-                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · HIATUS / UNCONFORMITY GAP   |   Scroll: Step Slice · Ctrl+Scroll: Zoom"
+                        "{x_lbl} {coord_val} · RGT {rgt_v:.1} {z_unit} · HIATUS / UNCONFORMITY GAP   |   Scroll: Zoom · Ctrl+Scroll: Step Slice"
                     )
                 }
             } else {
-                "Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion · Scroll: Step · Ctrl+Scroll: Zoom · R-Drag: Pan · Dbl-Click: Reset".to_string()
+                "Vertical Axis: Relative Geologic Time (Youngest ↑ → Oldest ↓) · Hatched dark zones = Hiatus / Erosion · Scroll: Zoom · Ctrl+Scroll: Step · R-Drag: Pan · Dbl-Click: Reset".to_string()
             };
 
             div()
@@ -564,58 +633,53 @@ impl SeisWorkstation {
                                                 (f32::from(p.y) / 28.0, f32::from(p.y))
                                             }
                                         };
-                                        if ev.modifiers.control
-                                            || ev.modifiers.platform
-                                            || ev.modifiers.shift
-                                        {
-                                            let b = b_scroll.get();
-                                            let bw = f32::from(b.size.width).max(1.0);
-                                            let bh = f32::from(b.size.height).max(1.0);
-                                            let rel_u = ((f32::from(ev.position.x - b.origin.x))
-                                                / bw)
-                                                .clamp(0.0, 1.0);
-                                            let rel_v = ((f32::from(ev.position.y - b.origin.y))
-                                                / bh)
-                                                .clamp(0.0, 1.0);
-                                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
-                                                let old_span = 1.0 / tab.zoom_2d.max(1.0);
-                                                let u = tab.pan_2d[0] + rel_u * old_span;
-                                                let v = tab.pan_2d[1] + rel_v * old_span;
-                                                let fac =
-                                                    if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
-                                                let nz = (tab.zoom_2d * fac).clamp(1.0, 8.0);
-                                                let nspan = 1.0 / nz;
-                                                tab.zoom_2d = nz;
-                                                tab.pan_2d[0] = (u - rel_u * nspan)
-                                                    .clamp(0.0, (1.0 - nspan).max(0.0));
-                                                tab.pan_2d[1] = (v - rel_v * nspan)
-                                                    .clamp(0.0, (1.0 - nspan).max(0.0));
+                                        if ev.modifiers.control || ev.modifiers.platform {
+                                            let step = if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                                                if dy_lines.abs() > 0.01 {
+                                                    if dy_lines > 0.0 { 1 } else { -1 }
+                                                } else {
+                                                    0
+                                                }
+                                            } else {
+                                                this.scroll_2d_accum += dy_px;
+                                                if this.scroll_2d_accum.abs() >= 24.0 {
+                                                    let s =
+                                                        (this.scroll_2d_accum / 24.0).trunc()
+                                                            as isize;
+                                                    this.scroll_2d_accum -= s as f32 * 24.0;
+                                                    s
+                                                } else {
+                                                    0
+                                                }
+                                            };
+                                            if step != 0 {
+                                                this.nudge_slice(axis, step);
+                                                this.wheeler_cache_key = None;
+                                                cx.notify();
                                             }
-                                            cx.notify();
                                             return;
                                         }
-                                        let step = if matches!(ev.delta, ScrollDelta::Lines(_)) {
-                                            if dy_lines.abs() > 0.01 {
-                                                if dy_lines > 0.0 { 1 } else { -1 }
-                                            } else {
-                                                0
-                                            }
-                                        } else {
-                                            this.scroll_2d_accum += dy_px;
-                                            if this.scroll_2d_accum.abs() >= 24.0 {
-                                                let s =
-                                                    (this.scroll_2d_accum / 24.0).trunc() as isize;
-                                                this.scroll_2d_accum -= s as f32 * 24.0;
-                                                s
-                                            } else {
-                                                0
-                                            }
-                                        };
-                                        if step != 0 {
-                                            this.nudge_slice(axis, step);
-                                            this.wheeler_cache_key = None;
-                                            cx.notify();
+                                        let b = b_scroll.get();
+                                        let bw = f32::from(b.size.width).max(1.0);
+                                        let bh = f32::from(b.size.height).max(1.0);
+                                        let rel_u = ((f32::from(ev.position.x - b.origin.x)) / bw)
+                                            .clamp(0.0, 1.0);
+                                        let rel_v = ((f32::from(ev.position.y - b.origin.y)) / bh)
+                                            .clamp(0.0, 1.0);
+                                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                            let old_span = 1.0 / tab.zoom_2d.max(1.0);
+                                            let u = tab.pan_2d[0] + rel_u * old_span;
+                                            let v = tab.pan_2d[1] + rel_v * old_span;
+                                            let fac = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                                            let nz = (tab.zoom_2d * fac).clamp(1.0, 8.0);
+                                            let nspan = 1.0 / nz;
+                                            tab.zoom_2d = nz;
+                                            tab.pan_2d[0] = (u - rel_u * nspan)
+                                                .clamp(0.0, (1.0 - nspan).max(0.0));
+                                            tab.pan_2d[1] = (v - rel_v * nspan)
+                                                .clamp(0.0, (1.0 - nspan).max(0.0));
                                         }
+                                        cx.notify();
                                     },
                                 ))
                                 .on_mouse_down(
@@ -906,5 +970,49 @@ impl SeisWorkstation {
             .child(header)
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheeler_continuous_interpolation_eliminates_moire_gaps_and_preserves_real_hiatus() {
+        let w = 16usize;
+        let h = 40usize;
+        let mut amp = vec![0.0f32; w * h];
+        let mut rgt = vec![0.0f32; w * h];
+        // Continuous stretched RGT (0..100 mapped into 100 geo-time bins -> d(RGT)/dz = 2.5 bins/sample!)
+        for z in 0..h {
+            for x in 0..w {
+                amp[z * w + x] = (z as f32 * 0.3).sin();
+                rgt[z * w + x] = z as f32 * 2.5;
+            }
+        }
+        let raw_sl = seis_core::SliceData::new(SliceAxis::Inline, 0, w, h, amp);
+        let rgt_sl = seis_core::SliceData::new(SliceAxis::Inline, 0, w, h, rgt.clone());
+        let (_, n_gt, vals, _, _, hpct) = build_wheeler_from_slices(&raw_sl, &rgt_sl, 100);
+        assert_eq!(n_gt, 100);
+        assert!(
+            hpct < 1.0,
+            "continuous stretched RGT should have ~0% false Moire hiatus gaps, got {hpct:.1}%"
+        );
+        assert!(vals.iter().all(|v| v.is_finite()));
+
+        // Now inject a genuine unconformity jump (+40 RGT units at z=20)
+        for z in 20..h {
+            for x in 0..w {
+                rgt[z * w + x] += 40.0;
+            }
+        }
+        let rgt_jump_sl = seis_core::SliceData::new(SliceAxis::Inline, 0, w, h, rgt);
+        let (_, _, jump_vals, _, _, jump_hpct) =
+            build_wheeler_from_slices(&raw_sl, &rgt_jump_sl, 100);
+        assert!(
+            jump_hpct > 15.0,
+            "genuine unconformity jump must produce a real hiatus band, got {jump_hpct:.1}%"
+        );
+        assert!(jump_vals.iter().any(|v| v.is_nan()));
     }
 }
