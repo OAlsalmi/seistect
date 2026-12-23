@@ -2906,7 +2906,7 @@ impl MultiHorizonRgtOperator {
                 job_class: JobClass::ComputeHeavy,
                 inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
                 outputs: vec![
-                    PortSpec::volume_styled("flattened", "Wu & Hale Flattened", VolumeRole::Flattened, ColormapPreset::PetrelRwb, true),
+                    PortSpec::volume_styled("flattened", "Wu & Hale Flattened", VolumeRole::Flattened, ColormapPreset::ArStandard, true),
                     PortSpec::volume_styled("rgt", "Wu & Hale RGT", VolumeRole::RelativeGeologicTime, ColormapPreset::Spectrum, false),
                 ],
                 params: vec![
@@ -3810,7 +3810,7 @@ impl Operator for MultiHorizonRgtOperator {
                 provenance: prov.clone(),
                 store: flat_store,
                 sbrk_path: flat_path,
-                default_colormap: ColormapPreset::PetrelRwb,
+                default_colormap: ColormapPreset::ArStandard,
                 symmetric: true,
             },
             DeltaVolumeOutput {

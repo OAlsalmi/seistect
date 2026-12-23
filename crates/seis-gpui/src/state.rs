@@ -1100,6 +1100,10 @@ pub struct SeisWorkstation {
     pub well_section_markers: Vec<(String, f32, [f32; 4], Vec<(String, f32)>)>,
     pub scroll_2d_accum: f32,
     pub pan_2d_last_pos: Option<(usize, f32, f32)>,
+    /// Active interactive 2D Stretch drag state: `(tab_idx, start_x, start_y, start_sx, start_sy, anchor_uv, start_pan)`.
+    pub stretch_2d_drag: Option<(usize, f32, f32, f32, f32, [f32; 2], [f32; 2])>,
+    /// Which 2D tab currently has its inline Colormap Picker popover open (`Some(tab_id)`).
+    pub palette_popup_2d_tab: Option<u64>,
     pub wheeler_image: Option<Arc<RenderImage>>,
     pub wheeler_cache_key: Option<(SliceAxis, usize, usize, usize, u8)>,
     pub wheeler_values: Option<(usize, usize, Vec<f32>, f32, f32)>,
@@ -1444,13 +1448,13 @@ impl SeisWorkstation {
         );
         let volume: Box<dyn VolumeStore> = Box::new(SharedVolume(primary_arc));
         let primary_mapper = ColorMapper {
-            preset: ColormapPreset::PetrelRwb,
+            preset: ColormapPreset::ArStandard,
             clip_min: -1.0,
             clip_max: 1.0,
             symmetric: true,
             reverse: false,
             opacity: 1.0,
-            gain_softness: 0.32,
+            gain_softness: 0.0,
         };
         let overlay_mapper = ColorMapper {
             preset: ColormapPreset::Coherence,
@@ -1608,10 +1612,12 @@ impl SeisWorkstation {
             well_section_markers: Vec::new(),
             scroll_2d_accum: 0.0,
             pan_2d_last_pos: None,
+            stretch_2d_drag: None,
+            palette_popup_2d_tab: None,
             wheeler_image: None,
             wheeler_cache_key: None,
             wheeler_values: None,
-            wheeler_cmap: ColormapPreset::SeismicRwb,
+            wheeler_cmap: ColormapPreset::ArStandard,
             wheeler_hover: None,
             wheeler_last_hiatus: 0.0,
             wheeler_last_rgt_span: String::new(),
@@ -4667,7 +4673,8 @@ impl SeisWorkstation {
         self.last_benchmark = None;
         if matches!(self.primary_attrib, AttributeKind::Custom { .. }) {
             self.primary_attrib = AttributeKind::RawAmplitude;
-            self.primary_mapper.preset = ColormapPreset::SeismicRwb;
+            self.primary_mapper.preset = ColormapPreset::ArStandard;
+            self.primary_mapper.gain_softness = 0.0;
             self.dirty_luts = true;
         }
         if matches!(self.overlay_attrib, AttributeKind::Custom { .. }) {
@@ -4714,10 +4721,10 @@ impl SeisWorkstation {
     pub fn apply_quick_look(&mut self, look: usize) {
         match look {
             0 => {
-                // Raw Seismic (Petrel Red-White-Black + balanced soft-knee gain)
+                // Raw Seismic (AR standard zero-phase, SEG Reverse default)
                 self.primary_attrib = AttributeKind::RawAmplitude;
-                self.primary_mapper.preset = ColormapPreset::PetrelRwb;
-                self.primary_mapper.gain_softness = 0.32;
+                self.primary_mapper.preset = ColormapPreset::ArStandard;
+                self.primary_mapper.gain_softness = 0.0;
                 self.overlay_enabled = false;
             }
             1 => {
@@ -4854,7 +4861,8 @@ impl SeisWorkstation {
         self.vol_pool_inflight = false;
         self.sync_camera_to_active_3d_tab();
         self.primary_attrib = AttributeKind::RawAmplitude;
-        self.primary_mapper.preset = ColormapPreset::SeismicRwb;
+        self.primary_mapper.preset = ColormapPreset::ArStandard;
+        self.primary_mapper.gain_softness = 0.0;
         self.overlay_enabled = false;
         self.random_waypoints = default_random_waypoints(&survey);
         self.dirty_random_section = true;
@@ -4925,6 +4933,9 @@ impl SeisWorkstation {
         self.primary_attrib = AttributeKind::RawAmplitude;
         self.primary_mapper.preset = entry.meta.role.default_colormap();
         self.primary_mapper.symmetric = entry.meta.role.is_symmetric();
+        if self.primary_mapper.preset == ColormapPreset::ArStandard {
+            self.primary_mapper.gain_softness = 0.0;
+        }
         self.engine.invalidate();
         self.trace_fft_cache = None;
         self.dirty_random_section = true;

@@ -1,8 +1,101 @@
 use serde::{Deserialize, Serialize};
 
+/// Zero-phase seismic display polarity convention (non-destructive; never mutates disk data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SeismicPolarity {
+    /// Reverse SEG polarity (default): decrease in AI (Soft) -> positive (+, peak, warm colors);
+    /// increase in AI (Hard) -> negative (−, trough, cool colors).
+    #[default]
+    SegReverse,
+    /// Conventional SEG normal polarity: increase in AI (Hard) -> positive (+, peak, warm colors);
+    /// decrease in AI (Soft) -> negative (−, trough, cool colors).
+    SegNormal,
+}
+
+impl SeismicPolarity {
+    #[inline]
+    pub const fn from_reverse_flag(reverse: bool) -> Self {
+        if reverse {
+            Self::SegNormal
+        } else {
+            Self::SegReverse
+        }
+    }
+
+    #[inline]
+    pub const fn is_normal(self) -> bool {
+        matches!(self, Self::SegNormal)
+    }
+
+    #[inline]
+    pub const fn sign_multiplier(self) -> f32 {
+        match self {
+            Self::SegReverse => 1.0,
+            Self::SegNormal => -1.0,
+        }
+    }
+
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::SegReverse => Self::SegNormal,
+            Self::SegNormal => Self::SegReverse,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SegReverse => "SEG Reverse",
+            Self::SegNormal => "SEG Normal",
+        }
+    }
+
+    /// Upper (positive / warm) acoustic impedance label text (arrow drawn separately).
+    #[inline]
+    pub const fn upper_ai_text(self) -> &'static str {
+        match self {
+            Self::SegReverse => "AI (Soft)",
+            Self::SegNormal => "AI (Hard)",
+        }
+    }
+
+    /// Lower (negative / cool) acoustic impedance label text (arrow drawn separately).
+    #[inline]
+    pub const fn lower_ai_text(self) -> &'static str {
+        match self {
+            Self::SegReverse => "AI (Hard)",
+            Self::SegNormal => "AI (Soft)",
+        }
+    }
+
+    /// True if the upper AI arrow points downward (`↓`), false if upward (`↑`).
+    #[inline]
+    pub const fn upper_arrow_down(self) -> bool {
+        matches!(self, Self::SegReverse)
+    }
+
+    /// True if the lower AI arrow points downward (`↓`), false if upward (`↑`).
+    #[inline]
+    pub const fn lower_arrow_down(self) -> bool {
+        matches!(self, Self::SegNormal)
+    }
+}
+
+const fn hex_rgba(rgb: u32) -> [f32; 4] {
+    [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+        1.0,
+    ]
+}
+
 /// Industry-standard seismic & attribute colormaps (`ColTab`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColormapPreset {
+    /// AR standard zero-phase seismic amplitude colormap (yellow max positive -> neutral gray zero -> light cyan max negative).
+    ArStandard,
     /// Petrel-standard Red-White-Black seismic amplitude colormap (crisp black peaks, red troughs).
     PetrelRwb,
     /// Classic Red-White-Blue seismic amplitude colormap (tight neutral band, high reflector contrast).
@@ -26,7 +119,8 @@ pub enum ColormapPreset {
 }
 
 impl ColormapPreset {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
+        Self::ArStandard,
         Self::PetrelRwb,
         Self::SeismicRwb,
         Self::SeismicBwr,
@@ -41,6 +135,7 @@ impl ColormapPreset {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::ArStandard => "AR standard",
             Self::PetrelRwb => "Petrel (Red-White-Black)",
             Self::SeismicRwb => "Seismic (RWB)",
             Self::SeismicBwr => "Seismic (BWR)",
@@ -56,6 +151,7 @@ impl ColormapPreset {
 
     pub fn short_tag(self) -> &'static str {
         match self {
+            Self::ArStandard => "AR Std",
             Self::PetrelRwb => "Petrel",
             Self::SeismicRwb => "RWB",
             Self::SeismicBwr => "BWR",
@@ -73,6 +169,27 @@ impl ColormapPreset {
     pub fn sample_rgba(self, t: f32) -> [u8; 4] {
         let t = t.clamp(0.0, 1.0);
         let stops: &[(f32, [f32; 4])] = match self {
+            Self::ArStandard => &[
+                // Exact AR standard seismic amplitude stops (t=0.0 bottom 100% max negative -> t=1.0 top 0% max positive)
+                (0.00, hex_rgba(0x95F5F7)), // 100% max negative (light cyan)
+                (0.06, hex_rgba(0x89D0F7)), //  94%
+                (0.13, hex_rgba(0x61A0E4)), //  87%
+                (0.20, hex_rgba(0x466ADB)), //  80%
+                (0.27, hex_rgba(0x253DCA)), //  73%
+                (0.31, hex_rgba(0x0508B6)), //  69%
+                (0.35, hex_rgba(0x1C1F8F)), //  65%
+                (0.40, hex_rgba(0x514E71)), //  60%
+                (0.45, hex_rgba(0x716F73)), //  55%
+                (0.50, hex_rgba(0xCACACA)), //  50% zero amplitude (neutral gray)
+                (0.56, hex_rgba(0xA0997D)), //  44%
+                (0.61, hex_rgba(0x7B5E36)), //  39%
+                (0.65, hex_rgba(0x793406)), //  35%
+                (0.73, hex_rgba(0xC00901)), //  27%
+                (0.79, hex_rgba(0xD64E01)), //  21%
+                (0.86, hex_rgba(0xDF7F01)), //  14%
+                (0.94, hex_rgba(0xEEA005)), //   6%
+                (1.00, hex_rgba(0xF7CE00)), //   0% max positive (yellow)
+            ],
             Self::PetrelRwb => &[
                 // Authentic Petrel Seismic Default: deep crimson trough -> tight crisp white zero -> jet charcoal peak
                 (0.00, [0.48, 0.00, 0.02, 1.0]),
@@ -210,18 +327,32 @@ pub struct ColorMapper {
 impl Default for ColorMapper {
     fn default() -> Self {
         Self {
-            preset: ColormapPreset::PetrelRwb,
+            preset: ColormapPreset::ArStandard,
             clip_min: -1.0,
             clip_max: 1.0,
             symmetric: true,
             reverse: false,
             opacity: 1.0,
-            gain_softness: 0.32,
+            gain_softness: 0.0,
         }
     }
 }
 
 impl ColorMapper {
+    /// Active seismic display polarity (`reverse == false` -> SEG Reverse default, `true` -> SEG Normal).
+    #[inline]
+    pub fn polarity(&self) -> SeismicPolarity {
+        SeismicPolarity::from_reverse_flag(self.reverse)
+    }
+
+    /// Legend color mapper maintaining the identical amplitude color scale (positive top -> negative bottom)
+    /// even when polarity is reversed for SEG normal display.
+    #[inline]
+    pub fn legend_mapper(&self) -> Self {
+        let mut m = self.clone();
+        m.reverse = false;
+        m
+    }
     pub fn build_lut_256(&self) -> [[u8; 4]; 256] {
         let mut lut = [[0u8; 4]; 256];
         for (i, slot) in lut.iter_mut().enumerate() {
@@ -298,7 +429,7 @@ mod tests {
 
     #[test]
     fn terrain_and_roma_colormaps_sample_smoothly_across_unit_range() {
-        for preset in [ColormapPreset::Terrain, ColormapPreset::Roma] {
+        for preset in [ColormapPreset::ArStandard, ColormapPreset::Terrain, ColormapPreset::Roma] {
             let c0 = preset.sample_rgba(0.0);
             let cm = preset.sample_rgba(0.5);
             let c1 = preset.sample_rgba(1.0);
@@ -308,5 +439,67 @@ mod tests {
             assert_ne!(c0, c1, "{preset:?} endpoints must be visually distinct");
             assert!(!preset.short_tag().is_empty());
         }
+    }
+
+    #[test]
+    fn ar_standard_matches_exact_hex_stops_and_polarity_invariants() {
+        // Exact top-to-bottom specification (0% = max positive t=1.0, 50% = zero t=0.5, 100% = max negative t=0.0)
+        let spec: &[(f32, [u8; 3])] = &[
+            (0.00, [0xF7, 0xCE, 0x00]),
+            (0.06, [0xEE, 0xA0, 0x05]),
+            (0.14, [0xDF, 0x7F, 0x01]),
+            (0.21, [0xD6, 0x4E, 0x01]),
+            (0.27, [0xC0, 0x09, 0x01]),
+            (0.35, [0x79, 0x34, 0x06]),
+            (0.39, [0x7B, 0x5E, 0x36]),
+            (0.44, [0xA0, 0x99, 0x7D]),
+            (0.50, [0xCA, 0xCA, 0xCA]),
+            (0.55, [0x71, 0x6F, 0x73]),
+            (0.60, [0x51, 0x4E, 0x71]),
+            (0.65, [0x1C, 0x1F, 0x8F]),
+            (0.69, [0x05, 0x08, 0xB6]),
+            (0.73, [0x25, 0x3D, 0xCA]),
+            (0.80, [0x46, 0x6A, 0xDB]),
+            (0.87, [0x61, 0xA0, 0xE4]),
+            (0.94, [0x89, 0xD0, 0xF7]),
+            (1.00, [0x95, 0xF5, 0xF7]),
+        ];
+        for &(top_frac, expected_rgb) in spec {
+            let t = 1.0 - top_frac;
+            let got = ColormapPreset::ArStandard.sample_rgba(t);
+            assert_eq!(
+                [got[0], got[1], got[2]],
+                expected_rgb,
+                "AR standard stop mismatch at top_frac={top_frac:.2} (t={t:.2})"
+            );
+            assert_eq!(got[3], 255);
+        }
+
+        // Default mapper uses AR standard, symmetric limits, SEG Reverse polarity
+        let mut mapper = ColorMapper::default();
+        assert_eq!(mapper.preset, ColormapPreset::ArStandard);
+        assert_eq!(mapper.polarity(), SeismicPolarity::SegReverse);
+        assert_eq!(mapper.polarity().upper_ai_text(), "AI (Soft)");
+        assert_eq!(mapper.polarity().lower_ai_text(), "AI (Hard)");
+        assert!(mapper.polarity().upper_arrow_down());
+        assert!(!mapper.polarity().lower_arrow_down());
+        assert_eq!(mapper.map_rgba(1.0), [0xF7, 0xCE, 0x00, 255]); // max positive = yellow
+        assert_eq!(mapper.map_rgba(0.0), [0xCA, 0xCA, 0xCA, 255]); // zero = neutral gray
+        assert_eq!(mapper.map_rgba(-1.0), [0x95, 0xF5, 0xF7, 255]); // max negative = light cyan
+
+        // Switching to SEG normal polarity reverses displayed amplitude signs & interchanges AI labels,
+        // while keeping the legend color scale unchanged (+ yellow top, - light cyan bottom)
+        mapper.reverse = true;
+        assert_eq!(mapper.polarity(), SeismicPolarity::SegNormal);
+        assert_eq!(mapper.polarity().upper_ai_text(), "AI (Hard)");
+        assert_eq!(mapper.polarity().lower_ai_text(), "AI (Soft)");
+        assert!(!mapper.polarity().upper_arrow_down());
+        assert!(mapper.polarity().lower_arrow_down());
+        assert_eq!(mapper.map_rgba(1.0), [0x95, 0xF5, 0xF7, 255]); // displayed sign reversed
+        assert_eq!(mapper.map_rgba(-1.0), [0xF7, 0xCE, 0x00, 255]);
+        let leg = mapper.legend_mapper();
+        assert_eq!(leg.map_rgba(1.0), [0xF7, 0xCE, 0x00, 255]); // legend stays yellow on top
+        assert_eq!(leg.map_rgba(0.0), [0xCA, 0xCA, 0xCA, 255]); // legend zero stays neutral gray
+        assert_eq!(leg.map_rgba(-1.0), [0x95, 0xF5, 0xF7, 255]); // legend stays cyan on bottom
     }
 }

@@ -759,7 +759,7 @@ impl BuildHorizonRgtOperator {
                     },
                 ],
                 outputs: vec![
-                    PortSpec::volume_styled("flattened", "Flattened", VolumeRole::Flattened, ColormapPreset::PetrelRwb, true),
+                    PortSpec::volume_styled("flattened", "Flattened", VolumeRole::Flattened, ColormapPreset::ArStandard, true),
                     PortSpec::volume_styled("rgt", "RGT", VolumeRole::RelativeGeologicTime, ColormapPreset::Spectrum, false),
                 ],
                 params: vec![
@@ -868,7 +868,7 @@ impl Operator for BuildHorizonRgtOperator {
                 provenance: prov.clone(),
                 store: Arc::new(res.flattened),
                 sbrk_path: Some(flat_path),
-                default_colormap: ColormapPreset::PetrelRwb,
+                default_colormap: ColormapPreset::ArStandard,
                 symmetric: true,
             },
             DeltaVolumeOutput {
@@ -1390,7 +1390,7 @@ impl Operator for UnflattenVolumeOperator {
             input.meta.role
         };
         let default_colormap = if input.meta.role == VolumeRole::Flattened {
-            ColormapPreset::PetrelRwb
+            ColormapPreset::ArStandard
         } else {
             role.default_colormap()
         };

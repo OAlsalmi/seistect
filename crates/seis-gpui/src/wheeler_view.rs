@@ -102,11 +102,12 @@ impl SeisWorkstation {
         let has_rgt = rgt_entry.is_some();
 
         let cmap_tag = match self.wheeler_cmap {
-            ColormapPreset::SeismicRwb => 0u8,
-            ColormapPreset::SeismicBwr => 1u8,
-            ColormapPreset::Grayscale => 2u8,
-            ColormapPreset::Turbo => 3u8,
-            _ => 4u8,
+            ColormapPreset::ArStandard => 0u8,
+            ColormapPreset::SeismicRwb => 1u8,
+            ColormapPreset::SeismicBwr => 2u8,
+            ColormapPreset::Grayscale => 3u8,
+            ColormapPreset::Turbo => 4u8,
+            _ => 5u8,
         };
 
         let is_active_tab = tab_idx == self.active_viz_tab;
@@ -232,10 +233,11 @@ impl SeisWorkstation {
             _ => format!("Inline {}", survey.inline.value_at(slice_idx)),
         };
         let next_cmap = match self.wheeler_cmap {
+            ColormapPreset::ArStandard => ColormapPreset::SeismicRwb,
             ColormapPreset::SeismicRwb => ColormapPreset::Grayscale,
             ColormapPreset::Grayscale => ColormapPreset::SeismicBwr,
             ColormapPreset::SeismicBwr => ColormapPreset::Turbo,
-            _ => ColormapPreset::SeismicRwb,
+            _ => ColormapPreset::ArStandard,
         };
 
         let header = div()

@@ -215,6 +215,171 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+/// Mixed-case 5x7 glyph bitmap supporting crisp publication legend labels ("Amplitude", "AI (Soft)", "AI (Hard)").
+fn glyph_5x7_cased(ch: char) -> [u8; 7] {
+    match ch {
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'd' => [0x01, 0x01, 0x0D, 0x13, 0x11, 0x13, 0x0D],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        other => glyph_5x7(other),
+    }
+}
+
+fn draw_text_5x7_scaled(
+    img: &mut RgbaImage,
+    x0: i32,
+    y0: i32,
+    text: &str,
+    scale: i32,
+    bold: bool,
+    col: [u8; 4],
+) {
+    let sc = scale.max(1);
+    let step = 6 * sc;
+    let mut cx = x0;
+    for ch in text.chars() {
+        let rows = glyph_5x7_cased(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let px = cx + rx * sc;
+                    let py = y0 + (ry as i32) * sc;
+                    draw_rect_fill(img, px, py, sc + i32::from(bold), sc, col);
+                }
+            }
+        }
+        cx += step;
+    }
+}
+
+fn draw_solid_arrow_vertical(
+    img: &mut RgbaImage,
+    cx: i32,
+    top_y: i32,
+    height: i32,
+    pointing_down: bool,
+    col: [u8; 4],
+) {
+    let h = height.max(8);
+    let shaft_w = (h / 5).clamp(2, 4);
+    let head_h = (h * 45 / 100).clamp(4, 9);
+    let head_hw = (head_h * 80 / 100).clamp(4, 7);
+    let bot_y = top_y + h - 1;
+    if pointing_down {
+        let shaft_h = (h - head_h + 1).max(2);
+        draw_rect_fill(img, cx - shaft_w / 2, top_y, shaft_w, shaft_h, col);
+        for row in 0..head_h {
+            let y = bot_y - row;
+            let hw = (row * head_hw) / head_h.max(1);
+            draw_rect_fill(img, cx - hw, y, hw * 2 + 1, 1, col);
+        }
+    } else {
+        let shaft_y = top_y + head_h - 1;
+        let shaft_h = (h - head_h + 1).max(2);
+        draw_rect_fill(img, cx - shaft_w / 2, shaft_y, shaft_w, shaft_h, col);
+        for row in 0..head_h {
+            let y = top_y + row;
+            let hw = (row * head_hw) / head_h.max(1);
+            draw_rect_fill(img, cx - hw, y, hw * 2 + 1, 1, col);
+        }
+    }
+}
+
+/// Draw the exact AR standard seismic amplitude & AI polarity reference legend at the bottom-left
+/// corner of an exported seismic section PNG.
+pub fn draw_amplitude_polarity_legend(
+    img: &mut RgbaImage,
+    plot_x: i32,
+    plot_y: i32,
+    plot_w: u32,
+    plot_h: u32,
+    section_mapper: &ColorMapper,
+) {
+    if plot_w < 140 || plot_h < 180 {
+        return;
+    }
+    let card_w = 114i32;
+    let card_h = 166i32;
+    let x0 = plot_x + 8;
+    let y0 = plot_y + plot_h as i32 - card_h - 8;
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    let outline_dark = [38, 38, 38, 255];
+
+    // Pure white rectangular card + crisp 2px black border
+    draw_rect_fill(img, x0, y0, card_w, card_h, white);
+    draw_rect_fill(img, x0, y0, card_w, 2, black);
+    draw_rect_fill(img, x0, y0 + card_h - 2, card_w, 2, black);
+    draw_rect_fill(img, x0, y0, 2, card_h, black);
+    draw_rect_fill(img, x0 + card_w - 2, y0, 2, card_h, black);
+
+    // Bold centered black title "Amplitude"
+    let title = "Amplitude";
+    let title_scale = 2;
+    let title_w = (title.len() as i32) * 6 * title_scale - title_scale;
+    let title_x = x0 + ((card_w - title_w) / 2).max(4);
+    let title_y = y0 + 7;
+    draw_text_5x7_scaled(img, title_x, title_y, title, title_scale, true, black);
+
+    // Tall narrow vertical color bar on left with 2px black border
+    let bar_x = x0 + 9;
+    let bar_y = y0 + 27;
+    let bar_w = 22i32;
+    let bar_h = card_h - 36;
+    let inner_x = bar_x + 2;
+    let inner_y = bar_y + 2;
+    let inner_w = (bar_w - 4).max(2);
+    let inner_h = (bar_h - 4).max(8);
+
+    let legend_mapper = section_mapper.legend_mapper();
+    let (leg_lo, leg_hi) = legend_mapper.effective_range();
+    for dy in 0..inner_h {
+        let top_frac = dy as f32 / (inner_h - 1).max(1) as f32;
+        let val = leg_hi - top_frac * (leg_hi - leg_lo);
+        let col = legend_mapper.map_rgba(val);
+        draw_rect_fill(img, inner_x, inner_y + dy, inner_w, 1, col);
+    }
+    draw_rect_fill(img, bar_x, bar_y, bar_w, 2, black);
+    draw_rect_fill(img, bar_x, bar_y + bar_h - 2, bar_w, 2, black);
+    draw_rect_fill(img, bar_x, bar_y, 2, bar_h, black);
+    draw_rect_fill(img, bar_x + bar_w - 2, bar_y, 2, bar_h, black);
+
+    // Solid white (+) in upper warm region and (−) in lower cool region (with crisp dark outline)
+    let bar_cx = bar_x + bar_w / 2;
+    let plus_cy = inner_y + (inner_h as f32 * 0.13).round() as i32;
+    let minus_cy = inner_y + (inner_h as f32 * 0.87).round() as i32;
+    let sym_w = 13i32;
+    let arm_t = 3i32;
+    // (+)
+    draw_rect_fill(img, bar_cx - sym_w / 2 - 1, plus_cy - arm_t / 2 - 1, sym_w + 2, arm_t + 2, outline_dark);
+    draw_rect_fill(img, bar_cx - arm_t / 2 - 1, plus_cy - sym_w / 2 - 1, arm_t + 2, sym_w + 2, outline_dark);
+    draw_rect_fill(img, bar_cx - sym_w / 2, plus_cy - arm_t / 2, sym_w, arm_t, white);
+    draw_rect_fill(img, bar_cx - arm_t / 2, plus_cy - sym_w / 2, arm_t, sym_w, white);
+    // (−)
+    draw_rect_fill(img, bar_cx - sym_w / 2 - 1, minus_cy - arm_t / 2 - 1, sym_w + 2, arm_t + 2, outline_dark);
+    draw_rect_fill(img, bar_cx - sym_w / 2, minus_cy - arm_t / 2, sym_w, arm_t, white);
+
+    // Solid black arrows + single-line regular-weight black AI labels
+    let pol = section_mapper.polarity();
+    let arrow_cx = bar_x + bar_w + 10;
+    let arrow_h = 13i32;
+    let lbl_x = arrow_cx + 9;
+    draw_solid_arrow_vertical(img, arrow_cx, plus_cy - arrow_h / 2, arrow_h, pol.upper_arrow_down(), black);
+    draw_text_5x7_scaled(img, lbl_x, plus_cy - 3, pol.upper_ai_text(), 1, false, black);
+
+    draw_solid_arrow_vertical(img, arrow_cx, minus_cy - arrow_h / 2, arrow_h, pol.lower_arrow_down(), black);
+    draw_text_5x7_scaled(img, lbl_x, minus_cy - 3, pol.lower_ai_text(), 1, false, black);
+}
+
 fn draw_text_5x7(img: &mut RgbaImage, x0: i32, y0: i32, text: &str, col: [u8; 4]) {
     let mut cx = x0;
     for ch in text.chars() {
@@ -286,6 +451,42 @@ pub fn render_section_probe_annotated_png(
     title_override: Option<&str>,
     out_path: &Path,
 ) -> Result<VisualProbeMeta, String> {
+    render_section_probe_annotated_png_with_polarity(
+        store,
+        axis,
+        index,
+        horizons,
+        faults,
+        geobodies,
+        polygons,
+        wells,
+        colormap,
+        symmetric,
+        false,
+        title_override,
+        out_path,
+    )
+}
+
+/// Render an annotated 2D seismic section / Z-slice PNG honoring non-destructive SEG polarity
+/// (`reverse_polarity == false` -> SEG Reverse default, `true` -> SEG Normal) and placing the
+/// exact reference Amplitude legend at the bottom-left corner of every seismic amplitude section.
+#[allow(clippy::too_many_arguments)]
+pub fn render_section_probe_annotated_png_with_polarity(
+    store: &dyn VolumeStore,
+    axis: SliceAxis,
+    index: usize,
+    horizons: &[Horizon3D],
+    faults: &[FaultSurface],
+    geobodies: &[Geobody3D],
+    polygons: &[Polygon3D],
+    wells: &[WellBore],
+    colormap: ColormapPreset,
+    symmetric: bool,
+    reverse_polarity: bool,
+    title_override: Option<&str>,
+    out_path: &Path,
+) -> Result<VisualProbeMeta, String> {
     let survey = store.survey();
     let slice = store.read_slice(axis, index);
     let stats = store.stats();
@@ -299,9 +500,13 @@ pub fn render_section_probe_annotated_png(
             stats.max.max(stats.min + 1e-5)
         },
         symmetric,
-        reverse: false,
+        reverse: reverse_polarity,
         opacity: 1.0,
-        gain_softness: if symmetric { 0.32 } else { 0.0 },
+        gain_softness: if symmetric && colormap != ColormapPreset::ArStandard {
+            0.32
+        } else {
+            0.0
+        },
     };
 
     // Upscale cleanly to >= 400px wide even on small synthetic grids for crisp multimodal inspection
@@ -312,9 +517,9 @@ pub fn render_section_probe_annotated_png(
     let margin_l = 52u32;
     let margin_t = 24u32;
     let margin_b = 22u32;
-    let bar_gap = 8u32;
-    let bar_w = 16u32;
-    let margin_r = 54u32;
+    let bar_gap = if symmetric { 0u32 } else { 8u32 };
+    let bar_w = if symmetric { 0u32 } else { 16u32 };
+    let margin_r = if symmetric { 12u32 } else { 54u32 };
     let total_w = margin_l + plot_w + bar_gap + bar_w + margin_r;
     let total_h = margin_t + plot_h + margin_b;
 
@@ -750,33 +955,38 @@ pub fn render_section_probe_annotated_png(
         draw_text_5x7(&mut img, lx, py0 + plot_h as i32 + 7, &lbl, [196, 208, 228, 255]);
     }
 
-    // Calibrated colorbar inside vertical plot span + numeric labels
-    let bar_x0 = margin_l + plot_w + bar_gap;
+    // Legend: bottom-left AR standard reference legend for seismic amplitude sections,
+    // or calibrated numeric colorbar on the right for non-amplitude attributes.
     let (lo, hi) = mapper.effective_range();
-    for y in 0..plot_h {
-        let t = 1.0 - (y as f32 / (plot_h.saturating_sub(1).max(1) as f32));
-        let val = lo + t * (hi - lo);
-        let col = mapper.map_rgba(val);
-        for dx in 0..bar_w {
-            img.put_pixel(bar_x0 + dx, margin_t + y, Rgba(col));
+    if symmetric {
+        draw_amplitude_polarity_legend(&mut img, px0, py0, plot_w, plot_h, &mapper);
+    } else {
+        let bar_x0 = margin_l + plot_w + bar_gap;
+        for y in 0..plot_h {
+            let t = 1.0 - (y as f32 / (plot_h.saturating_sub(1).max(1) as f32));
+            let val = lo + t * (hi - lo);
+            let col = mapper.map_rgba(val);
+            for dx in 0..bar_w {
+                img.put_pixel(bar_x0 + dx, margin_t + y, Rgba(col));
+            }
         }
+        let cb_lbl_x = (bar_x0 + bar_w + 4) as i32;
+        draw_text_5x7(&mut img, cb_lbl_x, py0, &format!("{hi:.2}"), [220, 228, 240, 255]);
+        draw_text_5x7(
+            &mut img,
+            cb_lbl_x,
+            py0 + (plot_h / 2) as i32 - 3,
+            &format!("{:.2}", 0.5 * (lo + hi)),
+            [185, 198, 220, 255],
+        );
+        draw_text_5x7(
+            &mut img,
+            cb_lbl_x,
+            py0 + plot_h as i32 - 7,
+            &format!("{lo:.2}"),
+            [220, 228, 240, 255],
+        );
     }
-    let cb_lbl_x = (bar_x0 + bar_w + 4) as i32;
-    draw_text_5x7(&mut img, cb_lbl_x, py0, &format!("{hi:.2}"), [220, 228, 240, 255]);
-    draw_text_5x7(
-        &mut img,
-        cb_lbl_x,
-        py0 + (plot_h / 2) as i32 - 3,
-        &format!("{:.2}", 0.5 * (lo + hi)),
-        [185, 198, 220, 255],
-    );
-    draw_text_5x7(
-        &mut img,
-        cb_lbl_x,
-        py0 + plot_h as i32 - 7,
-        &format!("{lo:.2}"),
-        [220, 228, 240, 255],
-    );
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1421,6 +1631,22 @@ pub fn render_arbitrary_line_probe_png(
     label: &str,
     out_path: &Path,
 ) -> Result<VisualProbeMeta, String> {
+    render_arbitrary_line_probe_png_with_polarity(
+        store, waypoints, horizons, colormap, symmetric, false, label, out_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_arbitrary_line_probe_png_with_polarity(
+    store: &dyn VolumeStore,
+    waypoints: &[[f32; 2]],
+    horizons: &[Horizon3D],
+    colormap: ColormapPreset,
+    symmetric: bool,
+    reverse_polarity: bool,
+    label: &str,
+    out_path: &Path,
+) -> Result<VisualProbeMeta, String> {
     if waypoints.len() < 2 {
         return Err("Arbitrary line requires at least 2 [il, xl] waypoints".into());
     }
@@ -1434,17 +1660,21 @@ pub fn render_arbitrary_line_probe_png(
         clip_min: lo,
         clip_max: hi.max(lo + 1e-5),
         symmetric,
-        reverse: false,
+        reverse: reverse_polarity,
         opacity: 1.0,
-        gain_softness: if symmetric { 0.28 } else { 0.0 },
+        gain_softness: if symmetric && colormap != ColormapPreset::ArStandard {
+            0.28
+        } else {
+            0.0
+        },
     };
 
     let pad_l = 52u32;
     let pad_t = 34u32;
     let pad_b = 20u32;
-    let bar_gap = 10u32;
-    let bar_w = 16u32;
-    let pad_r = 54u32;
+    let bar_gap = if symmetric { 0u32 } else { 10u32 };
+    let bar_w = if symmetric { 0u32 } else { 16u32 };
+    let pad_r = if symmetric { 12u32 } else { 54u32 };
     let plot_w = (w as u32).clamp(320, 768);
     let plot_h = (h as u32).clamp(240, 512);
     let mut img = RgbaImage::from_pixel(
@@ -1509,13 +1739,17 @@ pub fn render_arbitrary_line_probe_png(
         let ty = pad_t as i32 + (f * plot_h.saturating_sub(8) as f32).round() as i32;
         draw_text_5x7(&mut img, 4, ty, &format!("{zv:.0}"), [160, 175, 198, 255]);
     }
-    let bar_x0 = pad_l + plot_w + bar_gap;
-    for py in 0..plot_h {
-        let t = 1.0 - (py as f32 / plot_h.saturating_sub(1).max(1) as f32);
-        let val = lo + t * (hi - lo);
-        let col = mapper.map_rgba(val);
-        for dx in 0..bar_w {
-            img.put_pixel(bar_x0 + dx, pad_t + py, Rgba(col));
+    if symmetric {
+        draw_amplitude_polarity_legend(&mut img, pad_l as i32, pad_t as i32, plot_w, plot_h, &mapper);
+    } else {
+        let bar_x0 = pad_l + plot_w + bar_gap;
+        for py in 0..plot_h {
+            let t = 1.0 - (py as f32 / plot_h.saturating_sub(1).max(1) as f32);
+            let val = lo + t * (hi - lo);
+            let col = mapper.map_rgba(val);
+            for dx in 0..bar_w {
+                img.put_pixel(bar_x0 + dx, pad_t + py, Rgba(col));
+            }
         }
     }
     if let Some(parent) = out_path.parent()
@@ -1564,21 +1798,20 @@ pub fn render_well_composite_probe_png(
     let stats = store.stats();
     let clip_b = ColorMapper::recommended_symmetric_clip(stats.rms, stats.p98_abs);
     let mapper = ColorMapper {
-        preset: ColormapPreset::PetrelRwb,
+        preset: ColormapPreset::ArStandard,
         clip_min: -clip_b,
         clip_max: clip_b,
         symmetric: true,
         reverse: false,
         opacity: 1.0,
-        gain_softness: 0.32,
+        gain_softness: 0.0,
     };
 
     let scale_x = ((512 / sec.slice.width.max(1)) as u32).clamp(1, 3);
     let scale_y = ((384 / sec.slice.height.max(1)) as u32).clamp(1, 3);
     let plot_w = (sec.slice.width as u32) * scale_x;
     let plot_h = (sec.slice.height as u32) * scale_y;
-    let bar_w = 18u32;
-    let mut img = RgbaImage::new(plot_w + bar_w + 4, plot_h);
+    let mut img = RgbaImage::new(plot_w, plot_h);
 
     for y in 0..plot_h {
         let sy = (y / scale_y) as usize;
@@ -1609,7 +1842,7 @@ pub fn render_well_composite_probe_png(
             img.put_pixel(px, y, Rgba([250, 204, 21, 255]));
         }
     }
-    draw_colorbar_strip(&mut img, plot_w + 4, bar_w, &mapper);
+    draw_amplitude_polarity_legend(&mut img, 0, 0, plot_w, plot_h, &mapper);
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1623,7 +1856,7 @@ pub fn render_well_composite_probe_png(
         height_px: img.height(),
         clip_min: -clip_b,
         clip_max: clip_b,
-        colormap: ColormapPreset::PetrelRwb.name().to_string(),
+        colormap: ColormapPreset::ArStandard.name().to_string(),
         summary: format!(
             "Composite traverse across {} wells ({} traces x {} samples)",
             wells.len(),
@@ -1753,5 +1986,79 @@ mod tests {
         assert!(meta.summary.contains("shaded=true"));
         assert!(tmp.exists());
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn exported_seismic_section_draws_ar_standard_bottom_left_legend_and_reverses_polarity() {
+        let vol = seis_io::generate_synthetic_volume(&seis_io::SyntheticConfig {
+            n_il: 24,
+            n_xl: 24,
+            n_z: 48,
+            ..Default::default()
+        });
+        let p_rev = std::env::temp_dir().join("seistect_test_ar_sec_rev.png");
+        let p_norm = std::env::temp_dir().join("seistect_test_ar_sec_norm.png");
+        let meta_rev = render_section_probe_annotated_png_with_polarity(
+            &vol,
+            SliceAxis::Inline,
+            12,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ColormapPreset::ArStandard,
+            true,
+            false,
+            None,
+            &p_rev,
+        )
+        .expect("SEG Reverse PNG export");
+        let meta_norm = render_section_probe_annotated_png_with_polarity(
+            &vol,
+            SliceAxis::Inline,
+            12,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ColormapPreset::ArStandard,
+            true,
+            true,
+            None,
+            &p_norm,
+        )
+        .expect("SEG Normal PNG export");
+        assert_eq!(meta_rev.colormap, "AR standard");
+        assert_eq!(meta_norm.colormap, "AR standard");
+        let img_rev = image::open(&p_rev).expect("open rev").to_rgba8();
+        let img_norm = image::open(&p_norm).expect("open norm").to_rgba8();
+        // Legend sits inside bottom-left corner of plot (plot_x=52, plot_y=24) with white interior & black border
+        let lx = 52 + 8;
+        let plot_h = img_rev.height() - 24 - 22;
+        let ly = 24 + plot_h - 166 - 8;
+        assert_eq!(img_rev.get_pixel(lx, ly).0, [0, 0, 0, 255], "black outer border");
+        assert_eq!(img_rev.get_pixel(lx + 4, ly + 4).0, [255, 255, 255, 255], "white background");
+        // Legend color bar keeps yellow at top, gray at center, cyan at bottom in BOTH polarities
+        let bar_ix = lx + 9 + 4;
+        let bar_iy = ly + 27 + 2;
+        let bar_ih = 166 - 36 - 4;
+        assert_eq!(img_rev.get_pixel(bar_ix, bar_iy).0, [0xF7, 0xCE, 0x00, 255]);
+        assert_eq!(img_norm.get_pixel(bar_ix, bar_iy).0, [0xF7, 0xCE, 0x00, 255]);
+        assert_eq!(img_rev.get_pixel(bar_ix, bar_iy + bar_ih - 1).0, [0x95, 0xF5, 0xF7, 255]);
+        assert_eq!(img_norm.get_pixel(bar_ix, bar_iy + bar_ih - 1).0, [0x95, 0xF5, 0xF7, 255]);
+        // Switching polarity flips seismic raster pixels outside the legend without modifying source volume
+        let mut diff_px = 0usize;
+        for y in 24..(24 + 120) {
+            for x in (52 + 160)..(52 + 300) {
+                if img_rev.get_pixel(x, y) != img_norm.get_pixel(x, y) {
+                    diff_px += 1;
+                }
+            }
+        }
+        assert!(diff_px > 500, "polarity reversal must flip displayed seismic section colors");
+        let _ = std::fs::remove_file(p_rev);
+        let _ = std::fs::remove_file(p_norm);
     }
 }

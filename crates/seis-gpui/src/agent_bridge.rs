@@ -3022,6 +3022,9 @@ impl SeisWorkstation {
                 };
 
                 let parse_map_cmap = |s: &str| match s.to_ascii_lowercase().as_str() {
+                    "ar" | "ar_standard" | "ar standard" | "ar_std" => {
+                        Some(ColormapPreset::ArStandard)
+                    }
                     "petrel" | "petrel_rwb" => Some(ColormapPreset::PetrelRwb),
                     "rwb" | "seismic_rwb" => Some(ColormapPreset::SeismicRwb),
                     "bwr" | "seismic_bwr" => Some(ColormapPreset::SeismicBwr),
@@ -3485,6 +3488,9 @@ impl SeisWorkstation {
             } => {
                 let parse_cmap = |s: &str| -> Option<ColormapPreset> {
                     match s.to_ascii_lowercase().as_str() {
+                        "ar" | "ar_standard" | "ar standard" | "ar_std" => {
+                            Some(ColormapPreset::ArStandard)
+                        }
                         "petrel" | "petrel_rwb" => Some(ColormapPreset::PetrelRwb),
                         "rwb" | "seismic_rwb" => Some(ColormapPreset::SeismicRwb),
                         "bwr" | "seismic_bwr" => Some(ColormapPreset::SeismicBwr),

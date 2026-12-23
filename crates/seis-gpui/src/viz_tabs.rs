@@ -601,6 +601,12 @@ pub struct VizWindow {
     pub active_well: usize,
     pub log_fixed_scale: bool,
     pub zoom_2d: f32,
+    #[serde(default = "default_one")]
+    pub stretch_x_2d: f32,
+    #[serde(default = "default_one")]
+    pub stretch_y_2d: f32,
+    #[serde(default)]
+    pub stretch_mode_2d: bool,
     pub pan_2d: [f32; 2],
     pub fit_aspect_2d: bool,
     #[serde(default = "default_one")]
@@ -668,6 +674,9 @@ impl VizWindow {
             active_well: 0,
             log_fixed_scale: true,
             zoom_2d: 1.0,
+            stretch_x_2d: 1.0,
+            stretch_y_2d: 1.0,
+            stretch_mode_2d: false,
             pan_2d: [0.0, 0.0],
             fit_aspect_2d: false,
             log_z_zoom: 1.0,

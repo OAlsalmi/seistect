@@ -2212,6 +2212,7 @@ impl SeisWorkstation {
                     let src_badge = self.slice_source_badge(&sl.source);
                     let sl_name = sl.name.clone();
                     let cmap_short = match sl.mapper.preset {
+                        seis_core::ColormapPreset::ArStandard => "AR",
                         seis_core::ColormapPreset::PetrelRwb => "PTR",
                         seis_core::ColormapPreset::SeismicRwb => "RWB",
                         seis_core::ColormapPreset::SeismicBwr => "BWR",

@@ -402,12 +402,13 @@ impl SeisWorkstation {
                 && t.section_arbitrary_line
                 && self.arbitrary_line_waypoints.len() >= 2
             {
-                match seis_agent::render_arbitrary_line_probe_png(
+                match seis_agent::render_arbitrary_line_probe_png_with_polarity(
                     self.volume.as_ref(),
                     &self.arbitrary_line_waypoints,
                     &self.horizons,
                     self.primary_mapper.preset,
                     self.primary_mapper.symmetric,
+                    self.primary_mapper.reverse,
                     &self.arbitrary_line_label,
                     &path,
                 ) {
@@ -427,11 +428,22 @@ impl SeisWorkstation {
 
             // 3. Well Composite or RGB / Stratal raster export
             if t.kind == crate::viz_tabs::VizWindowKind::Section2D && t.section_well_composite {
-                if let Some(img) = self
+                if let Some(mut img) = self
                     .well_section_image
                     .as_ref()
                     .and_then(|ri| render_image_to_rgba(ri))
                 {
+                    if self.primary_mapper.symmetric {
+                        let (w, h) = img.dimensions();
+                        seis_agent::draw_amplitude_polarity_legend(
+                            &mut img,
+                            0,
+                            0,
+                            w,
+                            h,
+                            &self.primary_mapper,
+                        );
+                    }
                     match img.save(&path) {
                         Ok(()) => {
                             self.status_msg =
@@ -480,7 +492,7 @@ impl SeisWorkstation {
             .unwrap_or(self.section_2d_axis);
         let idx = self.slice_index(ax);
         let title_override = tab.as_ref().map(|t| t.title.as_str());
-        match seis_agent::render_section_probe_annotated_png(
+        match seis_agent::render_section_probe_annotated_png_with_polarity(
             self.volume.as_ref(),
             ax,
             idx,
@@ -491,6 +503,7 @@ impl SeisWorkstation {
             &self.wells,
             self.primary_mapper.preset,
             self.primary_mapper.symmetric,
+            self.primary_mapper.reverse,
             title_override,
             &path,
         ) {

@@ -1316,7 +1316,8 @@ impl SeisWorkstation {
                             cx.listener(move |this, _, _, cx| {
                                 if is_raw {
                                     this.primary_attrib = AttributeKind::RawAmplitude;
-                                    this.primary_mapper.preset = ColormapPreset::SeismicRwb;
+                                    this.primary_mapper.preset = ColormapPreset::ArStandard;
+                                    this.primary_mapper.gain_softness = 0.0;
                                     this.refresh_all_slices();
                                     this.auto_clip_primary();
                                     this.dirty_luts = true;
@@ -1399,6 +1400,98 @@ impl SeisWorkstation {
                             )
                             .child(p.name())
                     })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Seismic Polarity"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .id("pol-seg-rev")
+                                    .px(px(6.))
+                                    .py(px(2.5))
+                                    .rounded(px(4.))
+                                    .bg(if !self.primary_mapper.reverse {
+                                        c(ACCENT_BLUE)
+                                    } else {
+                                        c(BG_CONTROL)
+                                    })
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(if !self.primary_mapper.reverse {
+                                        rgb(0xffffff)
+                                    } else {
+                                        c(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.primary_mapper.reverse = false;
+                                            this.dirty_luts = true;
+                                            this.dirty_section_2d = true;
+                                            this.section_2d_dirty_axes = [true, true, true];
+                                            this.dirty_random_img = true;
+                                            this.invalidate_all_tab_2d_caches();
+                                            this.mark_frame_dirty();
+                                            this.status_msg =
+                                                "Seismic polarity -> SEG Reverse (Soft +, Hard −)"
+                                                    .into();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("SEG Reverse"),
+                            )
+                            .child(
+                                div()
+                                    .id("pol-seg-norm")
+                                    .px(px(6.))
+                                    .py(px(2.5))
+                                    .rounded(px(4.))
+                                    .bg(if self.primary_mapper.reverse {
+                                        c(ACCENT_BLUE)
+                                    } else {
+                                        c(BG_CONTROL)
+                                    })
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.))
+                                    .text_color(if self.primary_mapper.reverse {
+                                        rgb(0xffffff)
+                                    } else {
+                                        c(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.primary_mapper.reverse = true;
+                                            this.dirty_luts = true;
+                                            this.dirty_section_2d = true;
+                                            this.section_2d_dirty_axes = [true, true, true];
+                                            this.dirty_random_img = true;
+                                            this.invalidate_all_tab_2d_caches();
+                                            this.mark_frame_dirty();
+                                            this.status_msg =
+                                                "Seismic polarity -> SEG Normal (Hard +, Soft −)"
+                                                    .into();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("SEG Normal"),
+                            ),
+                    ),
             )
             .child(
                 div()

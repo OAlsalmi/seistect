@@ -25,9 +25,11 @@ pub use kernel::{
 };
 pub use mcp::{McpDispatchMode, McpServer};
 pub use probes::{
-    CartographicMapStyle, VisualProbeMeta, render_arbitrary_line_probe_png,
+    CartographicMapStyle, VisualProbeMeta, draw_amplitude_polarity_legend,
+    render_arbitrary_line_probe_png, render_arbitrary_line_probe_png_with_polarity,
     render_cartographic_surface_map_png, render_crossplot_probe_png, render_horizon_map_probe_png,
-    render_section_probe_annotated_png, render_section_probe_png, render_well_composite_probe_png,
+    render_section_probe_annotated_png, render_section_probe_annotated_png_with_polarity,
+    render_section_probe_png, render_well_composite_probe_png,
 };
 pub use report::{
     GeologicalReportInput, GeologicalReportOutput, ReportImage, generate_geological_report,

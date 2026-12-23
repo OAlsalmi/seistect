@@ -60,6 +60,9 @@ impl SeisWorkstation {
             arbitrary_line,
             map_mode,
             zoom_2d,
+            stretch_x_2d,
+            stretch_y_2d,
+            stretch_mode_2d,
             pan_2d,
             fit_aspect_2d,
             tab_vis,
@@ -81,6 +84,9 @@ impl SeisWorkstation {
                     !is_map && t.section_arbitrary_line && !t.section_well_composite,
                     if is_map { t.map_mode } else { Map2DMode::ZSlice },
                     t.zoom_2d.clamp(1.0, 16.0),
+                    t.stretch_x_2d.clamp(1.0, 16.0),
+                    t.stretch_y_2d.clamp(1.0, 16.0),
+                    t.stretch_mode_2d,
                     t.pan_2d,
                     t.fit_aspect_2d,
                     Some(t.vis.clone()),
@@ -99,10 +105,17 @@ impl SeisWorkstation {
                 false,
                 Map2DMode::ZSlice,
                 1.0,
+                1.0,
+                1.0,
+                false,
                 [0.0, 0.0],
                 is_map,
                 None,
             ));
+        let zoom_xy = [
+            (zoom_2d * stretch_x_2d).clamp(1.0, 24.0),
+            (zoom_2d * stretch_y_2d).clamp(1.0, 24.0),
+        ];
 
         let (
             map_shaded_relief,
@@ -207,11 +220,12 @@ impl SeisWorkstation {
         };
 
         // Visible normalized window [u0..u1, v0..v1] + letterbox offsets matching `compute_2d_image_rect`
-        let inv_z = 1.0 / zoom_2d;
-        let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_z);
-        let u1 = (u0 + inv_z).min(1.0);
-        let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_z);
-        let v1 = (v0 + inv_z).min(1.0);
+        let inv_zx = 1.0 / zoom_xy[0];
+        let inv_zy = 1.0 / zoom_xy[1];
+        let u0 = pan_2d[0].clamp(0.0, 1.0 - inv_zx);
+        let u1 = (u0 + inv_zx).min(1.0);
+        let v0 = pan_2d[1].clamp(0.0, 1.0 - inv_zy);
+        let v1 = (v0 + inv_zy).min(1.0);
 
         let (_lb_left, _lb_right, lb_top, _lb_bottom, axis_u0, axis_u1, axis_v0, axis_v1, rect_mapping) =
             if prev_bw > 10.0 && prev_bh > 10.0 {
@@ -219,7 +233,7 @@ impl SeisWorkstation {
                     prev_bounds,
                     natural_aspect,
                     fit_aspect_2d,
-                    zoom_2d,
+                    zoom_xy,
                     pan_2d,
                 );
                 let bx = f32::from(prev_bounds.origin.x);
@@ -743,8 +757,264 @@ impl SeisWorkstation {
                 }),
             ));
 
-        let mut right_controls = div().flex().items_center().gap(px(5.));
+        let is_stretched = stretch_x_2d > 1.01 || stretch_y_2d > 1.01;
+        let active_2d_preset = if is_map && map_mode != Map2DMode::ZSlice {
+            map_colormap.unwrap_or_else(|| default_map_colormap(map_mode))
+        } else {
+            self.primary_mapper.preset
+        };
+        let cmap_picker_open = self.palette_popup_2d_tab == Some(tab_id as u64);
+        let swatch_mapper = ColorMapper {
+            preset: active_2d_preset,
+            reverse: false,
+            gain_softness: 0.0,
+            ..ColorMapper::default()
+        };
+        let swatch_lut = swatch_mapper.build_lut_256();
+
+        let mut right_controls = div().flex().items_center().gap(px(4.));
         right_controls = right_controls
+            // 2D Colormap Picker button with live gradient swatch
+            .child(
+                div()
+                    .id(("v2d-cmap-picker", tab_id))
+                    .px(px(6.))
+                    .py(px(2.5))
+                    .rounded(px(5.))
+                    .bg(if cmap_picker_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if cmap_picker_open {
+                        c(ACCENT_BLUE)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(10.5))
+                    .text_color(if cmap_picker_open {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_PRIMARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.focus_viz_tab(tab_idx);
+                            let tid = tab_id as u64;
+                            this.palette_popup_2d_tab = if this.palette_popup_2d_tab == Some(tid) {
+                                None
+                            } else {
+                                Some(tid)
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .h(px(10.))
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0x00000088))
+                            .flex()
+                            .flex_row()
+                            .children((0..12).map(|k| {
+                                let idx = (k * 255) / 11;
+                                let rgba_px = swatch_lut[idx];
+                                let hex = ((rgba_px[0] as u32) << 16)
+                                    | ((rgba_px[1] as u32) << 8)
+                                    | (rgba_px[2] as u32);
+                                div().flex_1().h_full().bg(rgb(hex))
+                            })),
+                    )
+                    .child(format!("{} ▾", active_2d_preset.short_tag())),
+            )
+            // 2D Stretch Tool: interactive drag-to-stretch toggle + H/V quick steppers
+            .child(
+                div()
+                    .id(("v2d-stretch-mode", tab_id))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if stretch_mode_2d {
+                        c(ACCENT_BLUE)
+                    } else if is_stretched {
+                        rgba(0x38bdf830)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if stretch_mode_2d {
+                        c(ACCENT_BLUE)
+                    } else if is_stretched {
+                        c(0x38bdf8)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(if stretch_mode_2d || is_stretched {
+                        rgb(0xffffff)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                tab.stretch_mode_2d = !tab.stretch_mode_2d;
+                                let on = tab.stretch_mode_2d;
+                                this.status_msg = if on {
+                                    "2D Stretch Tool ON — drag horizontally (H) or vertically (V) on the section, or use H/V buttons".into()
+                                } else {
+                                    "2D Stretch Tool OFF".into()
+                                };
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(if is_stretched {
+                        format!("Stretch {stretch_x_2d:.1}×{stretch_y_2d:.1}")
+                    } else {
+                        "Stretch".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.5))
+                    .px(px(3.))
+                    .py(px(1.5))
+                    .rounded(px(5.))
+                    .bg(c(BG_CONTROL))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .id(("v2d-hx-dec", tab_id))
+                            .px(px(3.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                                        let center_u = tab.pan_2d[0] + 0.5 / old_zx;
+                                        tab.stretch_x_2d = (tab.stretch_x_2d / 1.25).clamp(1.0, 16.0);
+                                        let new_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                                        let new_span = 1.0 / new_zx;
+                                        tab.pan_2d[0] = (center_u - 0.5 * new_span)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("H−"),
+                    )
+                    .child(
+                        div()
+                            .id(("v2d-hx-inc", tab_id))
+                            .px(px(3.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                                        let center_u = tab.pan_2d[0] + 0.5 / old_zx;
+                                        tab.stretch_x_2d = (tab.stretch_x_2d * 1.25).clamp(1.0, 16.0);
+                                        let new_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                                        let new_span = 1.0 / new_zx;
+                                        tab.pan_2d[0] = (center_u - 0.5 * new_span)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("H+"),
+                    )
+                    .child(div().w(px(1.)).h(px(10.)).bg(c(BORDER_SUBTLE)).mx(px(1.)))
+                    .child(
+                        div()
+                            .id(("v2d-vy-dec", tab_id))
+                            .px(px(3.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                                        let center_v = tab.pan_2d[1] + 0.5 / old_zy;
+                                        tab.stretch_y_2d = (tab.stretch_y_2d / 1.25).clamp(1.0, 16.0);
+                                        let new_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                                        let new_span = 1.0 / new_zy;
+                                        tab.pan_2d[1] = (center_v - 0.5 * new_span)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("V−"),
+                    )
+                    .child(
+                        div()
+                            .id(("v2d-vy-inc", tab_id))
+                            .px(px(3.5))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.focus_viz_tab(tab_idx);
+                                    if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                        let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                                        let center_v = tab.pan_2d[1] + 0.5 / old_zy;
+                                        tab.stretch_y_2d = (tab.stretch_y_2d * 1.25).clamp(1.0, 16.0);
+                                        let new_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                                        let new_span = 1.0 / new_zy;
+                                        tab.pan_2d[1] = (center_v - 0.5 * new_span)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("V+"),
+                    ),
+            )
             .child(
                 div()
                     .id(("v2d-fit", tab_id))
@@ -782,7 +1052,7 @@ impl SeisWorkstation {
                     .px(px(6.))
                     .py(px(3.))
                     .rounded(px(5.))
-                    .bg(if zoom_2d > 1.01 {
+                    .bg(if zoom_2d > 1.01 || is_stretched {
                         c(ACCENT_BLUE)
                     } else {
                         c(BG_CONTROL)
@@ -790,7 +1060,7 @@ impl SeisWorkstation {
                     .hover(|s| s.bg(c(BG_HOVER)))
                     .cursor_pointer()
                     .text_size(px(10.5))
-                    .text_color(if zoom_2d > 1.01 {
+                    .text_color(if zoom_2d > 1.01 || is_stretched {
                         rgb(0xffffff)
                     } else {
                         c(TEXT_SECONDARY)
@@ -801,6 +1071,8 @@ impl SeisWorkstation {
                             this.focus_viz_tab(tab_idx);
                             if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
                                 tab.zoom_2d = 1.0;
+                                tab.stretch_x_2d = 1.0;
+                                tab.stretch_y_2d = 1.0;
                                 tab.pan_2d = [0.0, 0.0];
                             }
                             cx.notify();
@@ -851,6 +1123,63 @@ impl SeisWorkstation {
                         },
                     ))
                     .child("Wiggles"),
+            );
+            // Seismic polarity reversal switch (SEG Reverse default <-> SEG Normal, non-destructive!)
+            let is_seg_normal = self.primary_mapper.reverse;
+            right_controls = right_controls.child(
+                div()
+                    .id(("v2d-polarity", tab_id))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(if is_seg_normal {
+                        rgba(0xf59e0b38)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if is_seg_normal {
+                        c(0xf59e0b)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if is_seg_normal {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if is_seg_normal {
+                        rgb(0xfde68a)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.focus_viz_tab(tab_idx);
+                            this.primary_mapper.reverse = !this.primary_mapper.reverse;
+                            this.dirty_luts = true;
+                            this.dirty_section_2d = true;
+                            this.section_2d_dirty_axes = [true, true, true];
+                            this.dirty_random_img = true;
+                            this.invalidate_all_tab_2d_caches();
+                            this.mark_frame_dirty();
+                            let pol = this.primary_mapper.polarity();
+                            this.status_msg = format!(
+                                "Seismic display polarity -> {} (non-destructive)",
+                                pol.label()
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(if is_seg_normal {
+                        "Polarity: SEG Norm"
+                    } else {
+                        "Polarity: SEG Rev"
+                    }),
             );
             // Coordinate Grid toggle for 2D Seismic Sections (matching PaleoScan / Petrel / OpendTect)
             right_controls = right_controls.child(
@@ -2536,6 +2865,9 @@ impl SeisWorkstation {
 
         // Active colorbar legend (matches actual displayed mapper, unit, nice ticks & optional contour bands!)
         let is_rgb_map = is_map && matches!(map_mode, Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb);
+        let is_seismic_amp_section = (!is_map || map_mode == Map2DMode::ZSlice)
+            && self.primary_mapper.symmetric;
+        let show_right_cbar = !is_seismic_amp_section;
         let (active_cbar_mapper, active_cbar_unit) = if is_map
             && !is_rgb_map
             && map_mode != Map2DMode::ZSlice
@@ -2684,7 +3016,7 @@ impl SeisWorkstation {
             } else {
                 active_cbar_unit.clone()
             };
-            div()
+            let mut bar = div()
                 .h(px(23.))
                 .w_full()
                 .bg(c(0x0b0f17))
@@ -2708,8 +3040,9 @@ impl SeisWorkstation {
                         .text_color(c(TEXT_SECONDARY))
                         .child(corner_unit_lbl),
                 )
-                .child(ruler_track)
-                .child(
+                .child(ruler_track);
+            if show_right_cbar {
+                bar = bar.child(
                     div()
                         .w(px(58.))
                         .h_full()
@@ -2723,7 +3056,9 @@ impl SeisWorkstation {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(TEXT_SECONDARY))
                         .child(cbar_hdr_lbl),
-                )
+                );
+            }
+            bar
         };
 
         // Left precision calibrated ruler (56px wide, pixel-locked major & minor ticks + slice pip)
@@ -3121,22 +3456,32 @@ impl SeisWorkstation {
                     ScrollDelta::Lines(p) => (p.y, p.y * 28.0),
                     ScrollDelta::Pixels(p) => (f32::from(p.y) / 28.0, f32::from(p.y)),
                 };
-                if ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
-                    // Zoom-to-cursor!
+                if ev.modifiers.alt || ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
+                    // Zoom / Stretch to cursor!
+                    // Alt+Scroll = V-Stretch, Alt+Shift+Scroll = H-Stretch, Ctrl/Shift+Scroll = uniform Zoom
                     let b = bounds_scroll.get();
                     if let Some((u, v)) =
-                        screen_to_2d_uv(b, ev.position, natural_aspect, fit_aspect_2d, zoom_2d, pan_2d)
+                        screen_to_2d_uv(b, ev.position, natural_aspect, fit_aspect_2d, zoom_xy, pan_2d)
                     {
                         if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
                             let factor = if dy_px > 0.0 { 1.18 } else { 1.0 / 1.18 };
-                            let new_zoom = (tab.zoom_2d * factor).clamp(1.0, 16.0);
-                            let old_span = 1.0 / tab.zoom_2d;
-                            let new_span = 1.0 / new_zoom;
-                            let rel_u = ((u - tab.pan_2d[0]) / old_span).clamp(0.0, 1.0);
-                            let rel_v = ((v - tab.pan_2d[1]) / old_span).clamp(0.0, 1.0);
-                            tab.zoom_2d = new_zoom;
-                            tab.pan_2d[0] = (u - rel_u * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
-                            tab.pan_2d[1] = (v - rel_v * new_span).clamp(0.0, (1.0 - new_span).max(0.0));
+                            let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                            let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                            let rel_u = ((u - tab.pan_2d[0]) * old_zx).clamp(0.0, 1.0);
+                            let rel_v = ((v - tab.pan_2d[1]) * old_zy).clamp(0.0, 1.0);
+                            if ev.modifiers.alt && ev.modifiers.shift {
+                                tab.stretch_x_2d = (tab.stretch_x_2d * factor).clamp(1.0, 16.0);
+                            } else if ev.modifiers.alt {
+                                tab.stretch_y_2d = (tab.stretch_y_2d * factor).clamp(1.0, 16.0);
+                            } else {
+                                tab.zoom_2d = (tab.zoom_2d * factor).clamp(1.0, 16.0);
+                            }
+                            let new_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                            let new_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                            let new_sx = 1.0 / new_zx;
+                            let new_sy = 1.0 / new_zy;
+                            tab.pan_2d[0] = (u - rel_u * new_sx).clamp(0.0, (1.0 - new_sx).max(0.0));
+                            tab.pan_2d[1] = (v - rel_v * new_sy).clamp(0.0, (1.0 - new_sy).max(0.0));
                         }
                         this.note_interactive_motion();
                         cx.notify();
@@ -3173,7 +3518,7 @@ impl SeisWorkstation {
                             ev.position,
                             natural_aspect,
                             fit_aspect_2d,
-                            zoom_2d,
+                            zoom_xy,
                             pan_2d,
                         ) && let Some((il_f, xl_f, z_f)) =
                             this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
@@ -3235,6 +3580,10 @@ impl SeisWorkstation {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.stretch_2d_drag.take().is_some() {
+                        this.last_interact_at = None;
+                        cx.notify();
+                    }
                     if this.swipe_dragging_tab.take().is_some() {
                         cx.notify();
                     }
@@ -3251,6 +3600,43 @@ impl SeisWorkstation {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                // Interactive 2D H/V Stretch Tool drag (anchored to grab coordinate!)
+                if let Some((drag_tab, sx0, sy0, init_sx, init_sy, anchor_uv, _init_pan)) =
+                    this.stretch_2d_drag
+                    && drag_tab == tab_idx
+                {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let dx = f32::from(ev.position.x) - sx0;
+                        let dy = f32::from(ev.position.y) - sy0;
+                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                            let new_sx = (init_sx * (dx / 160.0).exp()).clamp(1.0, 16.0);
+                            let new_sy = (init_sy * (dy / 160.0).exp()).clamp(1.0, 16.0);
+                            let old_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                            let old_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                            let rel_u = ((anchor_uv[0] - tab.pan_2d[0]) * old_zx).clamp(0.0, 1.0);
+                            let rel_v = ((anchor_uv[1] - tab.pan_2d[1]) * old_zy).clamp(0.0, 1.0);
+                            tab.stretch_x_2d = new_sx;
+                            tab.stretch_y_2d = new_sy;
+                            let new_zx = (tab.zoom_2d * new_sx).clamp(1.0, 24.0);
+                            let new_zy = (tab.zoom_2d * new_sy).clamp(1.0, 24.0);
+                            let span_x = 1.0 / new_zx;
+                            let span_y = 1.0 / new_zy;
+                            tab.pan_2d[0] =
+                                (anchor_uv[0] - rel_u * span_x).clamp(0.0, (1.0 - span_x).max(0.0));
+                            tab.pan_2d[1] =
+                                (anchor_uv[1] - rel_v * span_y).clamp(0.0, (1.0 - span_y).max(0.0));
+                            this.status_msg = format!(
+                                "2D Stretch: H {new_sx:.2}× · V {new_sy:.2}× (Right-drag to pan)"
+                            );
+                        }
+                        this.note_interactive_motion();
+                        cx.notify();
+                        return;
+                    } else {
+                        this.stretch_2d_drag = None;
+                        this.last_interact_at = None;
+                    }
+                }
                 // Interactive 2D Swipe Curtain divider drag (120 FPS zero-copy GPU scissor)
                 if this.swipe_dragging_tab == Some(tab_id as u64) {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -3258,7 +3644,7 @@ impl SeisWorkstation {
                             bounds_move.get(),
                             natural_aspect,
                             fit_aspect_2d,
-                            zoom_2d,
+                            zoom_xy,
                             pan_2d,
                         );
                         if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
@@ -3271,7 +3657,7 @@ impl SeisWorkstation {
                         this.swipe_dragging_tab = None;
                     }
                 }
-                // Handle Right / Middle drag panning when zoomed in
+                // Handle Right / Middle drag panning when zoomed or stretched
                 if matches!(
                     ev.pressed_button,
                     Some(MouseButton::Right) | Some(MouseButton::Middle)
@@ -3287,16 +3673,19 @@ impl SeisWorkstation {
                         let b = bounds_pan.get();
                         let bw = f32::from(b.size.width).max(1.0);
                         let bh = f32::from(b.size.height).max(1.0);
-                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx)
-                            && tab.zoom_2d > 1.01
-                        {
-                            let span = 1.0 / tab.zoom_2d;
-                            tab.pan_2d[0] = (tab.pan_2d[0] - (dx / bw) * span)
-                                .clamp(0.0, (1.0 - span).max(0.0));
-                            tab.pan_2d[1] = (tab.pan_2d[1] - (dy / bh) * span)
-                                .clamp(0.0, (1.0 - span).max(0.0));
-                            this.note_interactive_motion();
-                            cx.notify();
+                        if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                            let eff_zx = (tab.zoom_2d * tab.stretch_x_2d).clamp(1.0, 24.0);
+                            let eff_zy = (tab.zoom_2d * tab.stretch_y_2d).clamp(1.0, 24.0);
+                            if eff_zx > 1.01 || eff_zy > 1.01 {
+                                let span_x = 1.0 / eff_zx;
+                                let span_y = 1.0 / eff_zy;
+                                tab.pan_2d[0] = (tab.pan_2d[0] - (dx / bw) * span_x)
+                                    .clamp(0.0, (1.0 - span_x).max(0.0));
+                                tab.pan_2d[1] = (tab.pan_2d[1] - (dy / bh) * span_y)
+                                    .clamp(0.0, (1.0 - span_y).max(0.0));
+                                this.note_interactive_motion();
+                                cx.notify();
+                            }
                         }
                         return;
                     }
@@ -3315,7 +3704,7 @@ impl SeisWorkstation {
                             ev.position,
                             natural_aspect,
                             fit_aspect_2d,
-                            zoom_2d,
+                            zoom_xy,
                             pan_2d,
                         )
                         && let Some((il1, xl1, z1)) =
@@ -3372,7 +3761,7 @@ impl SeisWorkstation {
                     ev.position,
                     natural_aspect,
                     fit_aspect_2d,
-                    zoom_2d,
+                    zoom_xy,
                     pan_2d,
                 ) && let Some((il_f, xl_f, z_f)) =
                     this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
@@ -3452,12 +3841,17 @@ impl SeisWorkstation {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.focus_viz_tab(tab_idx);
+                    if this.palette_popup_2d_tab.is_some() {
+                        this.palette_popup_2d_tab = None;
+                        cx.notify();
+                        return;
+                    }
                     if swipe_enabled && !swipe_blink_b && !well_composite {
                         let (rx, _, rw, _) = compute_2d_image_rect(
                             bounds_down.get(),
                             natural_aspect,
                             fit_aspect_2d,
-                            zoom_2d,
+                            zoom_xy,
                             pan_2d,
                         );
                         let split_x = rx + rw * swipe_split;
@@ -3473,11 +3867,25 @@ impl SeisWorkstation {
                         ev.position,
                         natural_aspect,
                         fit_aspect_2d,
-                        zoom_2d,
+                        zoom_xy,
                         pan_2d,
                     ) else {
                         return;
                     };
+                    // Interactive 2D Stretch Tool: left-drag stretches H & V independently around cursor!
+                    if stretch_mode_2d {
+                        this.stretch_2d_drag = Some((
+                            tab_idx,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            stretch_x_2d,
+                            stretch_y_2d,
+                            [u, v],
+                            pan_2d,
+                        ));
+                        cx.notify();
+                        return;
+                    }
                     let Some((il_f, xl_f, z_f)) =
                         this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
                     else {
@@ -3720,7 +4128,7 @@ impl SeisWorkstation {
                             bounds,
                             natural_aspect,
                             fit_aspect_2d,
-                            zoom_2d,
+                            zoom_xy,
                             pan_2d,
                         );
                         // Subtle studio drafting dot-grid on letterboxed canvas margins
@@ -4026,11 +4434,11 @@ impl SeisWorkstation {
                             && active_slice.width >= 2
                             && active_slice.height >= 2
                         {
-                            let vis_traces = active_slice.width as f32 / zoom_2d;
+                            let vis_traces = active_slice.width as f32 / zoom_xy[0];
                             let step_x = ((vis_traces / 44.0).round() as usize).max(1);
                             let trace_dx = (w / active_slice.width as f32) * step_x as f32;
                             let amp_px = (trace_dx * 0.62).clamp(2.5, 42.0);
-                            let vis_samples = active_slice.height as f32 / zoom_2d;
+                            let vis_samples = active_slice.height as f32 / zoom_xy[1];
                             let step_y = ((vis_samples / 220.0).round() as usize).max(1);
                             let row_start =
                                 ((axis_v0 * (active_slice.height - 1) as f32).floor() as usize)
@@ -4066,8 +4474,11 @@ impl SeisWorkstation {
                                 let mut started = false;
 
                                 let mut row_i = row_start;
+                                let wiggle_pol_sign =
+                                    active_cbar_mapper.polarity().sign_multiplier();
                                 loop {
-                                    let v = active_slice.values[row_i * active_slice.width + col_i];
+                                    let v = active_slice.values[row_i * active_slice.width + col_i]
+                                        * wiggle_pol_sign;
                                     let norm = (((v - clip_lo) / clip_span) * 2.0 - 1.0)
                                         .clamp(-1.45, 1.45);
                                     let px_x = (base_x + norm * amp_px).clamp(ox, ox + w);
@@ -5619,6 +6030,27 @@ impl SeisWorkstation {
             );
         }
 
+        // Exact AR standard seismic amplitude reference legend at bottom-left of every seismic section
+        if is_seismic_amp_section {
+            let legend_scale = (vis_h_px / 480.0).clamp(0.74, 1.0);
+            canvas_host = canvas_host.child(render_amplitude_polarity_legend(
+                tab_id,
+                &self.primary_mapper,
+                legend_scale,
+            ));
+        }
+
+        // Inline 2D Colormap Picker popover (live gradient swatches + polarity & auto-clip)
+        if cmap_picker_open {
+            canvas_host = canvas_host.child(self.render_2d_colormap_picker_popover(
+                tab_idx,
+                tab_id,
+                is_map && map_mode != Map2DMode::ZSlice,
+                active_2d_preset,
+                cx,
+            ));
+        }
+
         let mut view_root = div()
             .id(("view-2d-root", tab_id))
             .flex_1()
@@ -5632,19 +6064,20 @@ impl SeisWorkstation {
         if let Some(mbar) = map_style_bar {
             view_root = view_root.child(mbar);
         }
+        let mut center_row = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(left_axis_bar)
+            .child(canvas_host);
+        if show_right_cbar {
+            center_row = center_row.child(right_cbar);
+        }
         view_root
             .child(top_axis_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(left_axis_bar)
-                    .child(canvas_host)
-                    .child(right_cbar),
-            )
+            .child(center_row)
             .child(hover_entity)
             .into_any_element()
     }
@@ -7569,6 +8002,255 @@ impl SeisWorkstation {
         cache.swipe_compare_label = lbl.clone();
         Some((ri, uv_crop, lbl))
     }
+
+    /// Floating inline 2D Colormap Picker popover with live gradient swatches, polarity toggle,
+    /// and Auto-Clip for both 2D Seismic Sections and 2D Surface / Attribute Maps.
+    fn render_2d_colormap_picker_popover(
+        &self,
+        tab_idx: usize,
+        tab_id: usize,
+        is_attr_map: bool,
+        active_preset: ColormapPreset,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_rev = self.primary_mapper.reverse;
+        let mut list = div().flex().flex_col().gap(px(3.));
+
+        for (i, &preset) in ColormapPreset::ALL.iter().enumerate() {
+            let selected = active_preset == preset;
+            let preview = ColorMapper {
+                preset,
+                reverse: false,
+                gain_softness: 0.0,
+                ..ColorMapper::default()
+            };
+            let lut = preview.build_lut_256();
+            list = list.child(
+                div()
+                    .id(("v2d-pal-item", tab_id * 32 + i))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(6.))
+                    .py(px(3.5))
+                    .rounded(px(5.))
+                    .bg(if selected {
+                        rgba(0x3b82f630)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        c(ACCENT_BLUE)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|st| st.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if is_attr_map {
+                                if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
+                                    tab.map_colormap = Some(preset);
+                                    let tid = tab.id;
+                                    if let Some(cache) = this.tab_caches.get_mut(&tid) {
+                                        cache.map_attr_cache_key = None;
+                                    }
+                                }
+                                this.map_attr_cache_key = None;
+                            } else {
+                                this.primary_mapper.preset = preset;
+                                if preset == ColormapPreset::ArStandard {
+                                    this.primary_mapper.gain_softness = 0.0;
+                                }
+                                this.dirty_luts = true;
+                                this.dirty_section_2d = true;
+                                this.section_2d_dirty_axes = [true, true, true];
+                                this.dirty_random_img = true;
+                                this.invalidate_all_tab_2d_caches();
+                                this.mark_frame_dirty();
+                            }
+                            this.palette_popup_2d_tab = None;
+                            this.status_msg = format!("2D Colormap -> {}", preset.name());
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .h(px(12.))
+                            .rounded(px(3.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .flex_row()
+                            .children((0..32).map(|k| {
+                                let idx = (k * 255) / 31;
+                                let rgba_px = lut[idx];
+                                let hex = ((rgba_px[0] as u32) << 16)
+                                    | ((rgba_px[1] as u32) << 8)
+                                    | (rgba_px[2] as u32);
+                                div().flex_1().h_full().bg(rgb(hex))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .font_weight(if selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                rgb(0xffffff)
+                            } else {
+                                c(TEXT_PRIMARY)
+                            })
+                            .child(preset.name()),
+                    ),
+            );
+        }
+
+        let mut card = div()
+            .id(("v2d-pal-popover", tab_id))
+            .absolute()
+            .right(px(8.))
+            .top(px(8.))
+            .w(px(236.))
+            .p(px(9.))
+            .rounded(px(9.))
+            .bg(rgba(0x0f141ef5))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(if is_attr_map {
+                                "2D Map Colormap"
+                            } else {
+                                "Seismic Colormap"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("v2d-pal-close", tab_id))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(c(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.palette_popup_2d_tab = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+            .child(list);
+
+        if !is_attr_map {
+            card = card.child(
+                div()
+                    .pt(px(5.))
+                    .border_t_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .id(("v2d-pal-pol", tab_id))
+                            .flex_1()
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(if active_rev {
+                                rgba(0xf59e0b38)
+                            } else {
+                                c(BG_CONTROL)
+                            })
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.primary_mapper.reverse = !this.primary_mapper.reverse;
+                                    this.dirty_luts = true;
+                                    this.dirty_section_2d = true;
+                                    this.section_2d_dirty_axes = [true, true, true];
+                                    this.dirty_random_img = true;
+                                    this.invalidate_all_tab_2d_caches();
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if active_rev {
+                                "SEG Normal"
+                            } else {
+                                "SEG Reverse"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("v2d-pal-autoclip", tab_id))
+                            .flex_1()
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(c(BG_CONTROL))
+                            .hover(|st| st.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.auto_clip_primary();
+                                    this.dirty_luts = true;
+                                    this.dirty_section_2d = true;
+                                    this.section_2d_dirty_axes = [true, true, true];
+                                    this.invalidate_all_tab_2d_caches();
+                                    this.mark_frame_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Auto-Clip"),
+                    ),
+            );
+        }
+
+        card.into_any_element()
+    }
 }
 
 fn default_swipe_map_mode(primary: Map2DMode) -> Map2DMode {
@@ -7583,7 +8265,7 @@ fn compute_2d_image_rect(
     bounds: Bounds<Pixels>,
     natural_aspect: f32,
     fit_aspect: bool,
-    zoom: f32,
+    zoom_xy: [f32; 2],
     pan: [f32; 2],
 ) -> (f32, f32, f32, f32) {
     let bw = f32::from(bounds.size.width).max(1.0);
@@ -7604,13 +8286,15 @@ fn compute_2d_image_rect(
     let base_ox = box_ox + (bw - base_w) * 0.5;
     let base_oy = box_oy + (bh - base_h) * 0.5;
 
-    let z = zoom.clamp(1.0, 16.0);
-    let span = 1.0 / z;
-    let px_pan = pan[0].clamp(0.0, (1.0 - span).max(0.0));
-    let py_pan = pan[1].clamp(0.0, (1.0 - span).max(0.0));
+    let zx = zoom_xy[0].clamp(1.0, 24.0);
+    let zy = zoom_xy[1].clamp(1.0, 24.0);
+    let span_x = 1.0 / zx;
+    let span_y = 1.0 / zy;
+    let px_pan = pan[0].clamp(0.0, (1.0 - span_x).max(0.0));
+    let py_pan = pan[1].clamp(0.0, (1.0 - span_y).max(0.0));
 
-    let full_w = base_w * z;
-    let full_h = base_h * z;
+    let full_w = base_w * zx;
+    let full_h = base_h * zy;
     let rx = base_ox - px_pan * full_w;
     let ry = base_oy - py_pan * full_h;
     (rx, ry, full_w, full_h)
@@ -7621,7 +8305,7 @@ fn screen_to_2d_uv(
     pos: gpui::Point<Pixels>,
     natural_aspect: f32,
     fit_aspect: bool,
-    zoom: f32,
+    zoom_xy: [f32; 2],
     pan: [f32; 2],
 ) -> Option<(f32, f32)> {
     let bw = f32::from(bounds.size.width);
@@ -7629,7 +8313,7 @@ fn screen_to_2d_uv(
     if bw < 10.0 || bh < 10.0 {
         return None;
     }
-    let (rx, ry, rw, rh) = compute_2d_image_rect(bounds, natural_aspect, fit_aspect, zoom, pan);
+    let (rx, ry, rw, rh) = compute_2d_image_rect(bounds, natural_aspect, fit_aspect, zoom_xy, pan);
     let u = ((f32::from(pos.x) - rx) / rw.max(1.0)).clamp(0.0, 1.0);
     let v = ((f32::from(pos.y) - ry) / rh.max(1.0)).clamp(0.0, 1.0);
     Some((u, v))
@@ -7665,14 +8349,335 @@ fn default_map_colormap(mode: Map2DMode) -> ColormapPreset {
         Map2DMode::HorizonStructure => ColormapPreset::Roma,
         Map2DMode::HorizonDip => ColormapPreset::Viridis,
         Map2DMode::HorizonAzimuth => ColormapPreset::Spectrum,
-        Map2DMode::HorizonCurvature | Map2DMode::HorizonAmplitude => ColormapPreset::SeismicRwb,
+        Map2DMode::HorizonCurvature | Map2DMode::HorizonAmplitude => ColormapPreset::ArStandard,
         Map2DMode::HorizonRms => ColormapPreset::Turbo,
         Map2DMode::Isopach => ColormapPreset::Terrain,
-        Map2DMode::StratalRgt => ColormapPreset::PetrelRwb,
+        Map2DMode::StratalRgt => ColormapPreset::ArStandard,
         Map2DMode::ZSlice | Map2DMode::SpectralRgb | Map2DMode::HorizonProbeRgb => {
-            ColormapPreset::PetrelRwb
+            ColormapPreset::ArStandard
         }
     }
+}
+
+/// Exact reference seismic amplitude & AI polarity legend placed at the bottom-left corner of
+/// every seismic amplitude section:
+/// - Pure white rectangular background with crisp thin black border
+/// - Bold centered black title "Amplitude"
+/// - Tall narrow vertical color bar using the exact same color mapping as the section
+///   (maintaining positive/warm top -> neutral gray zero -> negative/cool bottom)
+/// - Crisp solid white (+) inside the upper warm region and (−) inside the lower cool region
+/// - Black arrows with solid filled arrowheads + regular-weight single-line black labels:
+///   SEG Reverse (default): top "↓ AI (Soft)", bottom "↑ AI (Hard)"
+///   SEG Normal (reversed): top "↑ AI (Hard)", bottom "↓ AI (Soft)"
+/// - Zero numerical ticks, additional descriptions, or polarity titles.
+fn render_amplitude_polarity_legend(
+    tab_id: usize,
+    section_mapper: &ColorMapper,
+    scale: f32,
+) -> AnyElement {
+    let sc = scale.clamp(0.70, 1.15);
+    let card_w = (118.0 * sc).round();
+    let card_h = (182.0 * sc).round();
+    let pad_x = (8.0 * sc).round();
+    let pad_t = (5.0 * sc).round();
+    let pad_b = (8.0 * sc).round();
+    let title_sz = 17.0 * sc;
+    let label_sz = 13.0 * sc;
+    let bar_w = (23.0 * sc).round();
+    let arrow_w = (12.0 * sc).round();
+    let arrow_h = (16.0 * sc).round();
+
+    let polarity = section_mapper.polarity();
+    let legend_mapper = section_mapper.legend_mapper();
+    let (leg_lo, leg_hi) = legend_mapper.effective_range();
+    let upper_down = polarity.upper_arrow_down();
+    let lower_down = polarity.lower_arrow_down();
+    let upper_txt = polarity.upper_ai_text();
+    let lower_txt = polarity.lower_ai_text();
+
+    let paint_arrow = |pointing_down: bool, aw: f32, ah: f32| {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let bx = f32::from(bounds.origin.x);
+                let by = f32::from(bounds.origin.y);
+                let cx = bx + aw * 0.5;
+                let shaft_w = (aw * 0.24).clamp(2.0, 3.2);
+                let head_h = (ah * 0.44).clamp(5.0, 8.0);
+                let head_hw = (aw * 0.46).clamp(4.0, 6.5);
+                let top_y = by + 1.0;
+                let bot_y = by + ah - 1.0;
+                let ink = rgb(0x000000);
+
+                if pointing_down {
+                    let shaft_bot = bot_y - head_h + 0.8;
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cx - shaft_w * 0.5), px(top_y)),
+                            gpui::size(px(shaft_w), px((shaft_bot - top_y).max(1.0))),
+                        ),
+                        ink,
+                    ));
+                    let mut tri = PathBuilder::fill();
+                    tri.move_to(point(px(cx), px(bot_y)));
+                    tri.line_to(point(px(cx - head_hw), px(bot_y - head_h)));
+                    tri.line_to(point(px(cx + head_hw), px(bot_y - head_h)));
+                    tri.close();
+                    if let Ok(path) = tri.build() {
+                        window.paint_path(path, ink);
+                    }
+                } else {
+                    let shaft_top = top_y + head_h - 0.8;
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(px(cx - shaft_w * 0.5), px(shaft_top)),
+                            gpui::size(px(shaft_w), px((bot_y - shaft_top).max(1.0))),
+                        ),
+                        ink,
+                    ));
+                    let mut tri = PathBuilder::fill();
+                    tri.move_to(point(px(cx), px(top_y)));
+                    tri.line_to(point(px(cx - head_hw), px(top_y + head_h)));
+                    tri.line_to(point(px(cx + head_hw), px(top_y + head_h)));
+                    tri.close();
+                    if let Ok(path) = tri.build() {
+                        window.paint_path(path, ink);
+                    }
+                }
+            },
+        )
+        .w(px(aw))
+        .h(px(ah))
+    };
+
+    div()
+        .id(("v2d-amp-legend", tab_id))
+        .absolute()
+        .left(px(10.))
+        .bottom(px(10.))
+        .w(px(card_w))
+        .h(px(card_h))
+        .bg(rgb(0xffffff))
+        .border_2()
+        .border_color(rgb(0x000000))
+        .px(px(pad_x))
+        .pt(px(pad_t))
+        .pb(px(pad_b))
+        .flex()
+        .flex_col()
+        .gap(px((5.0 * sc).round()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        // Bold centered black title reading "Amplitude"
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .text_size(px(title_sz))
+                .line_height(px(title_sz * 1.08))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0x000000))
+                .child("Amplitude"),
+        )
+        // Body: tall narrow vertical color bar on left + aligned AI arrow/label rows on right
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px((6.0 * sc).round()))
+                // Tall narrow vertical color bar with white (+) and (−) inside
+                .child(
+                    div().w(px(bar_w)).h_full().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let bx = f32::from(bounds.origin.x);
+                                let by = f32::from(bounds.origin.y);
+                                let bw = f32::from(bounds.size.width).max(4.0);
+                                let bh = f32::from(bounds.size.height).max(16.0);
+                                let bdr = (1.6 * sc).clamp(1.2, 2.0);
+                                let ix = bx + bdr;
+                                let iy = by + bdr;
+                                let iw = (bw - 2.0 * bdr).max(2.0);
+                                let ih = (bh - 2.0 * bdr).max(8.0);
+
+                                // Smooth continuous gradient matching section ColorMapper (top=+hi, bot=-lo)
+                                let steps = 128usize;
+                                let sh = ih / steps as f32;
+                                for step in 0..steps {
+                                    let top_frac = (step as f32 + 0.5) / steps as f32;
+                                    let val = leg_hi - top_frac * (leg_hi - leg_lo);
+                                    let rgba_px = legend_mapper.map_rgba(val);
+                                    let hex = ((rgba_px[0] as u32) << 16)
+                                        | ((rgba_px[1] as u32) << 8)
+                                        | (rgba_px[2] as u32);
+                                    window.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(px(ix), px(iy + step as f32 * sh)),
+                                            gpui::size(px(iw), px(sh + 0.65)),
+                                        ),
+                                        rgb(hex),
+                                    ));
+                                }
+
+                                // Crisp black frame around color bar
+                                let black = rgb(0x000000);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(px(bx), px(by)), gpui::size(px(bw), px(bdr))),
+                                    black,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(bx), px(by + bh - bdr)),
+                                        gpui::size(px(bw), px(bdr)),
+                                    ),
+                                    black,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(px(bx), px(by)), gpui::size(px(bdr), px(bh))),
+                                    black,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(bx + bw - bdr), px(by)),
+                                        gpui::size(px(bdr), px(bh)),
+                                    ),
+                                    black,
+                                ));
+
+                                // Crisp solid white (+) inside upper warm region (~12% down from top)
+                                let cx_bar = bx + bw * 0.5;
+                                let sym_w = (iw * 0.72).clamp(8.0, 18.0);
+                                let arm_t = (iw * 0.22).clamp(2.4, 4.6);
+                                let stroke_pad = 0.85f32;
+                                let plus_cy = iy + ih * 0.125;
+                                let sym_outline = rgb(0x262626);
+                                let sym_white = rgb(0xffffff);
+
+                                // (+) outline then crisp white cross
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(
+                                            px(cx_bar - sym_w * 0.5 - stroke_pad),
+                                            px(plus_cy - arm_t * 0.5 - stroke_pad),
+                                        ),
+                                        gpui::size(
+                                            px(sym_w + 2.0 * stroke_pad),
+                                            px(arm_t + 2.0 * stroke_pad),
+                                        ),
+                                    ),
+                                    sym_outline,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(
+                                            px(cx_bar - arm_t * 0.5 - stroke_pad),
+                                            px(plus_cy - sym_w * 0.5 - stroke_pad),
+                                        ),
+                                        gpui::size(
+                                            px(arm_t + 2.0 * stroke_pad),
+                                            px(sym_w + 2.0 * stroke_pad),
+                                        ),
+                                    ),
+                                    sym_outline,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_bar - sym_w * 0.5), px(plus_cy - arm_t * 0.5)),
+                                        gpui::size(px(sym_w), px(arm_t)),
+                                    ),
+                                    sym_white,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_bar - arm_t * 0.5), px(plus_cy - sym_w * 0.5)),
+                                        gpui::size(px(arm_t), px(sym_w)),
+                                    ),
+                                    sym_white,
+                                ));
+
+                                // Crisp solid white (−) inside lower cool region (~88% down from top)
+                                let minus_cy = iy + ih * 0.875;
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(
+                                            px(cx_bar - sym_w * 0.5 - stroke_pad),
+                                            px(minus_cy - arm_t * 0.5 - stroke_pad),
+                                        ),
+                                        gpui::size(
+                                            px(sym_w + 2.0 * stroke_pad),
+                                            px(arm_t + 2.0 * stroke_pad),
+                                        ),
+                                    ),
+                                    sym_outline,
+                                ));
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(px(cx_bar - sym_w * 0.5), px(minus_cy - arm_t * 0.5)),
+                                        gpui::size(px(sym_w), px(arm_t)),
+                                    ),
+                                    sym_white,
+                                ));
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                // Right column: single-line arrow + regular-weight black AI labels aligned with (+) and (−)
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .relative()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(gpui::relative(0.125))
+                                .mt(px(-arrow_h * 0.5))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px((3.0 * sc).round()))
+                                .whitespace_nowrap()
+                                .child(paint_arrow(upper_down, arrow_w, arrow_h))
+                                .child(
+                                    div()
+                                        .text_size(px(label_sz))
+                                        .line_height(px(label_sz * 1.05))
+                                        .font_weight(gpui::FontWeight::NORMAL)
+                                        .text_color(rgb(0x000000))
+                                        .child(upper_txt),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(gpui::relative(0.875))
+                                .mt(px(-arrow_h * 0.5))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px((3.0 * sc).round()))
+                                .whitespace_nowrap()
+                                .child(paint_arrow(lower_down, arrow_w, arrow_h))
+                                .child(
+                                    div()
+                                        .text_size(px(label_sz))
+                                        .line_height(px(label_sz * 1.05))
+                                        .font_weight(gpui::FontWeight::NORMAL)
+                                        .text_color(rgb(0x000000))
+                                        .child(lower_txt),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 /// Publication-grade nice-interval axis tick set (`1, 2, 2.5, 5 × 10^k`) for 2D rulers,
@@ -7903,5 +8908,25 @@ mod tests {
             true,
         );
         assert!(img_min.is_some());
+    }
+
+    #[test]
+    fn independent_2d_hv_stretch_projects_and_inverts_coordinates_exactly() {
+        let bounds = Bounds::new(point(px(40.0), px(20.0)), gpui::size(px(800.0), px(400.0)));
+        let zoom_xy = [3.0f32, 1.5f32];
+        let pan = [0.25f32, 0.10f32];
+        let (rx, ry, rw, rh) = compute_2d_image_rect(bounds, 2.0, false, zoom_xy, pan);
+        assert!((rw - 2400.0).abs() < 1e-3);
+        assert!((rh - 600.0).abs() < 1e-3);
+        assert!((rx - (40.0 - 0.25 * 2400.0)).abs() < 1e-3);
+        assert!((ry - (20.0 - 0.10 * 600.0)).abs() < 1e-3);
+
+        // Screen -> UV roundtrip must invert stretched coordinates exactly
+        let test_pt = point(px(440.0), px(220.0)); // exact center of viewport
+        let (u, v) = screen_to_2d_uv(bounds, test_pt, 2.0, false, zoom_xy, pan).unwrap();
+        let expected_u = 0.25 + 0.5 / 3.0;
+        let expected_v = 0.10 + 0.5 / 1.5;
+        assert!((u - expected_u).abs() < 1e-4, "u={u} vs {expected_u}");
+        assert!((v - expected_v).abs() < 1e-4, "v={v} vs {expected_v}");
     }
 }

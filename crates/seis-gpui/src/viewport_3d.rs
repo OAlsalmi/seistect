@@ -1392,6 +1392,7 @@ impl SeisWorkstation {
         let (lo, hi) = self.primary_mapper.effective_range();
         let lut = self.primary_mapper.build_lut_256();
         let preset_short = match self.primary_mapper.preset {
+            ColormapPreset::ArStandard => "AR Std",
             ColormapPreset::PetrelRwb => "Petrel",
             ColormapPreset::SeismicRwb => "RWB",
             ColormapPreset::SeismicBwr => "BWR",
@@ -2884,6 +2885,7 @@ impl SeisWorkstation {
 
         let mut list = div().flex().flex_col().gap(px(4.));
         let all_presets = [
+            ColormapPreset::ArStandard,
             ColormapPreset::PetrelRwb,
             ColormapPreset::SeismicRwb,
             ColormapPreset::SeismicBwr,
@@ -3110,13 +3112,19 @@ impl SeisWorkstation {
                                         this.primary_mapper.reverse = !this.primary_mapper.reverse;
                                         this.dirty_luts = true;
                                         this.dirty_section_2d = true;
+                                        this.section_2d_dirty_axes = [true, true, true];
                                         this.dirty_random_img = true;
+                                        this.invalidate_all_tab_2d_caches();
                                         this.dirty_frame = true;
                                     }
                                     cx.notify();
                                 }),
                             )
-                            .child("Reverse"),
+                            .child(if active_reverse {
+                                "Polarity: SEG Norm"
+                            } else {
+                                "Polarity: SEG Rev"
+                            }),
                     )
                     .child(
                         div()
