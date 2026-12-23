@@ -291,6 +291,12 @@ pub struct Horizon3D {
     /// Per-trace 1-based index into `termination_labels` (`0` = no named feature).
     #[serde(default)]
     pub termination_ref_ids: CowVec<u16>,
+    /// Optional on-disk `.f32` file backing `z_grid` when this hidden horizon is paged out of RAM.
+    #[serde(skip)]
+    pub backing_z_path: Option<std::path::PathBuf>,
+    /// Cached finite pick count retained while `z_grid` is paged out on disk.
+    #[serde(skip)]
+    pub cached_pick_count: Option<usize>,
 }
 
 impl Horizon3D {
@@ -313,7 +319,99 @@ impl Horizon3D {
             termination_grid: CowVec::new(),
             termination_labels: Vec::new(),
             termination_ref_ids: CowVec::new(),
+            backing_z_path: None,
+            cached_pick_count: None,
         }
+    }
+
+    /// Returns `true` when this horizon's dense `z_grid` has been paged out to `backing_z_path`.
+    #[inline]
+    pub fn is_paged_out(&self) -> bool {
+        self.backing_z_path.is_some()
+            && self.z_grid.is_empty()
+            && self.n_il.saturating_mul(self.n_xl) > 0
+    }
+
+    /// Release the derived `draped_attr` cache whenever the horizon is not using `AmplitudeDraped`.
+    /// Returns approximate bytes freed.
+    pub fn drop_unused_draped_attr(&mut self) -> usize {
+        if self.effective_color_mode() != HorizonColorMode::AmplitudeDraped
+            && !self.draped_attr.is_empty()
+        {
+            let freed = self.draped_attr.len() * std::mem::size_of::<f32>();
+            self.draped_attr.clear();
+            freed
+        } else {
+            0
+        }
+    }
+
+    /// Page out this hidden horizon's dense `z_grid` (and derived/diagnostic arrays) to a little-endian
+    /// `.f32` file on disk, keeping only lightweight metadata in RAM. Returns approximate bytes freed.
+    pub fn evict_to_disk(&mut self, path: std::path::PathBuf) -> std::io::Result<usize> {
+        let expected = self.n_il.saturating_mul(self.n_xl);
+        if expected == 0 || self.is_paged_out() {
+            return Ok(0);
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Write atomically via sibling temp file + rename
+        let tmp = path.with_extension(format!("f32.{}.tmp", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            let mut buf = Vec::with_capacity(self.z_grid.len() * 4);
+            for &v in self.z_grid.as_slice() {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            f.write_all(&buf)?;
+            f.flush()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        self.cached_pick_count = Some(self.z_grid.iter().filter(|v| v.is_finite()).count());
+        let freed = self.z_grid.len() * 4
+            + self.draped_attr.len() * 4
+            + self.confidence_grid.len() * 4
+            + self.provenance_grid.len()
+            + self.termination_grid.len()
+            + self.termination_ref_ids.len() * 2;
+        self.z_grid.clear();
+        self.draped_attr.clear();
+        self.confidence_grid.clear();
+        self.provenance_grid.clear();
+        self.termination_grid.clear();
+        self.termination_ref_ids.clear();
+        self.backing_z_path = Some(path);
+        Ok(freed)
+    }
+
+    /// Reload a paged-out horizon's `z_grid` from `backing_z_path` back into RAM.
+    /// Returns `Ok(true)` if data was reloaded from disk, `Ok(false)` if already resident.
+    pub fn ensure_resident(&mut self) -> std::io::Result<bool> {
+        if !self.is_paged_out() {
+            return Ok(false);
+        }
+        let Some(ref path) = self.backing_z_path else {
+            return Ok(false);
+        };
+        let bytes = std::fs::read(path)?;
+        let expected = self.n_il.saturating_mul(self.n_xl);
+        let mut vals = Vec::with_capacity(expected);
+        for chunk in bytes.chunks_exact(4).take(expected) {
+            vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        if vals.len() < expected {
+            vals.resize(expected, f32::NAN);
+        }
+        self.z_grid = vals.into();
+        self.cached_pick_count = None;
+        Ok(true)
     }
 
     /// Ensure per-cell metadata grids (`confidence_grid`, `provenance_grid`, `termination_grid`,
@@ -422,7 +520,13 @@ impl Horizon3D {
     }
 
     pub fn clear(&mut self) {
-        self.z_grid.fill(f32::NAN);
+        if self.is_paged_out() {
+            self.z_grid = CowVec::from_elem(f32::NAN, self.n_il.saturating_mul(self.n_xl));
+            self.backing_z_path = None;
+            self.cached_pick_count = None;
+        } else {
+            self.z_grid.fill(f32::NAN);
+        }
         self.draped_attr.clear();
         self.seeds.clear();
     }
@@ -432,7 +536,14 @@ impl Horizon3D {
     /// ungridded manual seed clicks).
     pub fn is_gridded_surface(&self) -> bool {
         let total = self.n_il.saturating_mul(self.n_xl);
-        if total < 4 || self.z_grid.len() < total {
+        if total < 4 {
+            return false;
+        }
+        if self.is_paged_out() {
+            let cnt = self.cached_pick_count.unwrap_or(0);
+            return cnt >= 4 && (self.seeds.is_empty() || cnt > self.seeds.len());
+        }
+        if self.z_grid.len() < total {
             return false;
         }
         let has_prov = self.provenance_grid.len() == total;
@@ -477,16 +588,24 @@ impl Horizon3D {
 
     #[inline]
     pub fn get(&self, il: usize, xl: usize) -> Option<f32> {
-        let v = self.z_grid[il * self.n_xl + xl];
+        let v = *self.z_grid.get(il * self.n_xl + xl)?;
         v.is_finite().then_some(v)
     }
 
     #[inline]
     pub fn set(&mut self, il: usize, xl: usize, z_idx: f32) {
-        self.z_grid[il * self.n_xl + xl] = z_idx;
+        if self.is_paged_out() {
+            let _ = self.ensure_resident();
+        }
+        if let Some(cell) = self.z_grid.as_mut_slice().get_mut(il * self.n_xl + xl) {
+            *cell = z_idx;
+        }
     }
 
     pub fn pick_count(&self) -> usize {
+        if self.is_paged_out() {
+            return self.cached_pick_count.unwrap_or(0);
+        }
         self.z_grid.iter().filter(|v| v.is_finite()).count()
     }
 
@@ -627,6 +746,8 @@ impl Horizon3D {
             termination_grid: self.termination_grid.clone(),
             termination_labels: self.termination_labels.clone(),
             termination_ref_ids: self.termination_ref_ids.clone(),
+            backing_z_path: None,
+            cached_pick_count: self.cached_pick_count,
         }
     }
 
@@ -712,7 +833,7 @@ impl<'a> GeobodyOccupancyGrid<'a> {
         let mut grid = vec![0u16; n_il * n_xl * n_z];
         for (bi, gb) in bodies.iter().enumerate() {
             let tag = (bi + 1).min(u16::MAX as usize) as u16;
-            for &[vi_u, vx_u, vz_u] in &gb.voxels {
+            for [vi_u, vx_u, vz_u] in &gb.voxels {
                 let vi = vi_u as usize;
                 let vx = vx_u as usize;
                 let vz = vz_u as usize;

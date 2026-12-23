@@ -293,6 +293,26 @@ pub struct SavedHorizonMeta {
     pub surface_kind: seis_interp::SurfaceKind,
     #[serde(default)]
     pub age_rank: Option<i32>,
+    #[serde(default)]
+    pub pick_count: Option<usize>,
+}
+
+/// Compact geobody metadata written to `interp/geobodies.json`; RLE voxels live in binary `interp/geobodies/*.rle`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedGeobodyMeta {
+    pub id: usize,
+    pub name: String,
+    pub color: [f32; 4],
+    pub visible: bool,
+    pub voxels_rle_rel_path: String,
+    pub bbox_min: [usize; 3],
+    pub bbox_max: [usize; 3],
+    pub centroid_grid: [f32; 3],
+    pub peak_value: f32,
+    pub mean_value: f32,
+    pub snr: f32,
+    pub gross_rock_volume_m3: f64,
+    pub provenance: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,13 +388,26 @@ pub struct AutosaveSnapshot {
     pub synthesis: GeologicalSynthesis,
 }
 
+/// Minimum horizon cell count (64K cells = 256 KB) before a hidden horizon is lazy-loaded / paged to disk.
+pub const HORIZON_LAZY_PAGE_MIN_CELLS: usize = 65_536;
+
 /// Save horizons with binary little-endian `.f32` grids inside `interp/horizons/`.
 pub fn save_horizons_binary(ws: &ProjectWorkspace, horizons: &[Horizon3D]) -> Result<(), String> {
     let mut metas = Vec::with_capacity(horizons.len());
     for (idx, h) in horizons.iter().enumerate() {
         let rel = format!("interp/horizons/h_{idx:03}_{}.f32", sanitize_slug(&h.name));
         let abs = ws.resolve_rel_path(&rel)?;
-        write_f32_slice_atomic(&abs, &h.z_grid).map_err(|e| e.to_string())?;
+        if h.is_paged_out() {
+            if let Some(ref backing) = h.backing_z_path
+                && backing != &abs
+                && backing.is_file()
+            {
+                let bytes = fs::read(backing).map_err(|e| e.to_string())?;
+                seis_io::write_bytes_atomic(&abs, &bytes).map_err(|e| e.to_string())?;
+            }
+        } else {
+            write_f32_slice_atomic(&abs, &h.z_grid).map_err(|e| e.to_string())?;
+        }
         metas.push(SavedHorizonMeta {
             name: h.name.clone(),
             color: h.color,
@@ -386,12 +419,15 @@ pub fn save_horizons_binary(ws: &ProjectWorkspace, horizons: &[Horizon3D]) -> Re
             z_grid_rel_path: rel,
             surface_kind: h.surface_kind,
             age_rank: h.age_rank,
+            pick_count: Some(h.pick_count()),
         });
     }
     write_json_atomic(&ws.interp_dir().join("horizons.json"), &metas).map_err(|e| e.to_string())
 }
 
 /// Load horizons and their binary `.f32` grids from `interp/horizons.json`.
+/// Large hidden horizons (`!visible` and `>= HORIZON_LAZY_PAGE_MIN_CELLS`) stay paged on disk
+/// until toggled visible or needed by an operator, cutting startup RAM dramatically.
 pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, String> {
     let meta_path = ws.interp_dir().join("horizons.json");
     if !meta_path.is_file() {
@@ -400,13 +436,22 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
     let txt = fs::read_to_string(&meta_path).map_err(|e| e.to_string())?;
     let metas: Vec<SavedHorizonMeta> = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(metas.len());
-    for m in metas {
+    for (idx, m) in metas.into_iter().enumerate() {
         let abs = ws.resolve_rel_path(&m.z_grid_rel_path)?;
         let expected = m.n_il.saturating_mul(m.n_xl);
-        let mut z_grid = read_f32_vec(&abs).unwrap_or_else(|_| vec![f32::NAN; expected]);
-        if z_grid.len() != expected {
-            z_grid.resize(expected, f32::NAN);
-        }
+        let lazy_page = !m.visible
+            && idx > 0
+            && expected >= HORIZON_LAZY_PAGE_MIN_CELLS
+            && abs.is_file();
+        let (z_grid, cached_pick_count) = if lazy_page {
+            (seis_core::CowVec::new(), m.pick_count)
+        } else {
+            let mut z = read_f32_vec(&abs).unwrap_or_else(|_| vec![f32::NAN; expected]);
+            if z.len() != expected {
+                z.resize(expected, f32::NAN);
+            }
+            (z.into(), None)
+        };
         out.push(Horizon3D {
             name: m.name,
             color: m.color,
@@ -420,7 +465,7 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             draped_attr: seis_core::CowVec::new(),
             n_il: m.n_il,
             n_xl: m.n_xl,
-            z_grid: z_grid.into(),
+            z_grid,
             seeds: m.seeds,
             surface_kind: m.surface_kind,
             age_rank: m.age_rank,
@@ -429,9 +474,75 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             termination_grid: seis_core::CowVec::new(),
             termination_labels: Vec::new(),
             termination_ref_ids: seis_core::CowVec::new(),
+            backing_z_path: abs.is_file().then_some(abs),
+            cached_pick_count,
         });
     }
     Ok(out)
+}
+
+/// Save geobodies with compact binary RLE voxel files inside `interp/geobodies/*.rle`.
+pub fn save_geobodies_binary(ws: &ProjectWorkspace, geobodies: &[Geobody3D]) -> Result<(), String> {
+    let mut metas = Vec::with_capacity(geobodies.len());
+    for (idx, gb) in geobodies.iter().enumerate() {
+        let rel = format!("interp/geobodies/gb_{idx:03}_{}.rle", sanitize_slug(&gb.name));
+        let abs = ws.resolve_rel_path(&rel)?;
+        let bytes = gb.voxels.to_le_bytes();
+        seis_io::write_bytes_atomic(&abs, &bytes).map_err(|e| e.to_string())?;
+        metas.push(SavedGeobodyMeta {
+            id: gb.id,
+            name: gb.name.clone(),
+            color: gb.color,
+            visible: gb.visible,
+            voxels_rle_rel_path: rel,
+            bbox_min: gb.bbox_min,
+            bbox_max: gb.bbox_max,
+            centroid_grid: gb.centroid_grid,
+            peak_value: gb.peak_value,
+            mean_value: gb.mean_value,
+            snr: gb.snr,
+            gross_rock_volume_m3: gb.gross_rock_volume_m3,
+            provenance: gb.provenance.clone(),
+        });
+    }
+    write_json_atomic(&ws.interp_dir().join("geobodies.json"), &metas).map_err(|e| e.to_string())
+}
+
+/// Load geobodies from `interp/geobodies.json` (binary `.rle` v2 format with automatic fallback to legacy JSON).
+pub fn load_geobodies_binary(ws: &ProjectWorkspace) -> Vec<Geobody3D> {
+    let path = ws.interp_dir().join("geobodies.json");
+    let Ok(txt) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    if let Ok(metas) = serde_json::from_str::<Vec<SavedGeobodyMeta>>(&txt) {
+        return metas
+            .into_iter()
+            .map(|m| {
+                let voxels = ws
+                    .resolve_rel_path(&m.voxels_rle_rel_path)
+                    .ok()
+                    .and_then(|abs| fs::read(abs).ok())
+                    .and_then(|bytes| seis_core::VoxelRuns::from_le_bytes(&bytes).ok())
+                    .unwrap_or_default();
+                Geobody3D {
+                    id: m.id,
+                    name: m.name,
+                    color: m.color,
+                    visible: m.visible,
+                    voxels,
+                    bbox_min: m.bbox_min,
+                    bbox_max: m.bbox_max,
+                    centroid_grid: m.centroid_grid,
+                    peak_value: m.peak_value,
+                    mean_value: m.mean_value,
+                    snr: m.snr,
+                    gross_rock_volume_m3: m.gross_rock_volume_m3,
+                    provenance: m.provenance,
+                }
+            })
+            .collect();
+    }
+    serde_json::from_str::<Vec<Geobody3D>>(&txt).unwrap_or_default()
 }
 
 pub fn save_geology_memory(
@@ -1075,11 +1186,7 @@ impl SeisWorkstation {
         .map_err(|e| e.to_string())?;
         write_json_atomic(&self.project.interp_dir().join("wells.json"), &self.wells)
             .map_err(|e| e.to_string())?;
-        write_json_atomic(
-            &self.project.interp_dir().join("geobodies.json"),
-            &self.geobodies,
-        )
-        .map_err(|e| e.to_string())?;
+        save_geobodies_binary(&self.project, &self.geobodies)?;
         write_json_atomic(
             &self.project.interp_dir().join("hypotheses.json"),
             &self.hypotheses,
@@ -1300,8 +1407,7 @@ impl SeisWorkstation {
         let polygons: Vec<Polygon3D> =
             read_json_or_default(&ws.interp_dir().join("polygons.json"));
         let wells: Vec<WellBore> = read_json_or_default(&ws.interp_dir().join("wells.json"));
-        let geobodies: Vec<Geobody3D> =
-            read_json_or_default(&ws.interp_dir().join("geobodies.json"));
+        let geobodies: Vec<Geobody3D> = load_geobodies_binary(&ws);
         let hypotheses: Vec<GeologicalHypothesis> =
             read_json_or_default(&ws.interp_dir().join("hypotheses.json"));
         let structures: Vec<GeologicalStructure> =
@@ -1584,6 +1690,7 @@ impl SeisWorkstation {
 
         self.normalize_all_window_vis();
         self.apply_tab_to_runtime(self.active_viz_tab);
+        self.sync_horizon_residency();
         self.dirty_geom = true;
         self.dirty_interp = true;
         self.dirty_luts = true;
@@ -2295,6 +2402,92 @@ mod tests {
         assert!(parsed.volumes.is_empty());
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn binary_rle_geobody_and_lazy_hidden_horizon_paging_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seistect_rle_paging_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let ws = ProjectWorkspace::create_at(tmp.join("MemOpt_Study"), None).expect("create");
+
+        // 1. Binary RLE geobody persistence (10x+ smaller than raw voxels, zero voxels in JSON)
+        let mut raw_vox = Vec::new();
+        for il in 5..15u32 {
+            for xl in 10..20u32 {
+                for z in 20..80u32 {
+                    raw_vox.push([il, xl, z]);
+                }
+            }
+        }
+        let gb = Geobody3D {
+            id: 1,
+            name: "Salt Dome".into(),
+            color: [0.2, 0.8, 0.95, 0.9],
+            visible: true,
+            voxels: raw_vox.into(),
+            bbox_min: [5, 10, 20],
+            bbox_max: [14, 19, 79],
+            centroid_grid: [9.5, 14.5, 49.5],
+            peak_value: 4.5,
+            mean_value: 2.8,
+            snr: 6.2,
+            gross_rock_volume_m3: 5_000_000.0,
+            provenance: "test".into(),
+        };
+        assert_eq!(gb.voxels.len(), 6_000);
+        assert_eq!(gb.voxels.run_count(), 100);
+        save_geobodies_binary(&ws, &[gb.clone()]).unwrap();
+        let reloaded_gb = load_geobodies_binary(&ws);
+        assert_eq!(reloaded_gb.len(), 1);
+        assert_eq!(reloaded_gb[0].voxels.len(), 6_000);
+        assert_eq!(reloaded_gb[0].voxels.run_count(), 100);
+        assert_eq!(reloaded_gb[0].voxels, gb.voxels);
+
+        // 2. Large hidden horizon stays paged on disk on open, then reloads cleanly on demand
+        let mut h_vis = Horizon3D::new("Top Vis", 256, 256, [1.0, 0.7, 0.2, 1.0]);
+        h_vis.visible = true;
+        h_vis.set(10, 20, 42.5);
+        h_vis.draped_attr = vec![1.0_f32; 256 * 256].into();
+        assert!(h_vis.drop_unused_draped_attr() > 0);
+        assert!(h_vis.draped_attr.is_empty());
+
+        let mut h_hid = Horizon3D::new("Deep Hidden", 256, 256, [0.3, 0.6, 1.0, 1.0]);
+        h_hid.visible = false;
+        h_hid.set(12, 34, 88.25);
+        h_hid.set(12, 35, 88.50);
+        h_hid.set(13, 34, 88.75);
+        h_hid.set(13, 35, 89.00);
+
+        save_horizons_binary(&ws, &[h_vis, h_hid]).unwrap();
+        let mut loaded = load_horizons_binary(&ws).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(!loaded[0].is_paged_out());
+        assert_eq!(loaded[0].get(10, 20), Some(42.5));
+
+        // Hidden large horizon is paged out at load time (0 bytes of z_grid in RAM!)
+        assert!(loaded[1].is_paged_out());
+        assert!(loaded[1].z_grid.is_empty());
+        assert_eq!(loaded[1].pick_count(), 4);
+        assert!(loaded[1].is_gridded_surface());
+
+        // Demand reload brings back exact values
+        assert!(loaded[1].ensure_resident().unwrap());
+        assert!(!loaded[1].is_paged_out());
+        assert_eq!(loaded[1].get(12, 34), Some(88.25));
+        assert_eq!(loaded[1].get(13, 35), Some(89.00));
+
+        // Evicting back to disk frees z_grid and preserves pick_count
+        let page_path = ws.horizons_dir().join("page_test.f32");
+        let freed = loaded[1].evict_to_disk(page_path).unwrap();
+        assert!(freed >= 256 * 256 * 4);
+        assert!(loaded[1].is_paged_out());
+        assert_eq!(loaded[1].pick_count(), 4);
+
+        drop(ws);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

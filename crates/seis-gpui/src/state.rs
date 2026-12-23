@@ -3962,6 +3962,7 @@ impl SeisWorkstation {
         if hi >= self.horizons.len() {
             return;
         }
+        let _ = self.horizons[hi].ensure_resident();
         let next = self.horizons[hi].effective_color_mode().cycle_next();
         self.horizons[hi].color_mode = next;
         self.horizons[hi].color_by_depth = next == seis_interp::HorizonColorMode::DepthSpectrum;
@@ -3977,11 +3978,69 @@ impl SeisWorkstation {
             ) {
                 self.horizons[hi].draped_attr = map.values.into();
             }
+        } else {
+            self.horizons[hi].drop_unused_draped_attr();
         }
         let hname = self.horizons[hi].name.clone();
         self.dirty_interp = true;
         self.mark_frame_dirty();
         self.status_msg = format!("Horizon '{hname}' shading -> {}", next.label());
+    }
+
+    /// Ensure every horizon's `z_grid` is resident in RAM (called before multi-horizon operators,
+    /// exports, or agent commands that inspect hidden surfaces).
+    pub fn ensure_all_horizons_resident(&mut self) {
+        for h in &mut self.horizons {
+            let _ = h.ensure_resident();
+        }
+    }
+
+    /// Keep active/visible horizons resident in RAM, drop unused `draped_attr` buffers, and page
+    /// large hidden horizons (`visible == false` across all tabs) out to `interp/horizons/*.f32`.
+    pub fn sync_horizon_residency(&mut self) {
+        let can_page = !self.project.is_unassigned();
+        let n_hor = self.horizons.len();
+        let mut needed = vec![false; n_hor];
+        if self.active_horizon < n_hor {
+            needed[self.active_horizon] = true;
+        }
+        for (i, h) in self.horizons.iter().enumerate() {
+            if h.visible {
+                needed[i] = true;
+            }
+        }
+        for tab in &self.viz_tabs {
+            for (i, &vis) in tab.vis.horizons.iter().enumerate() {
+                if vis && i < n_hor {
+                    needed[i] = true;
+                }
+            }
+            if let Some(hi) = tab.map_horizon_idx
+                && hi < n_hor
+                && matches!(tab.kind, VizWindowKind::Map2D)
+            {
+                needed[hi] = true;
+            }
+        }
+
+        for (i, h) in self.horizons.iter_mut().enumerate() {
+            h.drop_unused_draped_attr();
+            if needed[i] {
+                let _ = h.ensure_resident();
+            } else if can_page
+                && !h.is_paged_out()
+                && h.n_il.saturating_mul(h.n_xl)
+                    >= crate::project_io::HORIZON_LAZY_PAGE_MIN_CELLS
+            {
+                let page_path = h.backing_z_path.clone().unwrap_or_else(|| {
+                    self.project.horizons_dir().join(format!(
+                        "page_h_{i:03}_{}.f32",
+                        seis_io::sanitize_slug(&h.name)
+                    ))
+                });
+                let _ = h.evict_to_disk(page_path);
+            }
+        }
     }
 
     /// Debounced horizon retrack for interactive parameter sliders (e.g., Fault Stop Strictness)
@@ -5203,11 +5262,8 @@ impl SeisWorkstation {
                     gb.centroid_grid[k] =
                         (gb.centroid_grid[k] * strides[k] as f32).min(lim[k] as f32);
                 }
-                for v in &mut gb.voxels {
-                    v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
-                    v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
-                    v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
-                }
+                gb.voxels
+                    .lift_strided(strides, [lim[0] as u32, lim[1] as u32, lim[2] as u32]);
             }
             for h in &mut scan.hypotheses {
                 for k in 0..3 {
@@ -5288,6 +5344,7 @@ impl SeisWorkstation {
         self.active_polygon = self.active_polygon.min(self.polygons.len().saturating_sub(1));
         self.map_attr_cache_key = None;
         self.normalize_all_window_vis();
+        self.sync_horizon_residency();
         self.dirty_interp = true;
         self.dirty_section_2d = true;
         self.section_2d_dirty_axes = [true, true, true];

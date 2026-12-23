@@ -5047,11 +5047,8 @@ impl<'a> DomainViewMut<'a> {
                             (st.roi_max[k] * strides[k] + strides[k].saturating_sub(1)).min(lim[k]);
                         st.focus_grid[k] = (st.focus_grid[k] * strides[k]).min(lim[k]);
                     }
-                    for v in &mut gb.voxels {
-                        v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
-                        v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
-                        v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
-                    }
+                    gb.voxels
+                        .lift_strided(strides, [lim[0] as u32, lim[1] as u32, lim[2] as u32]);
                 };
 
                 let before = self.snapshot();

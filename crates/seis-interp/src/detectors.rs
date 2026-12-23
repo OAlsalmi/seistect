@@ -2686,7 +2686,7 @@ pub fn detect_channels(
             }
         });
     for gb in inputs.exclude_geobodies {
-        for &[gi, gx, gz] in &gb.voxels {
+        for [gi, gx, gz] in &gb.voxels {
             let (gi, gx, gz) = (gi as usize, gx as usize, gz as usize);
             if gi < n_il && gx < n_xl && gz < n_z {
                 masked[idx3(gi, gx, gz)] = true;

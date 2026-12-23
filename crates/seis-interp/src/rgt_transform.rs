@@ -543,7 +543,7 @@ pub fn transform_geobody_rgt(
 
     // Group voxels by (il, xl) trace column
     let mut cols: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for &[vi, vx, vz] in &gb.voxels {
+    for [vi, vx, vz] in &gb.voxels {
         let il = (vi as usize).min(n_il - 1);
         let xl = (vx as usize).min(n_xl - 1);
         let z = (vz as usize).min(n_z - 1);
@@ -923,7 +923,7 @@ mod tests {
                 peak_value: 1.0,
                 mean_value: 1.0,
                 snr: 4.0,
-                voxels: seis_core::CowVec::new(),
+                voxels: seis_core::VoxelRuns::new(),
                 provenance: "test".into(),
             };
             for il in 8..=12 {
@@ -942,7 +942,7 @@ mod tests {
             assert!(!gb_orig.voxels.is_empty());
             // Check every column in gb_orig is vertically contiguous (zero interior holes!)
             let mut by_col: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-            for &[vi, vx, vz] in &gb_orig.voxels {
+            for [vi, vx, vz] in &gb_orig.voxels {
                 by_col.entry((vi, vx)).or_default().push(vz);
             }
             for ((il, xl), mut zs) in by_col {

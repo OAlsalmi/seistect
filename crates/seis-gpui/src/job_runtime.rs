@@ -24,10 +24,15 @@ use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
 impl SeisWorkstation {
     /// Assemble an immutable, worker-safe snapshot of all workspace volumes & interpretation objects.
+    /// Any hidden horizon currently paged out on disk is hydrated only in the worker's temporary clone.
     pub fn workspace_read_view(&self) -> WorkspaceReadView {
+        let mut horizons = self.horizons.clone();
+        for h in &mut horizons {
+            let _ = h.ensure_resident();
+        }
         WorkspaceReadView::from_registry_and_interp(
             &self.volumes,
-            self.horizons.clone(),
+            horizons,
             self.faults.clone(),
             self.polygons.clone(),
             self.wells.clone(),

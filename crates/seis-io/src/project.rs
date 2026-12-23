@@ -247,6 +247,7 @@ impl ProjectWorkspace {
             self.volumes_dir(),
             self.interp_dir(),
             self.horizons_dir(),
+            self.geobodies_dir(),
             self.wells_dir(),
             self.agent_dir(),
             self.probes_dir(),
@@ -320,6 +321,10 @@ impl ProjectWorkspace {
 
     pub fn horizons_dir(&self) -> PathBuf {
         self.interp_dir().join("horizons")
+    }
+
+    pub fn geobodies_dir(&self) -> PathBuf {
+        self.interp_dir().join("geobodies")
     }
 
     pub fn wells_dir(&self) -> PathBuf {

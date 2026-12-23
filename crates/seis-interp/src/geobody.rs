@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use seis_core::{CowVec, SliceAxis, SurvInfo, VolumeBrick, ZDomain};
+use seis_core::{SliceAxis, SurvInfo, VolumeBrick, VoxelRuns, ZDomain};
 use serde::{Deserialize, Serialize};
 
 /// 3D connected-component voxel geobody (channel, bright spot, gas chimney, salt body)
@@ -11,8 +11,8 @@ pub struct Geobody3D {
     pub name: String,
     pub color: [f32; 4],
     pub visible: bool,
-    /// Discrete voxel coordinates `[il, xl, z]` (Copy-on-Write shared across Undo snapshots).
-    pub voxels: CowVec<[u32; 3]>,
+    /// RLE-compressed, Copy-on-Write discrete voxel coordinates `[il, xl, z]`.
+    pub voxels: VoxelRuns,
     pub bbox_min: [usize; 3],
     pub bbox_max: [usize; 3],
     pub centroid_grid: [f32; 3],
@@ -30,6 +30,8 @@ impl Geobody3D {
 
     /// Return `(u, v)` slice-plane cell coordinates where this 3D geobody intersects a 2D slice
     /// (`Inline` -> `(xl, z)`, `Crossline` -> `(il, z)`, `ZSlice` -> `(il, xl)`), within `±half_thickness`.
+    ///
+    /// Operates directly on RLE vertical runs for O(runs) Z-slice checks and minimal allocations.
     pub fn slice_footprint_cells(
         &self,
         axis: SliceAxis,
@@ -37,14 +39,31 @@ impl Geobody3D {
         half_thickness: usize,
     ) -> Vec<[usize; 2]> {
         let mut cells: Vec<[usize; 2]> = Vec::new();
-        for &[il, xl, z] in &self.voxels {
-            let (coord, u, v) = match axis {
-                SliceAxis::Inline => (il as usize, xl as usize, z as usize),
-                SliceAxis::Crossline => (xl as usize, il as usize, z as usize),
-                SliceAxis::ZSlice => (z as usize, il as usize, xl as usize),
-            };
-            if coord.abs_diff(slice_idx) <= half_thickness {
-                cells.push([u, v]);
+        for r in self.voxels.runs() {
+            match axis {
+                SliceAxis::Inline => {
+                    if (r.il as usize).abs_diff(slice_idx) <= half_thickness {
+                        let u = r.xl as usize;
+                        for z in r.z_start..r.z_end() {
+                            cells.push([u, z as usize]);
+                        }
+                    }
+                }
+                SliceAxis::Crossline => {
+                    if (r.xl as usize).abs_diff(slice_idx) <= half_thickness {
+                        let u = r.il as usize;
+                        for z in r.z_start..r.z_end() {
+                            cells.push([u, z as usize]);
+                        }
+                    }
+                }
+                SliceAxis::ZSlice => {
+                    let z_lo = slice_idx.saturating_sub(half_thickness) as u32;
+                    let z_hi = slice_idx.saturating_add(half_thickness) as u32;
+                    if r.z_start <= z_hi && r.z_end() > z_lo {
+                        cells.push([r.il as usize, r.xl as usize]);
+                    }
+                }
             }
         }
         cells.sort_unstable();

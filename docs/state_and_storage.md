@@ -13,10 +13,10 @@ Active session state lives on the main UI thread inside `SeisWorkstation` (`crat
 - **UI & Viewports:** Open 2D/3D tabs, split panes, camera pose, colormaps, display parameters, and the bounded `WorkspaceUndoStack`.
 - **AI Agent State:** Chat history, persistent geological memory, and provenance log.
 
-### Copy-on-Write (CoW) 5-Step Undo
-- Heavy interpretation arrays (`Horizon3D::z_grid`, `draped_attr`, `confidence_grid`, `provenance_grid`, `termination_grid`, `termination_ref_ids`, and `Geobody3D::voxels`) are backed by **`CowVec<T>`** (`Arc<Vec<T>>` in `crates/seis-core/src/cow_vec.rs`).
-- Taking an Undo checkpoint (`WorkspaceUndoStack`, capped at **`DEFAULT_MAX_UNDO_STEPS = 5`** in `crates/seis-agent/src/undo.rs`) clones only atomic reference pointers in **O(1)** time with **0 bytes copied**.
-- Only the specific buffer actually mutated detaches via `Arc::make_mut`, leaving all unchanged horizons, geobodies, and metadata grids shared across both Undo snapshots and read-only background worker views.
+### Live-RAM Bounds: CoW 5-Step Undo, RLE Geobodies & Cold-Paged Horizons
+- **Copy-on-Write (CoW) 5-Step Undo:** Heavy arrays (`Horizon3D::z_grid`, `draped_attr`, `confidence_grid`, `provenance_grid`, `termination_grid`, `termination_ref_ids`) are backed by **`CowVec<T>`** (`Arc<Vec<T>>` in `crates/seis-core/src/cow_vec.rs`), and `WorkspaceUndoStack` is capped at **`DEFAULT_MAX_UNDO_STEPS = 5`** (`crates/seis-agent/src/undo.rs`). Checkpoints share all unchanged buffers in **O(1)** with **0 bytes copied**.
+- **RLE-Compressed Geobodies (`VoxelRuns`):** `Geobody3D::voxels` stores sorted, merged vertical Z-runs `[il, xl, z_start, z_len]` inside `CowVec<VoxelRun>` (`crates/seis-core/src/voxel_runs.rs`) and persists to compact binary `interp/geobodies/*.rle` (with automatic fallback for legacy JSON), shrinking solid salt/channel geobodies by **10×–60×** in RAM and on disk.
+- **Cold-Paged Hidden Horizons & Derived Cache Eviction:** Large hidden horizons (`visible == false` across all tabs, `>= 65,536` cells) stay lazy-loaded on project open and evict their dense `.f32` grids back to `interp/horizons/*.f32` via `sync_horizon_residency()`, reloading on demand in `< 5 ms`. Derived `draped_attr` buffers are automatically dropped whenever a horizon is not in `AmplitudeDraped` shading mode.
 
 ---
 
@@ -42,12 +42,13 @@ my_survey.seistect/
 ├── volumes/
 │   └── *.sbrk                # Immutable bricked seismic & attribute cubes (with 3 LODs)
 ├── interp/
-│   ├── horizons.json         # Horizon metadata & seeds
-│   ├── horizons/*.f32        # Binary little-endian elevation grids
+│   ├── horizons.json         # Horizon metadata, seeds & cached pick counts
+│   ├── horizons/*.f32        # Binary little-endian elevation grids (lazy-loaded when hidden)
+│   ├── geobodies.json        # Geobody metadata (no inline voxels)
+│   ├── geobodies/*.rle       # Compact binary SGB1 vertical RLE voxel spans
 │   ├── faults.json
 │   ├── wells.json
 │   ├── polygons.json
-│   ├── geobodies.json
 │   ├── structures.json
 │   ├── hypotheses.json
 │   ├── synthesis.json

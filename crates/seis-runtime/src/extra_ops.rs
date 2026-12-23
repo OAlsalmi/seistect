@@ -561,11 +561,8 @@ pub(crate) fn lift_geobody_to_full(gb: &mut Geobody3D, strides: [usize; 3], full
         gb.bbox_max[k] = (gb.bbox_max[k] * strides[k] + strides[k].saturating_sub(1)).min(lim[k]);
         gb.centroid_grid[k] = (gb.centroid_grid[k] * strides[k] as f32).min(lim[k] as f32);
     }
-    for v in &mut gb.voxels {
-        v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
-        v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
-        v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
-    }
+    gb.voxels
+        .lift_strided(strides, [lim[0] as u32, lim[1] as u32, lim[2] as u32]);
 }
 
 fn lift_polygon_to_full(poly: &mut Polygon3D, strides: [usize; 3], full: &SurvInfo) {

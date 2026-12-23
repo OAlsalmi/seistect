@@ -582,7 +582,7 @@ pub fn render_section_probe_annotated_png_with_polarity(
             SliceAxis::Crossline => (pitch[0] as u32, pitch[2] as u32, pitch[1] / 2),
             SliceAxis::ZSlice => (pitch[1] as u32, pitch[0] as u32, pitch[2] / 2),
         };
-        for &[vi, vx, vz] in &gb.voxels {
+        for [vi, vx, vz] in &gb.voxels {
             let hit = match axis {
                 SliceAxis::Inline => (vi as usize).abs_diff(index) <= axis_tol,
                 SliceAxis::Crossline => (vx as usize).abs_diff(index) <= axis_tol,

@@ -946,6 +946,7 @@ impl SeisWorkstation {
                 }
 
                 if interp_changed {
+                    self.sync_horizon_residency();
                     self.dirty_interp = true;
                     self.dirty_frame = true;
                 } else if frame_changed {
@@ -1029,6 +1030,7 @@ impl SeisWorkstation {
                 VizWindowKind::Crossplot => {}
             }
         }
+        self.sync_horizon_residency();
     }
 
     /// Focus tab `idx`, keeping 2-Up split left/right slots stable without unexpected pane swapping.

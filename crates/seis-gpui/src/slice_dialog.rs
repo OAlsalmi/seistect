@@ -135,7 +135,7 @@ impl SeisWorkstation {
                 };
                 let mut vals = vec![0.0f32; w * h];
                 if let Some(gb) = self.geobodies.get(*geobody_idx) {
-                    for &[il_u, xl_u, z_u] in &gb.voxels {
+                    for [il_u, xl_u, z_u] in &gb.voxels {
                         let il = il_u as usize;
                         let xl = xl_u as usize;
                         let z = z_u as usize;

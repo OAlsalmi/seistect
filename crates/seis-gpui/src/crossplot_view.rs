@@ -874,11 +874,10 @@ impl SeisWorkstation {
                     gb.centroid_grid[k] =
                         (gb.centroid_grid[k] * recon.strides[k] as f32).min(lim[k] as f32);
                 }
-                for v in &mut gb.voxels {
-                    v[0] = ((v[0] as usize * recon.strides[0]).min(lim[0])) as u32;
-                    v[1] = ((v[1] as usize * recon.strides[1]).min(lim[1])) as u32;
-                    v[2] = ((v[2] as usize * recon.strides[2]).min(lim[2])) as u32;
-                }
+                gb.voxels.lift_strided(
+                    recon.strides,
+                    [lim[0] as u32, lim[1] as u32, lim[2] as u32],
+                );
             }
         }
         let n = bodies.len();

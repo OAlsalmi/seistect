@@ -1859,11 +1859,10 @@ impl SeisWorkstation {
                                             .min(lim[k]);
                                     st.focus_grid[k] = (st.focus_grid[k] * strides[k]).min(lim[k]);
                                 }
-                                for v in &mut gb.voxels {
-                                    v[0] = ((v[0] as usize * strides[0]).min(lim[0])) as u32;
-                                    v[1] = ((v[1] as usize * strides[1]).min(lim[1])) as u32;
-                                    v[2] = ((v[2] as usize * strides[2]).min(lim[2])) as u32;
-                                }
+                                gb.voxels.lift_strided(
+                                    strides,
+                                    [lim[0] as u32, lim[1] as u32, lim[2] as u32],
+                                );
                             };
 
                         if want_salt {
@@ -3777,6 +3776,7 @@ impl SeisWorkstation {
                         .find(|h| h.name.eq_ignore_ascii_case(hn))
                 {
                     h.visible = vis;
+                    self.sync_horizon_residency();
                 }
                 if let (Some(fnm), Some(vis)) = (fault_name.as_deref(), fault_visible)
                     && let Some(f) = self
@@ -4596,6 +4596,7 @@ impl SeisWorkstation {
 
     /// Single helper assembling the borrowed [`DomainViewMut`] over live workstation state.
     pub fn domain_view_mut(&mut self) -> DomainViewMut<'_> {
+        self.ensure_all_horizons_resident();
         DomainViewMut {
             volumes: &mut self.volumes,
             engine: &mut self.engine,

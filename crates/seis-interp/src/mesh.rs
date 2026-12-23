@@ -285,9 +285,16 @@ fn geobody_mesh_key(survey_fp: u64, body: &Geobody3D) -> u64 {
     }
     let len = body.voxels.len();
     fnv_u64(&mut h, len as u64);
-    let step = (len / 128).max(1);
-    for &[i, x, z] in body.voxels.iter().step_by(step) {
-        fnv_u64(&mut h, ((i as u64) << 40) ^ ((x as u64) << 20) ^ (z as u64));
+    let runs = body.voxels.runs();
+    let step = (runs.len() / 128).max(1);
+    for r in runs.iter().step_by(step) {
+        fnv_u64(
+            &mut h,
+            ((r.il as u64) << 44)
+                ^ ((r.xl as u64) << 24)
+                ^ ((r.z_start as u64) << 12)
+                ^ (r.z_len as u64),
+        );
     }
     h
 }
@@ -2040,13 +2047,13 @@ fn append_geobody_geometry(
     let mut max_xl = 0u32;
     let mut min_z = u32::MAX;
     let mut max_z = 0u32;
-    for &[il, xl, z] in &body.voxels {
-        min_il = min_il.min(il);
-        max_il = max_il.max(il);
-        min_xl = min_xl.min(xl);
-        max_xl = max_xl.max(xl);
-        min_z = min_z.min(z);
-        max_z = max_z.max(z);
+    for r in body.voxels.runs() {
+        min_il = min_il.min(r.il);
+        max_il = max_il.max(r.il);
+        min_xl = min_xl.min(r.xl);
+        max_xl = max_xl.max(r.xl);
+        min_z = min_z.min(r.z_start);
+        max_z = max_z.max(r.z_end().saturating_sub(1));
     }
 
     let span_il = (max_il - min_il) as usize + 1;
@@ -2070,7 +2077,7 @@ fn append_geobody_geometry(
 
     let mut field = vec![0.0f32; nx * ny * nz];
     let inv_cell_vol = 1.0 / (step * step * step) as f32;
-    for &[il, xl, z] in &body.voxels {
+    for [il, xl, z] in &body.voxels {
         let gx = (il - min_il) as usize / step + 2;
         let gy = (xl - min_xl) as usize / step + 2;
         let gz = (z - min_z) as usize / step + 2;
