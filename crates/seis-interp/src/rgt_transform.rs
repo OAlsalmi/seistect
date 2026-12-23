@@ -461,7 +461,7 @@ pub fn transform_horizon_rgt(
     }
     out.seeds = new_seeds;
     if let Some(ag) = amp_grid {
-        out.draped_attr = ag;
+        out.draped_attr = ag.into();
     }
 
     let mean_shift = if cnt > 0 {
@@ -671,7 +671,7 @@ pub fn transform_geobody_rgt(
         out.centroid_grid = [(ci / n) as f32, (cx / n) as f32, (cz / n) as f32];
         out.bbox_min = bmin;
         out.bbox_max = bmax;
-        out.voxels = new_voxels;
+        out.voxels = new_voxels.into();
     }
 
     (
@@ -923,7 +923,7 @@ mod tests {
                 peak_value: 1.0,
                 mean_value: 1.0,
                 snr: 4.0,
-                voxels: Vec::new(),
+                voxels: seis_core::CowVec::new(),
                 provenance: "test".into(),
             };
             for il in 8..=12 {

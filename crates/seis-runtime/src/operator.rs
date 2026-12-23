@@ -375,7 +375,7 @@ impl Operator for RegistryGridOperator {
         let mut horizon = resolve_horizon(req, ws)?.clone();
 
         let scope = ctx.scope(0.0, 1.0, format!("Running {}", desc.name));
-        let in_grid = Grid2D::from_vec(horizon.n_il, horizon.n_xl, horizon.z_grid.clone());
+        let in_grid = Grid2D::from_vec(horizon.n_il, horizon.n_xl, horizon.z_grid.to_vec());
         let mut out_grid = Grid2D::empty_nan(horizon.n_il, horizon.n_xl);
 
         let respect_faults = resolved.get_bool("respect_faults", true);
@@ -476,7 +476,7 @@ impl Operator for RegistryGridOperator {
                 "elapsed_ms": elapsed_ms,
             });
         } else {
-            horizon.z_grid = out_grid.values;
+            horizon.z_grid = out_grid.values.into();
             let pick_count = horizon.pick_count();
             delta.upsert_horizons.push(horizon);
             delta.provenance_summary = format!(
@@ -572,7 +572,7 @@ impl Operator for RegistryGlobalPluginOperator {
             resolve_horizon(req, ws)
                 .ok()
                 .filter(|h| h.n_il == ws.survey.n_il() && h.n_xl == ws.survey.n_xl() && h.pick_count() > 0)
-                .map(|h| Grid2D::from_vec(h.n_il, h.n_xl, h.z_grid.clone()))
+                .map(|h| Grid2D::from_vec(h.n_il, h.n_xl, h.z_grid.to_vec()))
         } else {
             None
         };

@@ -34,4 +34,4 @@ pub use probes::{
 pub use report::{
     GeologicalReportInput, GeologicalReportOutput, ReportImage, generate_geological_report,
 };
-pub use undo::{WorkspaceSnapshot, WorkspaceTransaction, WorkspaceUndoStack};
+pub use undo::{DEFAULT_MAX_UNDO_STEPS, WorkspaceSnapshot, WorkspaceTransaction, WorkspaceUndoStack};

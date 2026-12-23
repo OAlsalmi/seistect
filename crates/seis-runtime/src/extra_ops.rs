@@ -702,8 +702,8 @@ pub(crate) fn lift_horizon_to_full(src: Horizon3D, strides: [usize; 3], full: &S
                 }
             }
         }
-        dst.termination_grid = thin_term;
-        dst.termination_ref_ids = thin_ref;
+        dst.termination_grid = thin_term.into();
+        dst.termination_ref_ids = thin_ref.into();
     }
     dst
 }

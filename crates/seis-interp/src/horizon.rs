@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 use rayon::prelude::*;
-use seis_core::{SurvInfo, VolumeBrick};
+use seis_core::{CowVec, SurvInfo, VolumeBrick};
 use serde::{Deserialize, Serialize};
 
 use crate::polygon::Polygon3D;
@@ -265,10 +265,10 @@ pub struct Horizon3D {
     pub color_mode: HorizonColorMode,
     /// Optional per-trace attribute values (`n_il * n_xl`) draped onto the horizon (e.g. seismic amplitude).
     #[serde(default)]
-    pub draped_attr: Vec<f32>,
+    pub draped_attr: CowVec<f32>,
     pub n_il: usize,
     pub n_xl: usize,
-    pub z_grid: Vec<f32>,
+    pub z_grid: CowVec<f32>,
     pub seeds: Vec<SeedPoint>,
     /// Stratigraphic surface role (`Conformable`, `ErosionalUnconformity`, `OnlapBase`, etc.).
     #[serde(default)]
@@ -278,19 +278,19 @@ pub struct Horizon3D {
     pub age_rank: Option<i32>,
     /// Per-trace tracking correlation confidence in `[-1, 1]` (`NaN` when unpicked/unscored).
     #[serde(default)]
-    pub confidence_grid: Vec<f32>,
+    pub confidence_grid: CowVec<f32>,
     /// Per-trace pick provenance (`Seed`, `Tracked`, `HealedDropout`, `Gridded`, ...).
     #[serde(default)]
-    pub provenance_grid: Vec<PickProvenance>,
+    pub provenance_grid: CowVec<PickProvenance>,
     /// Per-trace classified termination reason for unpicked boundary cells.
     #[serde(default)]
-    pub termination_grid: Vec<TerminationKind>,
+    pub termination_grid: CowVec<TerminationKind>,
     /// Lookup table of fault/unconformity/body names referenced by `termination_ref_ids` (1-based).
     #[serde(default)]
     pub termination_labels: Vec<String>,
     /// Per-trace 1-based index into `termination_labels` (`0` = no named feature).
     #[serde(default)]
-    pub termination_ref_ids: Vec<u16>,
+    pub termination_ref_ids: CowVec<u16>,
 }
 
 impl Horizon3D {
@@ -301,18 +301,18 @@ impl Horizon3D {
             visible: true,
             color_by_depth: true,
             color_mode: HorizonColorMode::DepthSpectrum,
-            draped_attr: Vec::new(),
+            draped_attr: CowVec::new(),
             n_il,
             n_xl,
-            z_grid: vec![f32::NAN; n_il * n_xl],
+            z_grid: CowVec::from_elem(f32::NAN, n_il * n_xl),
             seeds: Vec::new(),
             surface_kind: SurfaceKind::Conformable,
             age_rank: None,
-            confidence_grid: Vec::new(),
-            provenance_grid: Vec::new(),
-            termination_grid: Vec::new(),
+            confidence_grid: CowVec::new(),
+            provenance_grid: CowVec::new(),
+            termination_grid: CowVec::new(),
             termination_labels: Vec::new(),
-            termination_ref_ids: Vec::new(),
+            termination_ref_ids: CowVec::new(),
         }
     }
 
@@ -321,16 +321,16 @@ impl Horizon3D {
     pub fn ensure_metadata_grids(&mut self) {
         let len = self.n_il.saturating_mul(self.n_xl);
         if self.confidence_grid.len() != len {
-            self.confidence_grid = vec![f32::NAN; len];
+            self.confidence_grid = CowVec::from_elem(f32::NAN, len);
         }
         if self.provenance_grid.len() != len {
-            self.provenance_grid = vec![PickProvenance::Unpicked; len];
+            self.provenance_grid = CowVec::from_elem(PickProvenance::Unpicked, len);
         }
         if self.termination_grid.len() != len {
-            self.termination_grid = vec![TerminationKind::None; len];
+            self.termination_grid = CowVec::from_elem(TerminationKind::None, len);
         }
         if self.termination_ref_ids.len() != len {
-            self.termination_ref_ids = vec![0u16; len];
+            self.termination_ref_ids = CowVec::from_elem(0u16, len);
         }
     }
 
@@ -418,7 +418,7 @@ impl Horizon3D {
                     }
                 }
             });
-        self.draped_attr = vals;
+        self.draped_attr = vals.into();
     }
 
     pub fn clear(&mut self) {
@@ -618,7 +618,7 @@ impl Horizon3D {
             draped_attr: self.draped_attr.clone(),
             n_il,
             n_xl,
-            z_grid: grid,
+            z_grid: grid.into(),
             seeds: self.seeds.clone(),
             surface_kind: self.surface_kind,
             age_rank: self.age_rank,
@@ -893,7 +893,7 @@ impl HorizonTracker {
         if horizon.n_il != n_il || horizon.n_xl != n_xl {
             horizon.n_il = n_il;
             horizon.n_xl = n_xl;
-            horizon.z_grid = vec![f32::NAN; n_il * n_xl];
+            horizon.z_grid = CowVec::from_elem(f32::NAN, n_il * n_xl);
             horizon.confidence_grid.clear();
             horizon.provenance_grid.clear();
             horizon.termination_grid.clear();
@@ -1482,7 +1482,7 @@ impl HorizonTracker {
         if horizon.n_il != n_il || horizon.n_xl != n_xl {
             horizon.n_il = n_il;
             horizon.n_xl = n_xl;
-            horizon.z_grid = vec![f32::NAN; n_il * n_xl];
+            horizon.z_grid = CowVec::from_elem(f32::NAN, n_il * n_xl);
         }
 
         let mut pinned = vec![false; n_il * n_xl];
@@ -1681,7 +1681,7 @@ impl HorizonTracker {
             }
         }
 
-        horizon.z_grid = z_cur;
+        horizon.z_grid = z_cur.into();
         horizon.refresh_draped_amplitude(brick);
         horizon.pick_count()
     }
@@ -1740,7 +1740,7 @@ impl HorizonTracker {
         if horizon.n_il != n_il || horizon.n_xl != n_xl {
             horizon.n_il = n_il;
             horizon.n_xl = n_xl;
-            horizon.z_grid = vec![f32::NAN; n_il * n_xl];
+            horizon.z_grid = CowVec::from_elem(f32::NAN, n_il * n_xl);
         }
 
         let reg = region.clamped(n_il, n_xl, n_z);

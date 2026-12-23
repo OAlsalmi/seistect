@@ -417,18 +417,18 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             } else {
                 seis_interp::HorizonColorMode::SolidColor
             },
-            draped_attr: Vec::new(),
+            draped_attr: seis_core::CowVec::new(),
             n_il: m.n_il,
             n_xl: m.n_xl,
-            z_grid,
+            z_grid: z_grid.into(),
             seeds: m.seeds,
             surface_kind: m.surface_kind,
             age_rank: m.age_rank,
-            confidence_grid: Vec::new(),
-            provenance_grid: Vec::new(),
-            termination_grid: Vec::new(),
+            confidence_grid: seis_core::CowVec::new(),
+            provenance_grid: seis_core::CowVec::new(),
+            termination_grid: seis_core::CowVec::new(),
             termination_labels: Vec::new(),
-            termination_ref_ids: Vec::new(),
+            termination_ref_ids: seis_core::CowVec::new(),
         });
     }
     Ok(out)

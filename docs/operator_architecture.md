@@ -6,6 +6,8 @@ This document is the authoritative developer reference for adding new seismic, s
 
 ## 1. Architecture Overview
 
+![SeisTect Algorithm Execution Lifecycle](images/algorithm_execution_lifecycle.jpg)
+
 SeisTect separates **algorithm contracts & data-parallel kernels** (`seis-ops`) from **workspace orchestration & scheduling** (`seis-runtime`) so that both the native GPUI desktop workstation (`seistect-gpui`) and autonomous AI/MCP agents (`seistect-mcp`) execute the exact same operators with identical validation, progress reporting, cancellation, Undo safety, and `.sbrk` streaming.
 
 ```mermaid

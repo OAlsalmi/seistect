@@ -1924,7 +1924,7 @@ pub fn detect_salt_diapirs(
                     peak_value: peak,
                     mean_value: (sum_sc / cnt) as f32,
                     snr: ((sum_sc / cnt) as f32 - mean) / std.max(1e-4),
-                    voxels,
+                    voxels: voxels.into(),
                     provenance: "detect_salt_diapirs".into(),
                 };
                 raw_bodies.push((body, flank_ratio, mean_coh, rms_ratio));
@@ -2403,7 +2403,7 @@ pub fn detect_gas_dhi_anomalies_gated(
                     peak_value: peak,
                     mean_value: (sum_m / cnt) as f32,
                     snr,
-                    voxels,
+                    voxels: voxels.into(),
                     provenance: "detect_gas_dhi_anomalies_gated".into(),
                 };
                 cands.push(GasCandidate {
@@ -3131,7 +3131,7 @@ pub fn detect_channels(
             name: gb_name.clone(),
             color: col,
             visible: true,
-            voxels: c.voxels,
+            voxels: c.voxels.into(),
             bbox_min: c.bbox_min,
             bbox_max: c.bbox_max,
             centroid_grid: c.centroid,

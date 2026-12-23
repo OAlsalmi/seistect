@@ -2702,7 +2702,7 @@ mod tests {
         hor.set(0, 0, 6.0);
         hor.set(0, 1, 6.2);
         hor.set(1, 0, 6.3);
-        hor.draped_attr = vec![0.4f32; 16];
+        hor.draped_attr = vec![0.4f32; 16].into();
 
         for mode in [
             HorizonColorMode::DepthSpectrum,
@@ -2801,7 +2801,7 @@ mod tests {
             name: "SaltBody".into(),
             color: [0.3, 0.85, 0.95, 0.9],
             visible: true,
-            voxels,
+            voxels: voxels.into(),
             bbox_min: [8, 8, 8],
             bbox_max: [12, 12, 12],
             centroid_grid: [10.0, 10.0, 10.0],

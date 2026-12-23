@@ -145,7 +145,7 @@ impl SeisWorkstation {
                             && h.n_il == grid.n_il
                             && h.n_xl == grid.n_xl
                         {
-                            h.z_grid = grid.values;
+                            h.z_grid = grid.values.into();
                             self.dirty_interp = true;
                             self.dirty_section_2d = true;
                             self.mark_frame_dirty();

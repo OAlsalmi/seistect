@@ -833,7 +833,7 @@ pub fn seismic_structure_scan(
                         name: String::new(),
                         color: base_color,
                         visible: true,
-                        voxels,
+                        voxels: voxels.into(),
                         bbox_min: bmin,
                         bbox_max: bmax,
                         centroid_grid: [

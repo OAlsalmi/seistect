@@ -1578,7 +1578,7 @@ impl SeisWorkstation {
             synthesis,
             geology_memory: seis_agent::ProjectGeologicalMemory::default(),
             highlight: HighlightState::default(),
-            undo_stack: WorkspaceUndoStack::new(32),
+            undo_stack: WorkspaceUndoStack::new(seis_agent::DEFAULT_MAX_UNDO_STEPS),
             recent_canvas_pins: Vec::new(),
             agent_activity: None,
             last_horizon_oracle: None,
@@ -3975,7 +3975,7 @@ impl SeisWorkstation {
                 seis_interp::HorizonAttrMode::Amplitude,
                 &ctx_dummy,
             ) {
-                self.horizons[hi].draped_attr = map.values;
+                self.horizons[hi].draped_attr = map.values.into();
             }
         }
         let hname = self.horizons[hi].name.clone();

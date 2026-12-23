@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use seis_core::{SliceAxis, SurvInfo, VolumeBrick, ZDomain};
+use seis_core::{CowVec, SliceAxis, SurvInfo, VolumeBrick, ZDomain};
 use serde::{Deserialize, Serialize};
 
 /// 3D connected-component voxel geobody (channel, bright spot, gas chimney, salt body)
@@ -11,8 +11,8 @@ pub struct Geobody3D {
     pub name: String,
     pub color: [f32; 4],
     pub visible: bool,
-    /// Discrete voxel coordinates `[il, xl, z]`.
-    pub voxels: Vec<[u32; 3]>,
+    /// Discrete voxel coordinates `[il, xl, z]` (Copy-on-Write shared across Undo snapshots).
+    pub voxels: CowVec<[u32; 3]>,
     pub bbox_min: [usize; 3],
     pub bbox_max: [usize; 3],
     pub centroid_grid: [f32; 3],
@@ -204,7 +204,7 @@ pub fn extract_geobodies(
                         peak_value: peak,
                         mean_value: mean_val,
                         snr: mean_val / bg_rms,
-                        voxels,
+                        voxels: voxels.into(),
                         provenance: prov_str.clone(),
                     });
                 }

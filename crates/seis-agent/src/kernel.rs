@@ -38,7 +38,7 @@ use crate::probes::{
     render_crossplot_probe_png, render_section_probe_annotated_png,
     render_well_composite_probe_png,
 };
-use crate::undo::{WorkspaceSnapshot, WorkspaceUndoStack};
+use crate::undo::{DEFAULT_MAX_UNDO_STEPS, WorkspaceSnapshot, WorkspaceUndoStack};
 
 pub use seis_ops::SafetyTier;
 
@@ -1140,7 +1140,7 @@ impl WorkspaceKernel {
             structures: vec![st_hor],
             synthesis: GeologicalSynthesis::default(),
             highlight: HighlightState::default(),
-            undo: WorkspaceUndoStack::new(32),
+            undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
             next_seq: 1,
@@ -1174,7 +1174,7 @@ impl WorkspaceKernel {
             structures: Vec::new(),
             synthesis: GeologicalSynthesis::default(),
             highlight: HighlightState::default(),
-            undo: WorkspaceUndoStack::new(32),
+            undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
             next_seq: 1,
@@ -1207,7 +1207,7 @@ impl WorkspaceKernel {
                 structures: loaded.structures,
                 synthesis: loaded.synthesis,
                 highlight: HighlightState::default(),
-                undo: WorkspaceUndoStack::new(32),
+                undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
                 provenance: Vec::new(),
                 geology_memory: ProjectGeologicalMemory::default(),
                 next_seq: 1,
