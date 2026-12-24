@@ -1302,6 +1302,31 @@ fn append_horizon_mesh(
         };
         (d_il, d_xl)
     };
+    // Subtle PaleoScan / OpendTect local curvature cavity AO (ridges gently brightened, troughs & fault
+    // scarps subtly deepened) — strictly tear-guarded so fault cutoffs stay razor-clean.
+    let z_curv_scale = (z_span * 0.035).max(0.35);
+    let local_cavity_ao = |gi: usize, gx: usize, zc: f32| -> f32 {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let ni = gi as isize + di;
+            let nx = gx as isize + dx;
+            if ni >= 0 && ni < g_il as isize && nx >= 0 && nx < g_xl as isize {
+                let zn = smooth_z[ni as usize * g_xl + nx as usize];
+                if zn.is_finite() && (zn - zc).abs() <= tear_lim {
+                    sum += zn;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt < 2 {
+            return 1.0;
+        }
+        let avg_n = sum / cnt as f32;
+        // Smaller z = shallower structural crest -> positive laplacian `(avg_n - zc) > 0`
+        let lap = ((avg_n - zc) / z_curv_scale).clamp(-1.0, 1.0);
+        (1.0 + lap * 0.11).clamp(0.86, 1.07)
+    };
 
     let mut vert_map = vec![u32::MAX; g_il * g_xl];
     let base_v = out.mesh_vertices.len();
@@ -1318,11 +1343,13 @@ fn append_horizon_mesh(
             }
             let z = smooth_z[idx_cell];
             let pos = grid_to_scene(survey, il as f32, xl as f32, z, z_exag);
+            let ao = local_cavity_ao(gi, gx, z);
 
-            let color = match color_mode {
+            let base_color = match color_mode {
                 HorizonColorMode::DepthSpectrum => {
+                    // Petrel / OpendTect classic structural time/depth palette (shallow highs warm -> deep lows indigo)
                     let t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
-                    let c = ColormapPreset::Turbo.sample_rgba(t);
+                    let c = ColormapPreset::PetrelStructure.sample_rgba(t);
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                 }
                 HorizonColorMode::SolidColor => [
@@ -1334,10 +1361,9 @@ fn append_horizon_mesh(
                 HorizonColorMode::AmplitudeDraped => {
                     let v = sub_attr.get(idx_cell).copied().unwrap_or(0.0);
                     if v.is_finite() {
-                        let x = (v / amp_clip.max(1e-5)).clamp(-3.0, 3.0);
-                        let k = 1.75f32;
-                        let t = (0.5 + 0.5 * ((x * k).tanh() / k.tanh())).clamp(0.0, 1.0);
-                        let c = ColormapPreset::PetrelRwb.sample_rgba(t);
+                        // Linear symmetric AR standard amplitude drape matching 2D & 3D seismic sections
+                        let t = (0.5 + 0.5 * (v / amp_clip.max(1e-5))).clamp(0.0, 1.0);
+                        let c = ColormapPreset::ArStandard.sample_rgba(t);
                         [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                     } else {
                         [0.55, 0.58, 0.64, 0.98]
@@ -1360,6 +1386,12 @@ fn append_horizon_mesh(
                     [rgb[0], rgb[1], rgb[2], 0.98]
                 }
             };
+            let color = [
+                (base_color[0] * ao).clamp(0.0, 1.0),
+                (base_color[1] * ao).clamp(0.0, 1.0),
+                (base_color[2] * ao).clamp(0.0, 1.0),
+                base_color[3],
+            ];
 
             vert_map[idx_cell] = out.mesh_vertices.len() as u32;
             out.mesh_vertices.push(InterpMeshVertex {
@@ -1446,11 +1478,14 @@ fn append_horizon_mesh(
         true,
     );
 
-    // Draw sleek small spherical seed pins instead of jagged crosshairs
-    let seed_col = [1.0, 0.96, 0.35, 1.0];
-    for s in &horizon.seeds {
-        let p = grid_to_scene(survey, s.il_idx as f32, s.xl_idx as f32, s.z_idx, z_exag);
-        append_smooth_sphere(p, 0.011, seed_col, out);
+    // Show seed pins only when the horizon has not yet been gridded/tracked into a 3D surface
+    // (avoids cluttering finished smooth horizons with bright yellow spheres).
+    if out.mesh_indices.len() == base_i {
+        let seed_col = [1.0, 0.96, 0.35, 1.0];
+        for s in &horizon.seeds {
+            let p = grid_to_scene(survey, s.il_idx as f32, s.xl_idx as f32, s.z_idx, z_exag);
+            append_smooth_sphere(p, 0.0085, seed_col, out);
+        }
     }
 }
 
@@ -1473,7 +1508,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 
 /// Fault-tear-aware non-shrinking Taubin (lambda / mu) Z fairing on a temporary visual grid.
 /// Eliminates high-frequency crumpled-foil normal jitter without shrinking dome crests or blurring faults!
-fn smooth_horizon_grid_visual(
+pub(crate) fn smooth_horizon_grid_visual(
     raw: &[f32],
     n_il: usize,
     n_xl: usize,
@@ -1757,18 +1792,13 @@ fn append_fault_geometry_with_loft(
         }
     }
 
-    // 3. Subtle 3D control-point nodes (larger only for a lone 1-point pick until point #2 is placed)
+    // 3. Only draw a 3D pin for a lone 1-point stick until pick #2 forms a stick/surface
+    // (keeps finished fault sticks and triangulated surfaces crisp with zero beads/spheres).
     for stick in &fault.sticks {
-        let pin_r = if stick.points.len() == 1 {
-            0.0052
-        } else if is_lofted {
-            0.0030
-        } else {
-            0.0036
-        };
-        for &[il, xl, z] in &stick.points {
+        if stick.points.len() == 1 {
+            let [il, xl, z] = stick.points[0];
             let sp = grid_to_scene(survey, il, xl, z, z_exag);
-            append_smooth_sphere(sp, pin_r, pin_col, out);
+            append_smooth_sphere(sp, 0.0052, pin_col, out);
         }
     }
 }
@@ -2460,9 +2490,10 @@ fn append_polygon_geometry(
         }
     }
 
-    // Sleek small 3D spheres at polygon vertices instead of jagged crosshairs
-    for &p in &pts {
-        append_smooth_sphere(p, 0.0085, line_col, out);
+    // Only draw a 3D pin for a single unlinked first click; multi-vertex polygons render cleanly
+    // as crisp outlines + translucent fill with zero vertex spheres.
+    if n == 1 {
+        append_smooth_sphere(pts[0], 0.0065, line_col, out);
     }
 
     // Concave-safe ear-clipped translucent fill mesh when closed & filled

@@ -1224,7 +1224,9 @@ fn compute_horizon_physical_gradients(
         }
     }
     let max_tear_phys = (max_fault_tear_samples.max(1.0) * survey.z.step.abs()).max(1e-3);
-    let smooth = smooth_contour_grid_tear_safe(&raw_phys, n_il, n_xl, max_tear_phys);
+    // Match 3D's 3-pass non-shrinking fault-tear-preserving Taubin visual fairing so 2D hillshade,
+    // dip, azimuth, and curvature have zero bilinear/quantization square facets while fault scarps stay sharp.
+    let smooth = crate::mesh::smooth_horizon_grid_visual(&raw_phys, n_il, n_xl, max_tear_phys, 3);
     let dx_m = survey.crossline_bin_size.abs().max(1.0);
     let dy_m = survey.inline_bin_size.abs().max(1.0);
 
@@ -1424,7 +1426,7 @@ pub fn compute_horizon_hillshade(
         return vec![1.0f32; n];
     }
 
-    let (dz_dx, dz_dy, _) =
+    let (dz_dx, dz_dy, smooth_phys) =
         compute_horizon_physical_gradients(horizon, survey, cfg.max_fault_tear_samples);
 
     // GMT `grdgradient -Nt`-style robust slope normalization using P90 gradient magnitude so
@@ -1457,28 +1459,62 @@ pub fn compute_horizon_hillshade(
     let l2z = el2.sin();
 
     let k_relief = cfg.relief_strength.clamp(0.0, 1.0);
-    let vert_exag = 1.75 / slope_scale;
-    let flat_illum = (0.80 * lz + 0.20 * l2z).max(0.15);
+    let vert_exag = 1.85 / slope_scale;
+    let flat_illum = (0.78 * lz + 0.22 * l2z).max(0.15);
+    let tear_lim_phys = (cfg.max_fault_tear_samples.max(1.0) * survey.z.step.abs()).max(1e-3);
+    let dx_m = survey.crossline_bin_size.abs().max(1.0);
+    let dy_m = survey.inline_bin_size.abs().max(1.0);
+    let avg_bin = 0.5 * (dx_m + dy_m);
+    let curv_norm = (slope_scale * avg_bin * 0.65).max(1e-4);
 
     let mut shade = vec![f32::NAN; n];
-    for i in 0..n {
-        let (gx, gy) = (dz_dx[i], dz_dy[i]);
-        if !gx.is_finite() || !gy.is_finite() {
-            continue;
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let i = il * n_xl + xl;
+            let (gx, gy) = (dz_dx[i], dz_dy[i]);
+            if !gx.is_finite() || !gy.is_finite() {
+                continue;
+            }
+            // Surface height h = -z (shallower = higher), so upward normal n = normalize(dz/dx, dz/dy, 1)
+            let nx = (gx * vert_exag).clamp(-4.5, 4.5);
+            let ny = (gy * vert_exag).clamp(-4.5, 4.5);
+            let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+            let ndotl1 = ((nx * lx + ny * ly + lz) * inv_len).clamp(0.0, 1.0);
+            let ndotl2 = ((nx * l2x + ny * l2y + l2z) * inv_len).clamp(0.0, 1.0);
+            // Subtle ambient sky occlusion on very steep flanks/scarps (inv_len = cos(slope_angle))
+            let slope_ao = 0.86 + 0.14 * inv_len;
+            let illum = (0.78 * ndotl1 + 0.22 * ndotl2) * slope_ao;
+
+            // Swiss / PaleoScan tear-guarded micro-curvature cavity relief computed on the
+            // Taubin-faired surface (eliminates grid-cell square artifacts completely).
+            let mut cavity = 0.0f32;
+            let zc = smooth_phys[i];
+            if zc.is_finite() {
+                let mut sum = 0.0f32;
+                let mut cnt = 0usize;
+                for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let ni = il as isize + di;
+                    let nx_i = xl as isize + dx;
+                    if ni >= 0 && ni < n_il as isize && nx_i >= 0 && nx_i < n_xl as isize {
+                        let zn = smooth_phys[ni as usize * n_xl + nx_i as usize];
+                        if zn.is_finite() && (zn - zc).abs() <= tear_lim_phys {
+                            sum += zn;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt >= 2 {
+                    let lap_phys = (sum / cnt as f32) - zc;
+                    cavity = (lap_phys / curv_norm).clamp(-1.0, 1.0) * 0.085;
+                }
+            }
+
+            // Smooth nonlinear relief curve centered at 1.0 on flat terrain
+            let delta = (illum - flat_illum) / flat_illum;
+            let factor =
+                (1.0 + k_relief * ((delta * 0.58).clamp(-0.56, 0.28) + cavity)).clamp(0.40, 1.30);
+            shade[i] = factor;
         }
-        // Surface height h = -z (shallower = higher), so upward normal n = normalize(dz/dx, dz/dy, 1)
-        let nx = (gx * vert_exag).clamp(-4.5, 4.5);
-        let ny = (gy * vert_exag).clamp(-4.5, 4.5);
-        let inv_len = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
-        let ndotl1 = ((nx * lx + ny * ly + lz) * inv_len).clamp(0.0, 1.0);
-        let ndotl2 = ((nx * l2x + ny * l2y + l2z) * inv_len).clamp(0.0, 1.0);
-        // Subtle ambient sky occlusion on very steep flanks/scarps (inv_len = cos(slope_angle))
-        let slope_ao = 0.88 + 0.12 * inv_len;
-        let illum = (0.80 * ndotl1 + 0.20 * ndotl2) * slope_ao;
-        // Smooth nonlinear relief curve centered at 1.0 on flat terrain
-        let delta = (illum - flat_illum) / flat_illum;
-        let factor = (1.0 + k_relief * (delta * 0.56).clamp(-0.56, 0.28)).clamp(0.42, 1.28);
-        shade[i] = factor;
     }
     shade
 }
@@ -1755,7 +1791,6 @@ pub fn render_surface_map_crop_rgba(
     } else {
         0.0
     };
-    let opaque_bg = opts.bg_rgba[3] == 255;
 
     let mut rgba = vec![0u8; out_w * out_h * 4];
     rgba.par_chunks_mut(out_w * 4)
@@ -1768,28 +1803,8 @@ pub fn render_surface_map_crop_rgba(
                     sample_bicubic_guarded(&map.values, n_il, n_xl, fi, fx, tear_lim);
                 let off = px * 4;
                 if !raw_v.is_finite() {
-                    if opaque_bg {
-                        // Subtle architectural blueprint drafting grid on ungridded NaN regions
-                        let major_x = px % 64 == 0;
-                        let major_y = py % 64 == 0;
-                        let minor_x = px % 16 == 0;
-                        let minor_y = py % 16 == 0;
-                        let lift: u8 = if major_x || major_y {
-                            9
-                        } else if minor_x && minor_y {
-                            11
-                        } else if minor_x || minor_y {
-                            4
-                        } else {
-                            0
-                        };
-                        row_bytes[off] = opts.bg_rgba[0].saturating_add(lift);
-                        row_bytes[off + 1] = opts.bg_rgba[1].saturating_add(lift + (lift >> 2));
-                        row_bytes[off + 2] = opts.bg_rgba[2].saturating_add(lift + (lift >> 1));
-                        row_bytes[off + 3] = 255;
-                    } else {
-                        row_bytes[off..off + 4].copy_from_slice(&opts.bg_rgba);
-                    }
+                    // Clean solid dark-slate canvas on ungridded NaN regions (no square drafting pattern)
+                    row_bytes[off..off + 4].copy_from_slice(&opts.bg_rgba);
                     continue;
                 }
 

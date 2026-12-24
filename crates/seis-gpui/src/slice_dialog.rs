@@ -360,7 +360,10 @@ impl SeisWorkstation {
                 ColormapPreset::Spectrum => ColormapPreset::Turbo,
                 ColormapPreset::Turbo => ColormapPreset::Terrain,
                 ColormapPreset::Terrain => ColormapPreset::Roma,
-                ColormapPreset::Roma => ColormapPreset::ArStandard,
+                ColormapPreset::Roma => ColormapPreset::PetrelStructure,
+                ColormapPreset::PetrelStructure => ColormapPreset::OpendTect,
+                ColormapPreset::OpendTect => ColormapPreset::Batlow,
+                ColormapPreset::Batlow => ColormapPreset::ArStandard,
             };
             self.dirty_extra_slices = true;
             self.dirty_frame = true;

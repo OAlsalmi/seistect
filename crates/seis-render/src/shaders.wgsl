@@ -930,44 +930,63 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
 
     let half_key = normalize(key_dir + view_dir);
     let ndh = max(dot(n, half_key), 0.0);
-    let spec_broad = pow(ndh, 22.0) * 0.09;
-    let spec_crisp = pow(ndh, 88.0) * 0.18;
+    // Matte-satin OpendTect / Petrel geological surface finish (eliminates harsh plastic glare
+    // while keeping anticlinal ridges & fault throws sculpted in 3D).
+    let is_horizon_surf = in.color.a >= 0.85 && in.color.a < 0.995;
+    let spec_broad = pow(ndh, 18.0) * select(0.09, 0.065, is_horizon_surf);
+    let spec_crisp = pow(ndh, 64.0) * select(0.16, 0.075, is_horizon_surf);
 
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndv, 3.2) * 0.15;
-    let rim_tint = mix(albedo, vec3<f32>(0.85, 0.92, 1.0), 0.55);
+    let fresnel = pow(1.0 - ndv, 3.4) * select(0.14, 0.09, is_horizon_surf);
+    let rim_tint = mix(albedo, vec3<f32>(0.85, 0.92, 1.0), 0.50);
 
-    let key_tint = vec3<f32>(1.04, 0.99, 0.93);
-    let fill_tint = vec3<f32>(0.68, 0.82, 1.05);
-    let lit = albedo * (ambient + key_tint * (0.86 * diff_key) + fill_tint * (diff_fill + diff_back));
-    let spec_col = mix(albedo, vec3<f32>(1.0), 0.80) * (spec_broad + spec_crisp);
+    let key_tint = vec3<f32>(1.03, 0.99, 0.94);
+    let fill_tint = vec3<f32>(0.70, 0.83, 1.04);
+    let lit = albedo * (ambient + key_tint * (0.88 * diff_key) + fill_tint * (diff_fill + diff_back));
+    let spec_col = mix(albedo, vec3<f32>(1.0), 0.75) * (spec_broad + spec_crisp);
     var rgb = lit + spec_col + rim_tint * fresnel;
 
-    // Anti-aliased physically-snapped topographic elevation contours on 3D horizon surfaces
-    let is_horizon_surf = in.color.a >= 0.85 && in.color.a < 0.995;
+    // Anti-aliased Petrel / OpendTect topographic elevation contours + whisper-fine surface gridlines
     if (u_cam.contour_params.x > 0.5 && is_horizon_surf) {
-        let horiz_w = smoothstep(0.16, 0.48, abs(n.y));
+        let horiz_w = smoothstep(0.14, 0.44, abs(n.y));
         let spacing = max(u_cam.contour_params.y, 0.001);
         let z_steps = (u_cam.contour_params.w - in.world_pos.y) / spacing;
 
         let fw_minor = max(fwidth(z_steps), 1e-4);
         let d_minor = abs(fract(z_steps - 0.5) - 0.5) / fw_minor;
-        let minor_aa_fade = 1.0 - smoothstep(0.32, 0.58, fw_minor);
-        let minor_line = (1.0 - smoothstep(0.60, 1.45, d_minor)) * 0.72 * minor_aa_fade;
+        let minor_aa_fade = 1.0 - smoothstep(0.30, 0.56, fw_minor);
+        let minor_line = (1.0 - smoothstep(0.50, 1.30, d_minor)) * 0.62 * minor_aa_fade;
 
         let v_major = z_steps * 0.2;
         let fw_major = max(fwidth(v_major), 1e-4);
         let d_major = abs(fract(v_major - 0.5) - 0.5) / fw_major;
-        let major_aa_fade = 1.0 - smoothstep(0.38, 0.65, fw_major);
-        let major_line = (1.0 - smoothstep(1.10, 2.05, d_major)) * major_aa_fade;
+        let major_aa_fade = 1.0 - smoothstep(0.36, 0.64, fw_major);
+        let major_core = (1.0 - smoothstep(0.95, 1.85, d_major)) * major_aa_fade;
+        let major_halo = (1.0 - smoothstep(1.85, 2.95, d_major)) * 0.28 * major_aa_fade;
 
-        let c_alpha = clamp(max(minor_line, major_line) * horiz_w * u_cam.contour_params.z, 0.0, 0.92);
+        // Subtle OpendTect-style world XZ surface gridlines (delicate 12% hairlines, fades cleanly at distance)
+        let grid_freq = 4.0;
+        let gx = in.world_pos.x * grid_freq;
+        let gz = in.world_pos.z * grid_freq;
+        let fgx = max(fwidth(gx), 1e-4);
+        let fgz = max(fwidth(gz), 1e-4);
+        let lgx = (1.0 - smoothstep(0.45, 1.25, abs(fract(gx - 0.5) - 0.5) / fgx)) * (1.0 - smoothstep(0.28, 0.52, fgx));
+        let lgz = (1.0 - smoothstep(0.45, 1.25, abs(fract(gz - 0.5) - 0.5) / fgz)) * (1.0 - smoothstep(0.28, 0.52, fgz));
+        let grid_alpha = max(lgx, lgz) * 0.13 * horiz_w * u_cam.contour_params.z;
 
-        // Adaptive high-contrast ink: crisp charcoal on light/mid tones, soft silver on dark troughs
+        let c_alpha = clamp(max(minor_line, major_core) * horiz_w * u_cam.contour_params.z, 0.0, 0.94);
+        let h_alpha = clamp(major_halo * horiz_w * u_cam.contour_params.z, 0.0, 0.35);
+
+        // Adaptive high-contrast ink + subtle counter-bevel halo on major index contours
         let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let dark_ink = rgb * 0.05;
-        let light_ink = vec3<f32>(0.78, 0.85, 0.94);
-        let ink_col = mix(light_ink, dark_ink, smoothstep(0.025, 0.11, lum));
+        let dark_ink = rgb * 0.04;
+        let light_ink = vec3<f32>(0.84, 0.90, 0.97);
+        let ink_w = smoothstep(0.022, 0.10, lum);
+        let ink_col = mix(light_ink, dark_ink, ink_w);
+        let halo_col = mix(dark_ink, vec3<f32>(0.92, 0.94, 0.97), ink_w);
+
+        rgb = mix(rgb, ink_col, grid_alpha);
+        rgb = mix(rgb, halo_col, h_alpha);
         rgb = mix(rgb, ink_col, c_alpha);
     }
 

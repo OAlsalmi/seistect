@@ -1750,13 +1750,15 @@ impl SeisWorkstation {
                                         this.focus_viz_tab(tab_idx);
                                         if let Some(tab) = this.viz_tabs.get_mut(tab_idx) {
                                             tab.map_colormap = match tab.map_colormap {
-                                                None => Some(ColormapPreset::Roma),
-                                                Some(ColormapPreset::Roma) => Some(ColormapPreset::Terrain),
+                                                None => Some(ColormapPreset::OpendTect),
+                                                Some(ColormapPreset::OpendTect) => Some(ColormapPreset::Roma),
+                                                Some(ColormapPreset::Roma) => Some(ColormapPreset::Batlow),
+                                                Some(ColormapPreset::Batlow) => Some(ColormapPreset::Terrain),
                                                 Some(ColormapPreset::Terrain) => Some(ColormapPreset::Turbo),
                                                 Some(ColormapPreset::Turbo) => Some(ColormapPreset::Viridis),
                                                 Some(ColormapPreset::Viridis) => Some(ColormapPreset::Spectrum),
-                                                Some(ColormapPreset::Spectrum) => Some(ColormapPreset::SeismicRwb),
-                                                Some(ColormapPreset::SeismicRwb) => Some(ColormapPreset::Grayscale),
+                                                Some(ColormapPreset::Spectrum) => Some(ColormapPreset::ArStandard),
+                                                Some(ColormapPreset::ArStandard) => Some(ColormapPreset::Grayscale),
                                                 Some(_) => None,
                                             };
                                         }
@@ -2067,7 +2069,7 @@ impl SeisWorkstation {
         // curves (Z-Slice), and Marching-Squares elevation contours + labels across ALL 2D Map modes!
         // Map elevation UV polylines & Z-slice Marching-Squares curves are Arc-cached in `tab_caches`
         // so hover/pan/zoom/swipe frames incur zero contour extraction or Vec reallocations.
-        let mut horizon_paths: Vec<(u32, Vec<Option<(f32, f32)>>)> = Vec::new();
+        let mut horizon_paths: Vec<(String, u32, Vec<Option<(f32, f32)>>)> = Vec::new();
         let mut map_z_horizon_curves: Arc<Vec<(u32, Vec<(f32, f32)>)>> = Arc::new(Vec::new());
         let mut cached_map_contours: Arc<crate::state::CachedMapContoursUv> =
             Arc::new(crate::state::CachedMapContoursUv::default());
@@ -2113,7 +2115,7 @@ impl SeisWorkstation {
                         let xl = (xl_f.round().max(0.0) as usize).min(h.n_xl.saturating_sub(1));
                         pts.push(h.get(il, xl).map(|z| (ti as f32 / n_trc_m1, z / n_z_m1)));
                     }
-                    horizon_paths.push((col, pts));
+                    horizon_paths.push((h.name.clone(), col, pts));
                 }
             } else {
             if show_map_elev_contours
@@ -2312,7 +2314,7 @@ impl SeisWorkstation {
                             for xl in 0..h.n_xl {
                                 pts.push(h.get(il, xl).map(|z| (xl as f32 / n_xl_m1, z / n_z_m1)));
                             }
-                            horizon_paths.push((col, pts));
+                            horizon_paths.push((h.name.clone(), col, pts));
                         }
                         SliceAxis::Crossline => {
                             let mut pts = Vec::new();
@@ -2320,7 +2322,7 @@ impl SeisWorkstation {
                             for il in 0..h.n_il {
                                 pts.push(h.get(il, xl).map(|z| (il as f32 / n_il_m1, z / n_z_m1)));
                             }
-                            horizon_paths.push((col, pts));
+                            horizon_paths.push((h.name.clone(), col, pts));
                         }
                         SliceAxis::ZSlice => {}
                     }
@@ -2329,6 +2331,23 @@ impl SeisWorkstation {
             }
         }
         let cached_map_contours_for_labels = Arc::clone(&cached_map_contours);
+        // Collect inline edge tags for visible horizons on vertical 2D seismic sections (Petrel/OpendTect style)
+        let section_horizon_tags: Vec<(String, u32, f32, f32)> = if !is_map && show_overlays {
+            horizon_paths
+                .iter()
+                .filter_map(|(name, col, pts)| {
+                    let anchor = pts
+                        .iter()
+                        .flatten()
+                        .find(|&&(u, _)| (0.03..=0.92).contains(&u))
+                        .copied()
+                        .or_else(|| pts.iter().flatten().next().copied())?;
+                    Some((name.clone(), *col, anchor.0, anchor.1))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Precompute high-visibility 2D fault intersections, picked sticks, control nodes, heave
         // polygons, and name labels — Arc-cached in `tab_caches` so hover/pan/zoom/swipe frames
@@ -2590,18 +2609,11 @@ impl SeisWorkstation {
             }
         }
 
-        // Precompute sliced 2D Geobody footprints (Salt Diapirs, Gas Shows, Chimneys, Channels)
-        // obeying live `HighlightState` spotlighting & dimming so 3D bodies appear crisply in 2D!
-        let mut geobody_2d_cells: Vec<(u32, u8, f32, f32, Vec<(f32, f32)>)> = Vec::new();
+        // Precompute sliced 2D Geobody smooth Marching-Squares footprints (Salt Diapirs, Gas Shows,
+        // Chimneys, Channels) — eliminates blocky/checkerboard voxel squares completely!
+        let mut geobody_2d_contours: Vec<(u32, u8, u8, Vec<Vec<(f32, f32)>>)> = Vec::new();
         if show_overlays && !well_composite && !is_surface_viewer {
             let spotlight = self.highlight.is_spotlight_active();
-            let (u_den, v_den) = match axis {
-                SliceAxis::Inline => (n_xl_m1, n_z_m1),
-                SliceAxis::Crossline => (n_il_m1, n_z_m1),
-                SliceAxis::ZSlice => (n_xl_m1, n_il_m1),
-            };
-            let cell_du = (1.0 / u_den.max(1.0)).max(0.004);
-            let cell_dv = (1.0 / v_den.max(1.0)).max(0.004);
             for (g_i, gb) in self.geobodies.iter().enumerate() {
                 let vis = tab_vis
                     .as_ref()
@@ -2610,8 +2622,10 @@ impl SeisWorkstation {
                 if !vis || gb.voxels.is_empty() {
                     continue;
                 }
-                let cells = gb.slice_footprint_cells(axis, idx, 1);
-                if cells.is_empty() {
+                let loops = extract_geobody_2d_smooth_contours(
+                    gb, axis, idx, n_il_m1, n_xl_m1, n_z_m1,
+                );
+                if loops.is_empty() {
                     continue;
                 }
                 let hl_vis = if spotlight {
@@ -2622,21 +2636,18 @@ impl SeisWorkstation {
                 } else {
                     seis_interp::HighlightVisual::Normal
                 };
-                let (col, alpha_u8) = match hl_vis {
-                    seis_interp::HighlightVisual::Highlighted(_) => (rgba_f32_to_hex(gb.color), 0xb8u8),
-                    seis_interp::HighlightVisual::Dimmed(_) => (rgba_f32_to_hex(gb.color), 0x26u8),
-                    seis_interp::HighlightVisual::Normal => (rgba_f32_to_hex(gb.color), 0x72u8),
+                let (col, fill_a, stroke_a) = match hl_vis {
+                    seis_interp::HighlightVisual::Highlighted(_) => {
+                        (rgba_f32_to_hex(gb.color), 0x5cu8, 0xf2u8)
+                    }
+                    seis_interp::HighlightVisual::Dimmed(_) => {
+                        (rgba_f32_to_hex(gb.color), 0x16u8, 0x54u8)
+                    }
+                    seis_interp::HighlightVisual::Normal => {
+                        (rgba_f32_to_hex(gb.color), 0x3cu8, 0xdcu8)
+                    }
                 };
-                let stride = (cells.len() / 2400).max(1);
-                let mut uvs = Vec::with_capacity(cells.len() / stride + 1);
-                for &[cu, cv] in cells.iter().step_by(stride) {
-                    let (u, v) = match axis {
-                        SliceAxis::ZSlice => (cv as f32 / n_xl_m1, cu as f32 / n_il_m1),
-                        _ => (cu as f32 / u_den, cv as f32 / v_den),
-                    };
-                    uvs.push((u, v));
-                }
-                geobody_2d_cells.push((col, alpha_u8, cell_du, cell_dv, uvs));
+                geobody_2d_contours.push((col, fill_a, stroke_a, loops));
             }
         }
 
@@ -2698,8 +2709,8 @@ impl SeisWorkstation {
                     0x18u8
                 };
                 let col = st.color_hex();
-                // Only paint ROI frame when spotlighted or for non-horizon localized structures
-                if is_hl || !st.kind.eq_ignore_ascii_case("Horizon") {
+                // Only paint ROI highlight box when actively spotlighted/selected (no permanent squares on 2D!)
+                if is_hl {
                     structure_2d_boxes.push((col, is_hl, fill_alpha, bu0, bv0, bu1, bv1));
                 }
                 if self.highlight.show_labels {
@@ -2718,7 +2729,9 @@ impl SeisWorkstation {
 
         // Precompute visible Polygon3D overlays (all polygons projected in plan-view on Map/ZSlice,
         // or vertices near the current Inline/Crossline section).
-        let mut polygon_overlays: Vec<(u32, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
+        let editing_fault_2d = self.interaction_mode == InteractionMode::PickFaultStick;
+        let editing_polygon_2d = self.interaction_mode == InteractionMode::PickPolygon;
+        let mut polygon_overlays: Vec<(u32, bool, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
         if show_overlays && !well_composite && !is_surface_viewer {
             for (p_i, poly) in self.polygons.iter().enumerate() {
                 let vis = tab_vis
@@ -2728,6 +2741,7 @@ impl SeisWorkstation {
                 if !vis || poly.vertices.is_empty() {
                     continue;
                 }
+                let is_active_poly = p_i == self.active_polygon;
                 let col = rgba_f32_to_hex(poly.color);
                 let mut pts = Vec::with_capacity(poly.vertices.len());
                 if axis == SliceAxis::ZSlice {
@@ -2752,7 +2766,14 @@ impl SeisWorkstation {
                     }
                 }
                 if !pts.is_empty() {
-                    polygon_overlays.push((col, poly.closed, poly.filled, pts, poly.name.clone()));
+                    polygon_overlays.push((
+                        col,
+                        poly.closed,
+                        poly.filled,
+                        is_active_poly,
+                        pts,
+                        poly.name.clone(),
+                    ));
                 }
             }
         }
@@ -4314,71 +4335,108 @@ impl SeisWorkstation {
                         let vis_w = (vis_x1 - vis_x0).max(0.0);
                         let vis_h = (vis_y1 - vis_y0).max(0.0);
 
-                        // PaleoScan / Petrel / OpendTect Nice-Interval Coordinate Grid (major + minor + edge ticks)
-                        // Kept whisper-delicate (1px translucent hairlines on seismic sections) so horizontal
-                        // TWT gridlines can never be mistaken for flat spots, unconformities, or subtle reflectors.
+                        // PaleoScan / Petrel / OpendTect Nice-Interval Coordinate Frame & Ticks:
+                        // - On 2D Surface Maps (`is_map`): crisp precision interior border ticks ONLY
+                        //   (no square gridline lattice cutting across the geological surface!).
+                        // - On vertical 2D seismic sections: whisper-delicate hairlines + border ticks.
                         if show_coord_grid && vis_w > 2.0 && vis_h > 2.0 {
-                            let minor_col = if is_map {
-                                rgba(0xe2e8f00d)
-                            } else {
-                                rgba(0x94a3b80c)
-                            };
-                            let major_col = if is_map {
-                                rgba(0xf1f5f922)
-                            } else {
-                                rgba(0x94a3b81d)
-                            };
-                            let tick_col = rgba(0xe2e8f084);
+                            let minor_col = rgba(0x94a3b80c);
+                            let major_col = rgba(0x94a3b81d);
+                            let tick_col = rgba(0xe2e8f094);
 
-                            // Subtle minor coordinate gridlines
-                            for &u in &x_ticks_canvas.minor {
-                                let px_x = ox + u * w;
-                                if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(px(px_x), px(vis_y0)),
-                                            gpui::size(px(1.0), px(vis_h)),
-                                        ),
-                                        minor_col,
-                                    ));
+                            if !is_map {
+                                // Subtle minor coordinate gridlines (seismic sections only)
+                                for &u in &x_ticks_canvas.minor {
+                                    let px_x = ox + u * w;
+                                    if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x), px(vis_y0)),
+                                                gpui::size(px(1.0), px(vis_h)),
+                                            ),
+                                            minor_col,
+                                        ));
+                                    }
+                                }
+                                for &v in &y_ticks_canvas.minor {
+                                    let px_y = oy + v * h;
+                                    if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vis_x0), px(px_y)),
+                                                gpui::size(px(vis_w), px(1.0)),
+                                            ),
+                                            minor_col,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                // Subtle short minor border ticks on 2D surface maps
+                                for &u in &x_ticks_canvas.minor {
+                                    let px_x = ox + u * w;
+                                    if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x - 0.5), px(vis_y0)),
+                                                gpui::size(px(1.0), px(3.0)),
+                                            ),
+                                            rgba(0xe2e8f052),
+                                        ));
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x - 0.5), px(vis_y1 - 3.0)),
+                                                gpui::size(px(1.0), px(3.0)),
+                                            ),
+                                            rgba(0xe2e8f052),
+                                        ));
+                                    }
+                                }
+                                for &v in &y_ticks_canvas.minor {
+                                    let px_y = oy + v * h;
+                                    if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vis_x0), px(px_y - 0.5)),
+                                                gpui::size(px(3.0), px(1.0)),
+                                            ),
+                                            rgba(0xe2e8f052),
+                                        ));
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vis_x1 - 3.0), px(px_y - 0.5)),
+                                                gpui::size(px(3.0), px(1.0)),
+                                            ),
+                                            rgba(0xe2e8f052),
+                                        ));
+                                    }
                                 }
                             }
-                            for &v in &y_ticks_canvas.minor {
-                                let px_y = oy + v * h;
-                                if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(px(vis_x0), px(px_y)),
-                                            gpui::size(px(vis_w), px(1.0)),
-                                        ),
-                                        minor_col,
-                                    ));
-                                }
-                            }
 
-                            // Crisp 1px major gridlines + precision interior border tick marks
+                            // Crisp major border ticks (+ hairlines on seismic sections only)
                             for &(u, _) in &x_ticks_canvas.major {
                                 let px_x = ox + u * w;
                                 if px_x > vis_x0 + 1.0 && px_x < vis_x1 - 1.0 {
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(px(px_x), px(vis_y0)),
-                                            gpui::size(px(1.0), px(vis_h)),
-                                        ),
-                                        major_col,
-                                    ));
+                                    if !is_map {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x), px(vis_y0)),
+                                                gpui::size(px(1.0), px(vis_h)),
+                                            ),
+                                            major_col,
+                                        ));
+                                    }
                                     // Interior top & bottom edge tick notches
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
                                             point(px(px_x - 0.5), px(vis_y0)),
-                                            gpui::size(px(1.2), px(5.0)),
+                                            gpui::size(px(1.2), px(5.5)),
                                         ),
                                         tick_col,
                                     ));
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
-                                            point(px(px_x - 0.5), px(vis_y1 - 5.0)),
-                                            gpui::size(px(1.2), px(5.0)),
+                                            point(px(px_x - 0.5), px(vis_y1 - 5.5)),
+                                            gpui::size(px(1.2), px(5.5)),
                                         ),
                                         tick_col,
                                     ));
@@ -4387,25 +4445,27 @@ impl SeisWorkstation {
                             for &(v, _) in &y_ticks_canvas.major {
                                 let px_y = oy + v * h;
                                 if px_y > vis_y0 + 1.0 && px_y < vis_y1 - 1.0 {
-                                    window.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            point(px(vis_x0), px(px_y)),
-                                            gpui::size(px(vis_w), px(1.0)),
-                                        ),
-                                        major_col,
-                                    ));
+                                    if !is_map {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(px(vis_x0), px(px_y)),
+                                                gpui::size(px(vis_w), px(1.0)),
+                                            ),
+                                            major_col,
+                                        ));
+                                    }
                                     // Interior left & right edge tick notches
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
                                             point(px(vis_x0), px(px_y - 0.5)),
-                                            gpui::size(px(5.0), px(1.2)),
+                                            gpui::size(px(5.5), px(1.2)),
                                         ),
                                         tick_col,
                                     ));
                                     window.paint_quad(gpui::fill(
                                         Bounds::new(
-                                            point(px(vis_x1 - 5.0), px(px_y - 0.5)),
-                                            gpui::size(px(5.0), px(1.2)),
+                                            point(px(vis_x1 - 5.5), px(px_y - 0.5)),
+                                            gpui::size(px(5.5), px(1.2)),
                                         ),
                                         tick_col,
                                     ));
@@ -4413,16 +4473,26 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // Crisp framed survey plot border (matching 3D slice framing)
+                        // Crisp framed survey plot border (Petrel / OpendTect double neatline on 2D maps)
                         if vis_w > 2.0 && vis_h > 2.0 {
                             window.paint_quad(gpui::outline(
                                 Bounds::new(
                                     point(px(vis_x0), px(vis_y0)),
                                     gpui::size(px(vis_w), px(vis_h)),
                                 ),
-                                rgba(0x94a3b85a),
+                                rgba(if is_map { 0xcbd5e178 } else { 0x94a3b85a }),
                                 gpui::BorderStyle::Solid,
                             ));
+                            if is_map && vis_w > 10.0 && vis_h > 10.0 {
+                                window.paint_quad(gpui::outline(
+                                    Bounds::new(
+                                        point(px(vis_x0 + 2.0), px(vis_y0 + 2.0)),
+                                        gpui::size(px(vis_w - 4.0), px(vis_h - 4.0)),
+                                    ),
+                                    rgba(0x090d1466),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            }
                         }
 
                         // Authentic Petrel / PaleoScan / OpendTect Variable-Area (VA) + Wiggle Traces
@@ -4665,20 +4735,21 @@ impl SeisWorkstation {
                                 _ if use_light_ink => (0xf1f5f9u32, 0xffffffu32, 0x05070cu32),
                                 _ => (0x080b12u32, 0x04060au32, 0xffffffu32),
                             };
-                            let minor_a = ((contour_opacity * 0.84).clamp(0.18, 0.90) * 255.0).round() as u32;
-                            let major_a = ((contour_opacity * 0.98).clamp(0.35, 0.98) * 255.0).round() as u32;
-                            let minor_halo_a = ((contour_opacity * 0.48).clamp(0.12, 0.62) * 255.0).round() as u32;
-                            let major_halo_a = ((contour_opacity * 0.72).clamp(0.22, 0.80) * 255.0).round() as u32;
+                            let minor_a = ((contour_opacity * 0.78).clamp(0.16, 0.86) * 255.0).round() as u32;
+                            let major_a = ((contour_opacity * 0.96).clamp(0.35, 0.96) * 255.0).round() as u32;
+                            let minor_halo_a = ((contour_opacity * 0.40).clamp(0.10, 0.52) * 255.0).round() as u32;
+                            let major_halo_a = ((contour_opacity * 0.66).clamp(0.20, 0.76) * 255.0).round() as u32;
                             let minor_col = rgba((minor_rgb << 8) | minor_a);
                             let major_col = rgba((major_rgb << 8) | major_a);
                             let minor_halo = rgba((halo_rgb << 8) | minor_halo_a);
                             let major_halo = rgba((halo_rgb << 8) | major_halo_a);
 
+                            // Engraved Petrel / Surfer stroke hierarchy (fine minor hairlines, bold index majors)
                             for (is_major, seg) in &cached_map_contours.polylines {
                                 let (hw, cw, hc, cc) = if *is_major {
-                                    (4.0, 2.15, major_halo, major_col)
+                                    (3.2, 1.85, major_halo, major_col)
                                 } else {
-                                    (2.2, 1.15, minor_halo, minor_col)
+                                    (1.65, 0.90, minor_halo, minor_col)
                                 };
                                 let mut hpb = PathBuilder::stroke(px(hw));
                                 let mut pb = PathBuilder::stroke(px(cw));
@@ -4702,7 +4773,7 @@ impl SeisWorkstation {
                         }
 
                         // Projected 3D Horizons (crisp dual-stroke halo + bright core so picks pop on any colormap)
-                        for (col, pts) in &horizon_paths {
+                        for (_, col, pts) in &horizon_paths {
                             let mut hpb = PathBuilder::stroke(px(3.8));
                             let mut pb = PathBuilder::stroke(px(2.1));
                             let mut started = false;
@@ -4930,32 +5001,37 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // Picked Fault Control Nodes (crisp minimal vector pins — visible from pick #1)
-                        for &(col, is_active_flt, u, v) in &cached_fault_overlays.fault_nodes {
-                            let px_x = ox + u * w;
-                            let px_y = oy + v * h;
-                            let outer_r = if is_active_flt { 3.3 } else { 2.8 };
-                            let inner_r = if is_active_flt { 2.1 } else { 1.8 };
-                            window.paint_quad(
-                                gpui::fill(
-                                    Bounds::new(
-                                        point(px(px_x - outer_r), px(px_y - outer_r)),
-                                        gpui::size(px(outer_r * 2.0), px(outer_r * 2.0)),
-                                    ),
-                                    rgba(0x06080ee0),
-                                )
-                                .corner_radii(px(outer_r)),
-                            );
-                            window.paint_quad(
-                                gpui::fill(
-                                    Bounds::new(
-                                        point(px(px_x - inner_r), px(px_y - inner_r)),
-                                        gpui::size(px(inner_r * 2.0), px(inner_r * 2.0)),
-                                    ),
-                                    rgb(col),
-                                )
-                                .corner_radii(px(inner_r)),
-                            );
+                        // Picked Fault Control Nodes (shown ONLY while actively editing faults — clean lines in view mode!)
+                        if editing_fault_2d {
+                            for &(col, is_active_flt, u, v) in &cached_fault_overlays.fault_nodes {
+                                if !is_active_flt {
+                                    continue;
+                                }
+                                let px_x = ox + u * w;
+                                let px_y = oy + v * h;
+                                let outer_r = 3.3;
+                                let inner_r = 2.1;
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - outer_r), px(px_y - outer_r)),
+                                            gpui::size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                                        ),
+                                        rgba(0x06080ee0),
+                                    )
+                                    .corner_radii(px(outer_r)),
+                                );
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(px(px_x - inner_r), px(px_y - inner_r)),
+                                            gpui::size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                                        ),
+                                        rgb(col),
+                                    )
+                                    .corner_radii(px(inner_r)),
+                                );
+                            }
                         }
 
                         // Projected Wellbore Trajectories (crisp dark halo + bright core)
@@ -5044,21 +5120,47 @@ impl SeisWorkstation {
                             );
                         }
 
-                        // Sliced 3D Geobody Footprints (Salt Diapirs, Gas Shows, Chimneys, Channels)
-                        for (col, alpha_u8, cdu, cdv, uvs) in &geobody_2d_cells {
-                            let cw = (cdu * w * 1.15).max(3.0);
-                            let ch = (cdv * h * 1.15).max(3.0);
-                            let fill_col = rgba(((*col) << 8) | (*alpha_u8 as u32));
-                            for &(u, v) in uvs {
-                                let px_x = ox + u * w;
-                                let px_y = oy + v * h;
-                                window.paint_quad(gpui::fill(
-                                    Bounds::new(
-                                        point(px(px_x - cw * 0.5), px(px_y - ch * 0.5)),
-                                        gpui::size(px(cw), px(ch)),
-                                    ),
-                                    fill_col,
-                                ));
+                        // Sliced 3D Geobody Footprints (smooth Marching-Squares translucent wash + crisp contour outline)
+                        for (col, fill_a, stroke_a, loops) in &geobody_2d_contours {
+                            let fill_col = rgba(((*col) << 8) | (*fill_a as u32));
+                            let stroke_col = rgba(((*col) << 8) | (*stroke_a as u32));
+                            let halo_col = rgba(0x05080e99);
+                            for seg in loops {
+                                if seg.len() >= 3 {
+                                    let mut fpb = PathBuilder::fill();
+                                    for (i, &(u, v)) in seg.iter().enumerate() {
+                                        let p = point(px(ox + u * w), px(oy + v * h));
+                                        if i == 0 {
+                                            fpb.move_to(p);
+                                        } else {
+                                            fpb.line_to(p);
+                                        }
+                                    }
+                                    fpb.close();
+                                    if let Ok(path) = fpb.build() {
+                                        window.paint_path(path, fill_col);
+                                    }
+                                }
+                                if seg.len() >= 2 {
+                                    let mut hpb = PathBuilder::stroke(px(2.8));
+                                    let mut pb = PathBuilder::stroke(px(1.65));
+                                    for (i, &(u, v)) in seg.iter().enumerate() {
+                                        let p = point(px(ox + u * w), px(oy + v * h));
+                                        if i == 0 {
+                                            hpb.move_to(p);
+                                            pb.move_to(p);
+                                        } else {
+                                            hpb.line_to(p);
+                                            pb.line_to(p);
+                                        }
+                                    }
+                                    if let Ok(path) = hpb.build() {
+                                        window.paint_path(path, halo_col);
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, stroke_col);
+                                    }
+                                }
                             }
                         }
 
@@ -5090,8 +5192,8 @@ impl SeisWorkstation {
                             }
                         }
 
-                        // Projected 3D/2D General Polygons (translucent fill + crisp outline + vertex nodes)
-                        for (col, closed, filled, pts, _) in &polygon_overlays {
+                        // Projected 3D/2D General Polygons (translucent fill + crisp outline; vertex pins ONLY when editing!)
+                        for (col, closed, filled, is_active_poly, pts, _) in &polygon_overlays {
                             if *closed && *filled && pts.len() >= 3 {
                                 let mut fpb = PathBuilder::fill();
                                 for (i, &(u, v)) in pts.iter().enumerate() {
@@ -5125,29 +5227,31 @@ impl SeisWorkstation {
                                     window.paint_path(path, rgb(*col));
                                 }
                             }
-                            for &(u, v) in pts {
-                                let px_x = ox + u * w;
-                                let px_y = oy + v * h;
-                                window.paint_quad(
-                                    gpui::fill(
-                                        Bounds::new(
-                                            point(px(px_x - 3.5), px(px_y - 3.5)),
-                                            gpui::size(px(7.), px(7.)),
-                                        ),
-                                        rgba(0x0b0e14dd),
-                                    )
-                                    .corner_radii(px(3.5)),
-                                );
-                                window.paint_quad(
-                                    gpui::fill(
-                                        Bounds::new(
-                                            point(px(px_x - 2.3), px(px_y - 2.3)),
-                                            gpui::size(px(4.6), px(4.6)),
-                                        ),
-                                        rgb(*col),
-                                    )
-                                    .corner_radii(px(2.3)),
-                                );
+                            if (editing_polygon_2d && *is_active_poly) || pts.len() < 2 {
+                                for &(u, v) in pts {
+                                    let px_x = ox + u * w;
+                                    let px_y = oy + v * h;
+                                    window.paint_quad(
+                                        gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x - 3.5), px(px_y - 3.5)),
+                                                gpui::size(px(7.), px(7.)),
+                                            ),
+                                            rgba(0x0b0e14dd),
+                                        )
+                                        .corner_radii(px(3.5)),
+                                    );
+                                    window.paint_quad(
+                                        gpui::fill(
+                                            Bounds::new(
+                                                point(px(px_x - 2.3), px(px_y - 2.3)),
+                                                gpui::size(px(4.6), px(4.6)),
+                                            ),
+                                            rgb(*col),
+                                        )
+                                        .corner_radii(px(2.3)),
+                                    );
+                                }
                             }
                         }
 
@@ -5404,12 +5508,42 @@ impl SeisWorkstation {
         }
 
         // Zoom-aware screen-space decluttered cartographic contour elevation labels on 2D Maps
+        // Places major index contours first so minor contours never crowd out primary elevation labels.
         if show_overlays && is_map && !cached_map_contours_for_labels.raw_labels.is_empty() {
             let canvas_w = rect_mapping.map(|m| m.2).unwrap_or(800.0).max(160.0);
             let canvas_h = rect_mapping.map(|m| m.3).unwrap_or(600.0).max(160.0);
+            let effective_cmap_lbl = map_colormap.unwrap_or_else(|| default_map_colormap(map_mode));
+            let use_light_lbl = match map_contour_style {
+                MapContourStyle::Light | MapContourStyle::Gold => true,
+                MapContourStyle::Dark => false,
+                MapContourStyle::Auto => {
+                    matches!(
+                        map_mode,
+                        Map2DMode::ZSlice
+                            | Map2DMode::SpectralRgb
+                            | Map2DMode::HorizonProbeRgb
+                            | Map2DMode::StratalRgt
+                    ) || matches!(
+                        effective_cmap_lbl,
+                        ColormapPreset::Viridis
+                            | ColormapPreset::Grayscale
+                            | ColormapPreset::Coherence
+                    )
+                }
+            };
             let mut placed_px: Vec<(f32, f32, bool)> = Vec::new();
             let mut accepted_labels: Vec<(f32, f32, bool, String)> = Vec::new();
-            for (u, v, is_major, clabel) in &cached_map_contours_for_labels.raw_labels {
+            let ordered_labels = cached_map_contours_for_labels
+                .raw_labels
+                .iter()
+                .filter(|x| x.2)
+                .chain(
+                    cached_map_contours_for_labels
+                        .raw_labels
+                        .iter()
+                        .filter(|x| !x.2),
+                );
+            for (u, v, is_major, clabel) in ordered_labels {
                 let (u, v, is_major) = (*u, *v, *is_major);
                 let (lu, lv) = map_uv_to_canvas(u, v);
                 if !(0.03..=0.95).contains(&lu) || !(0.04..=0.94).contains(&lv) {
@@ -5417,27 +5551,43 @@ impl SeisWorkstation {
                 }
                 let sx = lu * canvas_w;
                 let sy = lv * canvas_h;
-                let (min_dx, min_dy) = if is_major { (56.0f32, 22.0f32) } else { (44.0f32, 18.0f32) };
+                let (min_dx, min_dy) = if is_major { (62.0f32, 24.0f32) } else { (48.0f32, 20.0f32) };
                 let collides = placed_px.iter().any(|&(px_x, px_y, p_maj)| {
-                    let wx = min_dx.max(if p_maj { 56.0 } else { 44.0 });
-                    let wy = min_dy.max(if p_maj { 22.0 } else { 18.0 });
+                    let wx = min_dx.max(if p_maj { 62.0 } else { 48.0 });
+                    let wy = min_dy.max(if p_maj { 24.0 } else { 20.0 });
                     (px_x - sx).abs() < wx && (px_y - sy).abs() < wy
                 });
                 if !collides {
                     placed_px.push((sx, sy, is_major));
                     accepted_labels.push((lu, lv, is_major, clabel.clone()));
-                    if accepted_labels.len() >= 72 {
+                    if accepted_labels.len() >= 64 {
                         break;
                     }
                 }
             }
-            let badge_border = match map_contour_style {
-                MapContourStyle::Gold => rgb(0xfbbf24),
-                _ => rgba(0xffffff38),
-            };
-            let major_txt_col = match map_contour_style {
-                MapContourStyle::Gold => c(0xfde047),
-                _ => c(TEXT_PRIMARY),
+            let (maj_bg, min_bg, maj_border, maj_txt, min_txt) = match map_contour_style {
+                MapContourStyle::Gold => (
+                    rgba(0x070b12e4),
+                    rgba(0x090d14be),
+                    rgb(0xfbbf24),
+                    c(0xfde047),
+                    c(0xfcd34d),
+                ),
+                _ if use_light_lbl => (
+                    rgba(0x070b12e2),
+                    rgba(0x090d14b8),
+                    rgba(0xffffff38),
+                    c(0xf8fafc),
+                    c(0xcbd5e1),
+                ),
+                _ => (
+                    // Classic Petrel / Surfer frosted parchment inline contour halo with crisp dark ink
+                    rgba(0xf8fafce0),
+                    rgba(0xf8fafcb8),
+                    rgba(0x0f172a38),
+                    c(0x0f172a),
+                    c(0x1e293b),
+                ),
             };
             for (lu, lv, is_major, clabel) in accepted_labels {
                 canvas_host = canvas_host.child(
@@ -5445,26 +5595,57 @@ impl SeisWorkstation {
                         .absolute()
                         .left(gpui::relative(lu))
                         .top(gpui::relative(lv))
-                        .ml(px(if is_major { -20. } else { -14. }))
-                        .mt(px(-7.5))
-                        .px(px(if is_major { 4.5 } else { 3. }))
-                        .py(px(if is_major { 1. } else { 0.5 }))
-                        .rounded(px(3.5))
-                        .bg(rgba(if is_major { 0x070b12e4 } else { 0x090d14be }))
+                        .ml(px(if is_major { -19. } else { -13. }))
+                        .mt(px(-7.0))
+                        .px(px(if is_major { 4. } else { 2.5 }))
+                        .py(px(if is_major { 0.5 } else { 0.0 }))
+                        .rounded(px(3.0))
+                        .bg(if is_major { maj_bg } else { min_bg })
                         .border_1()
-                        .border_color(if is_major { badge_border } else { rgba(0x00000000) })
+                        .border_color(if is_major { maj_border } else { rgba(0x00000000) })
                         .text_size(px(if is_major { 8.5 } else { 7.5 }))
                         .font_weight(if is_major {
-                            gpui::FontWeight::SEMIBOLD
+                            gpui::FontWeight::BOLD
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .text_color(if is_major {
-                            major_txt_col
-                        } else {
-                            c(TEXT_SECONDARY)
-                        })
+                        .text_color(if is_major { maj_txt } else { min_txt })
                         .child(clabel),
+                );
+            }
+        }
+
+        // Petrel / OpendTect inline horizon name edge tags on vertical 2D seismic sections
+        if !is_map && show_overlays && !section_horizon_tags.is_empty() {
+            let canvas_h = rect_mapping.map(|m| m.3).unwrap_or(600.0).max(160.0);
+            let mut placed_y: Vec<f32> = Vec::new();
+            for (h_name, h_col, u, v) in section_horizon_tags {
+                let (lu, lv) = map_uv_to_canvas(u, v);
+                if !(0.01..=0.88).contains(&lu) || !(0.03..=0.94).contains(&lv) {
+                    continue;
+                }
+                let sy = lv * canvas_h;
+                if placed_y.iter().any(|&py| (py - sy).abs() < 15.0) {
+                    continue;
+                }
+                placed_y.push(sy);
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(gpui::relative(lu.max(0.02)))
+                        .top(gpui::relative(lv))
+                        .ml(px(4.))
+                        .mt(px(-14.))
+                        .px(px(4.5))
+                        .py(px(0.5))
+                        .rounded(px(3.))
+                        .bg(rgba(0x070b12dc))
+                        .border_1()
+                        .border_color(rgb(h_col))
+                        .text_size(px(8.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(h_col))
+                        .child(h_name),
                 );
             }
         }
@@ -5534,8 +5715,71 @@ impl SeisWorkstation {
             }
         }
 
-        // OpendTect / QGIS / GMT Basemap Cartography: Rotated North Arrow & Physical Scale Bar
+        // OpendTect / Petrel / GMT Basemap Cartography: Horizon Info Cartouche, North Arrow & Scale Bar
         if is_map && map_show_graticule {
+            // Compact Petrel / OpendTect Map Title & Grid Spec Cartouche (top-left of 2D Surface Map)
+            if map_mode != Map2DMode::ZSlice
+                && let Some(hi) = primary_map_h_idx
+                && let Some(h_ref) = self.horizons.get(hi)
+            {
+                let h_dot = rgba_f32_to_hex(h_ref.color);
+                let (ci_val, _, _) = self.effective_contour_params();
+                let z_unit = survey.z_domain.unit_label();
+                let grid_meta = format!(
+                    "CI: {:.0} {}  ·  Grid: {:.0}×{:.0} m",
+                    ci_val,
+                    z_unit,
+                    survey.inline_bin_size.abs(),
+                    survey.crossline_bin_size.abs()
+                );
+                canvas_host = canvas_host.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .top(px(10.))
+                        .px(px(8.))
+                        .py(px(4.5))
+                        .rounded(px(5.5))
+                        .bg(rgba(0x090d14dc))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded(px(3.5))
+                                        .bg(rgb(h_dot)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(h_ref.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(format!("· {}", map_mode.label())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(grid_meta),
+                        ),
+                );
+            }
 
             // Rotated Cartographic North Arrow (top-right below edit pill on 2D Map)
             let az_rad = (-survey.azimuth_deg).to_radians();
@@ -6315,7 +6559,12 @@ impl SeisWorkstation {
         let reverse_colormap = tab.map_mode == Map2DMode::HorizonStructure
             && matches!(
                 cmap,
-                ColormapPreset::Turbo | ColormapPreset::Terrain | ColormapPreset::Spectrum
+                ColormapPreset::PetrelStructure
+                    | ColormapPreset::OpendTect
+                    | ColormapPreset::Batlow
+                    | ColormapPreset::Turbo
+                    | ColormapPreset::Terrain
+                    | ColormapPreset::Spectrum
             );
         let light_ink = match tab.map_contour_style {
             MapContourStyle::Light => true,
@@ -7383,7 +7632,15 @@ impl SeisWorkstation {
             _ => percentile_clip_range(&map.values, 0.02, 0.98, map.symmetric),
         };
         let reverse_map = mode == Map2DMode::HorizonStructure
-            && matches!(preset, ColormapPreset::Turbo | ColormapPreset::Terrain | ColormapPreset::Spectrum);
+            && matches!(
+                preset,
+                ColormapPreset::PetrelStructure
+                    | ColormapPreset::OpendTect
+                    | ColormapPreset::Batlow
+                    | ColormapPreset::Turbo
+                    | ColormapPreset::Terrain
+                    | ColormapPreset::Spectrum
+            );
         let mapper = ColorMapper {
             preset,
             clip_min,
@@ -8343,9 +8600,199 @@ fn project_point_to_2d(
     }
 }
 
+/// Extract smooth Marching-Squares contour polylines for a 3D [`Geobody3D`] sliced onto a 2D view,
+/// automatically accounting for strided reconstruction lattice pitch so bodies render as organic
+/// filled polygons + crisp outlines rather than grids of blocky squares.
+fn extract_geobody_2d_smooth_contours(
+    gb: &seis_interp::Geobody3D,
+    axis: SliceAxis,
+    slice_idx: usize,
+    n_il_m1: f32,
+    n_xl_m1: f32,
+    n_z_m1: f32,
+) -> Vec<Vec<(f32, f32)>> {
+    if gb.voxels.is_empty() {
+        return Vec::new();
+    }
+    // Estimate lattice pitch along each axis from the RLE runs (handles strided recon geobodies!)
+    let mut pitch = [1usize; 3];
+    let runs = gb.voxels.runs();
+    let sample_step = (runs.len() / 256).max(1);
+    for axis_k in 0..3 {
+        let mut vals: Vec<u32> = runs
+            .iter()
+            .step_by(sample_step)
+            .map(|r| match axis_k {
+                0 => r.il,
+                1 => r.xl,
+                _ => r.z_start,
+            })
+            .collect();
+        vals.sort_unstable();
+        vals.dedup();
+        let mut min_step = usize::MAX;
+        for w in vals.windows(2) {
+            let d = (w[1] - w[0]) as usize;
+            if d > 0 && d < min_step {
+                min_step = d;
+            }
+        }
+        if axis_k == 2 && runs.iter().any(|r| r.z_len > 1) {
+            min_step = 1;
+        }
+        if min_step < usize::MAX && min_step <= 32 {
+            pitch[axis_k] = min_step;
+        }
+    }
+
+    let (slice_tol, pitch_u, pitch_v, u_den, v_den) = match axis {
+        SliceAxis::Inline => ((pitch[0] / 2).max(1), pitch[1], pitch[2], n_xl_m1, n_z_m1),
+        SliceAxis::Crossline => ((pitch[1] / 2).max(1), pitch[0], pitch[2], n_il_m1, n_z_m1),
+        SliceAxis::ZSlice => ((pitch[2] / 2).max(1), pitch[1], pitch[0], n_xl_m1, n_il_m1),
+    };
+
+    let raw_cells = gb.slice_footprint_cells(axis, slice_idx, slice_tol);
+    if raw_cells.is_empty() {
+        return Vec::new();
+    }
+
+    // Map raw cells into consistent (col_u, row_v) screen coordinates
+    let mut u_min = usize::MAX;
+    let mut u_max = 0usize;
+    let mut v_min = usize::MAX;
+    let mut v_max = 0usize;
+    let uv_cells: Vec<(usize, usize)> = raw_cells
+        .iter()
+        .map(|&[c0, c1]| {
+            let (cu, cv) = match axis {
+                SliceAxis::ZSlice => (c1, c0),
+                _ => (c0, c1),
+            };
+            u_min = u_min.min(cu);
+            u_max = u_max.max(cu);
+            v_min = v_min.min(cv);
+            v_max = v_max.max(cv);
+            (cu, cv)
+        })
+        .collect();
+
+    let span_u = u_max.saturating_sub(u_min).max(1);
+    let span_v = v_max.saturating_sub(v_min).max(1);
+    let step_u = pitch_u.max(span_u.div_ceil(140)).max(1);
+    let step_v = pitch_v.max(span_v.div_ceil(140)).max(1);
+
+    // Build compact 1-cell zero-padded occupancy grid (max ~144×144 -> <0.1 ms)
+    let gw = span_u / step_u + 3;
+    let gh = span_v / step_v + 3;
+    let mut occ = vec![0.0f32; gw * gh];
+    for (cu, cv) in uv_cells {
+        let gx = (cu - u_min) / step_u + 1;
+        let gy = (cv - v_min) / step_v + 1;
+        if gx < gw && gy < gh {
+            occ[gy * gw + gx] = 1.0;
+        }
+    }
+
+    // 1 pass of gentle 3×3 smoothing produces organic, non-stair-stepped contour curves
+    let mut field = vec![0.0f32; gw * gh];
+    for y in 0..gh {
+        for x in 0..gw {
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            for dy in -1isize..=1 {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= gh as isize {
+                    continue;
+                }
+                for dx in -1isize..=1 {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= gw as isize {
+                        continue;
+                    }
+                    let wt = if dx == 0 && dy == 0 {
+                        4.0
+                    } else if dx == 0 || dy == 0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    sum += occ[ny as usize * gw + nx as usize] * wt;
+                    wsum += wt;
+                }
+            }
+            field[y * gw + x] = sum / wsum;
+        }
+    }
+
+    // Marching-Squares iso-contour at level 0.42
+    let level = 0.42f32;
+    let interp = |a: f32, b: f32| -> f32 {
+        let d = b - a;
+        if d.abs() < 1e-6 {
+            0.5
+        } else {
+            ((level - a) / d).clamp(0.0, 1.0)
+        }
+    };
+    let to_uv = |gx: f32, gy: f32| -> [f32; 2] {
+        let u = ((u_min as f32 + (gx - 1.0) * step_u as f32) / u_den.max(1.0)).clamp(0.0, 1.0);
+        let v = ((v_min as f32 + (gy - 1.0) * step_v as f32) / v_den.max(1.0)).clamp(0.0, 1.0);
+        [u, v]
+    };
+
+    let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    for y in 0..(gh - 1) {
+        for x in 0..(gw - 1) {
+            let v00 = field[y * gw + x];
+            let v10 = field[y * gw + x + 1];
+            let v11 = field[(y + 1) * gw + x + 1];
+            let v01 = field[(y + 1) * gw + x];
+            let mut mask = 0u8;
+            if v00 >= level { mask |= 1; }
+            if v10 >= level { mask |= 2; }
+            if v11 >= level { mask |= 4; }
+            if v01 >= level { mask |= 8; }
+            if mask == 0 || mask == 15 {
+                continue;
+            }
+            let fx = x as f32;
+            let fy = y as f32;
+            let e0 = to_uv(fx + interp(v00, v10), fy);
+            let e1 = to_uv(fx + 1.0, fy + interp(v10, v11));
+            let e2 = to_uv(fx + interp(v01, v11), fy + 1.0);
+            let e3 = to_uv(fx, fy + interp(v00, v01));
+            match mask {
+                1 | 14 => segs.push((e3, e0)),
+                2 | 13 => segs.push((e0, e1)),
+                3 | 12 => segs.push((e3, e1)),
+                4 | 11 => segs.push((e1, e2)),
+                5 => {
+                    segs.push((e3, e2));
+                    segs.push((e0, e1));
+                }
+                6 | 9 => segs.push((e0, e2)),
+                7 | 8 => segs.push((e3, e2)),
+                10 => {
+                    segs.push((e3, e0));
+                    segs.push((e1, e2));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    chain_2d_segments(&segs, 1e-4)
+        .into_iter()
+        .map(|poly| poly.into_iter().map(|p| (p[0], p[1])).collect())
+        .collect()
+}
+
 fn default_map_colormap(mode: Map2DMode) -> ColormapPreset {
     match mode {
-        Map2DMode::HorizonStructure => ColormapPreset::Roma,
+        Map2DMode::HorizonStructure => ColormapPreset::PetrelStructure,
         Map2DMode::HorizonDip => ColormapPreset::Viridis,
         Map2DMode::HorizonAzimuth => ColormapPreset::Spectrum,
         Map2DMode::HorizonCurvature | Map2DMode::HorizonAmplitude => ColormapPreset::ArStandard,

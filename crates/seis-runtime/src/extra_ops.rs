@@ -609,6 +609,16 @@ pub(crate) fn lift_horizon_to_full(src: Horizon3D, strides: [usize; 3], full: &S
     let r_xl = src.n_xl;
     let has_term = src.termination_grid.len() == r_il * r_xl;
     let has_conf = src.confidence_grid.len() == r_il * r_xl;
+    let cr_weights = |t: f32| -> [f32; 4] {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        [
+            -0.5 * t + t2 - 0.5 * t3,
+            1.0 - 2.5 * t2 + 1.5 * t3,
+            0.5 * t + 2.0 * t2 - 1.5 * t3,
+            -0.5 * t2 + 0.5 * t3,
+        ]
+    };
 
     for il in 0..f_il {
         let fi = il as f32 / strides[0] as f32;
@@ -632,10 +642,59 @@ pub(crate) fn lift_horizon_to_full(src: Horizon3D, strides: [usize; 3], full: &S
                 let z_min = z00.min(z10).min(z01).min(z11);
                 let z_max = z00.max(z10).max(z01).max(z11);
                 if z_max - z_min <= 4.5 {
-                    let z_interp = (1.0 - wi) * (1.0 - wx) * z00
+                    // C1-smooth Catmull-Rom bicubic interpolation eliminates stride×stride slope seams!
+                    let mut z_interp = (1.0 - wi) * (1.0 - wx) * z00
                         + wi * (1.0 - wx) * z10
                         + (1.0 - wi) * wx * z01
                         + wi * wx * z11;
+                    if r_il >= 4 && r_xl >= 4 {
+                        let ri = [
+                            i0.saturating_sub(1),
+                            i0,
+                            i1,
+                            (i0 + 2).min(r_il - 1),
+                        ];
+                        let cx = [
+                            x0.saturating_sub(1),
+                            x0,
+                            x1,
+                            (x0 + 2).min(r_xl - 1),
+                        ];
+                        let mut ok16 = true;
+                        let mut lo16 = f32::INFINITY;
+                        let mut hi16 = f32::NEG_INFINITY;
+                        let mut patch = [[0.0f32; 4]; 4];
+                        for r in 0..4 {
+                            let roff = ri[r] * r_xl;
+                            for c in 0..4 {
+                                let v = src.z_grid[roff + cx[c]];
+                                if !v.is_finite() {
+                                    ok16 = false;
+                                    break;
+                                }
+                                lo16 = lo16.min(v);
+                                hi16 = hi16.max(v);
+                                patch[r][c] = v;
+                            }
+                            if !ok16 {
+                                break;
+                            }
+                        }
+                        if ok16 && (hi16 - lo16) <= 6.5 {
+                            let w_x = cr_weights(wx);
+                            let w_i = cr_weights(wi);
+                            let mut sum = 0.0f32;
+                            for r in 0..4 {
+                                let row_v = patch[r][0] * w_x[0]
+                                    + patch[r][1] * w_x[1]
+                                    + patch[r][2] * w_x[2]
+                                    + patch[r][3] * w_x[3];
+                                sum += row_v * w_i[r];
+                            }
+                            let pad = (z_max - z_min) * 0.14;
+                            z_interp = sum.clamp(z_min - pad, z_max + pad);
+                        }
+                    }
                     dst.z_grid[didx] = (z_interp * strides[2] as f32).clamp(0.0, max_z);
                     dst.provenance_grid[didx] = PickProvenance::Tracked;
                     if has_conf {

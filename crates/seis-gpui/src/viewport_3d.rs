@@ -1403,6 +1403,9 @@ impl SeisWorkstation {
             ColormapPreset::Coherence => "Coh",
             ColormapPreset::Terrain => "Terr",
             ColormapPreset::Roma => "Roma",
+            ColormapPreset::PetrelStructure => "PetStr",
+            ColormapPreset::OpendTect => "OpTect",
+            ColormapPreset::Batlow => "Batlow",
         };
 
         div()
@@ -2884,19 +2887,7 @@ impl SeisWorkstation {
             .unwrap_or_else(|| "Primary Seismic (3D & 2D)".to_string());
 
         let mut list = div().flex().flex_col().gap(px(4.));
-        let all_presets = [
-            ColormapPreset::ArStandard,
-            ColormapPreset::PetrelRwb,
-            ColormapPreset::SeismicRwb,
-            ColormapPreset::SeismicBwr,
-            ColormapPreset::Grayscale,
-            ColormapPreset::Roma,
-            ColormapPreset::Terrain,
-            ColormapPreset::Spectrum,
-            ColormapPreset::Viridis,
-            ColormapPreset::Turbo,
-            ColormapPreset::Coherence,
-        ];
+        let all_presets = ColormapPreset::ALL;
         for (i, &preset) in all_presets.iter().enumerate() {
             let selected = active_preset == preset;
             let preview_mapper = seis_core::ColorMapper {

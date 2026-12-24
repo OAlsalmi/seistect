@@ -1062,8 +1062,8 @@ pub struct CartographicMapStyle {
 impl Default for CartographicMapStyle {
     fn default() -> Self {
         Self {
-            colormap: ColormapPreset::Roma,
-            reverse_colormap: false,
+            colormap: ColormapPreset::PetrelStructure,
+            reverse_colormap: true,
             shaded_relief: true,
             sun_azimuth_deg: 315.0,
             sun_elevation_deg: 42.0,

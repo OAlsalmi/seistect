@@ -3034,6 +3034,11 @@ impl SeisWorkstation {
                     "coherence" | "coh" => Some(ColormapPreset::Coherence),
                     "terrain" | "hypsometric" => Some(ColormapPreset::Terrain),
                     "roma" => Some(ColormapPreset::Roma),
+                    "petrel_structure" | "petrel_str" | "structure" => {
+                        Some(ColormapPreset::PetrelStructure)
+                    }
+                    "opendtect" | "odt" => Some(ColormapPreset::OpendTect),
+                    "batlow" => Some(ColormapPreset::Batlow),
                     _ => None,
                 };
                 let parse_cstyle = |s: &str| match s.to_ascii_lowercase().as_str() {
@@ -3500,6 +3505,11 @@ impl SeisWorkstation {
                         "coherence" | "coh" => Some(ColormapPreset::Coherence),
                         "terrain" | "hypsometric" => Some(ColormapPreset::Terrain),
                         "roma" => Some(ColormapPreset::Roma),
+                        "petrel_structure" | "petrel_str" | "structure" => {
+                            Some(ColormapPreset::PetrelStructure)
+                        }
+                        "opendtect" | "odt" => Some(ColormapPreset::OpendTect),
+                        "batlow" => Some(ColormapPreset::Batlow),
                         _ => None,
                     }
                 };
@@ -3988,6 +3998,11 @@ impl SeisWorkstation {
                     "turbo" => Some(seis_core::ColormapPreset::Turbo),
                     "terrain" | "hypsometric" => Some(seis_core::ColormapPreset::Terrain),
                     "roma" => Some(seis_core::ColormapPreset::Roma),
+                    "petrel_structure" | "petrel_str" | "structure" => {
+                        Some(seis_core::ColormapPreset::PetrelStructure)
+                    }
+                    "opendtect" | "odt" => Some(seis_core::ColormapPreset::OpendTect),
+                    "batlow" => Some(seis_core::ColormapPreset::Batlow),
                     _ => None,
                 };
                 let parse_attr = |s: Option<&str>| match s.unwrap_or("raw").to_ascii_lowercase().as_str() {

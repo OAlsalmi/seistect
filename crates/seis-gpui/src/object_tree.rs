@@ -2223,6 +2223,9 @@ impl SeisWorkstation {
                         seis_core::ColormapPreset::Turbo => "TRB",
                         seis_core::ColormapPreset::Terrain => "TRN",
                         seis_core::ColormapPreset::Roma => "RMA",
+                        seis_core::ColormapPreset::PetrelStructure => "PST",
+                        seis_core::ColormapPreset::OpendTect => "ODT",
+                        seis_core::ColormapPreset::Batlow => "BTL",
                     };
 
                     let cb_el: AnyElement = if is_3d {

@@ -116,11 +116,22 @@ pub enum ColormapPreset {
     Terrain,
     /// Fabio Crameri's perceptually uniform scientific Roma colormap (zero rainbow artifacts, crisp contours).
     Roma,
+    /// Petrel-inspired structural time/depth ramp (rich indigo lows -> royal blue -> cyan -> emerald -> warm gold/crimson highs).
+    PetrelStructure,
+    /// OpendTect-inspired crisp horizon palette (deep violet-navy lows -> cobalt -> azure -> emerald -> warm yellow/red highs).
+    OpendTect,
+    /// Fabio Crameri's perceptually uniform Batlow earth/ocean scientific palette (publication-grade, zero banding).
+    Batlow,
 }
 
 impl ColormapPreset {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::ArStandard,
+        Self::PetrelStructure,
+        Self::OpendTect,
+        Self::Roma,
+        Self::Batlow,
+        Self::Terrain,
         Self::PetrelRwb,
         Self::SeismicRwb,
         Self::SeismicBwr,
@@ -129,8 +140,6 @@ impl ColormapPreset {
         Self::Viridis,
         Self::Turbo,
         Self::Coherence,
-        Self::Terrain,
-        Self::Roma,
     ];
 
     pub fn name(self) -> &'static str {
@@ -146,6 +155,9 @@ impl ColormapPreset {
             Self::Coherence => "Coherence (Faults)",
             Self::Terrain => "Terrain (Hypsometric)",
             Self::Roma => "Roma (Scientific)",
+            Self::PetrelStructure => "Petrel Structure",
+            Self::OpendTect => "OpendTect Horizon",
+            Self::Batlow => "Batlow (Scientific)",
         }
     }
 
@@ -162,6 +174,9 @@ impl ColormapPreset {
             Self::Coherence => "Coherence",
             Self::Terrain => "Terrain",
             Self::Roma => "Roma",
+            Self::PetrelStructure => "Petrel Str",
+            Self::OpendTect => "OpendTect",
+            Self::Batlow => "Batlow",
         }
     }
 
@@ -276,6 +291,40 @@ impl ColormapPreset {
                 (0.68, [0.44, 0.77, 0.69, 1.0]),
                 (0.84, [0.22, 0.52, 0.74, 1.0]),
                 (1.00, [0.10, 0.20, 0.60, 1.0]),
+            ],
+            Self::PetrelStructure => &[
+                // Petrel classic Time/Depth horizon structure palette (t=0 deep basin -> t=1 structural high)
+                // Balanced luminance & chroma so engraved contours stay sharp across every depth band.
+                (0.00, hex_rgba(0x1E1B5E)), // Deep basin midnight indigo
+                (0.14, hex_rgba(0x1D4ED8)), // Rich structural low cobalt
+                (0.28, hex_rgba(0x0284C7)), // Deep marine azure
+                (0.42, hex_rgba(0x14B8A6)), // Shelf teal-turquoise
+                (0.56, hex_rgba(0x4ADE80)), // Clean mid-flank emerald (non-neon)
+                (0.70, hex_rgba(0xEAB308)), // Upper flank warm gold
+                (0.84, hex_rgba(0xF97316)), // Crest amber-tangerine
+                (0.94, hex_rgba(0xDC2626)), // Structural high crimson
+                (1.00, hex_rgba(0x991B1B)), // Peak anticline deep ruby
+            ],
+            Self::OpendTect => &[
+                // OpendTect classic horizon palette (t=0 deep violet-blue -> t=1 sunlit yellow/orange/red)
+                (0.00, hex_rgba(0x2E1065)), // Deep trough violet
+                (0.15, hex_rgba(0x2563EB)), // Cobalt blue
+                (0.32, hex_rgba(0x0EA5E9)), // Crisp sky blue
+                (0.48, hex_rgba(0x10B981)), // Balanced emerald green
+                (0.64, hex_rgba(0xA3E635)), // Olive-lime transition
+                (0.78, hex_rgba(0xFACC15)), // Bright structural yellow
+                (0.90, hex_rgba(0xEA580C)), // Warm orange crest
+                (1.00, hex_rgba(0xB91C1C)), // High structural red
+            ],
+            Self::Batlow => &[
+                // Fabio Crameri's Batlow: perceptually uniform scientific depth/structure palette
+                (0.00, hex_rgba(0x011959)),
+                (0.17, hex_rgba(0x103F60)),
+                (0.34, hex_rgba(0x2E6261)),
+                (0.50, hex_rgba(0x5E7A56)),
+                (0.67, hex_rgba(0x9B8E4C)),
+                (0.84, hex_rgba(0xDC9E6F)),
+                (1.00, hex_rgba(0xFACCFA)),
             ],
         };
 
@@ -429,7 +478,14 @@ mod tests {
 
     #[test]
     fn terrain_and_roma_colormaps_sample_smoothly_across_unit_range() {
-        for preset in [ColormapPreset::ArStandard, ColormapPreset::Terrain, ColormapPreset::Roma] {
+        for preset in [
+            ColormapPreset::ArStandard,
+            ColormapPreset::PetrelStructure,
+            ColormapPreset::OpendTect,
+            ColormapPreset::Batlow,
+            ColormapPreset::Terrain,
+            ColormapPreset::Roma,
+        ] {
             let c0 = preset.sample_rgba(0.0);
             let cm = preset.sample_rgba(0.5);
             let c1 = preset.sample_rgba(1.0);
