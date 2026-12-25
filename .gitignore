@@ -19,6 +19,8 @@ __pycache__/
 *.segy
 *.png
 segy_data/
+exports/*
+!exports/literature_replication_report.md
 
 # OS & editor files
 .DS_Store

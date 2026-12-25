@@ -1056,10 +1056,13 @@ pub struct DomainViewMut<'a> {
     pub provenance: &'a mut Vec<ProvenanceEntry>,
     pub geology_memory: &'a mut ProjectGeologicalMemory,
     pub next_seq: &'a mut u64,
+    pub catalog: &'a seis_runtime::RuntimeCatalog,
+    pub output_storage: seis_ops::OutputStorage,
 }
 
 /// Headless, transactional SeisTect Workspace Kernel that can be operated natively by
-/// autonomous AI agents (via MCP / JSON-RPC) or shared with the GPUI desktop shell.
+/// autonomous AI agents (via MCP / JSON-RPC), the headless CLI verification runner, or shared
+/// with the GPUI desktop shell.
 pub struct WorkspaceKernel {
     pub volumes: VolumeRegistry,
     pub engine: AttributeEngine,
@@ -1076,6 +1079,11 @@ pub struct WorkspaceKernel {
     pub undo: WorkspaceUndoStack,
     pub provenance: Vec<ProvenanceEntry>,
     pub geology_memory: ProjectGeologicalMemory,
+    pub catalog: Arc<seis_runtime::RuntimeCatalog>,
+    pub mojo_mount: Option<seis_runtime::MojoAutoMountInfo>,
+    pub mojo_mount_log: String,
+    pub output_storage: seis_ops::OutputStorage,
+    pub header_text: String,
     next_seq: u64,
 }
 
@@ -1127,6 +1135,8 @@ impl WorkspaceKernel {
             "Synthetic Basin 3D",
             raw_arc,
         );
+        let (catalog, mojo_mount, mojo_mount_log) =
+            seis_runtime::build_default_catalog_with_mojo(None, None);
         Self {
             volumes,
             engine: AttributeEngine::default(),
@@ -1143,6 +1153,11 @@ impl WorkspaceKernel {
             undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
+            catalog,
+            mojo_mount,
+            mojo_mount_log,
+            output_storage: seis_ops::OutputStorage::InMemory,
+            header_text: String::new(),
             next_seq: 1,
         }
     }
@@ -1154,13 +1169,32 @@ impl WorkspaceKernel {
         storage_label: impl Into<String>,
         store: Arc<dyn VolumeStore>,
     ) -> Self {
-        let volumes = VolumeRegistry::new(
+        Self::from_blank_volume_with_backing(
+            name,
+            storage_label,
+            seis_io::VolumeBacking::Memory,
+            store,
+        )
+    }
+
+    /// Same as [`Self::from_blank_volume`] with explicit [`seis_io::VolumeBacking`] tracking
+    /// (preserves on-disk `.sbrk` paths when saving headless projects without re-copying multi-GB bricks).
+    pub fn from_blank_volume_with_backing(
+        name: impl Into<String>,
+        storage_label: impl Into<String>,
+        backing: seis_io::VolumeBacking,
+        store: Arc<dyn VolumeStore>,
+    ) -> Self {
+        let volumes = VolumeRegistry::new_with_backing(
             name,
             VolumeRole::SeismicRaw,
             storage_label,
             "Loaded Volume",
+            backing,
             store,
         );
+        let (catalog, mojo_mount, mojo_mount_log) =
+            seis_runtime::build_default_catalog_with_mojo(None, None);
         Self {
             volumes,
             engine: AttributeEngine::default(),
@@ -1177,8 +1211,473 @@ impl WorkspaceKernel {
             undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
+            catalog,
+            mojo_mount,
+            mojo_mount_log,
+            output_storage: seis_ops::OutputStorage::InMemory,
+            header_text: String::new(),
             next_seq: 1,
         }
+    }
+
+    /// Build a rich combined synthetic 3D survey containing a dipping normal fault, angular
+    /// unconformity (>14° discordance), dipping meandering sand channel, periodic acquisition
+    /// footprint striping, and exploration well with formation markers — ideal for deterministic
+    /// headless verification of every algorithm in SeisTect.
+    pub fn build_combined_synthetic(n_il: usize, n_xl: usize, n_z: usize) -> Self {
+        let n_il = n_il.max(24);
+        let n_xl = n_xl.max(24);
+        let n_z = n_z.max(48);
+        let survey = seis_core::SurvInfo {
+            name: format!("CombinedSynth ({n_il}x{n_xl}x{n_z})"),
+            inline: seis_core::RangeStep::new(100, 100 + n_il as i32 - 1, 1),
+            crossline: seis_core::RangeStep::new(200, 200 + n_xl as i32 - 1, 1),
+            z: seis_core::ZRange::new(400.0, 4.0, n_z),
+            z_domain: seis_core::ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let ricker = |dz: f32, w: f32| -> f32 {
+            let u = dz / w;
+            (1.0 - 2.0 * u * u) * (-(u * u)).exp()
+        };
+        let mut brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let z_u = (n_z as f32 * 0.515).round();
+        let xl_fault_mid = n_xl as f32 * 0.61;
+        let xl_ch_base = n_xl as f32 * 0.265;
+        let z_r1 = (n_z as f32 * 0.14).round();
+        let z_ch_base = (n_z as f32 * 0.28).round();
+        let z_r2 = (n_z as f32 * 0.42).round();
+        let z_b1 = (n_z as f32 * 0.59).round();
+        let z_b2 = (n_z as f32 * 0.78).round();
+        for il in 0..n_il {
+            let xl_ch = xl_ch_base + 2.4 * ((il as f32 - 3.0) * 0.24).sin();
+            let il_off = il as f32 - n_il as f32 * 0.5;
+            for xl in 0..n_xl {
+                let xlf = xl as f32;
+                let fp = 0.42 * (std::f32::consts::TAU * xlf / 4.0).cos();
+                for z in 0..n_z {
+                    let zf = z as f32;
+                    // Steep normal fault (~52° physical dip) oblique to inline acquisition footprint
+                    let xl_fault = xl_fault_mid + 0.14 * il_off + 0.12 * (zf - z_u);
+                    let throw = if xlf > xl_fault { 5.0 } else { 0.0 };
+                    let mut v = if zf < z_u - 1.0 {
+                        let zr = zf - (0.05 * xlf + throw);
+                        0.95 * ricker(zr - z_r1, 2.0)
+                            + 0.90 * ricker(zr - z_r2, 2.0)
+                            + 0.35 * (zr * 0.65).sin()
+                    } else {
+                        let zr = zf - (0.34 * (xlf - 10.0) + throw);
+                        0.90 * ricker(zr - z_b1, 2.1)
+                            + 0.85 * ricker(zr - z_b2, 2.1)
+                            + 0.35 * (zr * 0.65).sin()
+                    };
+                    v += 0.65 * ricker(zf - z_u, 2.2);
+                    if il >= 3 && il + 3 < n_il && (xlf - xl_ch).abs() <= 1.6 {
+                        v += -3.6 * ricker(zf - (z_ch_base + 0.05 * xlf), 2.5);
+                    }
+                    if (xlf - xl_fault).abs() < 0.75 {
+                        v *= 0.20;
+                    }
+                    brick.set(il, xl, z, v + fp);
+                }
+            }
+        }
+        let store: Arc<dyn VolumeStore> = Arc::new(InMemoryVolume::new(survey.clone(), brick));
+        let mut kernel = Self::from_blank_volume(survey.name.clone(), "RAM CombinedSynth", store);
+        kernel.wells.push(WellBore {
+            name: "EXP-1".into(),
+            color: [0.2, 0.9, 0.4, 1.0],
+            visible: true,
+            trajectory: (0..n_z).map(|z| [10.0, 10.0, z as f32]).collect(),
+            z_values: (0..n_z).map(|z| 400.0 + z as f32 * 4.0).collect(),
+            logs: Vec::new(),
+            markers: vec![
+                seis_interp::WellMarker {
+                    name: "Top Upper".into(),
+                    z_value: 400.0 + (z_r1 + 0.5) * 4.0,
+                    color: [1.0, 0.8, 0.2, 1.0],
+                },
+                seis_interp::WellMarker {
+                    name: "Base Unconformity".into(),
+                    z_value: 400.0 + z_u * 4.0,
+                    color: [0.9, 0.4, 0.2, 1.0],
+                },
+            ],
+        });
+        kernel
+    }
+
+    /// Open ANY volume specification for headless execution & verification:
+    /// - `"f3"` -> real `data/f3/f3_netherlands_3d.sbrk` (blank cold-start workspace),
+    /// - `"f3:wells"` -> real F3 3D + 4 LAS wells + starter context,
+    /// - `"f3:wells-clean"` -> real F3 3D + 4 LAS wells ONLY (zero legacy starter horizons/faults),
+    /// - `"synthetic"` or `"synthetic:ILxXLxZ"` -> combined multi-domain synthetic 3D survey,
+    /// - `<path>.sbrk` -> mmap bricked volume (`BrickedVolume::open`),
+    /// - `<path>.sgy` / `<path>.segy` -> bounded-memory streaming import into `.sbrk` cache,
+    /// - `<project_dir>` -> SeisTect project directory containing `project.json` + `.sbrk`.
+    pub fn load_from_volume_spec(
+        spec: &str,
+        workspace_root: &Path,
+        storage_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let mut kernel = if lower == "synthetic" || lower.starts_with("synthetic:") {
+            let (mut ni, mut nx, mut nz) = (36usize, 36usize, 64usize);
+            if let Some(dims) = lower.strip_prefix("synthetic:") {
+                let parts: Vec<usize> = dims
+                    .split(['x', 'X', ','])
+                    .filter_map(|p| p.trim().parse::<usize>().ok())
+                    .collect();
+                if parts.len() == 3 {
+                    ni = parts[0];
+                    nx = parts[1];
+                    nz = parts[2];
+                }
+            }
+            Self::build_combined_synthetic(ni, nx, nz)
+        } else if lower == "f3:wells" {
+            Self::load_f3_or_synthetic(workspace_root)
+        } else if lower == "f3" || lower == "f3:wells-clean" {
+            let candidates = [
+                workspace_root.join("data/f3/f3_netherlands_3d.sbrk"),
+                Path::new("data/f3/f3_netherlands_3d.sbrk").to_path_buf(),
+            ];
+            let sbrk = candidates
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| {
+                    format!(
+                        "F3 volume not found under {} (expected data/f3/f3_netherlands_3d.sbrk)",
+                        workspace_root.display()
+                    )
+                })?;
+            let vol = seis_io::BrickedVolume::open(&sbrk)
+                .map_err(|e| format!("Failed to open {}: {e}", sbrk.display()))?;
+            let survey = vol.survey().clone();
+            let name = format!("{} (Raw)", survey.name);
+            let label = vol.storage_badge_label();
+            let f3_dir = sbrk.parent().map(Path::to_path_buf);
+            let mut k = Self::from_blank_volume_with_backing(
+                name,
+                label,
+                seis_io::VolumeBacking::LinkedBricked { path: sbrk },
+                Arc::new(vol),
+            );
+            if lower == "f3:wells-clean"
+                && let Some(dir) = f3_dir
+            {
+                k.wells = crate::datasets::load_f3_wells_from_dir(&dir, &survey);
+            }
+            k
+        } else {
+            let raw_path = Path::new(trimmed);
+            let path = if raw_path.exists() {
+                raw_path.to_path_buf()
+            } else {
+                workspace_root.join(raw_path)
+            };
+            if !path.exists() {
+                return Err(format!("Volume path does not exist: {}", path.display()));
+            }
+            let mut imported_header_text = String::new();
+            let resolved_sbrk = if path.is_dir() {
+                // Find primary .sbrk in project directory (preferring project.json SeismicRaw entry, else sorted first .sbrk)
+                let manifest_raw = path.join("project.json");
+                let from_manifest = std::fs::read_to_string(&manifest_raw)
+                    .ok()
+                    .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                    .and_then(|v| {
+                        if let Some(ht) = v["header_text"].as_str() {
+                            imported_header_text = ht.to_string();
+                        }
+                        v["volumes"].as_array().and_then(|arr| {
+                            arr.iter()
+                                .find(|e| e["role"].as_str() == Some("SeismicRaw"))
+                                .or_else(|| arr.first())
+                                .and_then(|e| {
+                                    e["backing"]["ProjectBricked"]["rel_path"]
+                                        .as_str()
+                                        .map(|rel| path.join(rel))
+                                        .or_else(|| {
+                                            e["backing"]["LinkedBricked"]["path"]
+                                                .as_str()
+                                                .map(std::path::PathBuf::from)
+                                        })
+                                })
+                        })
+                    })
+                    .filter(|p| p.is_file());
+                if let Some(p) = from_manifest {
+                    p
+                } else {
+                    let vol_dir = path.join("volumes");
+                    let scan_dir = if vol_dir.is_dir() { &vol_dir } else { &path };
+                    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(scan_dir)
+                        .map_err(|e| format!("Failed reading {}: {e}", scan_dir.display()))?
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("sbrk"))
+                        })
+                        .collect();
+                    candidates.sort();
+                    candidates.into_iter().next().ok_or_else(|| {
+                        format!("No .sbrk volume found inside {}", scan_dir.display())
+                    })?
+                }
+            } else if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sbrk"))
+            {
+                path.clone()
+            } else {
+                // Stream-import SEG-Y (.sgy/.segy) into cached/project .sbrk with bounded RAM
+                let cache_dir = storage_dir
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| std::env::temp_dir().join("seistect_headless_cache"));
+                std::fs::create_dir_all(&cache_dir)
+                    .map_err(|e| format!("Failed creating {}: {e}", cache_dir.display()))?;
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported_segy");
+                let slug = seis_io::sanitize_slug(stem);
+                let out_sbrk = cache_dir.join(format!("000_{slug}_v1.sbrk"));
+                if !out_sbrk.is_file() {
+                    let t_imp = Instant::now();
+                    eprintln!(
+                        "[headless] Stream-importing SEG-Y '{}' -> '{}' ...",
+                        path.display(),
+                        out_sbrk.display()
+                    );
+                    let res = seis_io::import_segy_to_bricked(
+                        &path,
+                        &out_sbrk,
+                        seis_io::SegyHeaderMapping::default(),
+                        seis_io::DEFAULT_BRICK_DIM,
+                    )
+                    .map_err(|e| format!("SEG-Y import failed ({}): {e}", path.display()))?;
+                    imported_header_text = res.textual_header;
+                    let s = res.volume.survey();
+                    eprintln!(
+                        "[headless] Imported SEG-Y {}x{}x{} ({} traces, {}) in {:.1}s",
+                        s.n_il(),
+                        s.n_xl(),
+                        s.n_z(),
+                        res.trace_count,
+                        res.volume.storage_badge_label(),
+                        t_imp.elapsed().as_secs_f64()
+                    );
+                }
+                out_sbrk
+            };
+            let vol = seis_io::BrickedVolume::open(&resolved_sbrk)
+                .map_err(|e| format!("Failed opening {}: {e}", resolved_sbrk.display()))?;
+            let name = format!("{} (Raw)", vol.survey().name);
+            let label = vol.storage_badge_label();
+            let mut k = Self::from_blank_volume_with_backing(
+                name,
+                label,
+                seis_io::VolumeBacking::LinkedBricked { path: resolved_sbrk },
+                Arc::new(vol),
+            );
+            k.header_text = imported_header_text;
+            k
+        };
+
+        // Re-detect Mojo using the explicit workspace_root if not already mounted
+        if kernel.mojo_mount.is_none() {
+            let (cat, m_info, m_log) =
+                seis_runtime::build_default_catalog_with_mojo(None, Some(workspace_root));
+            kernel.catalog = cat;
+            kernel.mojo_mount = m_info;
+            kernel.mojo_mount_log = m_log;
+        }
+        if let Some(dir) = storage_dir {
+            kernel.output_storage = seis_ops::OutputStorage::BrickedDir {
+                dir: dir.to_path_buf(),
+                brick_dim: seis_io::DEFAULT_BRICK_DIM,
+            };
+        }
+        Ok(kernel)
+    }
+
+    /// Build a read-only [`seis_runtime::WorkspaceReadView`] snapshot matching `SeisWorkstation`.
+    pub fn workspace_read_view(&self) -> seis_runtime::WorkspaceReadView {
+        seis_runtime::WorkspaceReadView::from_registry_and_interp(
+            &self.volumes,
+            self.horizons.clone(),
+            self.faults.clone(),
+            self.polygons.clone(),
+            self.wells.clone(),
+            self.geobodies.clone(),
+            0,
+            0,
+        )
+        .with_structures(self.structures.clone())
+        .with_point_sets(self.point_sets.clone())
+    }
+
+    /// Commit any [`seis_runtime::WorkspaceDelta`] produced by `JobManager` or an `Operator`
+    /// atomically into this kernel with Undo checkpointing and provenance logging.
+    pub fn apply_workspace_delta(
+        &mut self,
+        actor: &str,
+        mut delta: seis_runtime::WorkspaceDelta,
+        activate: bool,
+    ) -> (Vec<usize>, MutationFlags, serde_json::Value) {
+        let mut flags = MutationFlags::default();
+        if delta.needs_undo_snapshot() {
+            let snap = WorkspaceSnapshot {
+                horizons: self.horizons.clone(),
+                faults: self.faults.clone(),
+                point_sets: self.point_sets.clone(),
+                polygons: self.polygons.clone(),
+                geobodies: self.geobodies.clone(),
+                hypotheses: self.hypotheses.clone(),
+                structures: self.structures.clone(),
+                synthesis: self.synthesis.clone(),
+            };
+            self.undo.push(&delta.operator_label, None, snap);
+        }
+
+        let mut vol_ids = Vec::new();
+        for out in delta.upsert_volumes.drain(..) {
+            let backing = match out.sbrk_path {
+                Some(path) => seis_io::VolumeBacking::LinkedBricked { path },
+                None => seis_io::VolumeBacking::Memory,
+            };
+            let id = self.volumes.upsert_with_backing(
+                out.name,
+                out.role,
+                out.storage_label,
+                out.provenance,
+                backing,
+                out.store,
+            );
+            vol_ids.push(id.0);
+            flags.volumes_changed = true;
+        }
+        if activate && let Some(&first_id) = vol_ids.first() {
+            self.volumes.set_active(VolumeId(first_id));
+        }
+        for hor in delta.upsert_horizons.drain(..) {
+            if let Some(slot) = self
+                .horizons
+                .iter_mut()
+                .find(|h| h.name.eq_ignore_ascii_case(&hor.name))
+            {
+                *slot = hor;
+            } else {
+                self.horizons.push(hor);
+            }
+            flags.interp_changed = true;
+        }
+        for flt in delta.upsert_faults.drain(..) {
+            if let Some(slot) = self
+                .faults
+                .iter_mut()
+                .find(|f| f.name.eq_ignore_ascii_case(&flt.name))
+            {
+                *slot = flt;
+            } else {
+                self.faults.push(flt);
+            }
+            flags.interp_changed = true;
+        }
+        for poly in delta.upsert_polygons.drain(..) {
+            if let Some(slot) = self
+                .polygons
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&poly.name))
+            {
+                *slot = poly;
+            } else {
+                self.polygons.push(poly);
+            }
+            flags.interp_changed = true;
+        }
+        for ps in delta.upsert_point_sets.drain(..) {
+            if let Some(slot) = self
+                .point_sets
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&ps.name))
+            {
+                *slot = ps;
+            } else {
+                self.point_sets.push(ps);
+            }
+            flags.interp_changed = true;
+        }
+        if let Some(bodies) = delta.replace_geobodies.take() {
+            self.geobodies = bodies;
+            flags.geobodies_changed = true;
+        }
+        for gb in delta.upsert_geobodies.drain(..) {
+            if let Some(slot) = self
+                .geobodies
+                .iter_mut()
+                .find(|g| g.id == gb.id || g.name.eq_ignore_ascii_case(&gb.name))
+            {
+                *slot = gb;
+            } else {
+                self.geobodies.push(gb);
+            }
+            flags.geobodies_changed = true;
+        }
+        if let Some(hyps) = delta.replace_hypotheses.take() {
+            self.hypotheses = hyps;
+            flags.hypotheses_changed = true;
+        }
+        for st in delta.upsert_structures.drain(..) {
+            if let Some(slot) = self
+                .structures
+                .iter_mut()
+                .find(|s| s.id == st.id || s.name.eq_ignore_ascii_case(&st.name))
+            {
+                *slot = st;
+            } else {
+                self.structures.push(st);
+            }
+            flags.interp_changed = true;
+            flags.structures_changed = true;
+        }
+        if let Some(synth) = delta.update_synthesis.take() {
+            self.synthesis = synth;
+            flags.interp_changed = true;
+            flags.structures_changed = true;
+        }
+
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.provenance.push(ProvenanceEntry {
+            seq,
+            timestamp_unix_ms: ts,
+            turn_id: None,
+            actor: actor.to_string(),
+            command_name: delta.operator_id.as_str().to_string(),
+            command_json: None,
+            affected_objects: Vec::new(),
+            summary: delta.provenance_summary.clone(),
+            elapsed_ms: delta.elapsed_ms,
+        });
+        if let Some(obj) = delta.report_json.as_object_mut()
+            && !vol_ids.is_empty()
+        {
+            obj.insert("volume_ids".into(), json!(vol_ids));
+        }
+        (vol_ids, flags, delta.report_json)
     }
 
     /// Load real Netherlands Offshore F3 Block 3D + 4 LAS wells + starter geological structures
@@ -1194,6 +1693,8 @@ impl WorkspaceKernel {
                 "Netherlands Offshore F3 Block 3D",
                 raw_arc,
             );
+            let (catalog, mojo_mount, mojo_mount_log) =
+                seis_runtime::build_default_catalog_with_mojo(None, Some(workspace_root));
             return Self {
                 volumes,
                 engine: AttributeEngine::default(),
@@ -1210,6 +1711,11 @@ impl WorkspaceKernel {
                 undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
                 provenance: Vec::new(),
                 geology_memory: ProjectGeologicalMemory::default(),
+                catalog,
+                mojo_mount,
+                mojo_mount_log,
+                output_storage: seis_ops::OutputStorage::InMemory,
+                header_text: String::new(),
                 next_seq: 1,
             };
         }
@@ -1235,6 +1741,8 @@ impl WorkspaceKernel {
             provenance: &mut self.provenance,
             geology_memory: &mut self.geology_memory,
             next_seq: &mut self.next_seq,
+            catalog: self.catalog.as_ref(),
+            output_storage: self.output_storage.clone(),
         };
         let (val, _) = view.execute(actor, cmd, "headless")?;
         Ok(val)
@@ -2174,18 +2682,215 @@ impl<'a> DomainViewMut<'a> {
                 }
                 .clone();
                 let out_p = Path::new(&output_path);
-                let meta = match kind.to_ascii_lowercase().as_str() {
+                let name_lc = entry.meta.name.to_ascii_lowercase();
+                let (cmap, symmetric) = if entry.meta.role == VolumeRole::Attribute
+                    && (name_lc.contains("seismic")
+                        || name_lc.contains("unfault")
+                        || name_lc.contains("sof"))
+                {
+                    (VolumeRole::SeismicRaw.default_colormap(), true)
+                } else {
+                    (
+                        entry.meta.role.default_colormap(),
+                        entry.meta.role.is_symmetric(),
+                    )
+                };
+                // When rendering Flattened / RGT sections, automatically warp overlays into
+                // Flattened space using the paired RGT store so horizons & geobodies lie flat!
+                let kind_lc = kind.to_ascii_lowercase();
+                let is_flattened_domain = matches!(
+                    entry.meta.role,
+                    VolumeRole::Flattened | VolumeRole::RelativeGeologicTime
+                ) || name_lc.contains("flattened");
+                let mut flat_hors_buf: Vec<Horizon3D> = Vec::new();
+                let mut flat_flts_buf: Vec<FaultSurface> = Vec::new();
+                let mut flat_gbs_buf: Vec<Geobody3D> = Vec::new();
+                let mut flat_polys_buf: Vec<Polygon3D> = Vec::new();
+                let (ov_hors, ov_flts, ov_gbs, ov_polys): (
+                    &[Horizon3D],
+                    &[FaultSurface],
+                    &[Geobody3D],
+                    &[Polygon3D],
+                ) = if is_flattened_domain {
+                    if let Some(rgt_entry) = self
+                        .volumes
+                        .entries()
+                        .iter()
+                        .rev()
+                        .find(|e| e.meta.role == VolumeRole::RelativeGeologicTime)
+                    {
+                        let rgt_s = rgt_entry.store.as_ref();
+                        let dir = seis_interp::TransformDirection::OriginalToFlattened;
+                        let units = seis_interp::RgtUnitsMode::Auto;
+                        for h in self.horizons.iter() {
+                            let (hw, _) = seis_interp::transform_horizon_rgt(
+                                h,
+                                rgt_s,
+                                None,
+                                dir,
+                                units,
+                                seis_io::DEFAULT_BRICK_DIM,
+                            );
+                            flat_hors_buf.push(hw);
+                        }
+                        let mut mapper = seis_interp::RgtTransformMapper::new(rgt_s, None, units);
+                        for f in self.faults.iter() {
+                            let (fw, _) = seis_interp::transform_fault_rgt(f, &mut mapper, dir);
+                            flat_flts_buf.push(fw);
+                        }
+                        for p in self.polygons.iter() {
+                            let (pw, _) = seis_interp::transform_polygon_rgt(p, &mut mapper, dir);
+                            flat_polys_buf.push(pw);
+                        }
+                        let max_z = rgt_s.survey().n_z().saturating_sub(1) as u32;
+                        let is_section_probe = matches!(
+                            kind_lc.as_str(),
+                            "inline" | "crossline" | "zslice"
+                        );
+                        if is_section_probe {
+                            for gb in self
+                                .geobodies
+                                .iter()
+                                .filter(|g| g.visible && !g.voxels.is_empty())
+                            {
+                                // Estimate lattice pitch matching probes.rs so slice filtering is exact
+                                let mut pitch = [1usize; 3];
+                                let step_v = (gb.voxels.len() / 512).max(1);
+                                for axis_k in 0..3 {
+                                    let mut vals: Vec<u32> = gb
+                                        .voxels
+                                        .iter()
+                                        .step_by(step_v)
+                                        .map(|v| v[axis_k])
+                                        .collect();
+                                    vals.sort_unstable();
+                                    vals.dedup();
+                                    let mut min_step = usize::MAX;
+                                    for w in vals.windows(2) {
+                                        let d = (w[1] - w[0]) as usize;
+                                        if d > 0 && d < min_step {
+                                            min_step = d;
+                                        }
+                                    }
+                                    if min_step < usize::MAX && min_step <= 32 {
+                                        pitch[axis_k] = min_step;
+                                    }
+                                }
+                                let mut mapped_runs: Vec<seis_core::VoxelRun> = Vec::new();
+                                for r in gb.voxels.runs() {
+                                    if r.z_len == 0 {
+                                        continue;
+                                    }
+                                    match kind_lc.as_str() {
+                                        "inline" => {
+                                            if (r.il as usize).abs_diff(index) > pitch[0] / 2 {
+                                                continue;
+                                            }
+                                        }
+                                        "crossline" => {
+                                            if (r.xl as usize).abs_diff(index) > pitch[1] / 2 {
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let Some(za) = mapper.map_z(
+                                        r.il as f32,
+                                        r.xl as f32,
+                                        r.z_start as f32,
+                                        dir,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let z_end_orig = (r.z_end() - 1)
+                                        .max(r.z_start.saturating_add(pitch[2].saturating_sub(1) as u32))
+                                        .min(max_z);
+                                    let zb = if z_end_orig > r.z_start {
+                                        mapper
+                                            .map_z(
+                                                r.il as f32,
+                                                r.xl as f32,
+                                                z_end_orig as f32,
+                                                dir,
+                                            )
+                                            .unwrap_or(za)
+                                    } else {
+                                        za
+                                    };
+                                    let z_lo = (za.min(zb).round().max(0.0) as u32).min(max_z);
+                                    let z_hi = (za.max(zb).round().max(0.0) as u32).min(max_z);
+                                    match kind_lc.as_str() {
+                                        "inline" => {
+                                            mapped_runs.push(seis_core::VoxelRun::new(
+                                                index as u32,
+                                                r.xl,
+                                                z_lo,
+                                                z_hi.saturating_sub(z_lo) + 1,
+                                            ));
+                                        }
+                                        "crossline" => {
+                                            mapped_runs.push(seis_core::VoxelRun::new(
+                                                r.il,
+                                                index as u32,
+                                                z_lo,
+                                                z_hi.saturating_sub(z_lo) + 1,
+                                            ));
+                                        }
+                                        "zslice" => {
+                                            let tol = (pitch[2] / 2 + 1) as u32;
+                                            let idx_u = index as u32;
+                                            if z_hi + tol >= idx_u && z_lo <= idx_u + tol {
+                                                mapped_runs.push(seis_core::VoxelRun::new(
+                                                    r.il, r.xl, idx_u, 1,
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if !mapped_runs.is_empty() {
+                                    // Sort and coalesce any overlapping runs so alpha never double-draws
+                                    mapped_runs.sort_unstable_by_key(|r| (r.il, r.xl, r.z_start));
+                                    let mut merged: Vec<seis_core::VoxelRun> =
+                                        Vec::with_capacity(mapped_runs.len());
+                                    for r in mapped_runs {
+                                        if let Some(last) = merged.last_mut()
+                                            && last.il == r.il
+                                            && last.xl == r.xl
+                                            && r.z_start <= last.z_end()
+                                        {
+                                            let end = last.z_end().max(r.z_end());
+                                            last.z_len = end - last.z_start;
+                                        } else {
+                                            merged.push(r);
+                                        }
+                                    }
+                                    let mut wgb = gb.clone();
+                                    wgb.voxels = seis_core::VoxelRuns::from_runs(merged);
+                                    flat_gbs_buf.push(wgb);
+                                }
+                            }
+                        }
+                        (&flat_hors_buf, &flat_flts_buf, &flat_gbs_buf, &flat_polys_buf)
+                    } else {
+                        // Flattened volume without a paired RGT map: skip unwarped original-space geobodies
+                        (self.horizons, self.faults, &[], self.polygons)
+                    }
+                } else {
+                    (self.horizons, self.faults, self.geobodies, self.polygons)
+                };
+                let meta = match kind_lc.as_str() {
                     "inline" => render_section_probe_annotated_png(
                         entry.store.as_ref(),
                         SliceAxis::Inline,
                         index,
-                        self.horizons,
-                        self.faults,
-                        self.geobodies,
-                        self.polygons,
+                        ov_hors,
+                        ov_flts,
+                        ov_gbs,
+                        ov_polys,
                         self.wells,
-                        entry.meta.role.default_colormap(),
-                        entry.meta.role.is_symmetric(),
+                        cmap,
+                        symmetric,
                         None,
                         out_p,
                     )?,
@@ -2193,13 +2898,13 @@ impl<'a> DomainViewMut<'a> {
                         entry.store.as_ref(),
                         SliceAxis::Crossline,
                         index,
-                        self.horizons,
-                        self.faults,
-                        self.geobodies,
-                        self.polygons,
+                        ov_hors,
+                        ov_flts,
+                        ov_gbs,
+                        ov_polys,
                         self.wells,
-                        entry.meta.role.default_colormap(),
-                        entry.meta.role.is_symmetric(),
+                        cmap,
+                        symmetric,
                         None,
                         out_p,
                     )?,
@@ -2207,13 +2912,13 @@ impl<'a> DomainViewMut<'a> {
                         entry.store.as_ref(),
                         SliceAxis::ZSlice,
                         index,
-                        self.horizons,
-                        self.faults,
-                        self.geobodies,
-                        self.polygons,
+                        ov_hors,
+                        ov_flts,
+                        ov_gbs,
+                        ov_polys,
                         self.wells,
-                        entry.meta.role.default_colormap(),
-                        entry.meta.role.is_symmetric(),
+                        cmap,
+                        symmetric,
                         None,
                         out_p,
                     )?,
@@ -2819,7 +3524,7 @@ impl<'a> DomainViewMut<'a> {
                 let dir_str = direction
                     .unwrap_or_else(|| "flattened_to_original".to_string());
                 let units_str = rgt_units.unwrap_or_else(|| "auto".to_string());
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let mut vol_report = serde_json::Value::Null;
                 let mut obj_report = serde_json::Value::Null;
 
@@ -4318,9 +5023,9 @@ impl<'a> DomainViewMut<'a> {
             }
 
             AgentCommand::VerifyFramework => {
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let req = build_operator_request_from_json(
-                    &catalog,
+                    catalog,
                     "seis.qc.framework_oracle",
                     None,
                     None,
@@ -4342,7 +5047,10 @@ impl<'a> DomainViewMut<'a> {
                     0,
                 )
                 .with_structures(self.structures.clone());
-                let ctx = seis_ops::ExecContext::default();
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
                 let delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
                 self.record_provenance(
                     actor,
@@ -5146,7 +5854,7 @@ impl<'a> DomainViewMut<'a> {
                 min_aspect_ratio,
                 persist_attributes,
             } => {
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let mut params_json = serde_json::Map::new();
                 if let Some(v) = sigma_threshold {
                     params_json.insert("sigma_threshold".into(), json!(v));
@@ -5189,7 +5897,10 @@ impl<'a> DomainViewMut<'a> {
                 .with_structures(self.structures.clone())
                 .with_point_sets(self.point_sets.clone());
                 op.validate(&req, &ws).map_err(|e| e.to_string())?;
-                let ctx = seis_ops::ExecContext::default();
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
                 let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
 
                 let before = self.snapshot();
@@ -5266,7 +5977,7 @@ impl<'a> DomainViewMut<'a> {
                 // Delegate directly to the unified, out-of-core-safe, oracle-gated
                 // `seis.detect.full_survey_pipeline` operator so MCP, Native Agent, ACP, and
                 // Desktop UI share one consistent geological interpretation engine.
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let mut params_json = serde_json::Map::new();
                 if let Some(v) = include_attributes {
                     params_json.insert("include_attributes".into(), json!(v));
@@ -5328,7 +6039,10 @@ impl<'a> DomainViewMut<'a> {
                 .with_structures(self.structures.clone())
                 .with_point_sets(self.point_sets.clone());
                 op.validate(&req, &ws).map_err(|e| e.to_string())?;
-                let ctx = seis_ops::ExecContext::default();
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
                 let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
 
                 let before = self.snapshot();
@@ -5755,7 +6469,7 @@ impl<'a> DomainViewMut<'a> {
             }
 
             AgentCommand::ListOperators { category, backend } => {
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let cat_f = category.as_deref().and_then(parse_op_category);
                 let bk_f = backend.as_deref().and_then(parse_backend_kind);
                 let items: Vec<serde_json::Value> = catalog
@@ -5778,9 +6492,9 @@ impl<'a> DomainViewMut<'a> {
                 activate,
                 backend_policy,
             } => {
-                let catalog = seis_runtime::build_default_catalog(None);
+                let catalog = self.catalog;
                 let req = build_operator_request_from_json(
-                    &catalog,
+                    catalog,
                     &operator_id,
                     inputs.as_ref(),
                     params.as_ref(),
@@ -5804,7 +6518,10 @@ impl<'a> DomainViewMut<'a> {
                 .with_structures(self.structures.clone())
                 .with_point_sets(self.point_sets.clone());
                 op.validate(&req, &ws).map_err(|e| e.to_string())?;
-                let ctx = seis_ops::ExecContext::default();
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
                 let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
 
                 if delta.needs_undo_snapshot() {
@@ -6243,5 +6960,139 @@ mod memory_tests {
         assert_eq!(mem.entries.len(), 1);
         assert_eq!(mem.clear(), 1);
         assert!(mem.format_for_prompt(16).is_none());
+    }
+
+    #[test]
+    fn render_visual_probe_uses_ar_standard_for_sof_unfaulted_and_warps_geobodies_in_flattened_domain() {
+        let (n_il, n_xl, n_z) = (16, 16, 48);
+        let mut kernel = WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il,
+            n_xl,
+            n_z,
+            ..Default::default()
+        });
+        kernel.horizons.clear();
+        kernel.faults.clear();
+        kernel.wells.clear();
+        kernel.polygons.clear();
+        let survey = kernel.volumes.active().store.survey().clone();
+        let base_store = Arc::clone(&kernel.volumes.active().store);
+
+        let sof_id = kernel.volumes.upsert(
+            "Seismic (SOF Diffused)",
+            VolumeRole::Attribute,
+            "RAM",
+            "test",
+            Arc::clone(&base_store),
+        );
+        // Monotonic RGT shifting z_orig = 30..=32 -> z_flat = 14..=16 (pure -16 offset)
+        let mut rgt_b = seis_core::VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                for z in 0..n_z {
+                    rgt_b.set(il, xl, z, (z as f32 - 16.0).max(0.0));
+                }
+            }
+        }
+        let _rgt_id = kernel.volumes.upsert(
+            "Relative Geologic Time (RGT)",
+            VolumeRole::RelativeGeologicTime,
+            "RAM",
+            "test",
+            Arc::new(InMemoryVolume::new(survey.clone(), rgt_b)),
+        );
+        let flat_id = kernel.volumes.upsert(
+            "Flattened Seismic (RGT)",
+            VolumeRole::Flattened,
+            "RAM",
+            "test",
+            base_store,
+        );
+
+        let mut voxels = Vec::new();
+        for xl in 4..12 {
+            for z in 30..=32 {
+                voxels.push([8u32, xl as u32, z as u32]);
+            }
+        }
+        kernel.geobodies.push(Geobody3D {
+            id: 1,
+            name: "ChannelBody".into(),
+            color: [0.0, 1.0, 0.0, 1.0],
+            visible: true,
+            voxels: seis_core::VoxelRuns::from_voxels(voxels),
+            bbox_min: [8, 4, 30],
+            bbox_max: [8, 11, 32],
+            centroid_grid: [8.0, 7.5, 31.0],
+            peak_value: 1.0,
+            mean_value: 1.0,
+            snr: 5.0,
+            gross_rock_volume_m3: 1000.0,
+            provenance: "test".into(),
+        });
+
+        let p_sof = std::env::temp_dir().join("seistect_test_kernel_sof_cmap.png");
+        let p_flat = std::env::temp_dir().join("seistect_test_kernel_flat_gb.png");
+
+        let r_sof = kernel
+            .execute(
+                "test",
+                AgentCommand::RenderVisualProbe {
+                    kind: "inline".into(),
+                    index: 8,
+                    output_path: p_sof.to_string_lossy().into_owned(),
+                    volume_id: Some(sof_id.0),
+                    horizon_name: None,
+                    x_curve: None,
+                    y_curve: None,
+                },
+            )
+            .expect("SOF probe ok");
+        assert_eq!(
+            r_sof["colormap"].as_str(),
+            Some("AR standard"),
+            "SOF seismic probe must use AR standard colormap: {r_sof}"
+        );
+
+        let _r_flat = kernel
+            .execute(
+                "test",
+                AgentCommand::RenderVisualProbe {
+                    kind: "inline".into(),
+                    index: 8,
+                    output_path: p_flat.to_string_lossy().into_owned(),
+                    volume_id: Some(flat_id.0),
+                    horizon_name: None,
+                    x_curve: None,
+                    y_curve: None,
+                },
+            )
+            .expect("Flattened probe ok");
+
+        let img = image::open(&p_flat).unwrap().to_rgba8();
+        let plot_y0 = 34u32;
+        let plot_h = img.height().saturating_sub(34 + 30);
+        let mid_y = plot_y0 + plot_h / 2;
+        let is_greenish =
+            |px: [u8; 4]| px[1] > px[0].saturating_add(45) && px[1] > px[2].saturating_add(45);
+        let mut upper_green = 0usize;
+        let mut lower_green = 0usize;
+        for y in plot_y0..(plot_y0 + plot_h) {
+            for x in 64..(img.width().saturating_sub(96)) {
+                if is_greenish(img.get_pixel(x, y).0) {
+                    if y < mid_y {
+                        upper_green += 1;
+                    } else {
+                        lower_green += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            upper_green > 20 && lower_green == 0,
+            "Warped geobody must appear at flattened upper depth (upper={upper_green}, lower={lower_green})"
+        );
+        let _ = std::fs::remove_file(p_sof);
+        let _ = std::fs::remove_file(p_flat);
     }
 }

@@ -2722,6 +2722,8 @@ mod tests {
                             provenance: &mut g.provenance,
                             geology_memory: &mut g.geology_memory,
                             next_seq: &mut seq,
+                            catalog: g.catalog.as_ref(),
+                            output_storage: g.output_storage.clone(),
                         };
                         match view.execute(&req.actor, req.command, "live_desktop") {
                             Ok((data, _)) => LiveBridgeResponse::ok(req.id, data),
@@ -3132,9 +3134,7 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let scratch = PathBuf::from(
-            "/home/oaa/.gemini/antigravity-cli/brain/996aa9f6-4e86-4efd-bf3a-8c9438cf47a1/scratch/phase5",
-        );
+        let scratch = std::env::temp_dir().join("seistect_phase5");
         std::fs::create_dir_all(&scratch).unwrap();
 
         let run_case = |label: &str, store: Arc<dyn VolumeStore>, out_dir: &Path| {
@@ -3170,20 +3170,30 @@ mod tests {
             let t0 = std::time::Instant::now();
             let full = call(&mut mcp, 1, "seistect_interpret_full_survey", json!({}));
             println!(
-                "[{label}] Full survey finished in {:.2}s | strides={:?} | dom_hz={:.1} | faults={} (rejected={}) | horizons={} (unconf={}) | cutoffs={} | closures={} | salt={} | gas_dhi={} | healed_dropouts={}",
+                "[{label}] Full survey finished in {:.2}s | strides={:?} | Q={:.1} ({} passes) | dom_hz={:.1} | faults={} (rejected={}) | horizons={} (unconf={}) | channels={} (margin_polys={}) | vols_saved={} | cutoffs={} | closures={} | salt={} | gas_dhi={} | healed_dropouts={}",
                 t0.elapsed().as_secs_f64(),
                 full["recon_strides"],
+                full["composite_score_q"].as_f64().unwrap_or(0.0),
+                full["passes_executed"],
                 full["dominant_hz"].as_f64().unwrap_or(0.0),
                 full["fault_count"],
                 full["rejected_fault_candidates"],
                 full["horizon_count"],
                 full["unconformity_count"],
+                full["channel_count"],
+                full["channel_margin_polygons"],
+                full["attributes_saved_count"],
                 full["cutoff_count"],
                 full["closure_count"],
                 full["salt_count"],
                 full["gas_dhi_count"],
                 full["healed_dropout_cells"]
             );
+            println!("[{label}] Rejected faults: {}", full["rejected_fault_diagnostics"]);
+            println!("[{label}] Self-tune history: {}", full["self_tune_history"]);
+            println!("[{label}] Footprint audit: {}", full["footprint_audit"]);
+            println!("[{label}] Unfaulting oracle: {}", full["unfaulting_oracle"]);
+            println!("[{label}] RGT oracle: {}", full["rgt_oracle"]);
             println!("[{label}] Terminations: {}", full["terminations"]);
             println!("[{label}] Framework Oracle: {}", full["framework_oracle"]);
             println!("[{label}] Synthesis: {}", full["synthesis"]["summary"]);
@@ -3265,7 +3275,7 @@ mod tests {
 
         // 2. Real 6.1 GB Poseidon 3D (stream-import to cached .sbrk once, then run out-of-core recon!)
         let pos_segy = root.join("segy_data/poseidon_3d/poseidon_full_stack_agc_1024x1024.segy");
-        if pos_segy.exists() {
+        if pos_segy.exists() && std::env::var("SEISTECT_F3_ONLY").is_err() {
             let pos_sbrk = scratch.join("poseidon_cached.sbrk");
             if !pos_sbrk.exists() {
                 println!("Streaming 6.1 GB Poseidon SEG-Y -> {} ...", pos_sbrk.display());

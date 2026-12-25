@@ -8,7 +8,8 @@ use rayon::prelude::*;
 use seis_core::{ColorMapper, SliceAxis, SliceData, SurvInfo, TrcKeyZSampling};
 use seis_interp::{
     FaultSurface, Geobody3D, GeologicalStructure, HighlightState, Horizon3D, InterpGridRegion,
-    InterpMeshCache, InterpSceneGeometry, MeshBuildOptions, PointSet3D, Polygon3D, WellBore,
+    InterpMeshCache, InterpSceneGeometry, MeshBuildOptions, PointSet3D, Polygon3D, PolygonStyle3D,
+    WellBore,
 };
 use seis_io::VolumeStore;
 use seis_render::{
@@ -35,6 +36,8 @@ pub struct InterpBuildRequest {
     pub highlight: HighlightState,
     pub show_well_log_ribbons: bool,
     pub agent_scan_roi: Option<([usize; 3], [usize; 3])>,
+    pub polygon_style_3d: PolygonStyle3D,
+    pub horizon_opacity: f32,
 }
 
 /// Ultra-lightweight (`Copy`, zero-allocation) off-UI-thread request to rebuild ONLY dynamic
@@ -443,6 +446,9 @@ impl RenderWorker {
                                     show_slice_intersections: false,
                                     show_well_log_ribbons: req.show_well_log_ribbons,
                                     agent_scan_roi: req.agent_scan_roi,
+                                    polygon_style_3d: req.polygon_style_3d,
+                                    horizon_opacity: req.horizon_opacity,
+                                    show_roi_brackets: false,
                                 },
                             );
                             let (mesh_verts, mesh_indices, line_verts) =

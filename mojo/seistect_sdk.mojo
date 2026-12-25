@@ -45,6 +45,7 @@ comptime F32ConstPtr = Pointer[Float32, ImmutAnyOrigin]
 comptime F64Ptr = Pointer[Float64, MutAnyOrigin]
 comptime U8ConstPtr = Pointer[UInt8, ImmutAnyOrigin]
 comptime I32Ptr = Pointer[Int32, MutAnyOrigin]
+comptime I32ConstPtr = Pointer[Int32, ImmutAnyOrigin]
 
 comptime CProgressFn = def(Int, UInt64, UInt64, Int) thin abi("C") -> None
 comptime CLogFn = def(Int, UInt32, Int) thin abi("C") -> None

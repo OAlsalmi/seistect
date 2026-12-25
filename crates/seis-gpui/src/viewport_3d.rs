@@ -877,7 +877,10 @@ impl SeisWorkstation {
         );
         let hor_vis = self.horizons.iter().any(|h| h.visible);
         let flt_vis = self.faults.iter().any(|f| f.visible);
+        let gb_vis = self.geobodies.iter().any(|g| g.visible);
+        let poly_vis = self.polygons.iter().any(|p| p.visible);
         let well_vis = self.wells.iter().any(|w| w.visible);
+        let hor_glass = self.horizon_opacity_3d < 0.85;
         let show_contours = self.show_horizon_contours;
 
         div()
@@ -1009,6 +1012,38 @@ impl SeisWorkstation {
             )
             .child(
                 div()
+                    .id("chip-hor-glass")
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(ACCENT_HORIZON, hor_glass))
+                    .border_1()
+                    .border_color(glass_chip_border(ACCENT_HORIZON, hor_glass))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if hor_glass {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.horizon_opacity_3d = if this.horizon_opacity_3d < 0.85 {
+                                1.0
+                            } else {
+                                0.68
+                            };
+                            this.dirty_interp = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child(if hor_glass { "Glass" } else { "Solid" }),
+            )
+            .child(
+                div()
                     .id("chip-contours")
                     .px(px(8.))
                     .py(px(3.))
@@ -1065,6 +1100,71 @@ impl SeisWorkstation {
                         }),
                     )
                     .child("Fault"),
+            )
+            .child(
+                div()
+                    .id("chip-gb")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(0xd946ef, gb_vis))
+                    .border_1()
+                    .border_color(glass_chip_border(0xd946ef, gb_vis))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if gb_vis {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            for g in &mut this.geobodies {
+                                g.visible = !gb_vis;
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.dirty_interp = true;
+                            this.dirty_slice_interp = true;
+                            this.dirty_section_2d = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Bodies"),
+            )
+            .child(
+                div()
+                    .id("chip-poly")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(glass_chip_bg(0xfb923c, poly_vis))
+                    .border_1()
+                    .border_color(glass_chip_border(0xfb923c, poly_vis))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(if poly_vis {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            for p in &mut this.polygons {
+                                p.visible = !poly_vis;
+                            }
+                            this.sync_runtime_into_active_tab();
+                            this.dirty_interp = true;
+                            this.dirty_section_2d = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Polys"),
             )
             .child(
                 div()
@@ -1913,7 +2013,75 @@ impl SeisWorkstation {
             );
         }
 
-        // [Labels] toggle pill
+        // [Labels] toggle pill + 1-click 3D View Presets + Polygon 3D Rim/Tint/Fill style toggle
+        bar = bar
+            .child(div().w(px(1.)).h(px(14.)).bg(c(BORDER_STRONG)).mx(px(2.)))
+            .child(
+                div()
+                    .id("hl-poly-style")
+                    .px(px(6.5))
+                    .py(px(2.5))
+                    .rounded(px(5.))
+                    .bg(c(BG_CONTROL))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .text_color(c(TEXT_SECONDARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.polygon_style_3d = this.polygon_style_3d.cycle_next();
+                            this.dirty_interp = true;
+                            this.mark_frame_dirty();
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("Poly: {}", self.polygon_style_3d.label())),
+            );
+        for (pi, preset) in crate::viz_tabs::Scene3dPreset::ALL.into_iter().enumerate() {
+            let active = self.scene_3d_preset == preset;
+            bar = bar.child(
+                div()
+                    .id(("scene-preset-pill", pi))
+                    .px(px(6.5))
+                    .py(px(2.5))
+                    .rounded(px(5.))
+                    .bg(if active {
+                        rgba(0x38bdf834)
+                    } else {
+                        c(BG_CONTROL)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .border_1()
+                    .border_color(if active {
+                        c(ACCENT_ZSLICE)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        c(TEXT_PRIMARY)
+                    } else {
+                        c(TEXT_MUTED)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.apply_3d_scene_preset(preset);
+                            cx.notify();
+                        }),
+                    )
+                    .child(preset.short_label()),
+            );
+        }
         bar = bar.child(
             div()
                 .id("hl-toggle-labels")
@@ -2512,15 +2680,17 @@ impl SeisWorkstation {
         elem
     }
 
-    /// Projected 3D floating callout badges for every visible `GeologicalStructure`.
-    /// Clicking spotlights & focuses the structure; Shift+Click multi-selects structures together.
+    /// Projected 3D floating callout badges for visible `GeologicalStructure`s with priority
+    /// ranking and 2D screen-space bounding-box collision culling so labels never overlap into a wall.
+    /// Actively spotlighted structures always show clean badges even when global `Labels` is OFF.
     fn render_3d_structure_callouts(
         &self,
         tab_idx: usize,
         tab_id: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.highlight.show_labels || self.structures.is_empty() {
+        let spotlight = self.highlight.is_spotlight_active();
+        if (!self.highlight.show_labels && !spotlight) || self.structures.is_empty() {
             return div().into_any_element();
         }
         let b = self
@@ -2534,13 +2704,49 @@ impl SeisWorkstation {
             return div().into_any_element();
         }
         let aspect = vw / vh;
-        let vp = self.rendered_camera_for_3d_tab(tab_idx, tab_id).view_proj(aspect);
+        let cam = self.rendered_camera_for_3d_tab(tab_idx, tab_id);
+        let vp = cam.view_proj(aspect);
+        let eye = cam.eye();
         let survey = self.volume.survey();
-        let spotlight = self.highlight.is_spotlight_active();
 
-        let mut layer = div().absolute().inset_0();
+        let kind_priority = |k: &str| -> u8 {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("salt") || kl.contains("unconform") {
+                6
+            } else if kl.contains("channel") || kl.contains("chimney") {
+                5
+            } else if kl.contains("fault") && !kl.contains("polygonal") {
+                4
+            } else if kl.contains("mound") || kl.contains("gas show") {
+                3
+            } else if kl.contains("horizon") {
+                2
+            } else {
+                1
+            }
+        };
+
+        struct CalloutCand {
+            sid: usize,
+            sx: f32,
+            sy: f32,
+            est_w: f32,
+            dist: f32,
+            prio: u8,
+            is_hl: bool,
+            col: u32,
+            name: String,
+            kind: String,
+        }
+
+        let mut cands: Vec<CalloutCand> = Vec::new();
         for st in &self.structures {
             if !st.visible || st.status == seis_interp::StructureStatus::Archived {
+                continue;
+            }
+            let is_hl = self.highlight.is_structure_highlighted(st);
+            // When global Labels is OFF, only show actively spotlighted structures!
+            if !self.highlight.show_labels && !is_hl {
                 continue;
             }
             let world = seis_interp::grid_to_scene(
@@ -2555,24 +2761,69 @@ impl SeisWorkstation {
                 continue;
             }
             let ndc = clip.truncate() / clip.w;
-            if ndc.x < -0.94 || ndc.x > 0.94 || ndc.y < -0.90 || ndc.y > 0.90 || ndc.z < 0.0 || ndc.z > 1.0 {
+            if ndc.x < -0.92
+                || ndc.x > 0.92
+                || ndc.y < -0.88
+                || ndc.y > 0.88
+                || ndc.z < 0.0
+                || ndc.z > 1.0
+            {
                 continue;
             }
-            let sx = ((ndc.x * 0.5 + 0.5) * vw).clamp(12.0, (vw - 160.0).max(12.0));
-            let sy = ((0.5 - ndc.y * 0.5) * vh).clamp(48.0, (vh - 76.0).max(48.0));
-            let is_hl = self.highlight.is_structure_highlighted(st);
-            let col = st.color_hex();
-            let sid = st.id;
-            let st_name = st.name.clone();
-            let st_kind = st.kind.clone();
-            let alpha_op = if !spotlight || is_hl { 1.0 } else { 0.34 };
+            let sx = ((ndc.x * 0.5 + 0.5) * vw).clamp(16.0, (vw - 170.0).max(16.0));
+            let sy = ((0.5 - ndc.y * 0.5) * vh).clamp(56.0, (vh - 88.0).max(56.0));
+            let est_w = (28.0 + (st.name.len() + st.kind.len()) as f32 * 5.6).clamp(84.0, 210.0);
+            cands.push(CalloutCand {
+                sid: st.id,
+                sx,
+                sy,
+                est_w,
+                dist: (world - eye).length(),
+                prio: kind_priority(&st.kind),
+                is_hl,
+                col: st.color_hex(),
+                name: st.name.clone(),
+                kind: st.kind.clone(),
+            });
+        }
+
+        // Priority order: spotlighted first, then major geological features, then closest to camera
+        cands.sort_by(|a, b| {
+            b.is_hl
+                .cmp(&a.is_hl)
+                .then_with(|| b.prio.cmp(&a.prio))
+                .then_with(|| a.dist.total_cmp(&b.dist))
+        });
+
+        let max_badges = if spotlight { 16usize } else { 12usize };
+        let mut placed: Vec<(f32, f32, f32)> = Vec::new(); // (sx, sy, est_w)
+        let mut layer = div().absolute().inset_0();
+        for cand in cands {
+            if placed.len() >= max_badges {
+                break;
+            }
+            let overlaps = placed.iter().any(|&(px_x, px_y, pw)| {
+                let x_sep = 0.5 * (pw + cand.est_w) + 8.0;
+                (px_x - cand.sx).abs() < x_sep && (px_y - cand.sy).abs() < 24.0
+            });
+            if overlaps && !cand.is_hl {
+                continue;
+            }
+            placed.push((cand.sx, cand.sy, cand.est_w));
+
+            let is_hl = cand.is_hl;
+            let col = cand.col;
+            let sid = cand.sid;
+            let st_name = cand.name.clone();
+            let st_kind = cand.kind.clone();
+            let alpha_op = if !spotlight || is_hl { 0.96 } else { 0.30 };
 
             layer = layer.child(
                 div()
                     .id(("st-3d-badge", sid))
                     .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
+                    .left(px(cand.sx))
+                    .top(px(cand.sy))
                     .opacity(alpha_op)
                     .px(px(6.))
                     .py(px(2.5))
@@ -2619,13 +2870,13 @@ impl SeisWorkstation {
                                 gpui::FontWeight::MEDIUM
                             })
                             .text_color(c(TEXT_PRIMARY))
-                            .child(st.name.clone()),
+                            .child(cand.name),
                     )
                     .child(
                         div()
                             .text_size(px(8.5))
                             .text_color(rgb(col))
-                            .child(st.kind.clone()),
+                            .child(cand.kind),
                     ),
             );
         }

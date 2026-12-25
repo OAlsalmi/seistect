@@ -400,11 +400,7 @@ impl Operator for RegistryGridOperator {
         let kctx = KernelCtx {
             cancel: &ctx.cancel,
             progress: &scope,
-            spacing: [
-                ws.survey.crossline_bin_size,
-                ws.survey.inline_bin_size,
-                ws.survey.z.step.max(1e-3),
-            ],
+            spacing: ws.survey.kernel_spacing(),
         };
         self.kernel.eval_grid_erased(
             prepared.as_ref(),
@@ -559,8 +555,160 @@ impl Operator for RegistryGlobalPluginOperator {
         let desc = &self.plugin_op.descriptor;
         let resolved = req.params.resolve_against(&desc.params)?;
 
-        let load_scope = ctx.scope(0.0, 0.12, format!("Loading input for {}", desc.name));
         let primary = resolve_volume_binding(req.inputs.get("seismic"), "seismic", ws)?;
+        let emits_surface_only = desc
+            .outputs
+            .iter()
+            .any(|p| matches!(p.kind, PortKind::Grid2D | PortKind::Horizon))
+            && !desc.outputs.iter().any(|p| p.kind == PortKind::Volume3D);
+
+        if emits_surface_only {
+            let load_scope = ctx.scope(0.0, 0.2, format!("Loading recon cube for {}", desc.name));
+            let recon = crate::extra_ops::read_recon_volume(
+                primary.store.as_ref(),
+                &ws.survey,
+                12_000_000,
+                ctx,
+            )?;
+            let strides = recon.strides;
+            ctx.check_cancelled()?;
+            load_scope.finish();
+
+            let r_il = recon.survey.n_il();
+            let r_xl = recon.survey.n_xl();
+            let r_z = recon.survey.n_z();
+            let mut seeds_grid = Grid2D::empty_nan(r_il, r_xl);
+            let mut seed_pts: Vec<seis_interp::SeedPoint> = Vec::new();
+            let src_hor = resolve_horizon(req, ws).ok();
+            if let Some(h) = src_hor {
+                if !h.seeds.is_empty() {
+                    for s in &h.seeds {
+                        let ri = (s.il_idx / strides[0]).min(r_il.saturating_sub(1));
+                        let rx = (s.xl_idx / strides[1]).min(r_xl.saturating_sub(1));
+                        let rz = (s.z_idx / strides[2] as f32).clamp(0.0, (r_z.saturating_sub(1)) as f32);
+                        seeds_grid.values[ri * r_xl + rx] = rz;
+                        seed_pts.push(*s);
+                    }
+                } else {
+                    let mut picks: Vec<(usize, usize, f32)> = Vec::new();
+                    for il in 0..h.n_il {
+                        for xl in 0..h.n_xl {
+                            let z = h.z_grid[il * h.n_xl + xl];
+                            if z.is_finite() {
+                                picks.push((il, xl, z));
+                            }
+                        }
+                    }
+                    let step = (picks.len() / 64).max(1);
+                    for &(il, xl, z) in picks.iter().step_by(step) {
+                        let ri = (il / strides[0]).min(r_il.saturating_sub(1));
+                        let rx = (xl / strides[1]).min(r_xl.saturating_sub(1));
+                        let rz = (z / strides[2] as f32).clamp(0.0, (r_z.saturating_sub(1)) as f32);
+                        seeds_grid.values[ri * r_xl + rx] = rz;
+                        seed_pts.push(seis_interp::SeedPoint {
+                            il_idx: il,
+                            xl_idx: xl,
+                            z_idx: z,
+                        });
+                    }
+                }
+            }
+            if seed_pts.is_empty() {
+                // Default center seed when invoked directly from Mojo Studio without an existing horizon
+                let ci = r_il / 2;
+                let cx = r_xl / 2;
+                let cz = (r_z / 2) as f32;
+                seeds_grid.values[ci * r_xl + cx] = cz;
+                seed_pts.push(seis_interp::SeedPoint {
+                    il_idx: (ci * strides[0]).min(ws.survey.n_il().saturating_sub(1)),
+                    xl_idx: (cx * strides[1]).min(ws.survey.n_xl().saturating_sub(1)),
+                    z_idx: (cz * strides[2] as f32).clamp(0.0, (ws.survey.n_z().saturating_sub(1)) as f32),
+                });
+            }
+
+            let solve_ctx = ExecContext::new(
+                ctx.cancel.clone(),
+                ctx.progress.clone(),
+                ctx.storage.clone(),
+            );
+            let mut out_grids = self.plugin_op.execute_global_surface(
+                &[&recon.brick],
+                &[seeds_grid.as_view()],
+                &[],
+                &resolved,
+                &recon.survey,
+                &solve_ctx,
+            )?;
+            let g_out = out_grids.pop().ok_or_else(|| OpError::BackendFault {
+                backend: self.plugin_op.label.clone(),
+                code: -2,
+                message: format!("{} returned 0 surface grids", desc.id),
+            })?;
+
+            let out_name = req
+                .output_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| src_hor.map(|h| format!("{} (MHE)", h.name)))
+                .unwrap_or_else(|| "MHE Horizon".to_string());
+            let mut hor = seis_interp::Horizon3D::new(
+                out_name.clone(),
+                r_il,
+                r_xl,
+                src_hor.map(|h| h.color).unwrap_or([0.22, 0.88, 0.62, 1.0]),
+            );
+            hor.z_grid = g_out.values.into();
+            hor.ensure_metadata_grids();
+            for p in &mut hor.provenance_grid {
+                *p = seis_interp::PickProvenance::Tracked;
+            }
+            for s in &seed_pts {
+                hor.seeds.push(seis_interp::SeedPoint {
+                    il_idx: (s.il_idx / strides[0]).min(r_il.saturating_sub(1)),
+                    xl_idx: (s.xl_idx / strides[1]).min(r_xl.saturating_sub(1)),
+                    z_idx: (s.z_idx / strides[2] as f32).clamp(0.0, (r_z.saturating_sub(1)) as f32),
+                });
+            }
+            let mut hor = crate::extra_ops::lift_horizon_to_full(hor, strides, &ws.survey);
+            hor.seeds = seed_pts;
+            if let Ok(draped) = crate::extra_ops::extract_horizon_attribute_streaming_store(
+                primary.store.as_ref(),
+                &ws.survey,
+                &hor,
+                seis_interp::HorizonAttrMode::Amplitude,
+                ctx,
+            ) {
+                hor.draped_attr = draped.values.into();
+            }
+            let pick_count = hor.pick_count();
+            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let mut delta = WorkspaceDelta::empty(desc.id.clone(), &desc.name, desc.safety_tier);
+            delta.upsert_horizons.push(hor);
+            delta.elapsed_ms = elapsed_ms;
+            delta.provenance_summary = format!(
+                "{} [{}] -> '{}' ({pick_count} picks, {elapsed_ms:.0} ms)",
+                desc.name, self.plugin_op.label, out_name
+            );
+            delta.ui_hints = UiCommitHints {
+                select_horizon_name: Some(out_name.clone()),
+                toast_message: Some(delta.provenance_summary.clone()),
+                canvas_summary: Some(format!("{} · {out_name}", desc.name)),
+                ..Default::default()
+            };
+            delta.report_json = json!({
+                "operator_id": desc.id.as_str(),
+                "backend": self.plugin_op.label,
+                "horizon_name": out_name,
+                "pick_count": pick_count,
+                "strides": strides,
+                "elapsed_ms": elapsed_ms,
+            });
+            return Ok(delta);
+        }
+
+        let load_scope = ctx.scope(0.0, 0.12, format!("Loading input for {}", desc.name));
         let full = TrcKeyZSampling::full(&ws.survey);
         let in_brick = primary.store.read_brick(full);
         ctx.check_cancelled()?;

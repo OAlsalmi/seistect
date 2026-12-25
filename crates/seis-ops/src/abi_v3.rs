@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use libloading::Library;
 use seis_core::{
-    BrickLayout, ColormapPreset, FaultMask2DView, Grid2DView, Grid2DViewMut, SurvInfo, VolumeBrick,
+    BrickLayout, ColormapPreset, FaultMask2DView, Grid2D, Grid2DView, Grid2DViewMut, SurvInfo,
+    VolumeBrick,
 };
 use seis_io::VolumeRole;
 use serde::Deserialize;
@@ -166,6 +167,25 @@ pub type PluginOpExecuteFn = unsafe extern "C" fn(
     ctx: *const CExecContext,
 ) -> i32;
 pub type PluginOpDestroyFn = unsafe extern "C" fn(op_idx: usize, handle: *mut c_void);
+pub type PluginUnfaultSolve3DFn = unsafe extern "C" fn(
+    seis_ptr: *const f32,
+    fmask_ptr: *const f32,
+    pair_a_ptr: *const i32,
+    pair_b_ptr: *const i32,
+    pair_tz_ptr: *const f32,
+    pair_w_ptr: *const f32,
+    n_pairs: usize,
+    out_unfaulted_ptr: *mut f32,
+    out_map_ptr: *mut f32,
+    n_il: usize,
+    n_xl: usize,
+    n_z: usize,
+    w_xy: f32,
+    w_z: f32,
+    cg_iters: usize,
+    cg_tol: f32,
+    ctx: *const CExecContext,
+) -> i32;
 
 // --- Legacy ABI v1/v2 compatibility signatures ---------------------------------------------------
 
@@ -273,6 +293,7 @@ pub struct LoadedPlugin {
     prepare_fn: Option<PluginOpPrepareFn>,
     execute_fn: Option<PluginOpExecuteFn>,
     destroy_fn: Option<PluginOpDestroyFn>,
+    unfault_solve_3d_fn: Option<PluginUnfaultSolve3DFn>,
     // Legacy ABI v1/v2 symbols
     legacy_rms_fn: Option<LegacyRmsFn>,
     legacy_sim_fn: Option<LegacySimFn>,
@@ -786,6 +807,11 @@ pub struct PluginGlobalOp {
 }
 
 impl PluginGlobalOp {
+    /// Reference to the underlying loaded plugin library (e.g. for optional auxiliary C-ABI exports).
+    pub fn plugin(&self) -> &Arc<LoadedPlugin> {
+        &self.plugin
+    }
+
     /// Execute a global ABI v3 operator on 3D volume bricks + optional 2D grid barriers.
     pub fn execute_global(
         &self,
@@ -933,6 +959,143 @@ impl PluginGlobalOp {
         map_status(rc, &self.label, self.descriptor.id.as_str())?;
         scope.finish();
         Ok(out_bricks)
+    }
+
+    /// Execute a global ABI v3 operator that consumes 3D volume brick(s) + 2D float grid(s)
+    /// (e.g. seed control points / initial horizon) + optional 2D fault masks and produces
+    /// 2D [`Grid2D`] surface output(s) (e.g. Mojo Wu & Fomel 2018 MHE 3D horizon extraction).
+    pub fn execute_global_surface(
+        &self,
+        input_bricks: &[&VolumeBrick],
+        input_grids: &[Grid2DView<'_>],
+        optional_masks: &[FaultMask2DView<'_>],
+        params: &ParamMap,
+        survey: &SurvInfo,
+        ctx: &ExecContext,
+    ) -> Result<Vec<Grid2D>, OpError> {
+        let first = input_bricks
+            .first()
+            .ok_or_else(|| OpError::MissingInput("seismic".into()))?;
+        let layout = first.layout;
+        let resolved = params.resolve_against(&self.descriptor.params)?;
+        let packed = PackedParams::pack(&self.descriptor.params, &resolved);
+        let spacing = [
+            survey.crossline_bin_size,
+            survey.inline_bin_size,
+            survey.z.step.max(1e-3),
+        ];
+
+        let scope = ctx.scope(0.0, 1.0, format!("Running {}", self.descriptor.name));
+        let tramp = ProgressTrampolineData { scope: &scope };
+        let c_ctx = make_c_exec_ctx(&ctx.cancel, &tramp);
+
+        let guard = if let Some(prep_fn) = self.plugin.prepare_fn {
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            let mut c_survey = CSurveyInfo::from(survey);
+            c_survey.n_il = layout.n_il;
+            c_survey.n_xl = layout.n_xl;
+            c_survey.n_z = layout.n_z;
+            let rc = unsafe {
+                prep_fn(
+                    self.op_idx,
+                    packed.as_ptr(),
+                    packed.len(),
+                    &c_survey,
+                    &c_ctx,
+                    &mut handle,
+                )
+            };
+            map_status(rc, &self.label, self.descriptor.id.as_str())?;
+            if !handle.is_null() {
+                Some(MojoPreparedGuard {
+                    plugin: Arc::clone(&self.plugin),
+                    op_idx: self.op_idx,
+                    handle,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let exec_fn = self.plugin.execute_fn.ok_or_else(|| OpError::BackendFault {
+            backend: self.label.clone(),
+            code: SEIS_ERR_RUNTIME,
+            message: "Missing seis_op_execute symbol".into(),
+        })?;
+
+        let mut c_inputs: Vec<CTensorView> = input_bricks
+            .iter()
+            .map(|b| CTensorView {
+                kind: CTensorKind::VolumeBrick3D,
+                ptr: b.data.as_ptr() as *const c_void,
+                shape: [b.layout.n_il, b.layout.n_xl, b.layout.n_z],
+                strides: [b.layout.stride_il, b.layout.stride_xl, 1],
+                spacing,
+            })
+            .collect();
+        for g in input_grids {
+            c_inputs.push(CTensorView {
+                kind: CTensorKind::Grid2D,
+                ptr: g.data.as_ptr() as *const c_void,
+                shape: [g.n_il, g.n_xl, 1],
+                strides: [g.n_xl, 1, 1],
+                spacing,
+            });
+        }
+        for m in optional_masks {
+            c_inputs.push(CTensorView {
+                kind: CTensorKind::Mask2DU8,
+                ptr: m.blocked.as_ptr() as *const c_void,
+                shape: [m.n_il, m.n_xl, 1],
+                strides: [m.n_xl, 1, 1],
+                spacing,
+            });
+        }
+
+        let out_count = self
+            .descriptor
+            .outputs
+            .iter()
+            .filter(|p| matches!(p.kind, PortKind::Grid2D | PortKind::Horizon))
+            .count()
+            .max(1);
+        let mut out_grids: Vec<Grid2D> = (0..out_count)
+            .map(|_| Grid2D::empty_nan(layout.n_il, layout.n_xl))
+            .collect();
+        let c_outputs: Vec<CTensorViewMut> = out_grids
+            .iter_mut()
+            .map(|g| CTensorViewMut {
+                kind: CTensorKind::Grid2D,
+                ptr: g.values.as_mut_ptr() as *mut c_void,
+                shape: [g.n_il, g.n_xl, 1],
+                strides: [g.n_xl, 1, 1],
+                spacing,
+            })
+            .collect();
+
+        let handle = guard
+            .as_ref()
+            .map(|g| g.handle)
+            .unwrap_or(std::ptr::null_mut());
+        let rc = unsafe {
+            exec_fn(
+                self.op_idx,
+                handle,
+                c_inputs.as_ptr(),
+                c_inputs.len(),
+                c_outputs.as_ptr(),
+                c_outputs.len(),
+                packed.as_ptr(),
+                packed.len(),
+                &c_ctx,
+            )
+        };
+        drop(guard);
+        map_status(rc, &self.label, self.descriptor.id.as_str())?;
+        scope.finish();
+        Ok(out_grids)
     }
 }
 
@@ -1248,6 +1411,11 @@ impl LoadedPlugin {
                     .ok()
                     .map(|s| *s)
             };
+            let unfault_solve_3d_fn = unsafe {
+                lib.get::<PluginUnfaultSolve3DFn>(b"seis_unfault_solve_3d\0")
+                    .ok()
+                    .map(|s| *s)
+            };
 
             let mut manifest_len: usize = 0;
             let manifest_ptr = unsafe { m_fn(&mut manifest_len) };
@@ -1274,6 +1442,7 @@ impl LoadedPlugin {
                 prepare_fn: prep_fn,
                 execute_fn: Some(e_fn),
                 destroy_fn,
+                unfault_solve_3d_fn,
                 legacy_rms_fn: None,
                 legacy_sim_fn: None,
                 legacy_run_fn: None,
@@ -1350,6 +1519,7 @@ impl LoadedPlugin {
             prepare_fn: None,
             execute_fn: None,
             destroy_fn: None,
+            unfault_solve_3d_fn: None,
             legacy_rms_fn,
             legacy_sim_fn,
             legacy_run_fn,
@@ -1548,11 +1718,75 @@ impl LoadedPlugin {
             prepare_fn,
             execute_fn: Some(execute_fn),
             destroy_fn,
+            unfault_solve_3d_fn: None,
             legacy_rms_fn: None,
             legacy_sim_fn: None,
             legacy_run_fn: None,
         });
         Self::build_v3_bundle(plugin, manifest_json)
+    }
+
+    /// Execute optional Pure-Mojo `seis_unfault_solve_3d` C-ABI solver when exported by this plugin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_unfault_solve_3d(
+        &self,
+        seismic: &VolumeBrick,
+        fault_mask: &[f32],
+        pair_a: &[i32],
+        pair_b: &[i32],
+        pair_tz: &[f32],
+        pair_w: &[f32],
+        w_xy: f32,
+        w_z: f32,
+        cg_iters: usize,
+        cg_tol: f32,
+        ctx: &ExecContext,
+    ) -> Option<Result<(VolumeBrick, VolumeBrick), OpError>> {
+        let f = self.unfault_solve_3d_fn?;
+        let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+        let n_vox = n_il * n_xl * n_z;
+        let n_pairs = pair_a.len().min(pair_b.len()).min(pair_tz.len()).min(pair_w.len());
+        if n_vox == 0 || fault_mask.len() != n_vox {
+            return Some(Err(OpError::Validation(
+                "Invalid volume or fault_mask dimensions for seis_unfault_solve_3d".into(),
+            )));
+        }
+        let mut out_unf = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut out_map = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let scope = ctx.scope(0.0, 1.0, "Mojo 3D Unfaulting");
+        let bridge = ProgressTrampolineData { scope: &scope };
+        let c_ctx = CExecContext {
+            abi_version: SEIS_PLUGIN_ABI_V3,
+            cancel_flag: ctx.cancel.as_raw_ptr(),
+            progress_cb: Some(progress_trampoline),
+            log_cb: Some(log_trampoline),
+            user_data: (&bridge as *const ProgressTrampolineData<'_>) as *mut c_void,
+        };
+        let rc = unsafe {
+            f(
+                seismic.data.as_ptr(),
+                fault_mask.as_ptr(),
+                if n_pairs > 0 { pair_a.as_ptr() } else { std::ptr::null() },
+                if n_pairs > 0 { pair_b.as_ptr() } else { std::ptr::null() },
+                if n_pairs > 0 { pair_tz.as_ptr() } else { std::ptr::null() },
+                if n_pairs > 0 { pair_w.as_ptr() } else { std::ptr::null() },
+                n_pairs,
+                out_unf.data.as_mut_ptr(),
+                out_map.data.as_mut_ptr(),
+                n_il,
+                n_xl,
+                n_z,
+                w_xy,
+                w_z,
+                cg_iters,
+                cg_tol,
+                &c_ctx,
+            )
+        };
+        match map_status(rc, &self.label, "seis_unfault_solve_3d") {
+            Ok(()) => Some(Ok((out_unf, out_map))),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn build_v3_bundle(

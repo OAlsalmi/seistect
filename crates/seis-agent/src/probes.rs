@@ -24,6 +24,49 @@ pub struct VisualProbeMeta {
     pub summary: String,
 }
 
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+#[inline]
+fn sample_slice_bicubic(vals: &[f32], w: usize, h: usize, fx: f32, fy: f32) -> f32 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let fx = fx.clamp(0.0, (w - 1) as f32);
+    let fy = fy.clamp(0.0, (h - 1) as f32);
+    let ix = fx.floor() as isize;
+    let iy = fy.floor() as isize;
+    let tx = fx - ix as f32;
+    let ty = fy - iy as f32;
+    let wm1 = (w - 1) as isize;
+    let hm1 = (h - 1) as isize;
+    let at = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, wm1) as usize;
+        let cy = y.clamp(0, hm1) as usize;
+        let v = vals[cy * w + cx];
+        if v.is_finite() { v } else { 0.0 }
+    };
+    let mut rows = [0.0f32; 4];
+    for j in 0..4 {
+        let y = iy + (j as isize - 1);
+        rows[j] = catmull_rom(
+            at(ix - 1, y),
+            at(ix, y),
+            at(ix + 1, y),
+            at(ix + 2, y),
+            tx,
+        );
+    }
+    catmull_rom(rows[0], rows[1], rows[2], rows[3], ty)
+}
+
 fn draw_colorbar_strip(img: &mut RgbaImage, x0: u32, bar_w: u32, mapper: &ColorMapper) {
     let h = img.height().max(1);
     let (lo, hi) = mapper.effective_range();
@@ -468,6 +511,60 @@ pub fn render_section_probe_annotated_png(
     )
 }
 
+/// Detect whether a 2D slice belongs to a discrete integer 3D seismic facies cluster volume
+/// (values strictly integer class IDs in `0..=16` plus optional `-1` dead-mute sentinel).
+fn is_discrete_facies_slice(values: &[f32], stats_min: f32, stats_max: f32) -> bool {
+    if values.is_empty()
+        || !stats_min.is_finite()
+        || !stats_max.is_finite()
+        || stats_min < -1.5
+        || stats_max < 1.0
+        || stats_max > 16.5
+    {
+        return false;
+    }
+    let mut distinct_nonneg_mask = 0u32;
+    let mut live_checked = 0usize;
+    for &v in values {
+        if !v.is_finite() {
+            continue;
+        }
+        let r = v.round();
+        if (v - r).abs() > 1e-3 || r < -1.0 || r > 16.0 {
+            return false;
+        }
+        let ri = r as i32;
+        if ri >= 0 {
+            distinct_nonneg_mask |= 1u32 << (ri as u32);
+            live_checked += 1;
+        }
+    }
+    live_checked > 0 && distinct_nonneg_mask.count_ones() >= 2
+}
+
+/// High-contrast categorical RGBA color for discrete 3D seismic facies class IDs (`0..=15`)
+/// with dark charcoal for `-1` mute zones.
+#[inline]
+fn discrete_facies_rgba(val: f32) -> [u8; 4] {
+    if !val.is_finite() || val < -0.5 {
+        return [18, 22, 30, 255];
+    }
+    const PALETTE: [[u8; 4]; 10] = [
+        [45, 76, 166, 255],  // Class 0: deep cobalt (deepest / oldest)
+        [34, 158, 178, 255], // Class 1: marine teal
+        [72, 188, 108, 255], // Class 2: emerald green
+        [238, 198, 52, 255], // Class 3: warm amber/gold
+        [235, 114, 52, 255], // Class 4: bright orange
+        [204, 58, 98, 255],  // Class 5: crimson/magenta (shallowest / youngest)
+        [152, 92, 212, 255], // Class 6: violet
+        [106, 216, 232, 255],// Class 7: cyan
+        [224, 152, 196, 255],// Class 8: rose
+        [176, 214, 78, 255], // Class 9: chartreuse
+    ];
+    let idx = (val.round().max(0.0) as usize) % PALETTE.len();
+    PALETTE[idx]
+}
+
 /// Render an annotated 2D seismic section / Z-slice PNG honoring non-destructive SEG polarity
 /// (`reverse_polarity == false` -> SEG Reverse default, `true` -> SEG Normal) and placing the
 /// exact reference Amplitude legend at the bottom-left corner of every seismic amplitude section.
@@ -490,36 +587,58 @@ pub fn render_section_probe_annotated_png_with_polarity(
     let survey = store.survey();
     let slice = store.read_slice(axis, index);
     let stats = store.stats();
+    let discrete_facies = is_discrete_facies_slice(&slice.values, stats.min, stats.max);
+    let effective_cmap = if discrete_facies {
+        ColormapPreset::Spectrum
+    } else {
+        colormap
+    };
+    let effective_sym = if discrete_facies { false } else { symmetric };
     let clip_b = ColorMapper::recommended_symmetric_clip(stats.rms, stats.p98_abs);
     let mapper = ColorMapper {
-        preset: colormap,
-        clip_min: if symmetric { -clip_b } else { stats.min },
-        clip_max: if symmetric {
+        preset: effective_cmap,
+        clip_min: if discrete_facies {
+            0.0
+        } else if effective_sym {
+            -clip_b
+        } else {
+            stats.min
+        },
+        clip_max: if discrete_facies {
+            stats.max.max(1.0)
+        } else if effective_sym {
             clip_b
         } else {
             stats.max.max(stats.min + 1e-5)
         },
-        symmetric,
-        reverse: reverse_polarity,
+        symmetric: effective_sym,
+        reverse: if discrete_facies {
+            false
+        } else {
+            reverse_polarity
+        },
         opacity: 1.0,
-        gain_softness: if symmetric && colormap != ColormapPreset::ArStandard {
+        gain_softness: if effective_sym && effective_cmap != ColormapPreset::ArStandard {
             0.32
         } else {
             0.0
         },
     };
 
-    // Upscale cleanly to >= 400px wide even on small synthetic grids for crisp multimodal inspection
-    let scale_x = ((560 / slice.width.max(1)) as u32).clamp(1, 12);
-    let scale_y = ((400 / slice.height.max(1)) as u32).clamp(1, 12);
-    let plot_w = (slice.width as u32) * scale_x;
-    let plot_h = (slice.height as u32) * scale_y;
-    let margin_l = 52u32;
-    let margin_t = 24u32;
-    let margin_b = 22u32;
-    let bar_gap = if symmetric { 0u32 } else { 8u32 };
-    let bar_w = if symmetric { 0u32 } else { 16u32 };
-    let margin_r = if symmetric { 12u32 } else { 54u32 };
+    // High-resolution publication-grade plot canvas (~1280x760) with Catmull-Rom bicubic
+    // amplitude interpolation (matches SeisTect's live GPUI 2D section renderer — zero pixelation!)
+    let target_w = 1280.0f32;
+    let target_h = if axis == SliceAxis::ZSlice { 880.0f32 } else { 760.0f32 };
+    let scale_x = (target_w / slice.width.max(1) as f32).clamp(1.0, 24.0);
+    let scale_y = (target_h / slice.height.max(1) as f32).clamp(1.0, 24.0);
+    let plot_w = ((slice.width as f32) * scale_x).round().max(1.0) as u32;
+    let plot_h = ((slice.height as f32) * scale_y).round().max(1.0) as u32;
+    let margin_l = 64u32;
+    let margin_t = 34u32;
+    let margin_b = 30u32;
+    let bar_gap = if effective_sym { 0u32 } else { 12u32 };
+    let bar_w = if effective_sym { 0u32 } else { 22u32 };
+    let margin_r = if effective_sym { 16u32 } else { 68u32 };
     let total_w = margin_l + plot_w + bar_gap + bar_w + margin_r;
     let total_h = margin_t + plot_h + margin_b;
 
@@ -528,13 +647,28 @@ pub fn render_section_probe_annotated_png_with_polarity(
     let py0 = margin_t as i32;
     let clip_rect = (px0, py0, px0 + plot_w as i32, py0 + plot_h as i32);
 
-    // 1. Seismic / attribute raster
+    // 1. High-resolution Catmull-Rom bicubic seismic / attribute raster (or crisp nearest-neighbor
+    // categorical facies palette for discrete integer 3D facies cluster cubes)
+    let (sw, sh) = (slice.width, slice.height);
+    let use_bicubic = !discrete_facies && sw >= 4 && sh >= 4;
     for y in 0..plot_h {
-        let sy = (y / scale_y) as usize;
+        let fy = ((y as f32 + 0.5) / scale_y) - 0.5;
+        let sy = (fy.round().clamp(0.0, (sh.saturating_sub(1)) as f32)) as usize;
         for x in 0..plot_w {
-            let sx = (x / scale_x) as usize;
-            let v = slice.values[sy * slice.width + sx];
-            img.put_pixel(margin_l + x, margin_t + y, Rgba(mapper.map_rgba(v)));
+            let fx = ((x as f32 + 0.5) / scale_x) - 0.5;
+            let rgba = if discrete_facies {
+                let sx = (fx.round().clamp(0.0, (sw.saturating_sub(1)) as f32)) as usize;
+                discrete_facies_rgba(slice.values[sy * sw + sx])
+            } else {
+                let v = if use_bicubic {
+                    sample_slice_bicubic(&slice.values, sw, sh, fx, fy)
+                } else {
+                    let sx = (fx.round().clamp(0.0, (sw.saturating_sub(1)) as f32)) as usize;
+                    slice.values[sy * sw + sx]
+                };
+                mapper.map_rgba(v)
+            };
+            img.put_pixel(margin_l + x, margin_t + y, Rgba(rgba));
         }
     }
 
@@ -596,14 +730,14 @@ pub fn render_section_probe_annotated_png_with_polarity(
                 SliceAxis::Crossline => (vi as u32, vz as u32),
                 SliceAxis::ZSlice => (vx as u32, vi as u32),
             };
-            let rx = px0 + (gx * scale_x) as i32;
-            let ry = py0 + (gy * scale_y) as i32;
+            let rx = px0 + (gx as f32 * scale_x).round() as i32;
+            let ry = py0 + (gy as f32 * scale_y).round() as i32;
             draw_rect_fill(
                 &mut img,
                 rx,
                 ry,
-                (pw * scale_x) as i32,
-                (ph * scale_y) as i32,
+                (pw as f32 * scale_x).ceil().max(1.0) as i32,
+                (ph as f32 * scale_y).ceil().max(1.0) as i32,
                 col,
             );
         }
@@ -642,8 +776,8 @@ pub fn render_section_probe_annotated_png_with_polarity(
                     py0 as f32 + b[0] * scale_y as f32,
                 ),
             };
-            draw_line_thick(&mut img, ax, ay, bx, by, 2, [12, 14, 20, 230], clip_rect);
-            draw_line_thick(&mut img, ax, ay, bx, by, 1, col, clip_rect);
+            draw_line_thick(&mut img, ax, ay, bx, by, 3, [12, 14, 20, 235], clip_rect);
+            draw_line_thick(&mut img, ax, ay, bx, by, 2, col, clip_rect);
             if label_pt.is_none() {
                 label_pt = Some(((0.5 * (ax + bx)) as i32, (0.5 * (ay + by)) as i32));
             }
@@ -680,10 +814,10 @@ pub fn render_section_probe_annotated_png_with_polarity(
                         if let Some((px_p, py_p, pz)) = prev
                             && (zf - pz).abs() <= 3.5
                         {
-                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 1, [10, 12, 18, 210], clip_rect);
-                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 0, col, clip_rect);
+                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 2, [10, 12, 18, 220], clip_rect);
+                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 1, col, clip_rect);
                         } else {
-                            draw_disc(&mut img, fx.round() as i32, fy.round() as i32, 1, col);
+                            draw_disc(&mut img, fx.round() as i32, fy.round() as i32, 2, col);
                         }
                         prev = Some((fx, fy, zf));
                     } else {
@@ -707,10 +841,10 @@ pub fn render_section_probe_annotated_png_with_polarity(
                         if let Some((px_p, py_p, pz)) = prev
                             && (zf - pz).abs() <= 3.5
                         {
-                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 1, [10, 12, 18, 210], clip_rect);
-                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 0, col, clip_rect);
+                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 2, [10, 12, 18, 220], clip_rect);
+                            draw_line_thick(&mut img, px_p, py_p, fx, fy, 1, col, clip_rect);
                         } else {
-                            draw_disc(&mut img, fx.round() as i32, fy.round() as i32, 1, col);
+                            draw_disc(&mut img, fx.round() as i32, fy.round() as i32, 2, col);
                         }
                         prev = Some((fx, fy, zf));
                     } else {
@@ -738,12 +872,12 @@ pub fn render_section_probe_annotated_png_with_polarity(
                 );
                 for ch in &chains {
                     for w in ch.windows(2) {
-                        let ax = px0 as f32 + w[0][1] * scale_x as f32;
-                        let ay = py0 as f32 + w[0][0] * scale_y as f32;
-                        let bx = px0 as f32 + w[1][1] * scale_x as f32;
-                        let by = py0 as f32 + w[1][0] * scale_y as f32;
-                        draw_line_thick(&mut img, ax, ay, bx, by, 1, [10, 12, 18, 220], clip_rect);
-                        draw_line_thick(&mut img, ax, ay, bx, by, 0, col, clip_rect);
+                        let ax = px0 as f32 + w[0][1] * scale_x;
+                        let ay = py0 as f32 + w[0][0] * scale_y;
+                        let bx = px0 as f32 + w[1][1] * scale_x;
+                        let by = py0 as f32 + w[1][0] * scale_y;
+                        draw_line_thick(&mut img, ax, ay, bx, by, 2, [10, 12, 18, 225], clip_rect);
+                        draw_line_thick(&mut img, ax, ay, bx, by, 1, col, clip_rect);
                     }
                     if !labeled_level && ch.len() >= 8 {
                         let mid = ch[ch.len() / 2];
@@ -763,9 +897,23 @@ pub fn render_section_probe_annotated_png_with_polarity(
         }
     }
 
-    // 6. Overlay Polygons / Closures on ZSlice
+    // 6. Overlay Polygons / Closures on ZSlice (filtered strictly to polygons intersecting this Z depth)
     if axis == SliceAxis::ZSlice {
+        let z_tol = (survey.n_z() as f32 * 0.035).clamp(6.0, 45.0);
+        let z_lo = index as f32 - z_tol;
+        let z_hi = index as f32 + z_tol;
         for poly in polygons.iter().filter(|p| p.visible && p.vertices.len() >= 2) {
+            let mut z_min = f32::INFINITY;
+            let mut z_max = f32::NEG_INFINITY;
+            for v in &poly.vertices {
+                if v[2].is_finite() {
+                    z_min = z_min.min(v[2]);
+                    z_max = z_max.max(v[2]);
+                }
+            }
+            if !z_min.is_finite() || z_max < z_lo || z_min > z_hi {
+                continue;
+            }
             let col = [
                 (poly.color[0].clamp(0.0, 1.0) * 255.0) as u8,
                 (poly.color[1].clamp(0.0, 1.0) * 255.0) as u8,
@@ -781,7 +929,8 @@ pub fn render_section_probe_annotated_png_with_polarity(
                 let ay = py0 as f32 + a[0] * scale_y as f32;
                 let bx = px0 as f32 + b[1] * scale_x as f32;
                 let by = py0 as f32 + b[0] * scale_y as f32;
-                draw_line_thick(&mut img, ax, ay, bx, by, 1, col, clip_rect);
+                draw_line_thick(&mut img, ax, ay, bx, by, 3, [10, 12, 18, 220], clip_rect);
+                draw_line_thick(&mut img, ax, ay, bx, by, 2, col, clip_rect);
             }
         }
     }
@@ -909,11 +1058,13 @@ pub fn render_section_probe_annotated_png_with_polarity(
             polygons.iter().filter(|p| p.visible).count()
         ),
     };
-    draw_text_5x7(
+    draw_text_5x7_scaled(
         &mut img,
         px0,
-        8,
+        10,
         title_override.unwrap_or(&default_title),
+        2,
+        false,
         [232, 238, 248, 255],
     );
 
@@ -958,14 +1109,18 @@ pub fn render_section_probe_annotated_png_with_polarity(
     // Legend: bottom-left AR standard reference legend for seismic amplitude sections,
     // or calibrated numeric colorbar on the right for non-amplitude attributes.
     let (lo, hi) = mapper.effective_range();
-    if symmetric {
+    if effective_sym {
         draw_amplitude_polarity_legend(&mut img, px0, py0, plot_w, plot_h, &mapper);
     } else {
         let bar_x0 = margin_l + plot_w + bar_gap;
         for y in 0..plot_h {
             let t = 1.0 - (y as f32 / (plot_h.saturating_sub(1).max(1) as f32));
             let val = lo + t * (hi - lo);
-            let col = mapper.map_rgba(val);
+            let col = if discrete_facies {
+                discrete_facies_rgba(val.round())
+            } else {
+                mapper.map_rgba(val)
+            };
             for dx in 0..bar_w {
                 img.put_pixel(bar_x0 + dx, margin_t + y, Rgba(col));
             }
@@ -1002,7 +1157,11 @@ pub fn render_section_probe_annotated_png_with_polarity(
         height_px: img.height(),
         clip_min: lo,
         clip_max: hi,
-        colormap: colormap.name().to_string(),
+        colormap: if discrete_facies {
+            "Discrete Facies".to_string()
+        } else {
+            effective_cmap.name().to_string()
+        },
         summary: format!(
             "{:?} index {} ({}x{} samples) rendered with axes + colorbar + {} faults + {} horizons + {} geobodies + {} polygons + {} wells",
             axis,
@@ -1305,7 +1464,8 @@ pub fn render_cartographic_surface_map_png(
         && let Some(h) = horizon
         && h.pick_count() >= 16
     {
-        let closures = detect_horizon_closures_with_faults(h, faults, survey, 1.5, 16, 6, 1);
+        let min_cells = (h.n_il * h.n_xl / 2500).max(16);
+        let closures = detect_horizon_closures_with_faults(h, faults, survey, 1.5, min_cells, 6, 1);
         for (poly, st) in &closures {
             if poly.vertices.len() < 3 {
                 continue;
@@ -1326,7 +1486,12 @@ pub fn render_cartographic_surface_map_png(
             let (cx, cy) = to_px(st.focus_grid[0] as f32, st.focus_grid[1] as f32);
             draw_diamond(&mut img, cx as i32, cy as i32, 6, [6, 9, 14, 235]);
             draw_diamond(&mut img, cx as i32, cy as i32, 4, [56, 226, 245, 255]);
-            draw_label_pill(&mut img, cx as i32 + 7, cy as i32 - 5, &st.name, [125, 243, 255, 255]);
+            let label_px_w = (st.name.chars().count() as i32) * 6 + 8;
+            let max_lx = ((pad_l + plot_w) as i32 - label_px_w - 6).max(pad_l as i32 + 4);
+            let lx = (cx as i32 + 7).clamp(pad_l as i32 + 4, max_lx);
+            let max_ly = ((pad_t + plot_h) as i32 - 14).max(pad_t as i32 + 4);
+            let ly = (cy as i32 - 5).clamp(pad_t as i32 + 4, max_ly);
+            draw_label_pill(&mut img, lx, ly, &st.name, [125, 243, 255, 255]);
         }
     }
 
@@ -1389,7 +1554,12 @@ pub fn render_cartographic_surface_map_png(
                 let (wx, wy) = to_px(top[0], top[1]);
                 draw_disc(&mut img, wx as i32, wy as i32, 5, [10, 14, 22, 240]);
                 draw_disc(&mut img, wx as i32, wy as i32, 3, [250, 204, 21, 255]);
-                draw_label_pill(&mut img, wx as i32 + 7, wy as i32 - 5, &w.name, [254, 240, 138, 255]);
+                let label_px_w = (w.name.chars().count() as i32) * 6 + 8;
+                let max_lx = ((pad_l + plot_w) as i32 - label_px_w - 6).max(pad_l as i32 + 4);
+                let lx = (wx as i32 + 7).clamp(pad_l as i32 + 4, max_lx);
+                let max_ly = ((pad_t + plot_h) as i32 - 14).max(pad_t as i32 + 4);
+                let ly = (wy as i32 - 5).clamp(pad_t as i32 + 4, max_ly);
+                draw_label_pill(&mut img, lx, ly, &w.name, [254, 240, 138, 255]);
             }
         }
     }
@@ -1415,7 +1585,7 @@ pub fn render_cartographic_surface_map_png(
         draw_line_thick(&mut img, tx, ty, lx, ly, 1, [248, 250, 252, 255], clip_rect);
         draw_line_thick(&mut img, tx, ty, rx, ry, 1, [248, 250, 252, 255], clip_rect);
 
-        let total_m = n_xl_m1 * survey.crossline_bin_size.abs().max(1.0);
+        let total_m = n_xl_m1 * (survey.xl_step_meters() as f32);
         let m_per_px = total_m / (plot_w.max(1) as f32);
         let target_m = m_per_px * 96.0;
         let nice = [25.0f32, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
@@ -2034,10 +2204,10 @@ mod tests {
         assert_eq!(meta_norm.colormap, "AR standard");
         let img_rev = image::open(&p_rev).expect("open rev").to_rgba8();
         let img_norm = image::open(&p_norm).expect("open norm").to_rgba8();
-        // Legend sits inside bottom-left corner of plot (plot_x=52, plot_y=24) with white interior & black border
-        let lx = 52 + 8;
-        let plot_h = img_rev.height() - 24 - 22;
-        let ly = 24 + plot_h - 166 - 8;
+        // Legend sits inside bottom-left corner of plot (plot_x=64, plot_y=34) with white interior & black border
+        let lx = 64 + 8;
+        let plot_h = img_rev.height() - 34 - 30;
+        let ly = 34 + plot_h - 166 - 8;
         assert_eq!(img_rev.get_pixel(lx, ly).0, [0, 0, 0, 255], "black outer border");
         assert_eq!(img_rev.get_pixel(lx + 4, ly + 4).0, [255, 255, 255, 255], "white background");
         // Legend color bar keeps yellow at top, gray at center, cyan at bottom in BOTH polarities
@@ -2050,8 +2220,8 @@ mod tests {
         assert_eq!(img_norm.get_pixel(bar_ix, bar_iy + bar_ih - 1).0, [0x95, 0xF5, 0xF7, 255]);
         // Switching polarity flips seismic raster pixels outside the legend without modifying source volume
         let mut diff_px = 0usize;
-        for y in 24..(24 + 120) {
-            for x in (52 + 160)..(52 + 300) {
+        for y in 34..(34 + 160) {
+            for x in (64 + 180)..(64 + 380) {
                 if img_rev.get_pixel(x, y) != img_norm.get_pixel(x, y) {
                     diff_px += 1;
                 }
@@ -2060,5 +2230,166 @@ mod tests {
         assert!(diff_px > 500, "polarity reversal must flip displayed seismic section colors");
         let _ = std::fs::remove_file(p_rev);
         let _ = std::fs::remove_file(p_norm);
+    }
+
+    #[test]
+    fn zslice_polygon_depth_filter_skips_distant_polygons_and_clamps_cartographic_closure_labels() {
+        let vol = seis_io::generate_synthetic_volume(&seis_io::SyntheticConfig {
+            n_il: 32,
+            n_xl: 32,
+            n_z: 100,
+            ..Default::default()
+        });
+        let p_far = std::env::temp_dir().join("seistect_test_zslice_poly_far.png");
+        let p_near = std::env::temp_dir().join("seistect_test_zslice_poly_near.png");
+        let mut far_poly = Polygon3D::new("SeafloorClosure", "Closure", [0.0, 1.0, 0.0, 1.0]);
+        far_poly.closed = true;
+        far_poly.vertices = vec![
+            [6.0, 6.0, 8.0],
+            [6.0, 26.0, 8.0],
+            [26.0, 26.0, 8.0],
+            [26.0, 6.0, 8.0],
+        ];
+        let mut near_poly = far_poly.clone();
+        for v in &mut near_poly.vertices {
+            v[2] = 51.0;
+        }
+        render_section_probe_annotated_png(
+            &vol,
+            SliceAxis::ZSlice,
+            50,
+            &[],
+            &[],
+            &[],
+            &[far_poly],
+            &[],
+            ColormapPreset::ArStandard,
+            true,
+            None,
+            &p_far,
+        )
+        .expect("far zslice ok");
+        render_section_probe_annotated_png(
+            &vol,
+            SliceAxis::ZSlice,
+            50,
+            &[],
+            &[],
+            &[],
+            &[near_poly],
+            &[],
+            ColormapPreset::ArStandard,
+            true,
+            None,
+            &p_near,
+        )
+        .expect("near zslice ok");
+
+        let count_green = |path: &std::path::Path| -> usize {
+            let img = image::open(path).unwrap().to_rgba8();
+            img.pixels()
+                .filter(|p| p.0[1] > 235 && p.0[0] < 30 && p.0[2] < 30)
+                .count()
+        };
+        assert_eq!(
+            count_green(&p_far),
+            0,
+            "Polygon at z=8 must NOT be drawn on ZSlice z=50"
+        );
+        assert!(
+            count_green(&p_near) > 40,
+            "Polygon at z=51 MUST be drawn on ZSlice z=50"
+        );
+        let _ = std::fs::remove_file(p_far);
+        let _ = std::fs::remove_file(p_near);
+
+        // Cartographic closure label clamping: dome near right edge must not bleed into colorbar!
+        let survey = vol.survey();
+        let mut hor = Horizon3D::new("RightEdgeDome", 32, 32, [0.95, 0.72, 0.2, 1.0]);
+        for il in 0..32 {
+            for xl in 0..32 {
+                let di = il as f32 - 16.0;
+                let dx = xl as f32 - 27.0;
+                let dome = 40.0 - 12.0 * (-(di * di + dx * dx) / 36.0).exp();
+                hor.set(il, xl, dome);
+            }
+        }
+        let map = extract_horizon_structure_map(&hor, survey);
+        let p_map = std::env::temp_dir().join("seistect_test_closure_clamp.png");
+        let meta = render_cartographic_surface_map_png(
+            &map,
+            survey,
+            Some(&hor),
+            &[],
+            &[],
+            &CartographicMapStyle::default(),
+            &p_map,
+        )
+        .expect("right-edge dome cartographic render ok");
+        let img = image::open(&p_map).unwrap().to_rgba8();
+        // Right colorbar region starts at pad_l + plot_w = total_w - (bar_gap + bar_w + pad_r) = total_w - 92
+        let cb_start_x = meta.width_px.saturating_sub(92);
+        let mut cyan_bleed = 0usize;
+        for y in 36..(meta.height_px.saturating_sub(26)) {
+            for x in cb_start_x..meta.width_px {
+                let px = img.get_pixel(x, y).0;
+                if px[0] == 125 && px[1] == 243 && px[2] == 255 {
+                    cyan_bleed += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cyan_bleed, 0,
+            "Closure label pill must NEVER bleed over the right-hand colorbar"
+        );
+        let _ = std::fs::remove_file(p_map);
+    }
+
+    #[test]
+    fn discrete_facies_probe_overrides_seismic_colormap_and_uses_nearest_categorical_palette() {
+        let survey = SurvInfo {
+            name: "FaciesProbe".into(),
+            inline: seis_core::RangeStep::new(100, 115, 1),
+            crossline: seis_core::RangeStep::new(200, 215, 1),
+            z: seis_core::ZRange::new(0.0, 4.0, 24),
+            z_domain: seis_core::ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut brick = seis_core::VolumeBrick::zeros(16, 16, 24);
+        for il in 0..16 {
+            for xl in 0..16 {
+                for z in 0..24 {
+                    let v = if z < 4 { -1.0 } else { ((z - 4) / 4).min(5) as f32 };
+                    brick.set(il, xl, z, v);
+                }
+            }
+        }
+        let store = seis_io::InMemoryVolume::new(survey, brick);
+        let p = std::env::temp_dir().join("seistect_test_discrete_facies_probe.png");
+        let meta = render_section_probe_annotated_png(
+            &store,
+            SliceAxis::Inline,
+            8,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            ColormapPreset::ArStandard,
+            true, // intentionally passed symmetric ArStandard (as kernel.rs does for names containing "seismic")
+            None,
+            &p,
+        )
+        .expect("discrete facies probe renders cleanly");
+        assert_eq!(meta.colormap, "Discrete Facies");
+        assert!((meta.clip_min - 0.0).abs() < 1e-4);
+        assert!((meta.clip_max - 4.0).abs() < 1e-4);
+        let img = image::open(&p).expect("open facies png").to_rgba8();
+        // Top mute band (z=0..3) must be dark charcoal [18, 22, 30, 255]
+        assert_eq!(img.get_pixel(64 + 20, 34 + 5).0, [18, 22, 30, 255]);
+        let _ = std::fs::remove_file(p);
     }
 }

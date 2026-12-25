@@ -7,6 +7,7 @@ mod crossplot_view;
 mod export_hub;
 mod f3_dataset;
 mod flattener_ui;
+mod headless;
 mod icons;
 mod job_runtime;
 mod log_view;
@@ -936,6 +937,12 @@ impl Render for SeisWorkstation {
 
 fn main() {
     env_logger::init();
+
+    let cli_args: Vec<String> = std::env::args().collect();
+    if headless::should_run_headless_cli(&cli_args) {
+        let code = headless::run_cli(&cli_args);
+        std::process::exit(code);
+    }
 
     Application::new()
         .with_assets(gpui_component_assets::Assets)

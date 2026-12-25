@@ -139,6 +139,37 @@ pub fn build_interp_geometry_full(
     )
 }
 
+/// 3D polygon visual presentation style inside the 3D volume viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PolygonStyle3D {
+    /// Sleek 3D boundary perimeter ribbon/tube only (zero translucent interior slab).
+    Outline,
+    /// Crisp 3D boundary tube + whisper-subtle glass tint (`~13%` alpha) on standalone planar
+    /// polygons (automatically outline-only when duplicating a visible 3D geobody or strongly curved).
+    #[default]
+    SubtleTint,
+    /// Crisp 3D boundary tube + stronger translucent interior tint (`~28%` alpha) on planar polygons.
+    Filled,
+}
+
+impl PolygonStyle3D {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Outline => "Rim",
+            Self::SubtleTint => "Tint",
+            Self::Filled => "Fill",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Outline => Self::SubtleTint,
+            Self::SubtleTint => Self::Filled,
+            Self::Filled => Self::Outline,
+        }
+    }
+}
+
 /// Visual quality & slice-clipping options for [`build_interp_geometry_studio`].
 #[derive(Debug, Clone, Copy)]
 pub struct MeshBuildOptions {
@@ -150,6 +181,13 @@ pub struct MeshBuildOptions {
     pub show_well_log_ribbons: bool,
     /// Optional live Agent scan ROI `[min, max]` rendered as a bright cyan activity frame in 3D.
     pub agent_scan_roi: Option<([usize; 3], [usize; 3])>,
+    /// 3D polygon display mode (`Outline`, `SubtleTint`, or `Filled`).
+    pub polygon_style_3d: PolygonStyle3D,
+    /// Global horizon surface opacity multiplier `[0.18..=1.0]` (`< 0.85` renders Fresnel glass horizons).
+    pub horizon_opacity: f32,
+    /// Show subtle corner ROI brackets on unhighlighted ROI-only local structures (regional full-cube
+    /// zone boxes are always suppressed unless explicitly spotlighted).
+    pub show_roi_brackets: bool,
 }
 
 impl Default for MeshBuildOptions {
@@ -159,6 +197,9 @@ impl Default for MeshBuildOptions {
             show_slice_intersections: true,
             show_well_log_ribbons: true,
             agent_scan_roi: None,
+            polygon_style_3d: PolygonStyle3D::SubtleTint,
+            horizon_opacity: 1.0,
+            show_roi_brackets: false,
         }
     }
 }
@@ -415,6 +456,7 @@ impl InterpMeshCache {
         let mut out = InterpSceneGeometry::default();
         let spotlight = highlight.is_spotlight_active();
 
+        let hor_op = opts.horizon_opacity.clamp(0.18, 1.0);
         for (h, key_opt) in horizons.iter().zip(h_keys.iter()) {
             if let Some(key) = key_opt
                 && let Some(cached) = self.horizons.get(key)
@@ -423,6 +465,11 @@ impl InterpMeshCache {
                 let mi0 = out.mesh_indices.len();
                 let l0 = out.line_vertices.len();
                 extend_scene_geometry(&mut out, cached);
+                if hor_op < 0.99 {
+                    for v in &mut out.mesh_vertices[m0..] {
+                        v.color[3] = (v.color[3] * hor_op).clamp(0.14, 0.985);
+                    }
+                }
                 let gref = GeometryRef::Horizon(h.name.clone());
                 apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
                 if spotlight {
@@ -451,7 +498,7 @@ impl InterpMeshCache {
                         continue;
                     }
                     if let Some(cutoff) = crate::fault::intersect_fault_with_horizon(f, h, survey) {
-                        let lift = Vec3::Y * 0.0022;
+                        let lift = Vec3::Y * 0.0020;
                         let pts: Vec<Vec3> = cutoff
                             .trace_points
                             .iter()
@@ -460,7 +507,7 @@ impl InterpMeshCache {
                                     + lift
                             })
                             .collect();
-                        append_polyline_tube(&pts, 0.0022, 6, cutoff_col, &mut out);
+                        append_polyline_tube(&pts, 0.0017, 6, cutoff_col, &mut out);
                     }
                 }
                 let gref = GeometryRef::Fault(f.name.clone());
@@ -510,13 +557,36 @@ impl InterpMeshCache {
                 }
             }
         }
+        // Track visible geobody names so polygons belonging to a structure that ALREADY displays
+        // a 3D geobody (e.g. Channel Margin + Channel Body, Carbonate Mound Outline + Mound Body)
+        // automatically render as sleek 3D contour collars instead of redundant flat filled sheets.
+        let visible_geobody_names: HashSet<&str> = geobodies
+            .iter()
+            .filter(|g| g.visible)
+            .map(|g| g.name.as_str())
+            .collect();
+
         for poly in polygons {
             if poly.visible {
                 let m0 = out.mesh_vertices.len();
                 let mi0 = out.mesh_indices.len();
                 let l0 = out.line_vertices.len();
-                append_polygon_geometry(survey, z_exaggeration, poly, &mut out);
                 let gref = GeometryRef::Polygon(poly.name.clone());
+                let duplicates_visible_geobody = structures.iter().any(|st| {
+                    st.visible
+                        && st.members.contains(&gref)
+                        && st.members.iter().any(|m| {
+                            matches!(m, GeometryRef::Geobody(gn) if visible_geobody_names.contains(gn.as_str()))
+                        })
+                });
+                append_polygon_geometry(
+                    survey,
+                    z_exaggeration,
+                    poly,
+                    opts.polygon_style_3d,
+                    duplicates_visible_geobody,
+                    &mut out,
+                );
                 apply_structure_style_to_range(&mut out, m0, mi0, l0, &gref, structures);
                 if spotlight {
                     let vis = highlight.visual_for_member(&gref, structures);
@@ -548,6 +618,7 @@ impl InterpMeshCache {
             highlight,
             opts.agent_scan_roi,
             interp_grid_box,
+            opts.show_roi_brackets,
             &mut out,
         );
         out
@@ -676,6 +747,7 @@ pub fn build_interp_geometry_studio(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_structure_overlays(
     survey: &SurvInfo,
     z_exaggeration: f32,
@@ -683,11 +755,16 @@ fn append_structure_overlays(
     highlight: &HighlightState,
     agent_scan_roi: Option<([usize; 3], [usize; 3])>,
     interp_grid_box: Option<InterpGridRegion>,
+    show_roi_brackets: bool,
     out: &mut InterpSceneGeometry,
 ) {
     let spotlight = highlight.is_spotlight_active();
-    // Render crisp 3D spotlight corner brackets & ROI frames for visible highlighted structures
-    // (or standalone ROI-only structures that don't yet have a full 3D mesh).
+    let n_il_f = survey.n_il().max(1) as f32;
+    let n_xl_f = survey.n_xl().max(1) as f32;
+    // Render crisp 3D spotlight corner brackets & ROI frames ONLY for explicitly highlighted
+    // structures (or compact local ROI-only structures when `show_roi_brackets` is enabled).
+    // Never wrap survey-spanning regional stratigraphic zone boxes (`Polygonal Fault Tier`,
+    // `Clinoform Package`) around the cube perimeter unless explicitly spotlighted!
     for st in structures {
         if !st.visible {
             continue;
@@ -703,13 +780,16 @@ fn append_structure_overlays(
                     | GeometryRef::PointSet(_)
             )
         });
-        if is_hl || !has_mesh_member {
+        let il_frac = (st.roi_max[0].saturating_sub(st.roi_min[0]) + 1) as f32 / n_il_f;
+        let xl_frac = (st.roi_max[1].saturating_sub(st.roi_min[1]) + 1) as f32 / n_xl_f;
+        let is_survey_spanning_zone = il_frac > 0.55 && xl_frac > 0.55;
+        if is_hl || (show_roi_brackets && !has_mesh_member && !is_survey_spanning_zone) {
             let alpha = if is_hl {
                 1.0
             } else if spotlight {
                 highlight.dim_opacity.clamp(0.12, 0.35)
             } else {
-                0.78
+                0.72
             };
             let col = if is_hl {
                 [
@@ -841,44 +921,114 @@ fn append_slice_intersection_curves_with_lofts(
     let eps = 0.0028f32;
 
     // 1. Horizon intersections with active Inline & Crossline slices
+    //    Use tear-preserving 1D visual fairing + slim 3D tubes so traces match smoothed horizon
+    //    meshes cleanly with zero dotted Z-fighting!
+    let smooth_1d_slice_z = |raw: &[Option<f32>], tear: f32| -> Vec<Option<f32>> {
+        let n = raw.len();
+        let mut cur: Vec<Option<f32>> = raw.to_vec();
+        let mut nxt: Vec<Option<f32>> = vec![None; n];
+        let lim = (tear * 0.72).max(0.25);
+        for _ in 0..2 {
+            for i in 0..n {
+                let Some(zc) = cur[i] else {
+                    nxt[i] = None;
+                    continue;
+                };
+                let Some(rc) = raw[i] else {
+                    nxt[i] = None;
+                    continue;
+                };
+                let mut sum = zc * 2.0;
+                let mut w = 2.0f32;
+                if i > 0
+                    && let (Some(zl), Some(rl)) = (cur[i - 1], raw[i - 1])
+                    && (rl - rc).abs() <= lim
+                {
+                    sum += zl;
+                    w += 1.0;
+                }
+                if i + 1 < n
+                    && let (Some(zr), Some(rr)) = (cur[i + 1], raw[i + 1])
+                    && (rr - rc).abs() <= lim
+                {
+                    sum += zr;
+                    w += 1.0;
+                }
+                nxt[i] = Some(sum / w);
+            }
+            std::mem::swap(&mut cur, &mut nxt);
+        }
+        cur
+    };
+
     for h in horizons {
         if !h.visible || h.n_il < 2 || h.n_xl < 2 {
             continue;
         }
         let col = [
-            (h.color[0] * 0.72 + 0.28).min(1.0),
-            (h.color[1] * 0.72 + 0.28).min(1.0),
-            (h.color[2] * 0.72 + 0.28).min(1.0),
-            0.98,
+            (h.color[0] * 0.78 + 0.22).min(1.0),
+            (h.color[1] * 0.78 + 0.22).min(1.0),
+            (h.color[2] * 0.78 + 0.22).min(1.0),
+            1.0,
         ];
         if show_il && il_idx < h.n_il {
-            for sign in [-1.0f32, 1.0f32] {
-                let off = Vec3::Z * (eps * sign);
-                for xl in 0..(h.n_xl - 1) {
-                    if let (Some(z0), Some(z1)) = (h.get(il_idx, xl), h.get(il_idx, xl + 1))
-                        && (z1 - z0).abs() <= max_tear
-                    {
-                        let a = grid_to_scene(survey, il_idx as f32, xl as f32, z0, z_exag) + off;
-                        let b = grid_to_scene(survey, il_idx as f32, (xl + 1) as f32, z1, z_exag) + off;
-                        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: col });
-                        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: col });
+            let step = (h.n_xl / 260).max(1);
+            let coords = build_strided_axis_coords(h.n_xl, step);
+            let raw_z: Vec<Option<f32>> = coords.iter().map(|&xl| h.get(il_idx, xl)).collect();
+            let sm_z = smooth_1d_slice_z(&raw_z, max_tear * (step as f32).sqrt());
+            let eff_tear = max_tear * (step as f32).sqrt();
+            let mut chain: Vec<Vec3> = Vec::new();
+            let mut prev_z: Option<f32> = None;
+            for (&xl, &z_opt) in coords.iter().zip(sm_z.iter()) {
+                if let Some(zv) = z_opt {
+                    if prev_z.is_some_and(|pz| (zv - pz).abs() > eff_tear) {
+                        if chain.len() >= 2 {
+                            append_polyline_tube(&chain, 0.0016, 5, col, out);
+                        }
+                        chain.clear();
                     }
+                    chain.push(grid_to_scene(survey, il_idx as f32, xl as f32, zv, z_exag));
+                    prev_z = Some(zv);
+                } else {
+                    if chain.len() >= 2 {
+                        append_polyline_tube(&chain, 0.0016, 5, col, out);
+                    }
+                    chain.clear();
+                    prev_z = None;
                 }
+            }
+            if chain.len() >= 2 {
+                append_polyline_tube(&chain, 0.0016, 5, col, out);
             }
         }
         if show_xl && xl_idx < h.n_xl {
-            for sign in [-1.0f32, 1.0f32] {
-                let off = Vec3::X * (eps * sign);
-                for il in 0..(h.n_il - 1) {
-                    if let (Some(z0), Some(z1)) = (h.get(il, xl_idx), h.get(il + 1, xl_idx))
-                        && (z1 - z0).abs() <= max_tear
-                    {
-                        let a = grid_to_scene(survey, il as f32, xl_idx as f32, z0, z_exag) + off;
-                        let b = grid_to_scene(survey, (il + 1) as f32, xl_idx as f32, z1, z_exag) + off;
-                        out.line_vertices.push(InterpLineVertex { pos: a.to_array(), color: col });
-                        out.line_vertices.push(InterpLineVertex { pos: b.to_array(), color: col });
+            let step = (h.n_il / 260).max(1);
+            let coords = build_strided_axis_coords(h.n_il, step);
+            let raw_z: Vec<Option<f32>> = coords.iter().map(|&il| h.get(il, xl_idx)).collect();
+            let sm_z = smooth_1d_slice_z(&raw_z, max_tear * (step as f32).sqrt());
+            let eff_tear = max_tear * (step as f32).sqrt();
+            let mut chain: Vec<Vec3> = Vec::new();
+            let mut prev_z: Option<f32> = None;
+            for (&il, &z_opt) in coords.iter().zip(sm_z.iter()) {
+                if let Some(zv) = z_opt {
+                    if prev_z.is_some_and(|pz| (zv - pz).abs() > eff_tear) {
+                        if chain.len() >= 2 {
+                            append_polyline_tube(&chain, 0.0016, 5, col, out);
+                        }
+                        chain.clear();
                     }
+                    chain.push(grid_to_scene(survey, il as f32, xl_idx as f32, zv, z_exag));
+                    prev_z = Some(zv);
+                } else {
+                    if chain.len() >= 2 {
+                        append_polyline_tube(&chain, 0.0016, 5, col, out);
+                    }
+                    chain.clear();
+                    prev_z = None;
                 }
+            }
+            if chain.len() >= 2 {
+                append_polyline_tube(&chain, 0.0016, 5, col, out);
             }
         }
     }
@@ -1352,12 +1502,18 @@ fn append_horizon_mesh(
                     let c = ColormapPreset::PetrelStructure.sample_rgba(t);
                     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.98]
                 }
-                HorizonColorMode::SolidColor => [
-                    horizon.color[0],
-                    horizon.color[1],
-                    horizon.color[2],
-                    horizon.color[3].clamp(0.95, 0.985),
-                ],
+                HorizonColorMode::SolidColor => {
+                    // Subtle topographic relief gradient (+/-11% luminance) keeps distinct solid
+                    // stratigraphic horizons deeply sculpted in 3D instead of flat plastic!
+                    let rel_t = 1.0 - ((z - z_lo) / z_span).clamp(0.0, 1.0);
+                    let relief_mod = 0.89 + 0.22 * rel_t;
+                    [
+                        (horizon.color[0] * relief_mod).clamp(0.0, 1.0),
+                        (horizon.color[1] * relief_mod).clamp(0.0, 1.0),
+                        (horizon.color[2] * relief_mod).clamp(0.0, 1.0),
+                        horizon.color[3].clamp(0.95, 0.985),
+                    ]
+                }
                 HorizonColorMode::AmplitudeDraped => {
                     let v = sub_attr.get(idx_cell).copied().unwrap_or(0.0);
                     if v.is_finite() {
@@ -1727,7 +1883,7 @@ fn append_fault_geometry_with_loft(
         (fault.color[2] * 0.88 + 0.12).min(1.0),
         1.0,
     ];
-    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.70];
+    let surf_col = [fault.color[0], fault.color[1], fault.color[2], 0.52];
 
     // Reuse strike-ordered, twist-free Catmull-Rom lofted fault grid shared with structural math
     let mut is_lofted = false;
@@ -1777,13 +1933,18 @@ fn append_fault_geometry_with_loft(
                     grid_to_scene(survey, p[0], p[1], p[2], z_exag)
                 })
                 .collect();
-            append_polyline_tube(&top_edge, 0.0016, 6, rim_col, out);
-            append_polyline_tube(&bot_edge, 0.0016, 6, rim_col, out);
+            append_polyline_tube(&top_edge, 0.0015, 6, rim_col, out);
+            append_polyline_tube(&bot_edge, 0.0015, 6, rim_col, out);
         }
 
-        // 2. Fine-gauge 3D tubes along every picked fault stick (clean ~2.5px width, zero Z-fighting)
-        let stick_r = if is_lofted { 0.0022 } else { 0.0026 };
-        for stick_pts in &mesh.ordered_sticks {
+        // 2. Fine-gauge 3D tubes along fault sticks: on dense multi-stick skins (>3 sticks),
+        //    frame only the outer end sticks so the translucent fault glass stays clean and uncluttered!
+        let stick_r = if is_lofted { 0.0015 } else { 0.0024 };
+        let n_sticks = mesh.ordered_sticks.len();
+        for (si, stick_pts) in mesh.ordered_sticks.iter().enumerate() {
+            if is_lofted && n_sticks > 3 && si > 0 && si + 1 < n_sticks {
+                continue;
+            }
             let scene_pts: Vec<Vec3> = stick_pts
                 .iter()
                 .map(|p| grid_to_scene(survey, p[0], p[1], p[2], z_exag))
@@ -2459,49 +2620,96 @@ fn append_polygon_geometry(
     survey: &SurvInfo,
     z_exag: f32,
     poly: &Polygon3D,
+    style: PolygonStyle3D,
+    duplicates_visible_geobody: bool,
     out: &mut InterpSceneGeometry,
 ) {
     let n = poly.vertices.len();
     if n == 0 {
         return;
     }
+    // Slight upward lift keeps horizon-draped polygons (closures, fault heaves, outlines)
+    // razor-clean with zero Z-fighting against underlying surfaces.
+    let lift = Vec3::Y * 0.0022;
     let pts: Vec<Vec3> = poly
         .vertices
         .iter()
-        .map(|&[il, xl, z]| grid_to_scene(survey, il, xl, z, z_exag))
+        .map(|&[il, xl, z]| grid_to_scene(survey, il, xl, z, z_exag) + lift)
         .collect();
-    let line_col = [poly.color[0], poly.color[1], poly.color[2], 1.0];
-    let fill_col = [poly.color[0], poly.color[1], poly.color[2], (poly.color[3] * 0.42).clamp(0.18, 0.55)];
+    let rim_col = [
+        (poly.color[0] * 0.86 + 0.14).min(1.0),
+        (poly.color[1] * 0.86 + 0.14).min(1.0),
+        (poly.color[2] * 0.86 + 0.14).min(1.0),
+        1.0,
+    ];
 
-    // Crisp outline segments
+    // Sleek, uniform-width 3D boundary tube (immune to 1px WebGPU line limits & aliasing!)
     if n >= 2 {
-        let segs = if poly.closed && n >= 3 { n } else { n - 1 };
-        for i in 0..segs {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            out.line_vertices.push(InterpLineVertex {
-                pos: a.to_array(),
-                color: line_col,
-            });
-            out.line_vertices.push(InterpLineVertex {
-                pos: b.to_array(),
-                color: line_col,
-            });
+        // Thin dense Chaikin loops lightly in 3D scene space so huge 500-vertex outlines stay light & silky
+        let mut loop_pts: Vec<Vec3> = Vec::with_capacity(n + 1);
+        let min_seg_sq = 0.0035f32 * 0.0035f32;
+        for &p in &pts {
+            if loop_pts
+                .last()
+                .is_none_or(|prev| (*prev - p).length_squared() >= min_seg_sq)
+            {
+                loop_pts.push(p);
+            }
         }
+        if loop_pts.len() < 2 {
+            loop_pts = pts.clone();
+        }
+        if poly.closed && loop_pts.len() >= 3 {
+            loop_pts.push(loop_pts[0]);
+        }
+        let tube_r = if poly.closed { 0.0018 } else { 0.0020 };
+        append_polyline_tube(&loop_pts, tube_r, 6, rim_col, out);
     }
 
     // Only draw a 3D pin for a single unlinked first click; multi-vertex polygons render cleanly
-    // as crisp outlines + translucent fill with zero vertex spheres.
+    // as sleek 3D boundary collars with zero vertex spheres.
     if n == 1 {
-        append_smooth_sphere(pts[0], 0.0065, line_col, out);
+        append_smooth_sphere(pts[0], 0.0058, rim_col, out);
     }
 
-    // Concave-safe ear-clipped translucent fill mesh when closed & filled
-    if poly.closed && poly.filled && n >= 3 {
-        let (normal, tris) = triangulate_polygon_3d(&pts);
+    // Measure 3D non-planarity so sinuous/folded 3D outlines (e.g. meandering channels across steep
+    // structural relief) NEVER emit flat ear-clipped chord wedges cutting across horizons!
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &p in &pts {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let ext = bmax - bmin;
+    let horiz_span = ext.x.hypot(ext.z).max(0.04);
+    let is_non_planar = ext.y > 0.22 * horiz_span;
+
+    let fill_alpha = match style {
+        PolygonStyle3D::Outline => 0.0,
+        PolygonStyle3D::SubtleTint => {
+            if duplicates_visible_geobody || is_non_planar {
+                0.0
+            } else {
+                (poly.color[3] * 0.14).clamp(0.08, 0.16)
+            }
+        }
+        PolygonStyle3D::Filled => {
+            if is_non_planar {
+                0.0
+            } else {
+                (poly.color[3] * 0.28).clamp(0.14, 0.30)
+            }
+        }
+    };
+
+    // Concave-safe ear-clipped whisper-glass fill ONLY when planar, closed, filled & non-duplicate
+    if poly.closed && poly.filled && n >= 3 && fill_alpha > 0.01 {
+        let fill_pts: Vec<Vec3> = pts.iter().map(|&p| p - Vec3::Y * 0.0008).collect();
+        let (normal, tris) = triangulate_polygon_3d(&fill_pts);
         if !tris.is_empty() {
+            let fill_col = [poly.color[0], poly.color[1], poly.color[2], fill_alpha];
             let base = out.mesh_vertices.len() as u32;
-            for &p in &pts {
+            for &p in &fill_pts {
                 out.mesh_vertices.push(InterpMeshVertex {
                     pos: p.to_array(),
                     normal: normal.to_array(),
@@ -2856,6 +3064,7 @@ mod tests {
             show_slice_intersections: false,
             show_well_log_ribbons: false,
             agent_scan_roi: None,
+            ..Default::default()
         };
         let g1 = cache.build_studio_geometry(
             &survey,
@@ -2922,5 +3131,174 @@ mod tests {
         assert_eq!(cache.horizons.len(), 1);
         assert_eq!(cache.faults.len(), 1);
         assert_eq!(cache.geobodies.len(), 1);
+    }
+
+    #[test]
+    fn polygon_3d_uses_crisp_perimeter_tube_and_suppresses_duplicate_or_nonplanar_fill() {
+        let survey = SurvInfo {
+            name: "Poly3DTest".into(),
+            inline: RangeStep::new(1, 32, 1),
+            crossline: RangeStep::new(1, 32, 1),
+            z: ZRange::new(0.0, 4.0, 64),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut flat_poly = Polygon3D::new("Closure 1", "Closure", [0.98, 0.57, 0.24, 1.0]);
+        for [i, x] in [[8.0, 8.0], [18.0, 8.0], [18.0, 18.0], [8.0, 18.0]] {
+            flat_poly.add_vertex(i, x, 20.0);
+        }
+
+        // 1. Outline mode emits opaque crisp perimeter tube (alpha=1.0), ZERO translucent slab!
+        let g_out = build_interp_geometry_studio(
+            &survey,
+            1.0,
+            &[],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[flat_poly.clone()],
+            None,
+            &[],
+            &HighlightState::default(),
+            MeshBuildOptions {
+                polygon_style_3d: PolygonStyle3D::Outline,
+                ..Default::default()
+            },
+        );
+        assert!(!g_out.mesh_indices.is_empty(), "outline mode must emit 3D perimeter tube");
+        assert!(
+            g_out.mesh_vertices.iter().all(|v| v.color[3] >= 0.99),
+            "outline mode must not emit translucent fill sheets"
+        );
+
+        // 2. SubtleTint on standalone planar polygon adds whisper-subtle glass fill (alpha <= 0.16)
+        let g_tint = build_interp_geometry_studio(
+            &survey,
+            1.0,
+            &[],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[flat_poly.clone()],
+            None,
+            &[],
+            &HighlightState::default(),
+            MeshBuildOptions {
+                polygon_style_3d: PolygonStyle3D::SubtleTint,
+                ..Default::default()
+            },
+        );
+        let fill_verts: Vec<&InterpMeshVertex> = g_tint
+            .mesh_vertices
+            .iter()
+            .filter(|v| v.color[3] < 0.5)
+            .collect();
+        assert!(!fill_verts.is_empty(), "standalone planar polygon should emit subtle tint");
+        assert!(
+            fill_verts.iter().all(|v| v.color[3] <= 0.17),
+            "subtle tint alpha must stay whisper-light (<= 0.16)"
+        );
+
+        // 3. Strongly non-planar 3D polygon suppresses flat ear-clipped fill completely!
+        let mut curved_poly = Polygon3D::new("SteepChannel", "Channel", [0.2, 0.85, 0.95, 1.0]);
+        curved_poly.add_vertex(8.0, 8.0, 5.0);
+        curved_poly.add_vertex(14.0, 8.0, 52.0);
+        curved_poly.add_vertex(14.0, 14.0, 52.0);
+        curved_poly.add_vertex(8.0, 14.0, 5.0);
+        let g_curved = build_interp_geometry_studio(
+            &survey,
+            1.0,
+            &[],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[curved_poly],
+            None,
+            &[],
+            &HighlightState::default(),
+            MeshBuildOptions {
+                polygon_style_3d: PolygonStyle3D::SubtleTint,
+                ..Default::default()
+            },
+        );
+        assert!(
+            g_curved.mesh_vertices.iter().all(|v| v.color[3] >= 0.99),
+            "strongly non-planar 3D polygons must suppress flat chord fill"
+        );
+    }
+
+    #[test]
+    fn survey_spanning_regional_roi_boxes_are_suppressed_unless_spotlighted() {
+        let survey = SurvInfo {
+            name: "RoiSuppress".into(),
+            inline: RangeStep::new(1, 32, 1),
+            crossline: RangeStep::new(1, 32, 1),
+            z: ZRange::new(0.0, 4.0, 32),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut st = GeologicalStructure::new(1, "Polygonal Fault Tier 1", "Polygonal Fault Tier", [16, 16, 16]);
+        st.roi_min = [0, 0, 10];
+        st.roi_max = [31, 31, 20];
+        st.members = vec![GeometryRef::RoiBox {
+            min: st.roi_min,
+            max: st.roi_max,
+        }];
+
+        // Unhighlighted: zero giant red box lines wrapping the cube!
+        let g_idle = build_interp_geometry_studio(
+            &survey,
+            1.0,
+            &[],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &[st.clone()],
+            &HighlightState::default(),
+            MeshBuildOptions::default(),
+        );
+        assert!(
+            g_idle.line_vertices.is_empty(),
+            "survey-spanning ROI zone must not emit clutter wireframe box when unhighlighted"
+        );
+
+        // Spotlighted: emits crisp full highlight box!
+        let mut hl = HighlightState::default();
+        hl.active_structure_ids = vec![1];
+        let g_hl = build_interp_geometry_studio(
+            &survey,
+            1.0,
+            &[],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &[st],
+            &hl,
+            MeshBuildOptions::default(),
+        );
+        assert!(
+            !g_hl.line_vertices.is_empty(),
+            "spotlighted regional ROI zone should display its highlight frame"
+        );
     }
 }

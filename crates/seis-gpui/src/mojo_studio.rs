@@ -34,30 +34,6 @@ pub fn configure_mojo_env(cmd: &mut Command, mojo_bin: &Path) {
     }
 }
 
-/// Locate a prebuilt Pure-Mojo Plugin ABI v3 shared library (`mojo/libseis_mojo_v3.so`)
-/// for automatic zero-click mounting at workstation startup.
-pub fn detect_prebuilt_mojo_v3_plugin() -> Option<PathBuf> {
-    if let Ok(env_so) = std::env::var("SEISTECT_MOJO_PLUGIN") {
-        let p = PathBuf::from(env_so.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let asset = resolve_mojo_asset("mojo/libseis_mojo_v3.so");
-    if asset.is_file() {
-        return Some(asset);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("libseis_mojo_v3.so");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    None
-}
-
 /// Locate the `mojo` CLI on PATH, in standard Modular / Pixi / Magic directories,
 /// or in the sibling `../flattener/.pixi/envs/default/bin/mojo` workspace environment.
 pub fn detect_mojo_cli() -> Option<PathBuf> {

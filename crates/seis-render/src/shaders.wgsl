@@ -937,8 +937,10 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
     let spec_crisp = pow(ndh, 64.0) * select(0.16, 0.075, is_horizon_surf);
 
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndv, 3.4) * select(0.14, 0.09, is_horizon_surf);
-    let rim_tint = mix(albedo, vec3<f32>(0.85, 0.92, 1.0), 0.50);
+    let is_translucent = in.color.a < 0.85;
+    let fresnel_pow = pow(1.0 - ndv, select(3.4, 2.4, is_translucent));
+    let fresnel = fresnel_pow * select(select(0.14, 0.09, is_horizon_surf), 0.34, is_translucent);
+    let rim_tint = mix(albedo, vec3<f32>(0.88, 0.94, 1.0), select(0.50, 0.62, is_translucent));
 
     let key_tint = vec3<f32>(1.03, 0.99, 0.94);
     let fill_tint = vec3<f32>(0.70, 0.83, 1.04);
@@ -948,23 +950,23 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
 
     // Anti-aliased Petrel / OpendTect topographic elevation contours + whisper-fine surface gridlines
     if (u_cam.contour_params.x > 0.5 && is_horizon_surf) {
-        let horiz_w = smoothstep(0.14, 0.44, abs(n.y));
+        let horiz_w = smoothstep(0.32, 0.62, abs(n.y));
         let spacing = max(u_cam.contour_params.y, 0.001);
         let z_steps = (u_cam.contour_params.w - in.world_pos.y) / spacing;
 
         let fw_minor = max(fwidth(z_steps), 1e-4);
         let d_minor = abs(fract(z_steps - 0.5) - 0.5) / fw_minor;
-        let minor_aa_fade = 1.0 - smoothstep(0.30, 0.56, fw_minor);
-        let minor_line = (1.0 - smoothstep(0.50, 1.30, d_minor)) * 0.62 * minor_aa_fade;
+        let minor_aa_fade = 1.0 - smoothstep(0.28, 0.50, fw_minor);
+        let minor_line = (1.0 - smoothstep(0.48, 1.22, d_minor)) * 0.52 * minor_aa_fade;
 
         let v_major = z_steps * 0.2;
         let fw_major = max(fwidth(v_major), 1e-4);
         let d_major = abs(fract(v_major - 0.5) - 0.5) / fw_major;
-        let major_aa_fade = 1.0 - smoothstep(0.36, 0.64, fw_major);
-        let major_core = (1.0 - smoothstep(0.95, 1.85, d_major)) * major_aa_fade;
-        let major_halo = (1.0 - smoothstep(1.85, 2.95, d_major)) * 0.28 * major_aa_fade;
+        let major_aa_fade = 1.0 - smoothstep(0.32, 0.58, fw_major);
+        let major_core = (1.0 - smoothstep(0.88, 1.72, d_major)) * 0.85 * major_aa_fade;
+        let major_halo = (1.0 - smoothstep(1.72, 2.70, d_major)) * 0.20 * major_aa_fade;
 
-        // Subtle OpendTect-style world XZ surface gridlines (delicate 12% hairlines, fades cleanly at distance)
+        // Subtle OpendTect-style world XZ surface gridlines (delicate 10% hairlines, fades cleanly at distance)
         let grid_freq = 4.0;
         let gx = in.world_pos.x * grid_freq;
         let gz = in.world_pos.z * grid_freq;
@@ -972,14 +974,14 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
         let fgz = max(fwidth(gz), 1e-4);
         let lgx = (1.0 - smoothstep(0.45, 1.25, abs(fract(gx - 0.5) - 0.5) / fgx)) * (1.0 - smoothstep(0.28, 0.52, fgx));
         let lgz = (1.0 - smoothstep(0.45, 1.25, abs(fract(gz - 0.5) - 0.5) / fgz)) * (1.0 - smoothstep(0.28, 0.52, fgz));
-        let grid_alpha = max(lgx, lgz) * 0.13 * horiz_w * u_cam.contour_params.z;
+        let grid_alpha = max(lgx, lgz) * 0.10 * horiz_w * u_cam.contour_params.z;
 
-        let c_alpha = clamp(max(minor_line, major_core) * horiz_w * u_cam.contour_params.z, 0.0, 0.94);
-        let h_alpha = clamp(major_halo * horiz_w * u_cam.contour_params.z, 0.0, 0.35);
+        let c_alpha = clamp(max(minor_line, major_core) * horiz_w * u_cam.contour_params.z, 0.0, 0.88);
+        let h_alpha = clamp(major_halo * horiz_w * u_cam.contour_params.z, 0.0, 0.28);
 
         // Adaptive high-contrast ink + subtle counter-bevel halo on major index contours
         let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let dark_ink = rgb * 0.04;
+        let dark_ink = rgb * 0.06;
         let light_ink = vec3<f32>(0.84, 0.90, 0.97);
         let ink_w = smoothstep(0.022, 0.10, lum);
         let ink_col = mix(light_ink, dark_ink, ink_w);
@@ -990,8 +992,14 @@ fn fs_mesh(in: MeshVertOut) -> @location(0) vec4<f32> {
         rgb = mix(rgb, ink_col, c_alpha);
     }
 
-    // Output linear HDR (converted to sRGB once in fs_blit!)
-    let out_alpha = select(in.color.a, 1.0, in.color.a >= 0.96);
+    // Studio Fresnel glass opacity for translucent interpretation meshes (fault planes, glass
+    // geobodies, tinted polygons & semi-transparent horizons): crystal-clear face-on so seismic
+    // slices stay vibrant behind them, crisp sculpted rims on folds & silhouettes.
+    var out_alpha = select(in.color.a, 1.0, in.color.a >= 0.96);
+    if (is_translucent) {
+        let edge_boost = mix(0.56, 1.44, fresnel_pow);
+        out_alpha = clamp(in.color.a * edge_boost, 0.05, 0.88);
+    }
     return vec4<f32>(rgb, out_alpha);
 }
 

@@ -959,6 +959,12 @@ pub struct SeisWorkstation {
     pub smooth_interp: bool,
     pub show_horizon_contours: bool,
     pub contour_opacity: f32,
+    /// Active 1-click 3D interpretation scene preset (`Clean`, `Structural`, `Stratigraphic`, `Traps`, `All`).
+    pub scene_3d_preset: crate::viz_tabs::Scene3dPreset,
+    /// 3D polygon display style (`Outline` rim, `SubtleTint`, or `Filled`).
+    pub polygon_style_3d: seis_interp::PolygonStyle3D,
+    /// Global 3D horizon surface opacity `[0.18..=1.0]` (`< 0.85` renders Fresnel glass horizons).
+    pub horizon_opacity_3d: f32,
     /// Optional explicit contour interval in survey physical Z units (`ms`/`m`/`ft`); `None` = Auto.
     pub contour_interval: Option<f32>,
     /// Controls 3D & 2D contour elevation annotations (`AllContours`, `MajorOnly`, or `Off`).
@@ -1354,31 +1360,10 @@ impl SeisWorkstation {
         })
         .detach();
 
-        // Spawn the unified multi-lane JobManager + default Operator Catalog (19 attributes + 2D surface + Tier-2 ops)
-        let op_catalog = seis_runtime::build_default_catalog(None);
-        // Auto-mount prebuilt Pure-Mojo ABI v3 plugin (`mojo/libseis_mojo_v3.so`) if present
-        // so SIMD multi-core GST dip & Wu & Hale RGT kernels are ready at launch with zero Python!
-        let mut startup_mojo_plugin_id = None;
-        let mut startup_mojo_log = String::new();
-        if let Some(so_path) = crate::mojo_studio::detect_prebuilt_mojo_v3_plugin() {
-            match seis_ops::LoadedPlugin::load(&so_path) {
-                Ok(bundle) => {
-                    let n_ops = bundle.brick_kernels.len()
-                        + bundle.grid_kernels.len()
-                        + bundle.global_ops.len();
-                    let pid = op_catalog.ops.mount_plugin(bundle);
-                    startup_mojo_plugin_id = Some(pid);
-                    startup_mojo_log = format!(
-                        "Auto-mounted Pure Mojo ABI v3 ({n_ops} ops) from {}",
-                        so_path.display()
-                    );
-                }
-                Err(err) => {
-                    startup_mojo_log =
-                        format!("Found {} but failed to mount: {err}", so_path.display());
-                }
-            }
-        }
+        // Spawn the unified multi-lane JobManager + default Operator Catalog + auto-mounted Pure-Mojo ABI v3
+        let (op_catalog, startup_mojo_info, startup_mojo_log) =
+            seis_runtime::build_default_catalog_with_mojo(None, None);
+        let startup_mojo_plugin_id = startup_mojo_info.map(|info| info.plugin_id);
         let (job_manager, job_rx) = seis_runtime::JobManager::new();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = job_rx.recv().await {
@@ -1507,9 +1492,12 @@ impl SeisWorkstation {
             show_bbox: false,
             smooth_interp: true,
             show_horizon_contours: true,
-            contour_opacity: 0.78,
+            contour_opacity: 0.50,
+            scene_3d_preset: crate::viz_tabs::Scene3dPreset::Clean,
+            polygon_style_3d: seis_interp::PolygonStyle3D::SubtleTint,
+            horizon_opacity_3d: 1.0,
             contour_interval: None,
-            contour_label_mode: ContourLabelMode::AllContours,
+            contour_label_mode: ContourLabelMode::MajorOnly,
             horizon_contours_cache: HashMap::new(),
             horizon_closures_cache: HashMap::new(),
             interp_version: 0,
@@ -2359,8 +2347,53 @@ impl SeisWorkstation {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
     }
 
+    /// Apply a 1-click curated 3D interpretation presentation preset (`Clean`, `Structural`,
+    /// `Stratigraphic`, `Traps`, or `All`) to the active 3D scene without altering underlying objects.
+    pub fn apply_3d_scene_preset(&mut self, preset: crate::viz_tabs::Scene3dPreset) {
+        let curated = crate::viz_tabs::compute_curated_3d_visibility(
+            &self.horizons,
+            &self.faults,
+            &self.geobodies,
+            &self.polygons,
+            &self.structures,
+            preset,
+        );
+        self.scene_3d_preset = preset;
+        self.polygon_style_3d = curated.polygon_style;
+        self.horizon_opacity_3d = curated.horizon_opacity;
+        for (h, &v) in self.horizons.iter_mut().zip(curated.horizons.iter()) {
+            h.visible = v;
+        }
+        for (f, &v) in self.faults.iter_mut().zip(curated.faults.iter()) {
+            f.visible = v;
+        }
+        for (g, &v) in self.geobodies.iter_mut().zip(curated.geobodies.iter()) {
+            g.visible = v;
+        }
+        for (p, &v) in self.polygons.iter_mut().zip(curated.polygons.iter()) {
+            p.visible = v;
+        }
+        self.sync_runtime_into_active_tab();
+        self.dirty_interp = true;
+        self.dirty_slice_interp = true;
+        self.dirty_section_2d = true;
+        self.mark_frame_dirty();
+        self.status_msg = format!(
+            "3D View Preset: {} (Horizons {:.0}%, Polygons {})",
+            preset.short_label(),
+            self.horizon_opacity_3d * 100.0,
+            self.polygon_style_3d.label()
+        );
+    }
+
     /// Snapshot static 3D interpretation state for off-UI-thread cached mesh building on `RenderWorker`.
     fn build_interp_request(&self) -> InterpBuildRequest {
+        let vis_hor_cnt = self.horizons.iter().filter(|h| h.visible).count();
+        let effective_hor_op = if vis_hor_cnt <= 1 && self.horizon_opacity_3d >= 0.70 {
+            1.0
+        } else {
+            self.horizon_opacity_3d.clamp(0.22, 1.0)
+        };
         InterpBuildRequest {
             survey: self.volume.survey().clone(),
             z_exaggeration: self.z_exaggeration,
@@ -2376,6 +2409,8 @@ impl SeisWorkstation {
             highlight: self.highlight.clone(),
             show_well_log_ribbons: self.show_well_log_ribbons,
             agent_scan_roi: self.active_agent_scan_roi(),
+            polygon_style_3d: self.polygon_style_3d,
+            horizon_opacity: effective_hor_op,
         }
     }
 
@@ -5967,12 +6002,12 @@ impl SeisWorkstation {
         format!(
             "{mission_goal}\n\n\
             {inventory}\n\n\
-            AGENT-FIRST EXECUTION PROTOCOL (MANDATORY — DO NOT RUN A BLIND FIXED RECIPE):\n\
-            1. **Recon & Visual Inspection First**: Call `seistect_list_workspace`, discover needed tool categories (`seistect_discover_tools`), run `seistect_run_spectrum_qc`, and render initial visual probes (`seistect_render_visual_probe` on mid Inline, Crossline, and Z-slice) so you SEE the actual seismic character, SNR, structural style, and depositional features before choosing algorithms.\n\
-            2. **Publish Live Adaptive Plan**: Call `seistect_update_plan` (or update your plan) with concrete steps tailored to THIS survey — explicitly stating what geology you observed, which existing attributes/horizons/faults/wells you are reusing, and WHY you chose each attribute/parameter.\n\
-            3. **Execute Targeted Attributes & Interpretation**: Run the specific operators & tools suited to the observed geology (reusing already-valid volumes rather than recomputing). Keep all steps quantitative (IL/XL/Z units, Hz, dip/strike, throw, sinuosity, GRV, correlation r).\n\
-            4. **Closed-Loop Visual & Oracle Self-Correction**: After interpreting, run `seistect_verify_framework` / `seistect_verify_horizon` / `seistect_verify_well_tie` AND render annotated visual probes across key features. Critically inspect your own work — fix cycle-skips, refine thresholds, or archive false/ambiguous candidates before confirming.\n\
-            5. **Deliver Interactive Workspace Views, Memory & Story**: Spotlight verified structures (`seistect_highlight_structures`), open a styled 2D Surface Map (`seistect_open_window`) or Arbitrary Cross-Section (`seistect_open_arbitrary_line`) across the key finding, record durable survey conventions/markers/rejections via `seistect_manage_memory`, and update the 5-chapter navigable `GeologicalStory` (`seistect_manage_story`)."
+            TWO-TIER SELF-IMPROVING INTERPRETATION PROTOCOL (MANDATORY):\n\
+            1. **Recon & Initial Visual Inspection**: Call `seistect_list_workspace`, `seistect_run_spectrum_qc`, and render initial Inline/Crossline/Z-Slice probes (`seistect_render_visual_probe`) so you SEE actual SNR, dip regime, faults, unconformities, and channels.\n\
+            2. **Tier 1 — Execute Stage-Cached 8-Stage Self-Improving Engine**: Run `seistect_interpret_full_survey` (or `seistect_run_operator` on `seis.detect.full_survey_pipeline` with `self_improve_passes=2, enable_conditioning=true, enable_unfaulting=true, enable_rgt_flatten=true, use_mhe_stack=true`) to chain Conditioning (Footprint Notch + Hale SOF Diffusion) -> 360° FaultLikelihood + OSV + Wu & Hale Unconformity Likelihood -> Hale Fault Skins + 3D Unfaulting -> Polarity-Independent Unconformities -> Multi-Horizon MHE Stack -> Constrained RGT Flattening -> Flattened Frangi Vesselness + Closed Bank-to-Bank Channel Polygons -> Exact RGT⁻¹ Unwarp + Quantitative Auto-Tune with Rollback.\n\
+            3. **Tier 2 — 5-Panel Visual Diagnostic Contact Sheet**: Render targeted annotated probes (`seistect_render_visual_probe`) covering: (1) Original Inline, (2) Original Crossline, (3) Unfaulted Seismic section (check if fault throws healed cleanly!), (4) Flattened Stratal Slice / GSD RGB with closed channel margin polygons (check bank fit!), and (5) Flattened/Wheeler vertical section (check horizon flatness & unconformity truncations).\n\
+            4. **Closed-Loop Visual Self-Correction (Max 2 Rounds + Rollback Guard)**: Critically critique all 5 panels + `seistect_verify_framework`. If you see a missed fault, residual unfaulting step, cycle-skipped horizon, false unconformity, or channel margin mismatch, adjust the specific operator parameter (`seis.attrib.sof_diffusion`, `seis.attrib.footprint_suppress`, `seis.attrib.fault_osv`, `seis.interp.unfault_volume`, `seis.interp.mhe_horizon_stack`, `seis.attrib.frangi_vesselness`, `seistect_manage_structures`) and re-verify. If composite quality regresses, immediately roll back (`seistect_undo_turn`).\n\
+            5. **Deliver Interactive Workspace Views, Memory & Story**: Spotlight verified structures (`seistect_highlight_structures`), open a styled 2D Surface Map (`seistect_open_window`) or Arbitrary Cross-Section (`seistect_open_arbitrary_line`), record durable findings via `seistect_manage_memory`, and finalize the 5-chapter navigable `GeologicalStory` (`seistect_manage_story`)."
         )
     }
 

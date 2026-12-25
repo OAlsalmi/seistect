@@ -159,6 +159,102 @@ impl SurvInfo {
             .saturating_mul(self.n_z())
     }
 
+    /// Physical distance in meters between adjacent inline indices (`il_idx -> il_idx + 1`).
+    ///
+    /// Matches [`Self::grid_to_world`] and [`Self::physical_size_xy`], where `crossline_bin_size`
+    /// stores the distance between adjacent inlines (measured along the crossline direction).
+    #[inline]
+    pub fn il_step_meters(&self) -> f64 {
+        (self.crossline_bin_size.abs() as f64).max(1.0)
+    }
+
+    /// Physical distance in meters between adjacent crossline indices (`xl_idx -> xl_idx + 1`).
+    ///
+    /// Matches [`Self::grid_to_world`] and [`Self::physical_size_xy`], where `inline_bin_size`
+    /// stores the distance between adjacent crosslines (measured along the inline direction).
+    #[inline]
+    pub fn xl_step_meters(&self) -> f64 {
+        (self.inline_bin_size.abs() as f64).max(1.0)
+    }
+
+    /// Nominal physical vertical sample spacing in meters.
+    ///
+    /// Uses exact meters for `DepthMeters` / `DepthFeet`, and nominal sedimentary/marine two-way
+    /// scaling `1.5 m/ms` (`v_rms ≈ 3000 m/s`) for `TimeMs`.
+    #[inline]
+    pub fn z_step_meters_nominal(&self) -> f64 {
+        match self.z_domain {
+            ZDomain::DepthMeters => (self.z.step.abs() as f64).max(0.1),
+            ZDomain::DepthFeet => (self.z.step.abs() as f64 * 0.3048).max(0.1),
+            ZDomain::TimeMs => (self.z.step.abs() as f64 * 1.5).max(0.1),
+        }
+    }
+
+    /// Canonical `[d_il_m, d_xl_m, dz_m]` physical voxel spacing in meters.
+    #[inline]
+    pub fn physical_spacing_m(&self) -> [f32; 3] {
+        [
+            self.il_step_meters() as f32,
+            self.xl_step_meters() as f32,
+            self.z_step_meters_nominal() as f32,
+        ]
+    }
+
+    /// Canonical `[d_il_m, d_xl_m, z_step]` spacing for `KernelCtx` (`dt_ms` in time, `dz` in depth).
+    #[inline]
+    pub fn kernel_spacing(&self) -> [f32; 3] {
+        [
+            self.il_step_meters() as f32,
+            self.xl_step_meters() as f32,
+            self.z.step.max(1e-3),
+        ]
+    }
+
+    /// Horizontal cell footprint area in square meters (`il_step_meters * xl_step_meters`).
+    #[inline]
+    pub fn cell_area_m2(&self) -> f64 {
+        self.il_step_meters() * self.xl_step_meters()
+    }
+
+    /// Nominal 3D voxel volume in cubic meters (`cell_area_m2 * z_step_meters_nominal`).
+    #[inline]
+    pub fn voxel_volume_m3(&self) -> f64 {
+        self.cell_area_m2() * self.z_step_meters_nominal()
+    }
+
+    /// Construct a decimated / strided [`SurvInfo`] preserving exact physical footprint & metric steps.
+    ///
+    /// Note that `il` striding (`strides[0]`) scales `crossline_bin_size` (`il_step_meters`) and
+    /// `xl` striding (`strides[1]`) scales `inline_bin_size` (`xl_step_meters`).
+    pub fn strided(&self, strides: [usize; 3]) -> Self {
+        let s_il = strides[0].max(1);
+        let s_xl = strides[1].max(1);
+        let s_z = strides[2].max(1);
+        let r_il = self.n_il().div_ceil(s_il).max(1);
+        let r_xl = self.n_xl().div_ceil(s_xl).max(1);
+        let r_z = self.n_z().div_ceil(s_z).max(1);
+        Self {
+            name: self.name.clone(),
+            inline: RangeStep::new(
+                self.inline.start,
+                self.inline.start + ((r_il.saturating_sub(1)) as i32) * self.inline.step * s_il as i32,
+                self.inline.step * s_il as i32,
+            ),
+            crossline: RangeStep::new(
+                self.crossline.start,
+                self.crossline.start
+                    + ((r_xl.saturating_sub(1)) as i32) * self.crossline.step * s_xl as i32,
+                self.crossline.step * s_xl as i32,
+            ),
+            z: ZRange::new(self.z.start, self.z.step * s_z as f32, r_z),
+            z_domain: self.z_domain,
+            origin_xy: self.origin_xy,
+            inline_bin_size: self.inline_bin_size * s_xl as f32,
+            crossline_bin_size: self.crossline_bin_size * s_il as f32,
+            azimuth_deg: self.azimuth_deg,
+        }
+    }
+
     /// Physical extent along inline, crossline, and vertical axes (arbitrary consistent units).
     pub fn physical_size_xy(&self) -> [f32; 2] {
         let len_il = (self.n_il().saturating_sub(1).max(1) as f32) * self.crossline_bin_size;
@@ -315,5 +411,39 @@ mod tests {
         assert_eq!(exp.xl_end, 20);
         assert_eq!(exp.z_start, 0);
         assert_eq!(exp.z_end, 50);
+    }
+
+    #[test]
+    fn metric_steps_and_strided_preserve_rectangular_utm_geometry() {
+        let full = SurvInfo {
+            name: "RectMarine".into(),
+            inline: RangeStep::new(1000, 2023, 1),
+            crossline: RangeStep::new(2000, 3023, 1),
+            z: ZRange::new(0.0, 4.0, 1000),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [410_000.0, 8_480_000.0],
+            inline_bin_size: 12.5,    // step along XL
+            crossline_bin_size: 18.75, // step along IL
+            azimuth_deg: 140.0,
+        };
+        let p0 = full.grid_to_world(0.0, 0.0, 0.0);
+        let p_il = full.grid_to_world(1.0, 0.0, 0.0);
+        let p_xl = full.grid_to_world(0.0, 1.0, 0.0);
+        let d_il_world = (p_il[0] - p0[0]).hypot(p_il[1] - p0[1]);
+        let d_xl_world = (p_xl[0] - p0[0]).hypot(p_xl[1] - p0[1]);
+        assert!((d_il_world - full.il_step_meters()).abs() < 1e-6);
+        assert!((d_xl_world - full.xl_step_meters()).abs() < 1e-6);
+        assert!((full.z_step_meters_nominal() - 6.0).abs() < 1e-6);
+
+        let recon = full.strided([8, 7, 3]);
+        assert!((recon.il_step_meters() - 18.75 * 8.0).abs() < 1e-4);
+        assert!((recon.xl_step_meters() - 12.5 * 7.0).abs() < 1e-4);
+        assert!((recon.z_step_meters_nominal() - 18.0).abs() < 1e-4);
+        // Check physical world coordinate of an aligned strided point matches full grid!
+        let p_full_aligned = full.grid_to_world(80.0, 70.0, 30.0);
+        let p_recon_aligned = recon.grid_to_world(10.0, 10.0, 10.0);
+        assert!((p_full_aligned[0] - p_recon_aligned[0]).abs() < 1e-3);
+        assert!((p_full_aligned[1] - p_recon_aligned[1]).abs() < 1e-3);
+        assert!((p_full_aligned[2] - p_recon_aligned[2]).abs() < 1e-3);
     }
 }

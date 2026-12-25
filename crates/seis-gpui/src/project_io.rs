@@ -1543,6 +1543,11 @@ impl SeisWorkstation {
         self.synthesis = synthesis;
         self.geology_memory = geology_memory;
         self.highlight.clear();
+        self.highlight.show_labels = false;
+        self.scene_3d_preset = crate::viz_tabs::Scene3dPreset::Clean;
+        self.polygon_style_3d = seis_interp::PolygonStyle3D::SubtleTint;
+        let vis_hor_cnt = self.horizons.iter().filter(|h| h.visible).count();
+        self.horizon_opacity_3d = if vis_hor_cnt >= 3 { 0.58 } else { 1.0 };
         self.undo_stack.clear();
         self.active_horizon = manifest
             .active_horizon
@@ -1895,6 +1900,11 @@ impl SeisWorkstation {
         self.synthesis = GeologicalSynthesis::default();
         self.geology_memory = seis_agent::ProjectGeologicalMemory::default();
         self.highlight.clear();
+        self.highlight.show_labels = false;
+        self.scene_3d_preset = crate::viz_tabs::Scene3dPreset::Clean;
+        self.polygon_style_3d = seis_interp::PolygonStyle3D::SubtleTint;
+        let vis_hor_cnt = self.horizons.iter().filter(|h| h.visible).count();
+        self.horizon_opacity_3d = if vis_hor_cnt >= 3 { 0.58 } else { 1.0 };
         self.undo_stack.clear();
         self.pick_undo_stack.clear();
         self.pick_redo_stack.clear();
@@ -2199,6 +2209,347 @@ impl SeisWorkstation {
     }
 }
 
+/// Persist a headless [`seis_agent::WorkspaceKernel`] as a complete, desktop-openable schema-v3
+/// `.seistect` project folder (`project.json`, disk-backed `volumes/*.sbrk`, binary horizons & RLE
+/// geobodies, faults, polygons, structures, synthesis, provenance, and pre-configured 3D/2D tabs).
+///
+/// Volumes whose `.sbrk` already lives inside `<dest_dir>/volumes/` are referenced directly as
+/// `VolumeBacking::ProjectBricked` with **zero multi-GB file copies**.
+pub fn save_headless_kernel_as_project(
+    kernel: &seis_agent::WorkspaceKernel,
+    dest_dir: &Path,
+    project_name: Option<&str>,
+) -> Result<String, String> {
+    let ws = ProjectWorkspace::create_at(dest_dir, project_name.map(str::to_string))
+        .map_err(|e| format!("Failed creating project folder {}: {e}", dest_dir.display()))?;
+    ws.ensure_dirs()
+        .map_err(|e| format!("Failed creating project subdirectories: {e}"))?;
+
+    let ws_root_canon = ws
+        .root()
+        .canonicalize()
+        .unwrap_or_else(|_| ws.root().to_path_buf());
+    let now = unix_now();
+    let survey = kernel.volumes.primary_raw().store.survey().clone();
+
+    let mut saved_volumes = Vec::with_capacity(kernel.volumes.entries().len());
+    for entry in kernel.volumes.entries() {
+        let mut storage_label = entry.meta.storage_label.clone();
+        let backing = match &entry.meta.backing {
+            VolumeBacking::ProjectBricked { rel_path } => {
+                let abs = ws.resolve_rel_path(rel_path)?;
+                if abs.is_file() {
+                    VolumeBacking::ProjectBricked {
+                        rel_path: rel_path.clone(),
+                    }
+                } else {
+                    let alloc = ws.allocate_volume_rel_path(entry.meta.id.0, &entry.meta.name);
+                    let dst = ws.resolve_rel_path(&alloc)?;
+                    let bv = BrickedVolume::write_from_store_atomic(
+                        &dst,
+                        entry.store.as_ref(),
+                        DEFAULT_BRICK_DIM,
+                    )
+                    .map_err(|e| format!("Failed writing .sbrk for '{}': {e}", entry.meta.name))?;
+                    storage_label = bv.storage_badge_label();
+                    VolumeBacking::ProjectBricked { rel_path: alloc }
+                }
+            }
+            VolumeBacking::LinkedBricked { path } => {
+                let p_canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if let Ok(rel) = p_canon.strip_prefix(&ws_root_canon) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    VolumeBacking::ProjectBricked { rel_path: rel_str }
+                } else if path.is_file() {
+                    let alloc = ws.allocate_volume_rel_path(entry.meta.id.0, &entry.meta.name);
+                    let dst = ws.resolve_rel_path(&alloc)?;
+                    fs::copy(path, &dst).map_err(|e| {
+                        format!(
+                            "Failed copying .sbrk '{}' -> '{}': {e}",
+                            path.display(),
+                            dst.display()
+                        )
+                    })?;
+                    VolumeBacking::ProjectBricked { rel_path: alloc }
+                } else {
+                    let alloc = ws.allocate_volume_rel_path(entry.meta.id.0, &entry.meta.name);
+                    let dst = ws.resolve_rel_path(&alloc)?;
+                    let bv = BrickedVolume::write_from_store_atomic(
+                        &dst,
+                        entry.store.as_ref(),
+                        DEFAULT_BRICK_DIM,
+                    )
+                    .map_err(|e| format!("Failed writing .sbrk for '{}': {e}", entry.meta.name))?;
+                    storage_label = bv.storage_badge_label();
+                    VolumeBacking::ProjectBricked { rel_path: alloc }
+                }
+            }
+            VolumeBacking::Memory => {
+                let alloc = ws.allocate_volume_rel_path(entry.meta.id.0, &entry.meta.name);
+                let dst = ws.resolve_rel_path(&alloc)?;
+                let bv = BrickedVolume::write_from_store_atomic(
+                    &dst,
+                    entry.store.as_ref(),
+                    DEFAULT_BRICK_DIM,
+                )
+                .map_err(|e| format!("Failed writing .sbrk for '{}': {e}", entry.meta.name))?;
+                storage_label = bv.storage_badge_label();
+                VolumeBacking::ProjectBricked { rel_path: alloc }
+            }
+        };
+        saved_volumes.push(SavedVolumeEntry {
+            id: entry.meta.id.0,
+            name: entry.meta.name.clone(),
+            role: entry.meta.role,
+            storage_label,
+            provenance: entry.meta.provenance.clone(),
+            backing,
+        });
+    }
+
+    // Write binary horizons, RLE geobodies, and all interpretation JSON artifacts
+    save_horizons_binary(&ws, &kernel.horizons)?;
+    write_json_atomic(&ws.interp_dir().join("faults.json"), &kernel.faults)
+        .map_err(|e| e.to_string())?;
+    write_json_atomic(&ws.interp_dir().join("pointsets.json"), &kernel.point_sets)
+        .map_err(|e| e.to_string())?;
+    write_json_atomic(&ws.interp_dir().join("polygons.json"), &kernel.polygons)
+        .map_err(|e| e.to_string())?;
+    write_json_atomic(&ws.interp_dir().join("wells.json"), &kernel.wells)
+        .map_err(|e| e.to_string())?;
+    save_geobodies_binary(&ws, &kernel.geobodies)?;
+    write_json_atomic(&ws.interp_dir().join("hypotheses.json"), &kernel.hypotheses)
+        .map_err(|e| e.to_string())?;
+    write_json_atomic(&ws.interp_dir().join("structures.json"), &kernel.structures)
+        .map_err(|e| e.to_string())?;
+    write_json_atomic(&ws.interp_dir().join("synthesis.json"), &kernel.synthesis)
+        .map_err(|e| e.to_string())?;
+    if let Some(ref story) = kernel.synthesis.story {
+        write_json_atomic(&ws.interp_dir().join("story.json"), story).map_err(|e| e.to_string())?;
+    }
+
+    // Write durable geological memory & provenance log
+    save_geology_memory(&ws, &kernel.geology_memory)?;
+    save_provenance_jsonl(&ws, &kernel.provenance)?;
+
+    // Build ready-to-inspect 3D (curated Clean preset) + 2D Inline + 2D Z-Slice layout
+    let well_curves: Vec<usize> = kernel.wells.iter().map(|w| w.logs.len()).collect();
+    let mut vis_all = crate::viz_tabs::WindowVisibility::new(
+        kernel.horizons.len(),
+        kernel.faults.len(),
+        kernel.point_sets.len(),
+        &well_curves,
+    );
+    vis_all.horizons = kernel.horizons.iter().map(|h| h.visible).collect();
+    vis_all.faults = kernel.faults.iter().map(|f| f.visible).collect();
+    vis_all.polygons = kernel.polygons.iter().map(|p| p.visible).collect();
+    vis_all.geobodies = kernel.geobodies.iter().map(|g| g.visible).collect();
+
+    let mut vis_3d = vis_all.clone();
+    if kernel.horizons.len() > 4 || kernel.polygons.len() > 6 || kernel.geobodies.len() > 6 {
+        let curated = crate::viz_tabs::compute_curated_3d_visibility(
+            &kernel.horizons,
+            &kernel.faults,
+            &kernel.geobodies,
+            &kernel.polygons,
+            &kernel.structures,
+            crate::viz_tabs::Scene3dPreset::Clean,
+        );
+        vis_3d.horizons = curated.horizons;
+        vis_3d.faults = curated.faults;
+        vis_3d.geobodies = curated.geobodies;
+        vis_3d.polygons = curated.polygons;
+    }
+
+    let tab_3d = VizWindow::new_3d(1, 1, vis_3d);
+    let tab_il = VizWindow::new_2d(2, 1, SliceAxis::Inline, vis_all.clone());
+    let tab_map = VizWindow::new_map(3, 1, vis_all);
+
+    let layout = WorkspaceLayoutState {
+        camera_target: [0.0, 0.0, 0.0],
+        camera_yaw: 0.72,
+        camera_pitch: 0.48,
+        camera_distance: 2.35,
+        viz_tabs: vec![tab_3d, tab_il, tab_map],
+        active_viz_tab: 0,
+        secondary_viz_tab: Some(1),
+        split_left_tab: Some(0),
+        split_right_tab: Some(1),
+        tile_split_mode: true,
+        split_ratio: 0.5,
+        ribbon_tab: RibbonTab::SeismicInterp,
+        ribbon_collapsed: false,
+        sidebar_open: true,
+        sidebar_width: 270.0,
+        inspector_open: true,
+        inspector_width: 280.0,
+        drawer_open: false,
+        drawer_height: 220.0,
+        drawer_tab: DrawerTab::SurveyInfo,
+        agent_chat_open: false,
+        agent_chat_width: 360.0,
+        tree_open_surveys: true,
+        tree_open_surfaces: true,
+        tree_open_faults: true,
+        tree_open_points: false,
+        tree_open_polygons: true,
+        tree_open_wells: !kernel.wells.is_empty(),
+        tree_open_geobodies: !kernel.geobodies.is_empty(),
+        tree_open_hypotheses: false,
+        tree_filter_compatible: false,
+        expanded_wells: vec![true; kernel.wells.len()],
+        interp_grid: Some(InterpGridRegion::full_survey(&survey)),
+        show_interp_grid_box: false,
+    };
+    write_json_atomic(&ws.layout_path(), &layout).map_err(|e| e.to_string())?;
+
+    let raw_stats = kernel.volumes.primary_raw().store.stats();
+    let clip = if raw_stats.p98_abs.is_finite() && raw_stats.p98_abs > 1e-6 {
+        raw_stats.p98_abs
+    } else {
+        1.0
+    };
+    let primary_mapper = ColorMapper {
+        preset: ColormapPreset::SeismicRwb,
+        clip_min: -clip,
+        clip_max: clip,
+        symmetric: true,
+        reverse: false,
+        opacity: 1.0,
+        gain_softness: 0.25,
+    };
+    let mut overlay_mapper = ColorMapper::default();
+    overlay_mapper.preset = ColormapPreset::Turbo;
+    overlay_mapper.clip_min = 0.0;
+    overlay_mapper.clip_max = 1.0;
+    overlay_mapper.symmetric = false;
+    overlay_mapper.opacity = 0.55;
+
+    let manifest = ProjectManifest {
+        version: PROJECT_MANIFEST_VERSION,
+        name: ws.name().to_string(),
+        created_unix: now,
+        modified_unix: now,
+        survey: survey.clone(),
+        header_text: kernel.header_text.clone(),
+        volumes: saved_volumes,
+        active_volume_id: kernel.volumes.primary_raw().meta.id.0,
+        il_idx: survey.n_il() / 2,
+        xl_idx: survey.n_xl() / 2,
+        z_idx: survey.n_z() / 2,
+        z_exaggeration: 1.0,
+        show_bbox: true,
+        smooth_interp: true,
+        primary_attrib: AttributeKind::RawAmplitude,
+        overlay_attrib: AttributeKind::Similarity {
+            il_stepout: 1,
+            xl_stepout: 1,
+            z_half_window: 6,
+        },
+        overlay_enabled: false,
+        primary_mapper,
+        overlay_mapper,
+        vol_render: SavedVolumeRenderParams {
+            enabled: false,
+            deadband: 0.25,
+            density: 1.4,
+            steps: 256,
+            crop_il: [0.0, 1.0],
+            crop_xl: [0.0, 1.0],
+            crop_z: [0.0, 1.0],
+            opacity_mode: VolumeOpacityMode::default(),
+            gradient_weight: 0.0,
+            shadow_strength: 0.22,
+            tricubic: true,
+            empty_space_skipping: true,
+        },
+        extra_slices: Vec::new(),
+        rgb_config: SavedRgbConfig::from_dialog(&RgbBlendDialogState::default()),
+        tracker_cfg: TrackerConfig::default(),
+        dip_guided_tracking: true,
+        random_waypoints: crate::state::default_random_waypoints(&survey),
+        flattener_params: FlattenerParams::default(),
+        flattener_metrics: None,
+        flatten_display_mode: FlattenDisplayMode::Original,
+        active_horizon: 0,
+        active_fault: 0,
+        active_pointset: 0,
+        active_polygon: 0,
+        active_well: 0,
+        xplot_x_curve: "GR".into(),
+        xplot_y_curve: "RHOB".into(),
+        log_fixed_scale: true,
+        log_wavelet_hz: 28.0,
+        wheeler_cmap: ColormapPreset::SeismicRwb,
+        pinned_log_wells: Vec::new(),
+        pinned_log_tracks: Vec::new(),
+    };
+    write_json_atomic(&ws.manifest_path(), &manifest).map_err(|e| e.to_string())?;
+
+    record_recent_project(RecentProjectEntry {
+        name: ws.name().to_string(),
+        path: ws.root().to_path_buf(),
+        survey_name: survey.name.clone(),
+        survey_dims: [survey.n_il(), survey.n_xl(), survey.n_z()],
+        volume_count: manifest.volumes.len(),
+        last_opened_unix: now,
+    });
+
+    Ok(format!(
+        "Saved project '{}' ({} vol(s), {} horizon(s), {} fault(s), {} polygon(s), {} geobody(ies)) -> {}",
+        ws.name(),
+        manifest.volumes.len(),
+        kernel.horizons.len(),
+        kernel.faults.len(),
+        kernel.polygons.len(),
+        kernel.geobodies.len(),
+        ws.root().display()
+    ))
+}
+
+/// Load saved interpretation objects (horizons, faults, polygons, wells, geobodies, structures,
+/// synthesis) from an existing `.seistect` project workspace into a headless [`WorkspaceKernel`].
+pub fn load_project_interp_into_kernel(
+    project_dir: &Path,
+    kernel: &mut seis_agent::WorkspaceKernel,
+) -> Result<String, String> {
+    let (ws, _) = ProjectWorkspace::open(project_dir)?;
+    let horizons = load_horizons_binary(&ws)?;
+    let faults: Vec<FaultSurface> = read_json_or_default(&ws.interp_dir().join("faults.json"));
+    let point_sets: Vec<PointSet3D> =
+        read_json_or_default(&ws.interp_dir().join("pointsets.json"));
+    let polygons: Vec<Polygon3D> = read_json_or_default(&ws.interp_dir().join("polygons.json"));
+    let wells: Vec<WellBore> = read_json_or_default(&ws.interp_dir().join("wells.json"));
+    let geobodies: Vec<Geobody3D> = load_geobodies_binary(&ws);
+    let hypotheses: Vec<GeologicalHypothesis> =
+        read_json_or_default(&ws.interp_dir().join("hypotheses.json"));
+    let structures: Vec<GeologicalStructure> =
+        read_json_or_default(&ws.interp_dir().join("structures.json"));
+    let synthesis: GeologicalSynthesis =
+        read_json_or_default(&ws.interp_dir().join("synthesis.json"));
+
+    let msg = format!(
+        "Loaded project interp from '{}': {} hor(s), {} flt(s), {} poly(s), {} gb(s), {} struct(s), {} well(s)",
+        ws.name(),
+        horizons.len(),
+        faults.len(),
+        polygons.len(),
+        geobodies.len(),
+        structures.len(),
+        wells.len(),
+    );
+    kernel.horizons = horizons;
+    kernel.faults = faults;
+    kernel.point_sets = point_sets;
+    kernel.polygons = polygons;
+    kernel.wells = wells;
+    kernel.geobodies = geobodies;
+    kernel.hypotheses = hypotheses;
+    kernel.structures = structures;
+    kernel.synthesis = synthesis;
+    Ok(msg)
+}
+
 fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     fs::read_to_string(path)
         .ok()
@@ -2487,6 +2838,47 @@ mod tests {
         assert!(loaded[1].is_paged_out());
         assert_eq!(loaded[1].pick_count(), 4);
 
+        drop(ws);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_kernel_project_save_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seistect_headless_proj_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let dest = tmp.join("qc_project.seistect");
+        let kernel = seis_agent::WorkspaceKernel::new_synthetic(&SyntheticConfig {
+            n_il: 24,
+            n_xl: 20,
+            n_z: 40,
+            ..Default::default()
+        });
+        let msg = save_headless_kernel_as_project(&kernel, &dest, Some("qc project"))
+            .expect("save headless project");
+        assert!(msg.contains("qc project"));
+        let (ws, lock_warn) = ProjectWorkspace::open(&dest).expect("reopen saved project");
+        assert!(lock_warn.is_none());
+        let manifest: ProjectManifest =
+            serde_json::from_str(&fs::read_to_string(ws.manifest_path()).unwrap()).unwrap();
+        assert_eq!(manifest.version, PROJECT_MANIFEST_VERSION);
+        assert_eq!(manifest.name, "qc project");
+        assert_eq!(manifest.volumes.len(), 1);
+        assert!(matches!(
+            manifest.volumes[0].backing,
+            VolumeBacking::ProjectBricked { .. }
+        ));
+        if let VolumeBacking::ProjectBricked { ref rel_path } = manifest.volumes[0].backing {
+            let bv = BrickedVolume::open(&ws.resolve_rel_path(rel_path).unwrap()).unwrap();
+            assert_eq!(bv.survey().n_il(), 24);
+        }
+        let layout: WorkspaceLayoutState =
+            serde_json::from_str(&fs::read_to_string(ws.layout_path()).unwrap()).unwrap();
+        assert_eq!(layout.viz_tabs.len(), 3);
+        let hors = load_horizons_binary(&ws).unwrap();
+        assert_eq!(hors.len(), kernel.horizons.len());
         drop(ws);
         let _ = fs::remove_dir_all(&tmp);
     }

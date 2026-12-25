@@ -224,6 +224,330 @@ fn parse_segy_prologue<R: Read + Seek>(reader: &mut R) -> Result<SegyPrologue, S
     })
 }
 
+/// Physical 3D survey origin, bin spacing, and azimuth inferred from SEG-Y trace headers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InferredSurveyGeometry {
+    /// Real-world `(easting, northing)` at `(il_idx = 0, xl_idx = 0)` in meters.
+    pub origin_xy: [f64; 2],
+    /// Distance between adjacent crosslines (along the inline direction) in meters.
+    pub inline_bin_size: f32,
+    /// Distance between adjacent inlines (along the crossline direction) in meters.
+    pub crossline_bin_size: f32,
+    /// Inline axis azimuth in degrees (`atan2(b_xl, a_xl)`).
+    pub azimuth_deg: f32,
+}
+
+impl Default for InferredSurveyGeometry {
+    fn default() -> Self {
+        Self {
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        }
+    }
+}
+
+/// Extract scaled `(x, y)` coordinates from a 240-byte SEG-Y trace header.
+///
+/// Honors SEG-Y Rev 1 coordinate scalar (`bytes 70..72`, i16: negative `s` divides by `-s`,
+/// positive `s` multiplies by `s`, `0` uses `1.0`). Reads CDP-X/Y (`bytes 180..184`, `184..188`,
+/// or `mapping.x_byte`/`mapping.y_byte` when non-default) with fallback to Source-X/Y
+/// (`bytes 72..76`, `76..80`) when CDP coordinates are zero.
+fn read_trace_header_xy(hdr: &[u8], mapping: SegyHeaderMapping) -> Option<(f64, f64)> {
+    if hdr.len() < 240 {
+        return None;
+    }
+    // Trace header bytes 89-90 (0-based 88..90): Coordinate Units.
+    // 0 = unspecified, 1 = length (meters/feet), 2/3/4 = arc-seconds / decimal degrees / DMS.
+    let coord_units = read_be_i16(hdr, 88);
+    if matches!(coord_units, 2 | 3 | 4) {
+        return None;
+    }
+
+    let scalar_raw = read_be_i16(hdr, 70);
+    let scale = if scalar_raw < 0 {
+        1.0 / (-(scalar_raw as f64))
+    } else if scalar_raw > 0 {
+        scalar_raw as f64
+    } else {
+        1.0
+    };
+
+    let read_pair_at = |x_byte_1based: usize, y_byte_1based: usize| -> Option<(i32, i32)> {
+        let xo = x_byte_1based.checked_sub(1)?;
+        let yo = y_byte_1based.checked_sub(1)?;
+        if xo + 4 <= 240 && yo + 4 <= 240 {
+            Some((read_be_i32(hdr, xo), read_be_i32(hdr, yo)))
+        } else {
+            None
+        }
+    };
+
+    let (raw_x, raw_y) = if mapping.x_byte == 181 && mapping.y_byte == 185 {
+        let cdp_x = read_be_i32(hdr, 180);
+        let cdp_y = read_be_i32(hdr, 184);
+        if cdp_x != 0 || cdp_y != 0 {
+            (cdp_x, cdp_y)
+        } else {
+            (read_be_i32(hdr, 72), read_be_i32(hdr, 76))
+        }
+    } else if let Some((mx, my)) = read_pair_at(mapping.x_byte, mapping.y_byte)
+        && (mx != 0 || my != 0)
+    {
+        (mx, my)
+    } else {
+        let cdp_x = read_be_i32(hdr, 180);
+        let cdp_y = read_be_i32(hdr, 184);
+        if cdp_x != 0 || cdp_y != 0 {
+            (cdp_x, cdp_y)
+        } else {
+            (read_be_i32(hdr, 72), read_be_i32(hdr, 76))
+        }
+    };
+
+    let x = (raw_x as f64) * scale;
+    let y = (raw_y as f64) * scale;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+/// Infer physical survey origin, bin spacing, and inline azimuth from sampled SEG-Y trace headers
+/// using centered 2D affine least-squares:
+/// `X(il_idx, xl_idx) = ox + a_il * il_idx + a_xl * xl_idx`
+/// `Y(il_idx, xl_idx) = oy + b_il * il_idx + b_xl * xl_idx`
+///
+/// Matches `SurvInfo::grid_to_world` conventions:
+/// - `crossline_bin_size = hypot(a_il, b_il)` (distance between adjacent inlines)
+/// - `inline_bin_size = hypot(a_xl, b_xl)` (distance between adjacent crosslines)
+/// - `azimuth_deg = atan2(b_xl, a_xl).to_degrees()`
+/// - `origin_xy = [ox, oy]`
+///
+/// Gracefully falls back to `[0.0, 0.0], 25.0 m, 25.0 m, 0.0°` whenever coordinates are missing,
+/// degenerate, collinear (angle outside `60°..=120°`), out of `[0.5, 5000.0] m`, or exceed the
+/// RMS residual guard.
+pub fn infer_survey_geometry_from_trace_headers(
+    headers: &[&[u8]],
+    il_range: RangeStep,
+    xl_range: RangeStep,
+    mapping: SegyHeaderMapping,
+) -> InferredSurveyGeometry {
+    if il_range.len() < 2 || xl_range.len() < 2 || headers.len() < 3 {
+        return InferredSurveyGeometry::default();
+    }
+
+    let mut samples: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(headers.len());
+    for (i, hdr) in headers.iter().enumerate() {
+        if hdr.len() < 240 {
+            continue;
+        }
+        let (il, xl) = read_header_il_xl(hdr, i, mapping);
+        let (Some(il_idx), Some(xl_idx)) = (il_range.index_of(il), xl_range.index_of(xl)) else {
+            continue;
+        };
+        let Some((x, y)) = read_trace_header_xy(hdr, mapping) else {
+            continue;
+        };
+        samples.push((il_idx as f64, xl_idx as f64, x, y));
+    }
+
+    // Filter out unpopulated `(0, 0)` dead trace headers on UTM surveys without discarding a
+    // legitimate `[0.0, 0.0]` origin on local synthetic grids.
+    let mut nonzero_cnt = 0usize;
+    let mut min_nonzero_norm = f64::INFINITY;
+    for &(_, _, x, y) in &samples {
+        if x != 0.0 || y != 0.0 {
+            nonzero_cnt += 1;
+            let n = x.hypot(y);
+            if n < min_nonzero_norm {
+                min_nonzero_norm = n;
+            }
+        }
+    }
+    if nonzero_cnt >= 3 && nonzero_cnt < samples.len() && min_nonzero_norm > 10_000.0 {
+        samples.retain(|&(_, _, x, y)| x != 0.0 || y != 0.0);
+    }
+
+    if samples.len() < 3 {
+        return InferredSurveyGeometry::default();
+    }
+
+    let inv_n = 1.0 / (samples.len() as f64);
+    let (mut u_bar, mut v_bar, mut x_bar, mut y_bar) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &(u, v, x, y) in &samples {
+        u_bar += u;
+        v_bar += v;
+        x_bar += x;
+        y_bar += y;
+    }
+    u_bar *= inv_n;
+    v_bar *= inv_n;
+    x_bar *= inv_n;
+    y_bar *= inv_n;
+
+    let (mut s_uu, mut s_uv, mut s_vv) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut s_ux, mut s_vx, mut s_uy, mut s_vy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &(u, v, x, y) in &samples {
+        let du = u - u_bar;
+        let dv = v - v_bar;
+        let dx = x - x_bar;
+        let dy = y - y_bar;
+        s_uu += du * du;
+        s_uv += du * dv;
+        s_vv += dv * dv;
+        s_ux += du * dx;
+        s_vx += dv * dx;
+        s_uy += du * dy;
+        s_vy += dv * dy;
+    }
+
+    let det = s_uu * s_vv - s_uv * s_uv;
+    if !det.is_finite() || det <= 1e-12 * (s_uu * s_vv).max(1.0) {
+        return InferredSurveyGeometry::default();
+    }
+
+    let a_il = (s_vv * s_ux - s_uv * s_vx) / det;
+    let a_xl = (-s_uv * s_ux + s_uu * s_vx) / det;
+    let b_il = (s_vv * s_uy - s_uv * s_vy) / det;
+    let b_xl = (-s_uv * s_uy + s_uu * s_vy) / det;
+
+    let ox = x_bar - a_il * u_bar - a_xl * v_bar;
+    let oy = y_bar - b_il * u_bar - b_xl * v_bar;
+    if !ox.is_finite() || !oy.is_finite() {
+        return InferredSurveyGeometry::default();
+    }
+
+    let bin_il = a_il.hypot(b_il); // crossline_bin_size (between adjacent inlines)
+    let bin_xl = a_xl.hypot(b_xl); // inline_bin_size (between adjacent crosslines)
+    if !bin_il.is_finite()
+        || !bin_xl.is_finite()
+        || !(0.5..=5000.0).contains(&bin_il)
+        || !(0.5..=5000.0).contains(&bin_xl)
+    {
+        return InferredSurveyGeometry::default();
+    }
+
+    let cos_theta = ((a_il * a_xl + b_il * b_xl) / (bin_il * bin_xl)).clamp(-1.0, 1.0);
+    let angle_deg = cos_theta.acos().to_degrees();
+    if !(60.0..=120.0).contains(&angle_deg) {
+        return InferredSurveyGeometry::default();
+    }
+
+    let mut rss = 0.0f64;
+    for &(u, v, x, y) in &samples {
+        let ex = (ox + a_il * u + a_xl * v) - x;
+        let ey = (oy + b_il * u + b_xl * v) - y;
+        rss += ex * ex + ey * ey;
+    }
+    let rms = (rss * inv_n).sqrt();
+    let max_rms = 5.0f64.max(0.25 * bin_il.max(bin_xl));
+    if !rms.is_finite() || rms >= max_rms {
+        return InferredSurveyGeometry::default();
+    }
+
+    let mut az_deg = b_xl.atan2(a_xl).to_degrees();
+    if !az_deg.is_finite() || az_deg.abs() < 1e-6 {
+        az_deg = 0.0;
+    }
+
+    InferredSurveyGeometry {
+        origin_xy: [ox, oy],
+        inline_bin_size: bin_xl as f32,
+        crossline_bin_size: bin_il as f32,
+        azimuth_deg: az_deg as f32,
+    }
+}
+
+/// Deterministic set of up to ~64 trace indices spanning corners and interior of a SEG-Y payload.
+fn geometry_sample_indices(trace_count: usize, hint_n_xl: usize) -> Vec<usize> {
+    if trace_count == 0 {
+        return Vec::new();
+    }
+    if trace_count <= 64 {
+        return (0..trace_count).collect();
+    }
+    let mut idxs = BTreeSet::new();
+    let last = trace_count - 1;
+    idxs.insert(0);
+    idxs.insert(1);
+    idxs.insert(last.saturating_sub(1));
+    idxs.insert(last);
+    if hint_n_xl >= 2 && hint_n_xl < trace_count {
+        idxs.insert(hint_n_xl - 1);
+        idxs.insert(hint_n_xl);
+        idxs.insert(trace_count.saturating_sub(hint_n_xl));
+    }
+    let target_grid = 56usize;
+    for s in 0..target_grid {
+        let base = (s * last) / (target_grid - 1);
+        let jitter = (s * 7) % 11;
+        idxs.insert(base.saturating_add(jitter).min(last));
+    }
+    idxs.into_iter().collect()
+}
+
+fn infer_geometry_from_regular_file(
+    file: &File,
+    header_bytes: u64,
+    trace_stride: usize,
+    il_range: RangeStep,
+    xl_range: RangeStep,
+    mapping: SegyHeaderMapping,
+) -> InferredSurveyGeometry {
+    let n_il = il_range.len();
+    let n_xl = xl_range.len();
+    if n_il < 2 || n_xl < 2 {
+        return InferredSurveyGeometry::default();
+    }
+    let steps_il = n_il.min(8);
+    let steps_xl = n_xl.min(8);
+    let mut raw_headers: Vec<[u8; 240]> = Vec::with_capacity(steps_il * steps_xl);
+    for si in 0..steps_il {
+        let il_i = (si * (n_il - 1)) / (steps_il - 1);
+        for sx in 0..steps_xl {
+            let xl_i = (sx * (n_xl - 1)) / (steps_xl - 1);
+            let idx = il_i * n_xl + xl_i;
+            let Some(off) =
+                header_bytes.checked_add((idx as u64).saturating_mul(trace_stride as u64))
+            else {
+                continue;
+            };
+            let mut hdr = [0u8; 240];
+            if read_exact_at_file(file, off, &mut hdr).is_ok() {
+                raw_headers.push(hdr);
+            }
+        }
+    }
+    let slices: Vec<&[u8]> = raw_headers.iter().map(|h| h.as_slice()).collect();
+    infer_survey_geometry_from_trace_headers(&slices, il_range, xl_range, mapping)
+}
+
+fn infer_geometry_from_mmap(
+    mmap: &[u8],
+    header_bytes: usize,
+    trace_stride: usize,
+    trace_count: usize,
+    il_range: RangeStep,
+    xl_range: RangeStep,
+    mapping: SegyHeaderMapping,
+) -> InferredSurveyGeometry {
+    if il_range.len() < 2 || xl_range.len() < 2 || trace_count < 3 {
+        return InferredSurveyGeometry::default();
+    }
+    let idxs = geometry_sample_indices(trace_count, xl_range.len());
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(idxs.len());
+    for idx in idxs {
+        let off = header_bytes.saturating_add(idx.saturating_mul(trace_stride));
+        if off + 240 <= mmap.len() {
+            slices.push(&mmap[off..off + 240]);
+        }
+    }
+    infer_survey_geometry_from_trace_headers(&slices, il_range, xl_range, mapping)
+}
+
 #[inline]
 fn read_header_il_xl(hdr: &[u8], idx: usize, mapping: SegyHeaderMapping) -> (i32, i32) {
     let il_off = mapping.inline_byte.saturating_sub(1);
@@ -709,16 +1033,24 @@ fn try_import_regular_single_pass(
     } else {
         4.0
     };
+    let geom = infer_geometry_from_regular_file(
+        file,
+        prologue.header_bytes,
+        prologue.trace_stride,
+        spec.il_range,
+        spec.xl_range,
+        spec.effective_mapping,
+    );
     let survey = SurvInfo {
         name: name.to_string(),
         inline: spec.il_range,
         crossline: spec.xl_range,
         z: ZRange::new(first_delay_ms, dt_ms, prologue.n_z),
         z_domain: ZDomain::TimeMs,
-        origin_xy: [0.0, 0.0],
-        inline_bin_size: 25.0,
-        crossline_bin_size: 25.0,
-        azimuth_deg: 0.0,
+        origin_xy: geom.origin_xy,
+        inline_bin_size: geom.inline_bin_size,
+        crossline_bin_size: geom.crossline_bin_size,
+        azimuth_deg: geom.azimuth_deg,
     };
 
     let n_il = survey.n_il();
@@ -1774,16 +2106,30 @@ pub fn import_segy_to_bricked_with_progress(
         4.0
     };
 
+    let geom = if fallback_2d {
+        InferredSurveyGeometry::default()
+    } else {
+        infer_geometry_from_mmap(
+            &mmap,
+            header_bytes,
+            prologue.trace_stride,
+            prologue.trace_count,
+            il_range,
+            xl_range,
+            effective_mapping,
+        )
+    };
+
     let survey = SurvInfo {
         name,
         inline: il_range,
         crossline: xl_range,
         z: ZRange::new(first_delay_ms, dt_ms, prologue.n_z),
         z_domain: ZDomain::TimeMs,
-        origin_xy: [0.0, 0.0],
-        inline_bin_size: 25.0,
-        crossline_bin_size: 25.0,
-        azimuth_deg: 0.0,
+        origin_xy: geom.origin_xy,
+        inline_bin_size: geom.inline_bin_size,
+        crossline_bin_size: geom.crossline_bin_size,
+        azimuth_deg: geom.azimuth_deg,
     };
 
     let n_il = survey.n_il();
@@ -2319,10 +2665,18 @@ pub fn load_segy_reader<R: Read + Seek>(
     let mut il_set = BTreeSet::new();
     let mut xl_set = BTreeSet::new();
     let mut first_delay_ms: Option<f32> = None;
+    let sample_indices = geometry_sample_indices(trace_count, 0);
+    let mut next_sample_pos = 0usize;
+    let mut sampled_headers: Vec<[u8; 240]> = Vec::with_capacity(sample_indices.len());
 
     for idx in 0..trace_count {
         reader.read_exact(&mut hdr_buf)?;
         reader.read_exact(&mut raw_samples)?;
+
+        if next_sample_pos < sample_indices.len() && idx == sample_indices[next_sample_pos] {
+            sampled_headers.push(hdr_buf);
+            next_sample_pos += 1;
+        }
 
         if first_delay_ms.is_none() {
             let delay = read_be_i16(&hdr_buf, 108) as f32;
@@ -2340,7 +2694,9 @@ pub fn load_segy_reader<R: Read + Seek>(
     }
 
     // Fallback if inline/crossline headers were unpopulated (all identical): treat as 2D line.
+    let mut fallback_2d = false;
     if il_set.len() == 1 && xl_set.len() == 1 && trace_count > 1 {
+        fallback_2d = true;
         il_set.clear();
         xl_set.clear();
         il_set.insert(1);
@@ -2365,16 +2721,23 @@ pub fn load_segy_reader<R: Read + Seek>(
         4.0
     };
 
+    let geom = if fallback_2d {
+        InferredSurveyGeometry::default()
+    } else {
+        let header_slices: Vec<&[u8]> = sampled_headers.iter().map(|h| h.as_slice()).collect();
+        infer_survey_geometry_from_trace_headers(&header_slices, il_range, xl_range, mapping)
+    };
+
     let survey = SurvInfo {
         name,
         inline: il_range,
         crossline: xl_range,
         z: ZRange::new(first_delay_ms.unwrap_or(0.0), dt_ms, n_z),
         z_domain: ZDomain::TimeMs,
-        origin_xy: [0.0, 0.0],
-        inline_bin_size: 25.0,
-        crossline_bin_size: 25.0,
-        azimuth_deg: 0.0,
+        origin_xy: geom.origin_xy,
+        inline_bin_size: geom.inline_bin_size,
+        crossline_bin_size: geom.crossline_bin_size,
+        azimuth_deg: geom.azimuth_deg,
     };
 
     // Guard against corrupt inline/crossline header byte offsets requesting gigabytes of sparse RAM.
@@ -3186,5 +3549,204 @@ mod tests {
         for (a, b) in ieee_vals.iter().zip(decoded_ieee.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn infer_survey_geometry_recovers_poseidon_rotated_utm_bin_sizes_and_origin() {
+        // Synthetic rotated UTM grid matching Poseidon 3D's physical bin sizes:
+        // crossline_bin_size (IL step) = 18.75 m, inline_bin_size (XL step) = 12.50 m,
+        // coordinate scalar = -100 (centimeter precision in SEG-Y trace headers).
+        let origin = [461_234.50f64, 8_489_123.75f64];
+        let bin_il_expected = 18.75f64; // crossline_bin_size
+        let bin_xl_expected = 12.50f64; // inline_bin_size
+        let az_expected_deg = 34.25f64;
+        let (sin_a, cos_a) = az_expected_deg.to_radians().sin_cos();
+
+        let il_start = 1000i32;
+        let il_step = 2i32;
+        let n_il = 16usize;
+        let xl_start = 2000i32;
+        let xl_step = 1i32;
+        let n_xl = 20usize;
+        let n_z = 12usize;
+
+        let build_segy = |swap_two: bool| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&vec![b' '; 3200]);
+            let mut bin = [0u8; 400];
+            bin[16..18].copy_from_slice(&4000u16.to_be_bytes());
+            bin[20..22].copy_from_slice(&(n_z as u16).to_be_bytes());
+            bin[24..26].copy_from_slice(&5i16.to_be_bytes()); // IEEE float32
+            bin[54..56].copy_from_slice(&1i16.to_be_bytes()); // meters
+            buf.extend_from_slice(&bin);
+
+            let mut pairs: Vec<(usize, usize)> = (0..n_il)
+                .flat_map(|ii| (0..n_xl).map(move |xi| (ii, xi)))
+                .collect();
+            if swap_two {
+                pairs.swap(37, 38);
+            }
+
+            for (ii, xi) in pairs {
+                let il = il_start + (ii as i32) * il_step;
+                let xl = xl_start + (xi as i32) * xl_step;
+                let d_il = (ii as f64) * bin_il_expected;
+                let d_xl = (xi as f64) * bin_xl_expected;
+                let wx = origin[0] + d_xl * cos_a - d_il * sin_a;
+                let wy = origin[1] + d_xl * sin_a + d_il * cos_a;
+                let sx = (wx * 100.0).round() as i32;
+                let sy = (wy * 100.0).round() as i32;
+
+                let mut th = [0u8; 240];
+                th[70..72].copy_from_slice(&(-100i16).to_be_bytes()); // divide by 100
+                th[88..90].copy_from_slice(&1i16.to_be_bytes()); // length units
+                th[180..184].copy_from_slice(&sx.to_be_bytes()); // CDP-X
+                th[184..188].copy_from_slice(&sy.to_be_bytes()); // CDP-Y
+                th[188..192].copy_from_slice(&il.to_be_bytes());
+                th[192..196].copy_from_slice(&xl.to_be_bytes());
+                buf.extend_from_slice(&th);
+                for z in 0..n_z {
+                    let v = ((ii + xi + z) as f32) * 0.01;
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            buf
+        };
+
+        // 1. In-memory reader path
+        let segy_regular = build_segy(false);
+        let mut cursor = Cursor::new(segy_regular.clone());
+        let mem_res = load_segy_reader(&mut cursor, "poseidon_syn.sgy".into(), SegyHeaderMapping::default())
+            .expect("load rotated UTM SEG-Y");
+        let s_mem = mem_res.volume.survey();
+        assert!(
+            (s_mem.crossline_bin_size as f64 - bin_il_expected).abs() < 1e-3,
+            "expected crossline_bin_size={bin_il_expected}, got {}",
+            s_mem.crossline_bin_size
+        );
+        assert!(
+            (s_mem.inline_bin_size as f64 - bin_xl_expected).abs() < 1e-3,
+            "expected inline_bin_size={bin_xl_expected}, got {}",
+            s_mem.inline_bin_size
+        );
+        assert!(
+            (s_mem.origin_xy[0] - origin[0]).abs() < 0.05
+                && (s_mem.origin_xy[1] - origin[1]).abs() < 0.05,
+            "expected origin={origin:?}, got {:?}",
+            s_mem.origin_xy
+        );
+        assert!(
+            (s_mem.azimuth_deg as f64 - az_expected_deg).abs() < 1e-2,
+            "expected azimuth={az_expected_deg}, got {}",
+            s_mem.azimuth_deg
+        );
+
+        // Verify corner world coordinate reconstruction via SurvInfo::grid_to_world
+        let corner = s_mem.grid_to_world((n_il - 1) as f32, (n_xl - 1) as f32, 0.0);
+        let exp_x = origin[0]
+            + ((n_xl - 1) as f64 * bin_xl_expected) * cos_a
+            - ((n_il - 1) as f64 * bin_il_expected) * sin_a;
+        let exp_y = origin[1]
+            + ((n_xl - 1) as f64 * bin_xl_expected) * sin_a
+            + ((n_il - 1) as f64 * bin_il_expected) * cos_a;
+        assert!(
+            (corner[0] - exp_x).abs() < 0.05 && (corner[1] - exp_y).abs() < 0.05,
+            "corner mismatch: got {corner:?}, exp [{exp_x}, {exp_y}]"
+        );
+
+        // 2. Streaming speculative single-pass path
+        let segy_tmp = std::env::temp_dir().join("seistect_poseidon_geom_1pass.sgy");
+        let sbrk_tmp = std::env::temp_dir().join("seistect_poseidon_geom_1pass.sbrk");
+        std::fs::write(&segy_tmp, &segy_regular).expect("write 1-pass UTM SEG-Y");
+        let res1 = import_segy_to_bricked(&segy_tmp, &sbrk_tmp, SegyHeaderMapping::default(), 16)
+            .expect("1-pass import");
+        let s1 = res1.volume.survey();
+        assert!((s1.crossline_bin_size - 18.75).abs() < 1e-3);
+        assert!((s1.inline_bin_size - 12.50).abs() < 1e-3);
+        assert!((s1.origin_xy[0] - origin[0]).abs() < 0.05);
+        assert!((s1.origin_xy[1] - origin[1]).abs() < 0.05);
+        assert!((s1.azimuth_deg as f64 - az_expected_deg).abs() < 1e-2);
+        let _ = std::fs::remove_file(&segy_tmp);
+        let _ = std::fs::remove_file(&sbrk_tmp);
+
+        // 3. Streaming 2-pass mmap path (swapped interior traces force fallback to 2-pass)
+        let segy_2pass = build_segy(true);
+        let segy_tmp2 = std::env::temp_dir().join("seistect_poseidon_geom_2pass.sgy");
+        let sbrk_tmp2 = std::env::temp_dir().join("seistect_poseidon_geom_2pass.sbrk");
+        std::fs::write(&segy_tmp2, &segy_2pass).expect("write 2-pass UTM SEG-Y");
+        let res2 = import_segy_to_bricked(&segy_tmp2, &sbrk_tmp2, SegyHeaderMapping::default(), 16)
+            .expect("2-pass import");
+        let s2 = res2.volume.survey();
+        assert!((s2.crossline_bin_size - 18.75).abs() < 1e-3);
+        assert!((s2.inline_bin_size - 12.50).abs() < 1e-3);
+        assert!((s2.origin_xy[0] - origin[0]).abs() < 0.05);
+        assert!((s2.origin_xy[1] - origin[1]).abs() < 0.05);
+        assert!((s2.azimuth_deg as f64 - az_expected_deg).abs() < 1e-2);
+        let _ = std::fs::remove_file(&segy_tmp2);
+        let _ = std::fs::remove_file(&sbrk_tmp2);
+    }
+
+    #[test]
+    fn infer_survey_geometry_source_xy_fallback_and_degenerate_guards() {
+        let il_range = RangeStep::new(10, 14, 1);
+        let xl_range = RangeStep::new(100, 104, 1);
+        let mapping = SegyHeaderMapping::default();
+
+        // Source-X/Y fallback (CDP-X/Y left at 0) with positive scalar = 2
+        let mut hdrs_src = Vec::new();
+        for ii in 0..5usize {
+            for xi in 0..5usize {
+                let mut h = [0u8; 240];
+                h[70..72].copy_from_slice(&2i16.to_be_bytes()); // positive scalar: multiply by 2
+                let sx = 500 + (xi as i32) * 10; // *2 => 20 m XL step (inline_bin_size)
+                let sy = 1000 + (ii as i32) * 15; // *2 => 30 m IL step (crossline_bin_size)
+                h[72..76].copy_from_slice(&sx.to_be_bytes());
+                h[76..80].copy_from_slice(&sy.to_be_bytes());
+                h[188..192].copy_from_slice(&(10 + ii as i32).to_be_bytes());
+                h[192..196].copy_from_slice(&(100 + xi as i32).to_be_bytes());
+                hdrs_src.push(h);
+            }
+        }
+        let slices_src: Vec<&[u8]> = hdrs_src.iter().map(|h| h.as_slice()).collect();
+        let g = infer_survey_geometry_from_trace_headers(&slices_src, il_range, xl_range, mapping);
+        assert!((g.inline_bin_size - 20.0).abs() < 1e-3);
+        assert!((g.crossline_bin_size - 30.0).abs() < 1e-3);
+        assert!((g.origin_xy[0] - 1000.0).abs() < 1e-3);
+        assert!((g.origin_xy[1] - 2000.0).abs() < 1e-3);
+
+        // Collinear / severely skewed coordinates (angle = 20 deg < 60 deg) -> fallback to default
+        let mut hdrs_skew = Vec::new();
+        let ang = 20.0f64.to_radians();
+        for ii in 0..5usize {
+            for xi in 0..5usize {
+                let mut h = [0u8; 240];
+                let x = (xi as f64) * 25.0 + (ii as f64) * 25.0 * ang.cos();
+                let y = (ii as f64) * 25.0 * ang.sin();
+                h[180..184].copy_from_slice(&(x.round() as i32).to_be_bytes());
+                h[184..188].copy_from_slice(&(y.round() as i32).to_be_bytes());
+                h[188..192].copy_from_slice(&(10 + ii as i32).to_be_bytes());
+                h[192..196].copy_from_slice(&(100 + xi as i32).to_be_bytes());
+                hdrs_skew.push(h);
+            }
+        }
+        let slices_skew: Vec<&[u8]> = hdrs_skew.iter().map(|h| h.as_slice()).collect();
+        let g_skew =
+            infer_survey_geometry_from_trace_headers(&slices_skew, il_range, xl_range, mapping);
+        assert_eq!(g_skew, InferredSurveyGeometry::default());
+
+        // Zero/unpopulated coordinates -> fallback to default
+        let mut hdrs_zero = Vec::new();
+        for ii in 0..5usize {
+            for xi in 0..5usize {
+                let mut h = [0u8; 240];
+                h[188..192].copy_from_slice(&(10 + ii as i32).to_be_bytes());
+                h[192..196].copy_from_slice(&(100 + xi as i32).to_be_bytes());
+                hdrs_zero.push(h);
+            }
+        }
+        let slices_zero: Vec<&[u8]> = hdrs_zero.iter().map(|h| h.as_slice()).collect();
+        let g_zero =
+            infer_survey_geometry_from_trace_headers(&slices_zero, il_range, xl_range, mapping);
+        assert_eq!(g_zero, InferredSurveyGeometry::default());
     }
 }

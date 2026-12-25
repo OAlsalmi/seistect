@@ -12,8 +12,14 @@ use seis_core::{
     BrickLayout, ColormapPreset, FaultMask2DView, Grid2D, SurvInfo, TrcKeyZSampling, VolumeBrick,
 };
 use seis_interp::{
-    FaultExtractParams, Horizon3D, RgtOracleReport, WellBore, build_continuous_fault_barriers,
-    compute_well_tie_oracle, extract_fault_surfaces,
+    DynamicFaultBarrier3D, FaultExtractParams, FaultSurface, Geobody3D, GridAlgorithm, GridScope,
+    Horizon3D, HorizonAttrMode, HorizonGridConfig, HorizonOracleReport, HorizonTracker,
+    InterpGridRegion, PickProvenance, Polygon3D, RgtOracleReport, SeedPoint, SeismicTrendInputs,
+    TerminationKind, TrackEvent, TrackerConfig, UnfaultConfig, UnfaultResult, WellBore,
+    build_continuous_fault_barriers, compute_well_tie_oracle, despike_horizon_grid,
+    estimate_fault_throws_3d, extract_fault_surfaces, grid_horizon_seismic_guided,
+    intersect_fault_with_horizon, solve_unfault_shifts_rust, verify_horizon_oracle,
+    verify_unfaulting_oracle,
 };
 use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
 use seis_ops::{
@@ -2684,11 +2690,12 @@ fn compose_monotone_rgt_inplace(u_prev: &mut VolumeBrick, du: &VolumeBrick) {
         });
 }
 
-fn solve_rgt_rust_fallback(
+pub(crate) fn solve_rgt_rust_fallback(
     p_il: &VolumeBrick,
     p_xl: &VolumeBrick,
     hors_coarse: &[(&Horizon3D, f32)],
     fault_wall: Option<&[bool]>,
+    salt_mask: Option<&[bool]>,
     iters: usize,
     h_weight: f32,
     strides: [usize; 3],
@@ -2697,6 +2704,7 @@ fn solve_rgt_rust_fallback(
 ) -> Result<VolumeBrick, OpError> {
     let (n_il, n_xl, n_z) = (p_il.layout.n_il, p_il.layout.n_xl, p_il.layout.n_z);
     let n_vox = n_il * n_xl * n_z;
+    let salt_mask = salt_mask.filter(|m| m.len() == n_vox);
     let mut rgt = vec![0.0f32; n_vox];
     let mut pin_target = vec![f32::NAN; n_vox];
     let idx_of = |il: usize, xl: usize, z: usize| (il * n_xl + xl) * n_z + z;
@@ -2721,14 +2729,17 @@ fn solve_rgt_rust_fallback(
             for &(h, mean_z_c) in hors_coarse {
                 if let Some(zh) = h.get(full_il, full_xl) {
                     let zc = (zh / strides[2] as f32).clamp(0.0, max_z);
-                    if knots
-                        .last()
-                        .is_none_or(|last| zc > last.0 + 0.25 && mean_z_c > last.1 + 0.25)
-                    {
-                        knots.push((zc, mean_z_c));
-                    }
                     let zi = zc.round().clamp(0.0, max_z) as usize;
-                    pin_target[idx_of(il, xl, zi)] = mean_z_c;
+                    let pin_id = idx_of(il, xl, zi);
+                    if !salt_mask.is_some_and(|m| m[pin_id]) {
+                        if knots
+                            .last()
+                            .is_none_or(|last| zc > last.0 + 0.25 && mean_z_c > last.1 + 0.25)
+                        {
+                            knots.push((zc, mean_z_c));
+                        }
+                        pin_target[pin_id] = mean_z_c;
+                    }
                 }
             }
             knots.push((max_z, max_z));
@@ -2769,6 +2780,36 @@ fn solve_rgt_rust_fallback(
                             plane[off + z] = cur;
                             continue;
                         }
+                        if salt_mask.is_some_and(|m| m[id]) {
+                            // Ignore chaotic salt dips (pd = 0, qd = 0) and apply smooth
+                            // horizontal + unbiased vertical averaging so RGT interpolates
+                            // smoothly inside salt without vertical tears.
+                            let mut sum = 0.0f32;
+                            let mut w_sum = 0.0f32;
+                            for (di, dx) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                                let ni = il as isize + di;
+                                let nx = xl as isize + dx;
+                                if ni < 0 || nx < 0 || ni >= n_il as isize || nx >= n_xl as isize {
+                                    continue;
+                                }
+                                let (ui, ux) = (ni as usize, nx as usize);
+                                if fault_wall.is_some_and(|w| w[ui * n_xl + ux]) {
+                                    continue;
+                                }
+                                sum += rgt[idx_of(ui, ux, z)];
+                                w_sum += 1.0;
+                            }
+                            if z > 0 && z + 1 < n_z {
+                                sum += rgt[idx_of(il, xl, z - 1)] + rgt[idx_of(il, xl, z + 1)];
+                                w_sum += 2.0;
+                            }
+                            plane[off + z] = if w_sum > 0.0 {
+                                0.5 * cur + 0.5 * (sum / w_sum)
+                            } else {
+                                cur
+                            };
+                            continue;
+                        }
                         let pd = p_il.data[id];
                         let qd = p_xl.data[id];
                         let mut sum = 0.0f32;
@@ -2787,6 +2828,11 @@ fn solve_rgt_rust_fallback(
                             let z0 = zf.floor() as usize;
                             let z1 = (z0 + 1).min(n_z - 1);
                             let f = zf - z0 as f32;
+                            if salt_mask.is_some_and(|m| {
+                                m[idx_of(ui, ux, z0)] || (f > 1e-4 && m[idx_of(ui, ux, z1)])
+                            }) {
+                                continue;
+                            }
                             let nb =
                                 rgt[idx_of(ui, ux, z0)] * (1.0 - f) + rgt[idx_of(ui, ux, z1)] * f;
                             sum += nb;
@@ -3097,11 +3143,7 @@ impl Operator for MultiHorizonRgtOperator {
             OutputStorage::BrickedDir { brick_dim, .. } => (*brick_dim).clamp(32, 128),
             OutputStorage::InMemory => DEFAULT_BRICK_DIM,
         };
-        let spacing = [
-            survey.crossline_bin_size,
-            survey.inline_bin_size,
-            survey.z.step.max(1e-3),
-        ];
+        let spacing = survey.kernel_spacing();
 
         if let (Some(dil_vol), Some(dxl_vol)) = (existing_dip_il, existing_dip_xl) {
             let nbi = n_il.div_ceil(tile_dim);
@@ -3438,6 +3480,7 @@ impl Operator for MultiHorizonRgtOperator {
                 &p_xl_g,
                 &hors,
                 fault_wall_bool.as_deref(),
+                None,
                 iters,
                 h_weight,
                 strides,
@@ -3536,6 +3579,7 @@ impl Operator for MultiHorizonRgtOperator {
                         &dp_xl,
                         &[],
                         fault_wall_bool.as_deref(),
+                        None,
                         (iters / 2).max(8),
                         0.0,
                         strides,
@@ -3860,7 +3904,2053 @@ impl Operator for MultiHorizonRgtOperator {
     }
 }
 
-/// Register all 6 Phase-3 quantitative interpretation, fault-swarm, inversion, ML & global RGT
+// =================================================================================================
+// 7. Wu & Fomel (2018) Multi-Grid Least-Squares Horizon Extraction (`seis.interp.mhe_horizon`)
+// =================================================================================================
+
+/// Streaming Tier-2 orchestrator for Wu & Fomel (2018) *"Least-squares horizons with local slopes
+/// and multigrid correlations"* (`https://github.com/xinwucwp/mhe`), accelerated by Pure-Mojo
+/// ABI v3 (`mojo.interp.mhe_horizon_3d`) with bounded-memory reconnaissance streaming and full-grid
+/// Catmull-Rom surface lifting.
+pub struct MheHorizonOperator {
+    descriptor: OperatorDescriptor,
+    ops_registry: Option<Arc<OperatorRegistry>>,
+}
+
+impl MheHorizonOperator {
+    pub fn with_registry(ops: Arc<OperatorRegistry>) -> Self {
+        Self {
+            descriptor: Self::build_descriptor(),
+            ops_registry: Some(ops),
+        }
+    }
+
+    fn build_descriptor() -> OperatorDescriptor {
+        OperatorDescriptor {
+            id: OperatorId::new("seis.interp.mhe_horizon"),
+            version: 1,
+            name: "Multi-Grid LS Horizon (Wu & Fomel 2018)".into(),
+            category: OperatorCategory::Surface,
+            description: "Least-squares 3D horizon extraction with local reflection slopes and multi-grid DTW correlations (Wu & Fomel 2018, Pure Mojo ABI v3). Tracks phase-consistent reflectors across faults from as few as one seed point.".into(),
+            safety_tier: SafetyTier::InterpretationEdit,
+            job_class: JobClass::ComputeHeavy,
+            inputs: vec![
+                PortSpec::volume("seismic", "Seismic"),
+                PortSpec {
+                    key: "horizon".into(),
+                    label: "Seed Horizon".into(),
+                    kind: PortKind::Horizon,
+                    optional: true,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                },
+            ],
+            outputs: vec![PortSpec {
+                key: "horizon".into(),
+                label: "Extracted Horizon".into(),
+                kind: PortKind::Horizon,
+                optional: false,
+                default_role: None,
+                default_colormap: None,
+                symmetric: None,
+            }],
+            params: vec![
+                ParamSpec::string("horizon_name", "Horizon Name", "", false),
+                ParamSpec::int("seed_il", "Seed Inline (-1 = use horizon)", -1, -1, 100_000),
+                ParamSpec::int("seed_xl", "Seed Crossline (-1 = use horizon)", -1, -1, 100_000),
+                ParamSpec::float("seed_z", "Seed Z Sample (-1 = use horizon)", -1.0, -1.0, 100_000.0),
+                ParamSpec::bool("snap_seeds", "Snap Explicit Seed to Event", false),
+                ParamSpec::enumeration(
+                    "snap_event",
+                    "Snap Event Polarity",
+                    "peak",
+                    vec![
+                        EnumChoice::new("peak", "Peak (+)"),
+                        EnumChoice::new("trough", "Trough (-)"),
+                        EnumChoice::new("zero_crossing_pos_neg", "Zero Crossing (+/-)"),
+                        EnumChoice::new("zero_crossing_neg_pos", "Zero Crossing (-/+)"),
+                    ],
+                )
+                .advanced(),
+                ParamSpec::bool("use_multigrid", "Multi-Grid DTW Correlations", true),
+                ParamSpec::int("max_shift_um", "Max DTW Lag (samples)", 8, 2, 40),
+                ParamSpec::int("corr_half_win", "Corr Half-Window (samples)", 20, 6, 60),
+                ParamSpec::int("coarse_grid_step", "Coarse Grid Step (traces)", 10, 2, 32),
+                ParamSpec::float("corr_scale", "Correlation Weight", 0.01, 0.0005, 0.5).advanced(),
+                ParamSpec::float("ep_power", "Planarity Exponent", 4.0, 1.0, 12.0).advanced(),
+                ParamSpec::float("sigma_smooth", "Precond Smooth σ", 8.0, 1.0, 24.0).advanced(),
+                ParamSpec::float("curv_weight", "Curvature Weight", 0.0, 0.0, 2.0).advanced(),
+                ParamSpec::int("ex_iters", "Outer Iterations", 15, 1, 40),
+                ParamSpec::int("cg_iters", "Max CG Iterations", 100, 10, 400).advanced(),
+                ParamSpec::float("cg_tol", "CG Tolerance", 0.01, 0.0005, 0.1).advanced(),
+                ParamSpec::bool("create_copy", "Create Extracted Copy", false).advanced(),
+            ],
+            execution: ExecutionHint::GlobalVolume,
+            display: DisplayHints {
+                colormap: ColormapPreset::Spectrum,
+                symmetric: false,
+                role: VolumeRole::Custom,
+                accent_hex: Some(0x22d3ee),
+            },
+            aliases: vec![
+                "mhe_horizon".into(),
+                "mhe".into(),
+                "wu_fomel_mhe".into(),
+            ],
+            doc: None,
+        }
+    }
+
+    fn resolve_target_horizon<'a>(
+        req: &OperatorRequest,
+        p: &ParamMap,
+        ws: &'a WorkspaceReadView,
+    ) -> Option<&'a Horizon3D> {
+        for binding in req.inputs.values() {
+            if let InputBinding::Horizon { name } = binding
+                && let Some(h) = ws.horizon_by_name(name)
+            {
+                return Some(h);
+            }
+        }
+        let hname = p.get_str("horizon_name", "").trim();
+        if !hname.is_empty()
+            && let Some(h) = ws.horizon_by_name(hname)
+        {
+            return Some(h);
+        }
+        ws.active_horizon_ref()
+    }
+}
+
+impl Operator for MheHorizonOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn validate(&self, req: &OperatorRequest, ws: &WorkspaceReadView) -> Result<(), OpError> {
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let _ = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let has_explicit = p.get_i64("seed_il", -1) >= 0
+            && p.get_i64("seed_xl", -1) >= 0
+            && p.get_f32("seed_z", -1.0) >= 0.0;
+        let has_hor = Self::resolve_target_horizon(req, &p, ws)
+            .is_some_and(|h| !h.seeds.is_empty() || h.pick_count() > 0);
+        if !has_explicit && !has_hor {
+            return Err(OpError::Validation(
+                "Provide at least one control point (existing horizon seeds/picks or seed_il/seed_xl/seed_z)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn plan(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+    ) -> Result<ExecutionPlan, OpError> {
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let ex_iters = p.get_usize("ex_iters", 15).clamp(1, 40);
+        let has_mojo = self.ops_registry.as_ref().is_some_and(|reg| {
+            reg.resolve_global_plugin("mojo.interp.mhe_horizon_3d", req.backend_policy)
+                .is_ok()
+        });
+        Ok(ExecutionPlan {
+            estimated_ram_bytes: 96 * 1024 * 1024,
+            use_sbrk_streaming: true,
+            total_work_units: Some(ex_iters as u64),
+            summary: format!(
+                "{} Wu & Fomel (2018) MHE Horizon on {}×{}×{} ({ex_iters} outer iters, bounded-RAM streaming)",
+                if has_mojo { "Mojo ABI v3" } else { "Rust Fallback" },
+                ws.survey.n_il(),
+                ws.survey.n_xl(),
+                ws.survey.n_z(),
+            ),
+        })
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let survey = ws.survey.clone();
+        let (n_il, n_xl, n_z) = (survey.n_il(), survey.n_xl(), survey.n_z());
+        let max_z = (n_z.saturating_sub(1)) as f32;
+
+        let use_multigrid = p.get_bool("use_multigrid", true);
+        let max_shift_um = p.get_usize("max_shift_um", 8).clamp(2, 40);
+        let corr_half_win = p.get_usize("corr_half_win", 20).clamp(6, 60);
+        let coarse_grid_step = p.get_usize("coarse_grid_step", 10).clamp(2, 32);
+        let corr_scale = p.get_f32("corr_scale", 0.01).clamp(0.0005, 0.5);
+        let ep_power = p.get_f32("ep_power", 4.0).clamp(1.0, 12.0);
+        let sigma_smooth = p.get_f32("sigma_smooth", 8.0).clamp(1.0, 24.0);
+        let curv_weight = p.get_f32("curv_weight", 0.0).clamp(0.0, 2.0);
+        let ex_iters = p.get_usize("ex_iters", 15).clamp(1, 40);
+        let cg_iters = p.get_usize("cg_iters", 100).clamp(10, 400);
+        let cg_tol = p.get_f32("cg_tol", 0.01).clamp(0.0005, 0.1);
+        let snap_seeds = p.get_bool("snap_seeds", false);
+        let create_copy = p.get_bool("create_copy", false);
+
+        // 1. Collect control points (explicit seed or existing horizon seeds / sparse picks)
+        let src_hor = Self::resolve_target_horizon(req, &p, ws);
+        let mut full_seeds: Vec<SeedPoint> = Vec::new();
+        let seed_il_p = p.get_i64("seed_il", -1);
+        let seed_xl_p = p.get_i64("seed_xl", -1);
+        let seed_z_p = p.get_f32("seed_z", -1.0);
+        if seed_il_p >= 0 && seed_xl_p >= 0 && seed_z_p >= 0.0 {
+            let il = (seed_il_p as usize).min(n_il.saturating_sub(1));
+            let xl = (seed_xl_p as usize).min(n_xl.saturating_sub(1));
+            let mut z = seed_z_p.clamp(0.0, max_z);
+            if snap_seeds {
+                let trc_brick = raw.store.read_brick(TrcKeyZSampling {
+                    il_start: il,
+                    il_end: il + 1,
+                    xl_start: xl,
+                    xl_end: xl + 1,
+                    z_start: 0,
+                    z_end: n_z,
+                });
+                let ev = match p.get_str("snap_event", "peak") {
+                    "trough" => TrackEvent::Trough,
+                    "zero_crossing" | "zero_crossing_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+                    "zero_crossing_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+                    _ => TrackEvent::Peak,
+                };
+                let tcfg = TrackerConfig {
+                    event: ev,
+                    ..Default::default()
+                };
+                z = HorizonTracker::snap_seed(&trc_brick, 0, 0, z, &tcfg).clamp(0.0, max_z);
+            }
+            full_seeds.push(SeedPoint {
+                il_idx: il,
+                xl_idx: xl,
+                z_idx: z,
+            });
+        } else if let Some(h) = src_hor {
+            if !h.seeds.is_empty() {
+                full_seeds.extend_from_slice(&h.seeds);
+            } else {
+                let mut picks = Vec::new();
+                for il in 0..h.n_il {
+                    for xl in 0..h.n_xl {
+                        let zv = h.z_grid[il * h.n_xl + xl];
+                        if zv.is_finite() {
+                            picks.push(SeedPoint {
+                                il_idx: il,
+                                xl_idx: xl,
+                                z_idx: zv.clamp(0.0, max_z),
+                            });
+                        }
+                    }
+                }
+                let step = (picks.len() / 64).max(1);
+                full_seeds.extend(picks.into_iter().step_by(step));
+            }
+        }
+        if full_seeds.is_empty() {
+            return Err(OpError::Validation(
+                "No valid control points available for MHE horizon extraction".into(),
+            ));
+        }
+
+        // 2. Bounded-memory reconnaissance cube read (never allocates multi-GB full cube in RAM!)
+        let s1 = ctx.scope(0.0, 0.22, "Streaming seismic volume for MHE");
+        let recon = crate::extra_ops::read_recon_volume(raw.store.as_ref(), &survey, 12_000_000, ctx)?;
+        let strides = recon.strides;
+        let (r_il, r_xl, r_z) = (recon.survey.n_il(), recon.survey.n_xl(), recon.survey.n_z());
+        let r_max_z = (r_z.saturating_sub(1)) as f32;
+        ctx.check_cancelled()?;
+        s1.finish();
+
+        // Scale control points into reconnaissance grid coordinates
+        let mut seeds_grid = Grid2D::empty_nan(r_il, r_xl);
+        let mut r_seeds: Vec<SeedPoint> = Vec::with_capacity(full_seeds.len());
+        for sp in &full_seeds {
+            let ri = (sp.il_idx / strides[0]).min(r_il.saturating_sub(1));
+            let rx = (sp.xl_idx / strides[1]).min(r_xl.saturating_sub(1));
+            let rz = (sp.z_idx / strides[2] as f32).clamp(0.0, r_max_z);
+            seeds_grid.values[ri * r_xl + rx] = rz;
+            r_seeds.push(SeedPoint {
+                il_idx: ri,
+                xl_idx: rx,
+                z_idx: rz,
+            });
+        }
+
+        // Reuse full-res workspace slopes ONLY when strides == [1,1,1] and survey <= 16M samples
+        let reuse_full = strides == [1, 1, 1] && survey.total_samples() <= 16_000_000;
+        let ws_slopes: Option<(VolumeBrick, VolumeBrick, VolumeBrick)> = if reuse_full
+            && let (Some(dil_v), Some(dxl_v), Some(coh_v)) = (
+                ws.volume_by_role(VolumeRole::DipInline),
+                ws.volume_by_role(VolumeRole::DipCrossline),
+                ws.volume_by_role(VolumeRole::StructureCoherence),
+            )
+            && dil_v.store.survey().n_il() == n_il
+            && dil_v.store.survey().n_xl() == n_xl
+            && dil_v.store.survey().n_z() == n_z
+            && dxl_v.store.survey().n_il() == n_il
+            && dxl_v.store.survey().n_xl() == n_xl
+            && dxl_v.store.survey().n_z() == n_z
+            && coh_v.store.survey().n_il() == n_il
+            && coh_v.store.survey().n_xl() == n_xl
+            && coh_v.store.survey().n_z() == n_z
+        {
+            let full_s = survey.full_sampling();
+            Some((
+                dil_v.store.read_brick(full_s),
+                dxl_v.store.read_brick(full_s),
+                coh_v.store.read_brick(full_s),
+            ))
+        } else {
+            None
+        };
+        let reused_workspace_dip = ws_slopes.is_some();
+
+        // 3. Execute Pure-Mojo ABI v3 MHE 3D solver (or Rust Dip-Guided Trend fallback)
+        let mojo_mhe = self.ops_registry.as_ref().and_then(|reg| {
+            reg.resolve_global_plugin("mojo.interp.mhe_horizon_3d", req.backend_policy)
+                .ok()
+        });
+        let using_mojo_mhe = mojo_mhe.is_some();
+
+        let s2 = ctx.scope(
+            0.22,
+            0.88,
+            format!(
+                "Solving Wu & Fomel MHE ({}, {})",
+                if use_multigrid { "Slopes + Multi-Grid DTW" } else { "Slopes Only" },
+                if using_mojo_mhe { "Mojo ABI v3" } else { "Rust Fallback" }
+            ),
+        );
+
+        let hor_name = {
+            let requested = req
+                .output_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = p.get_str("horizon_name", "").trim();
+                    (!s.is_empty()).then_some(s)
+                });
+            match (requested, src_hor, create_copy) {
+                (Some(n), _, true) => format!("{n} (MHE)"),
+                (Some(n), _, false) => n.to_string(),
+                (None, Some(h), true) => format!("{} (MHE)", h.name),
+                (None, Some(h), false) => h.name.clone(),
+                (None, None, _) => "MHE Horizon".to_string(),
+            }
+        };
+        let hor_color = src_hor.map(|h| h.color).unwrap_or([0.18, 0.85, 0.92, 1.0]);
+        let mut hor_recon = Horizon3D::new(hor_name.clone(), r_il, r_xl, hor_color);
+        hor_recon.seeds = r_seeds;
+
+        if let Some(ref mhe_op) = mojo_mhe {
+            let lat_stride = strides[0].max(strides[1]).max(1);
+            let z_stride = strides[2].max(1);
+            let eff_um = ((max_shift_um + z_stride - 1) / z_stride).clamp(2, 40);
+            let eff_wd = ((corr_half_win + z_stride - 1) / z_stride).clamp(6, 60);
+            let eff_step = ((coarse_grid_step + lat_stride - 1) / lat_stride).clamp(2, 32);
+            let eff_sig = (sigma_smooth / lat_stride as f32).clamp(1.0, 24.0);
+
+            let mhe_params = ParamMap::new()
+                .with("use_multigrid", ParamValue::Bool(use_multigrid))
+                .with("max_shift_um", ParamValue::Int(eff_um as i64))
+                .with("corr_half_win", ParamValue::Int(eff_wd as i64))
+                .with("coarse_grid_step", ParamValue::Int(eff_step as i64))
+                .with("corr_scale", ParamValue::Float(corr_scale))
+                .with("ep_power", ParamValue::Float(ep_power))
+                .with("sigma_smooth", ParamValue::Float(eff_sig))
+                .with("curv_weight", ParamValue::Float(curv_weight))
+                .with("ex_iters", ParamValue::Int(ex_iters as i64))
+                .with("cg_iters", ParamValue::Int(cg_iters as i64))
+                .with("cg_tol", ParamValue::Float(cg_tol));
+
+            let sub_ctx = ExecContext::new(
+                ctx.cancel.clone(),
+                ctx.progress.clone(),
+                OutputStorage::InMemory,
+            );
+            let mut out_grids = if let Some((ref dil, ref dxl, ref coh)) = ws_slopes {
+                mhe_op.execute_global_surface(
+                    &[&recon.brick, dil, dxl, coh],
+                    &[seeds_grid.as_view()],
+                    &[],
+                    &mhe_params,
+                    &recon.survey,
+                    &sub_ctx,
+                )?
+            } else {
+                mhe_op.execute_global_surface(
+                    &[&recon.brick],
+                    &[seeds_grid.as_view()],
+                    &[],
+                    &mhe_params,
+                    &recon.survey,
+                    &sub_ctx,
+                )?
+            };
+            let g_out = out_grids.pop().ok_or_else(|| OpError::BackendFault {
+                backend: mhe_op.label.clone(),
+                code: -2,
+                message: "mojo.interp.mhe_horizon_3d returned 0 surfaces".into(),
+            })?;
+            hor_recon.z_grid = g_out.values.into();
+            hor_recon.ensure_metadata_grids();
+            for p_cell in &mut hor_recon.provenance_grid {
+                *p_cell = PickProvenance::Tracked;
+            }
+            for s in &hor_recon.seeds {
+                let idx = s.il_idx * r_xl + s.xl_idx;
+                hor_recon.provenance_grid[idx] = PickProvenance::Seed;
+                hor_recon.confidence_grid[idx] = 1.0;
+            }
+        } else {
+            // Clean Rust CPU fallback when Pure-Mojo `.so` is not mounted
+            hor_recon.z_grid = seeds_grid.values.into();
+            let trend = match ws_slopes.as_ref() {
+                Some((dil, dxl, coh)) => SeismicTrendInputs {
+                    seismic: Some(&recon.brick),
+                    dip_il: Some(dil),
+                    dip_xl: Some(dxl),
+                    coherence: Some(coh),
+                },
+                None => SeismicTrendInputs {
+                    seismic: Some(&recon.brick),
+                    dip_il: None,
+                    dip_xl: None,
+                    coherence: None,
+                },
+            };
+            let cfg = HorizonGridConfig {
+                algorithm: GridAlgorithm::DipGuidedTrend,
+                scope: GridScope::FullSurvey,
+                max_hole_size: None,
+                max_search_radius: (r_il.max(r_xl) as f32).max(64.0),
+                respect_faults: false,
+                despike_before: false,
+                follow_seismic_trend: true,
+                snap_to_seismic: use_multigrid,
+                ..Default::default()
+            };
+            grid_horizon_seismic_guided(
+                &mut hor_recon,
+                &recon.survey,
+                &[],
+                None,
+                trend,
+                &cfg,
+                None,
+                None,
+            )
+            .map_err(OpError::Validation)?;
+        }
+        drop(ws_slopes);
+        drop(recon);
+        s2.finish();
+        ctx.check_cancelled()?;
+
+        // 4. Lift to full survey resolution & stream draped seismic amplitude
+        let s3 = ctx.scope(0.88, 1.0, "Lifting horizon & extracting draped amplitude");
+        let mut hor_full = crate::extra_ops::lift_horizon_to_full(hor_recon, strides, &survey);
+        hor_full.seeds = full_seeds.clone();
+        for sp in &full_seeds {
+            let idx = sp.il_idx * n_xl + sp.xl_idx;
+            if idx < hor_full.z_grid.len() {
+                hor_full.z_grid[idx] = sp.z_idx.clamp(0.0, max_z);
+                if idx < hor_full.provenance_grid.len() {
+                    hor_full.provenance_grid[idx] = PickProvenance::Seed;
+                }
+            }
+        }
+        if let Ok(draped) = crate::extra_ops::extract_horizon_attribute_streaming_store(
+            raw.store.as_ref(),
+            &survey,
+            &hor_full,
+            HorizonAttrMode::Amplitude,
+            ctx,
+        ) {
+            hor_full.draped_attr = draped.values.into();
+        }
+        s3.finish();
+
+        let pick_count = hor_full.pick_count();
+        let coverage_pct = (pick_count as f32 / (n_il * n_xl).max(1) as f32) * 100.0;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let backend_tag = if using_mojo_mhe {
+            "Mojo ABI v3"
+        } else {
+            "Rust CPU"
+        };
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        delta.upsert_horizons.push(hor_full);
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "Wu & Fomel MHE [{backend_tag}] -> '{hor_name}' ({} seeds, {pick_count} picks / {coverage_pct:.1}%, {ms:.0} ms)",
+            full_seeds.len()
+        );
+        delta.ui_hints = UiCommitHints {
+            select_horizon_name: Some(hor_name.clone()),
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!("MHE · {hor_name} ({ms:.0} ms)")),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "operator_id": self.descriptor.id.as_str(),
+            "horizon_name": hor_name,
+            "backend": backend_tag,
+            "using_mojo_mhe": using_mojo_mhe,
+            "use_multigrid": use_multigrid,
+            "reused_workspace_dip": reused_workspace_dip,
+            "control_points": full_seeds.len(),
+            "pick_count": pick_count,
+            "coverage_pct": coverage_pct,
+            "strides": strides,
+            "ex_iters": ex_iters,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+/// Solve Wu & Hale (2016) 3D unfaulting using Pure-Mojo `seis_unfault_solve_3d` when a Mojo ABI v3
+/// plugin exporting it is mounted in `ops`, falling back transparently to Rust CPU Jacobi-PCG.
+pub fn unfault_volume_with_mojo_or_rust(
+    seismic: &VolumeBrick,
+    faults: &[FaultSurface],
+    dip_il: Option<&VolumeBrick>,
+    dip_xl: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    cfg: &UnfaultConfig,
+    ops: Option<&OperatorRegistry>,
+    backend_policy: seis_ops::BackendPolicy,
+    ctx: &ExecContext,
+) -> Result<(UnfaultResult, bool), OpError> {
+    ctx.check_cancelled()?;
+    let field = estimate_fault_throws_3d(seismic, faults, dip_il, dip_xl, survey, cfg);
+    ctx.check_cancelled()?;
+
+    let mut used_mojo = false;
+    let (unfaulted_seismic, unfault_map) = if !field.pairs.is_empty()
+        && let Some(reg) = ops
+        && let Ok(g_op) = reg
+            .resolve_global_plugin("mojo.rgt.wu_hale_solve", backend_policy)
+            .or_else(|_| reg.resolve_global_plugin("mojo.interp.mhe_horizon_3d", backend_policy))
+    {
+        let pa: Vec<i32> = field.pairs.iter().map(|p| p.idx_a).collect();
+        let pb: Vec<i32> = field.pairs.iter().map(|p| p.idx_b).collect();
+        let ptz: Vec<f32> = field.pairs.iter().map(|p| p.dz_throw).collect();
+        let pw: Vec<f32> = field.pairs.iter().map(|p| p.weight).collect();
+        match g_op.plugin().execute_unfault_solve_3d(
+            seismic,
+            &field.fault_mask,
+            &pa,
+            &pb,
+            &ptz,
+            &pw,
+            cfg.smooth_xy_weight,
+            cfg.smooth_z_weight,
+            cfg.cg_iters,
+            cfg.cg_tol,
+            ctx,
+        ) {
+            Some(Ok(pair)) => {
+                used_mojo = true;
+                pair
+            }
+            Some(Err(OpError::Cancelled)) => return Err(OpError::Cancelled),
+            _ => solve_unfault_shifts_rust(seismic, &field, cfg),
+        }
+    } else {
+        solve_unfault_shifts_rust(seismic, &field, cfg)
+    };
+
+    ctx.check_cancelled()?;
+    let oracle = verify_unfaulting_oracle(
+        seismic,
+        &unfaulted_seismic,
+        &unfault_map,
+        faults,
+        dip_il,
+        dip_xl,
+        cfg.flank_offset_traces,
+    );
+    Ok((
+        UnfaultResult {
+            unfaulted_seismic,
+            unfault_map,
+            throw_field: field,
+            oracle,
+        },
+        used_mojo,
+    ))
+}
+
+// =================================================================================================
+// 8. Wu & Hale (2016) 3D Fault Throw Estimation & Least-Squares Unfaulting (`seis.interp.unfault_volume`)
+// =================================================================================================
+
+pub struct UnfaultVolumeOperator {
+    descriptor: OperatorDescriptor,
+    ops: Option<Arc<OperatorRegistry>>,
+}
+
+impl UnfaultVolumeOperator {
+    pub fn with_registry(ops: Arc<OperatorRegistry>) -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.interp.unfault_volume"),
+                version: 1,
+                name: "3D Unfaulting & Slip Restoration (Wu & Hale 2016)".into(),
+                category: OperatorCategory::Flattening,
+                description: "Estimates dip-compensated 3D DTW fault throws along visible 3D faults, solves a fault-decoupled least-squares unfaulting volume in Pure Mojo/Rust, and restores continuous reflectors + exact bijective inverse map.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
+                outputs: vec![
+                    PortSpec::volume_styled(
+                        "unfaulted",
+                        "Unfaulted Seismic",
+                        VolumeRole::Attribute,
+                        ColormapPreset::SeismicRwb,
+                        true,
+                    ),
+                    PortSpec::volume_styled(
+                        "unfault_map",
+                        "Unfault Shift Map",
+                        VolumeRole::RelativeGeologicTime,
+                        ColormapPreset::Spectrum,
+                        false,
+                    ),
+                ],
+                params: vec![
+                    ParamSpec::int("max_throw_samples", "Max DTW Throw (samples)", 18, 4, 48),
+                    ParamSpec::float("flank_offset_traces", "Flank Offset (traces)", 3.0, 1.5, 6.0),
+                    ParamSpec::float("smooth_xy_weight", "Lateral Smooth Weight", 1.0, 0.1, 8.0),
+                    ParamSpec::float("smooth_z_weight", "Vertical Smooth Weight", 2.0, 0.1, 8.0),
+                    ParamSpec::float("slip_weight", "Slip Jump Weight", 10.0, 1.0, 40.0),
+                    ParamSpec::int("cg_iters", "Max CG Iterations", 250, 30, 800),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec![
+                    "unfault".into(),
+                    "unfault_volume".into(),
+                    "fault_restore".into(),
+                ],
+                doc: None,
+            },
+            ops: Some(ops),
+        }
+    }
+}
+
+impl Operator for UnfaultVolumeOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let survey = ws.survey.clone();
+
+        let cfg = UnfaultConfig {
+            max_throw_samples: p.get_usize("max_throw_samples", 18).clamp(4, 48),
+            flank_offset_traces: p.get_f32("flank_offset_traces", 3.0).clamp(1.5, 6.0),
+            smooth_xy_weight: p.get_f32("smooth_xy_weight", 1.0).clamp(0.1, 8.0),
+            smooth_z_weight: p.get_f32("smooth_z_weight", 2.0).clamp(0.1, 8.0),
+            slip_weight: p.get_f32("slip_weight", 10.0).clamp(1.0, 40.0),
+            cg_iters: p.get_usize("cg_iters", 250).clamp(30, 800),
+            cg_tol: 1e-3,
+        };
+
+        let s0 = ctx.scope(0.0, 0.20, "Loading bounded seismic volume & faults");
+        let recon = crate::extra_ops::read_recon_volume(raw.store.as_ref(), &survey, 8_000_000, ctx)?;
+        let strides = recon.strides;
+        let reuse_full = strides == [1, 1, 1] && survey.total_samples() <= 16_000_000;
+        let scaled_faults: Vec<FaultSurface> = ws
+            .faults
+            .iter()
+            .filter(|f| f.visible && f.sticks.len() >= 2)
+            .map(|f| {
+                let mut fc = f.clone();
+                if strides != [1, 1, 1] {
+                    for st in &mut fc.sticks {
+                        for pt in &mut st.points {
+                            pt[0] /= strides[0] as f32;
+                            pt[1] /= strides[1] as f32;
+                            pt[2] /= strides[2] as f32;
+                        }
+                    }
+                }
+                fc
+            })
+            .collect();
+        s0.finish();
+
+        let s1 = ctx.scope(0.20, 0.40, "Computing dip fields for throw compensation");
+        let (dip_il, dip_xl) = if reuse_full
+            && let (Some(di), Some(dx)) = (
+                ws.volume_by_role(VolumeRole::DipInline),
+                ws.volume_by_role(VolumeRole::DipCrossline),
+            ) {
+            let samp = TrcKeyZSampling::full(&survey);
+            (di.store.read_brick(samp), dx.store.read_brick(samp))
+        } else {
+            let d = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+            (d.dip_il, d.dip_xl)
+        };
+        s1.finish();
+
+        let s2 = ctx.scope(0.40, 1.0, "Solving 3D fault throws & unfaulting shifts");
+        let (res, used_mojo) = unfault_volume_with_mojo_or_rust(
+            &recon.brick,
+            &scaled_faults,
+            Some(&dip_il),
+            Some(&dip_xl),
+            &recon.survey,
+            &cfg,
+            self.ops.as_deref(),
+            req.backend_policy,
+            ctx,
+        )?;
+        s2.finish();
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let backend_tag = if used_mojo { "Mojo ABI v3" } else { "Rust CPU" };
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        if reuse_full {
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: "unfaulted".into(),
+                name: "Unfaulted Seismic".into(),
+                role: VolumeRole::Attribute,
+                storage_label: format!("{backend_tag} Unfault"),
+                provenance: format!("seis.interp.unfault_volume [{backend_tag}]"),
+                store: Arc::new(InMemoryVolume::new(survey.clone(), res.unfaulted_seismic)),
+                sbrk_path: None,
+                default_colormap: ColormapPreset::SeismicRwb,
+                symmetric: true,
+            });
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: "unfault_map".into(),
+                name: "Unfault Shift Map".into(),
+                role: VolumeRole::RelativeGeologicTime,
+                storage_label: format!("{backend_tag} U-Map"),
+                provenance: format!("seis.interp.unfault_volume [{backend_tag}]"),
+                store: Arc::new(InMemoryVolume::new(survey.clone(), res.unfault_map)),
+                sbrk_path: None,
+                default_colormap: ColormapPreset::Spectrum,
+                symmetric: false,
+            });
+        }
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "3D Unfaulting [{backend_tag}]: {} fault(s), cross-fault r {:.2} -> {:.2}, lag {:.1} samp, oracle {} ({ms:.0} ms)",
+            res.oracle.faults_evaluated,
+            res.oracle.median_corr_before,
+            res.oracle.median_corr_after,
+            res.oracle.residual_lag_samples,
+            if res.oracle.passed { "PASSED" } else { "REVIEW" }
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!(
+                "Unfaulted r={:.2}->{:.2} ({ms:.0} ms)",
+                res.oracle.median_corr_before, res.oracle.median_corr_after
+            )),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "operator_id": self.descriptor.id.as_str(),
+            "backend": backend_tag,
+            "used_mojo": used_mojo,
+            "strides": strides,
+            "fault_summaries": res.throw_field.summaries,
+            "oracle": res.oracle,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 9. Unconformity-Bounded Multi-Horizon MHE Stack (`seis.interp.mhe_horizon_stack`)
+// =================================================================================================
+
+/// Optional general stratigraphic anchor hint (e.g. from well formation markers) in recon
+/// grid coordinates. When `il` and `xl` are provided, MHE snaps directly onto the coherent
+/// reflector pierced at `(il, xl, z)` so dipping strata tie accurately across the entire 3D volume.
+#[derive(Debug, Clone, Copy)]
+pub struct MheAnchorHint {
+    pub il: Option<f32>,
+    pub xl: Option<f32>,
+    pub z: f32,
+}
+
+/// Configuration for unconformity-bounded multi-horizon Wu & Fomel (2018) MHE extraction.
+#[derive(Debug, Clone)]
+pub struct MheStackConfig {
+    pub num_horizons: usize,
+    pub min_spacing_samples: f32,
+    pub use_multigrid: bool,
+    pub max_shift_um: usize,
+    pub corr_half_win: usize,
+    pub coarse_grid_step: usize,
+    pub corr_scale: f32,
+    pub ep_power: f32,
+    pub sigma_smooth: f32,
+    pub ex_iters: usize,
+    pub cg_iters: usize,
+    pub cg_tol: f32,
+    pub dominant_freq_hz: Option<f32>,
+    pub min_coverage_pct: f32,
+    /// Optional general well/control-point anchor hints in recon grid coordinates.
+    pub anchor_hints: Vec<MheAnchorHint>,
+}
+
+impl Default for MheStackConfig {
+    fn default() -> Self {
+        Self {
+            num_horizons: 6,
+            min_spacing_samples: 8.0,
+            use_multigrid: true,
+            max_shift_um: 10,
+            corr_half_win: 18,
+            coarse_grid_step: 10,
+            corr_scale: 0.015,
+            ep_power: 4.0,
+            sigma_smooth: 8.0,
+            ex_iters: 12,
+            cg_iters: 100,
+            cg_tol: 0.01,
+            dominant_freq_hz: None,
+            min_coverage_pct: 15.0,
+            anchor_hints: Vec::new(),
+        }
+    }
+}
+
+/// Output bundle returned by [`extract_mhe_horizon_stack_recon`].
+#[derive(Debug, Clone)]
+pub struct MheStackReconResult {
+    /// Stratigraphically ordered horizons (`age_rank = 0, 1, ...`, conformable + input unconformities).
+    pub horizons: Vec<Horizon3D>,
+    pub oracle_reports: Vec<HorizonOracleReport>,
+    pub heave_polygons: Vec<Polygon3D>,
+    pub used_mojo_mhe: bool,
+    pub conformable_count: usize,
+    pub unconformity_count: usize,
+}
+
+/// Core reusable unconformity-bounded Multi-Horizon MHE Stack extractor operating on precomputed
+/// recon bricks (shared by `seis.interp.mhe_horizon_stack` and the Milestone 4 self-improving loop).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_mhe_horizon_stack_recon(
+    seismic: &VolumeBrick,
+    dip_il: &VolumeBrick,
+    dip_xl: &VolumeBrick,
+    planarity: &VolumeBrick,
+    unconformities: &[Horizon3D],
+    faults: &[FaultSurface],
+    exclude_geobodies: &[Geobody3D],
+    survey: &SurvInfo,
+    cfg: &MheStackConfig,
+    ops: Option<&OperatorRegistry>,
+    backend_policy: seis_ops::BackendPolicy,
+    ctx: &ExecContext,
+) -> Result<MheStackReconResult, OpError> {
+    let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+    if n_il < 4 || n_xl < 4 || n_z < 12 || cfg.num_horizons == 0 {
+        return Ok(MheStackReconResult {
+            horizons: unconformities.to_vec(),
+            oracle_reports: Vec::new(),
+            heave_polygons: Vec::new(),
+            used_mojo_mhe: false,
+            conformable_count: 0,
+            unconformity_count: unconformities.len(),
+        });
+    }
+
+    // 1. Tuning-aware minimum vertical horizon spacing (capped by vertical survey budget so
+    // low-frequency real seismic never starves the survey down to 2 horizons!)
+    let max_allowed_spacing = ((n_z as f32) / (cfg.num_horizons as f32 + 2.5)).clamp(6.0, 18.0);
+    let min_spacing = if let Some(f_hz) = cfg.dominant_freq_hz
+        && f_hz > 2.0
+    {
+        let dt_s = match survey.z_domain {
+            seis_core::ZDomain::TimeMs => (survey.z.step * 0.001).max(0.0005),
+            _ => 0.004,
+        };
+        let half_period_samp = 0.5 / (f_hz * dt_s);
+        let raw_sp = (1.6 * half_period_samp).max(cfg.min_spacing_samples);
+        raw_sp.min(max_allowed_spacing).clamp(5.0, 20.0)
+    } else {
+        cfg.min_spacing_samples.min(max_allowed_spacing).clamp(5.0, 20.0)
+    };
+
+    // 2. Estimate volume RMS, per-trace live-data bounds, and interior live Z range
+    let dyn_faults = DynamicFaultBarrier3D::from_faults(n_il, n_xl, faults);
+    let mut sq = 0.0f64;
+    let mut cnt = 0usize;
+    let step_xy = ((n_il * n_xl) / 512).max(1).isqrt().max(1);
+    for il in (0..n_il).step_by(step_xy) {
+        for xl in (0..n_xl).step_by(step_xy) {
+            for &v in seismic.trace(il, xl) {
+                if v.is_finite() {
+                    sq += (v as f64) * (v as f64);
+                    cnt += 1;
+                }
+            }
+        }
+    }
+    let vol_rms = (sq / cnt.max(1) as f64).sqrt().max(1e-6) as f32;
+
+    // Per-trace live-data bounds `[first_live, last_live]` (`|v| > 0.03 * vol_rms`)
+    // Prevents burning slots on seafloor mute edges and stops deep horizons from diving into bottom mutes.
+    let live_amp_thr = 0.03 * vol_rms;
+    let mut first_live = vec![n_z; n_il * n_xl];
+    let mut last_live = vec![0usize; n_il * n_xl];
+    let mut live_firsts: Vec<usize> = Vec::with_capacity(n_il * n_xl);
+    let mut live_lasts: Vec<usize> = Vec::with_capacity(n_il * n_xl);
+    for il in 0..n_il {
+        for xl in 0..n_xl {
+            let trc = seismic.trace(il, xl);
+            let mut fl = n_z;
+            for (z, &v) in trc.iter().enumerate() {
+                if v.is_finite() && v.abs() > live_amp_thr {
+                    fl = z;
+                    break;
+                }
+            }
+            if fl < n_z {
+                let mut ll = fl;
+                for z in (fl..n_z).rev() {
+                    let v = trc[z];
+                    if v.is_finite() && v.abs() > live_amp_thr {
+                        ll = z;
+                        break;
+                    }
+                }
+                let idx = il * n_xl + xl;
+                first_live[idx] = fl;
+                last_live[idx] = ll;
+                live_firsts.push(fl);
+                live_lasts.push(ll);
+            }
+        }
+    }
+    let guard_top = (n_z / 24).max(5).min(n_z / 4);
+    let guard_bot = (n_z / 25).max(6).min(n_z / 4);
+    let (z_live_lo, z_live_hi) = if !live_firsts.is_empty() {
+        live_firsts.sort_unstable();
+        live_lasts.sort_unstable();
+        let p75_first = live_firsts[(live_firsts.len() * 3 / 4).min(live_firsts.len() - 1)];
+        let p25_last = live_lasts[(live_lasts.len() / 4).min(live_lasts.len() - 1)];
+        let lo_p = (p75_first + guard_top).max(4);
+        let hi_p = p25_last
+            .saturating_sub(guard_bot)
+            .min(n_z.saturating_sub(4));
+        if lo_p + 4 < hi_p {
+            (lo_p, hi_p)
+        } else {
+            let p50_first = live_firsts[live_firsts.len() / 2];
+            let p50_last = live_lasts[live_lasts.len() / 2];
+            let lo_m = (p50_first + guard_top).max(4);
+            let hi_m = p50_last
+                .saturating_sub(guard_bot)
+                .min(n_z.saturating_sub(4));
+            if lo_m + 2 < hi_m {
+                (lo_m, hi_m)
+            } else {
+                (
+                    4usize.min(n_z.saturating_sub(1)),
+                    n_z.saturating_sub(4).max(5).min(n_z),
+                )
+            }
+        }
+    } else {
+        (
+            4usize.min(n_z.saturating_sub(1)),
+            n_z.saturating_sub(4).max(5).min(n_z),
+        )
+    };
+
+    #[derive(Clone, Copy)]
+    struct SeedCand {
+        score: f32,
+        il: usize,
+        xl: usize,
+        z: f32,
+        pkg_id: usize,
+    }
+
+    // Sort unconformities shallow -> deep for package partitioning
+    let mut sorted_unconfs: Vec<Horizon3D> = unconformities.to_vec();
+    sorted_unconfs.sort_by(|a, b| {
+        let ma = median_horizon_z(a).unwrap_or(0.0);
+        let mb = median_horizon_z(b).unwrap_or(0.0);
+        ma.total_cmp(&mb)
+    });
+    let n_packages = sorted_unconfs.len() + 1;
+
+    let il_step = (n_il / 12).max(1);
+    let xl_step = (n_xl / 12).max(1);
+    let mut cands: Vec<SeedCand> = Vec::new();
+    for il in (2..n_il.saturating_sub(2)).step_by(il_step) {
+        for xl in (2..n_xl.saturating_sub(2)).step_by(xl_step) {
+            let t_idx = il * n_xl + xl;
+            let fl = first_live[t_idx];
+            let ll = last_live[t_idx];
+            if fl > ll {
+                continue;
+            }
+            let z_lo = (fl + guard_top).max(4);
+            let z_hi = ll
+                .saturating_sub(guard_bot)
+                .saturating_add(1)
+                .min(n_z.saturating_sub(4));
+            if z_lo >= z_hi {
+                continue;
+            }
+            let trc = seismic.trace(il, xl);
+            for z in z_lo..z_hi {
+                let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
+                let (is_ev, ev_kind, amp) = if v1 >= v0 && v1 >= v2 && v1 > vol_rms * 0.45 {
+                    (true, TrackEvent::Peak, v1)
+                } else if v1 <= v0 && v1 <= v2 && (-v1) > vol_rms * 0.45 {
+                    (true, TrackEvent::Trough, -v1)
+                } else {
+                    (false, TrackEvent::Peak, 0.0)
+                };
+                if !is_ev {
+                    continue;
+                }
+                if dyn_faults
+                    .nearest_fault_at(il as f32, xl as f32, z as f32, 3.0)
+                    .is_some()
+                {
+                    continue;
+                }
+                let ep = planarity.get(il, xl, z).clamp(0.0, 1.0);
+                if ep < 0.42 {
+                    continue;
+                }
+                // Keep seeds clear of unconformity boundaries (±3 samples)
+                let mut near_u = false;
+                let mut pkg_id = 0usize;
+                for u in &sorted_unconfs {
+                    if let Some(uz) = u.get(il, xl)
+                        && uz.is_finite()
+                    {
+                        if (uz - z as f32).abs() < 3.0 {
+                            near_u = true;
+                            break;
+                        }
+                        if (z as f32) > uz {
+                            pkg_id += 1;
+                        }
+                    }
+                }
+                if near_u {
+                    continue;
+                }
+                // Check 3x3 same-polarity lateral consistency
+                let mut nb_ok = 0usize;
+                for &(di, dx) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let nv = seismic.get((il as isize + di) as usize, (xl as isize + dx) as usize, z);
+                    if (ev_kind == TrackEvent::Peak && nv > vol_rms * 0.25)
+                        || (ev_kind == TrackEvent::Trough && nv < -vol_rms * 0.25)
+                    {
+                        nb_ok += 1;
+                    }
+                }
+                if nb_ok < 3 {
+                    continue;
+                }
+                // Parabolic sub-sample peak refinement
+                let denom = v0 - 2.0 * v1 + v2;
+                let sub_z = if denom.abs() > 1e-6 {
+                    (z as f32 + (0.5 * (v0 - v2) / denom).clamp(-0.5, 0.5))
+                        .clamp(3.0, (n_z - 4) as f32)
+                } else {
+                    z as f32
+                };
+                let sc = (amp / vol_rms).min(3.5) * ep * ep;
+                cands.push(SeedCand {
+                    score: sc,
+                    il,
+                    xl,
+                    z: sub_z,
+                    pkg_id,
+                });
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // 3. Depth-stratified, package-balanced candidate seed pool (over-provisioned 4x so rejected
+    // seeds cleanly backfill until `cfg.num_horizons` verified horizons are extracted!).
+    // Partition `[z_live_lo, z_live_hi]` (within each stratigraphic package around unconformities)
+    // into `cfg.num_horizons` equal vertical depth strata, pick the #1 highest-scoring seed inside
+    // EACH stratum first (round-robin), then backfill remaining pool slots by score.
+    let target_pool = (cfg.num_horizons * 4).max(16);
+    let pool_sep = (min_spacing * 0.65).max(4.0);
+    let live_lo_f = z_live_lo as f32;
+    let live_hi_f = z_live_hi.max(z_live_lo + 1) as f32;
+    let unconf_meds: Vec<f32> = sorted_unconfs
+        .iter()
+        .filter_map(median_horizon_z)
+        .map(|z| z.clamp(live_lo_f, live_hi_f))
+        .collect();
+    let mut pkg_bounds: Vec<(usize, f32, f32)> = Vec::with_capacity(n_packages);
+    for pkg in 0..n_packages {
+        let lo = if pkg == 0 {
+            live_lo_f
+        } else {
+            unconf_meds.get(pkg - 1).copied().unwrap_or(live_lo_f)
+        };
+        let hi = unconf_meds.get(pkg).copied().unwrap_or(live_hi_f);
+        pkg_bounds.push((pkg, lo.min(hi), lo.max(hi)));
+    }
+    let total_strata = cfg.num_horizons.max(1);
+    let mut pkg_strata = vec![0usize; n_packages];
+    let active_pkgs: Vec<usize> = (0..n_packages)
+        .filter(|&pkg| cands.iter().any(|c| c.pkg_id == pkg))
+        .collect();
+    if !active_pkgs.is_empty() {
+        let mut rem = total_strata;
+        if rem >= active_pkgs.len() {
+            for &pkg in &active_pkgs {
+                pkg_strata[pkg] = 1;
+                rem -= 1;
+            }
+        }
+        if rem > 0 {
+            let total_thick: f32 = active_pkgs
+                .iter()
+                .map(|&pkg| (pkg_bounds[pkg].2 - pkg_bounds[pkg].1).max(1.0))
+                .sum();
+            let mut fracs: Vec<(usize, f32)> = Vec::with_capacity(active_pkgs.len());
+            let mut added = 0usize;
+            for &pkg in &active_pkgs {
+                let exact = rem as f32 * (pkg_bounds[pkg].2 - pkg_bounds[pkg].1).max(1.0)
+                    / total_thick.max(1.0);
+                let whole = exact.floor() as usize;
+                pkg_strata[pkg] += whole;
+                added += whole;
+                fracs.push((pkg, exact - whole as f32));
+            }
+            fracs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (pkg, _) in fracs.into_iter().take(rem.saturating_sub(added)) {
+                pkg_strata[pkg] += 1;
+            }
+        }
+    }
+    let mut strata: Vec<(usize, f32, f32)> = Vec::with_capacity(total_strata);
+    for &(pkg, lo, hi) in &pkg_bounds {
+        let ns = pkg_strata[pkg];
+        if ns == 0 {
+            continue;
+        }
+        let span = (hi - lo).max(1.0);
+        let step = span / ns as f32;
+        for k in 0..ns {
+            let za = lo + k as f32 * step;
+            let zb = if k + 1 == ns {
+                hi
+            } else {
+                lo + (k + 1) as f32 * step
+            };
+            strata.push((pkg, za, zb));
+        }
+    }
+
+    let lat_sep = ((n_il + n_xl) as isize / 3).max(1);
+    let is_distinct =
+        |selected: &[SeedCand], c: &SeedCand, v_sep: f32, allow_lateral: bool| -> bool {
+            selected.iter().all(|s| {
+                (s.z - c.z).abs() >= v_sep
+                    || (allow_lateral
+                        && ((s.il as isize - c.il as isize).abs()
+                            + (s.xl as isize - c.xl as isize).abs()
+                            >= lat_sep))
+            })
+        };
+
+    let mut selected_seeds: Vec<SeedCand> = Vec::with_capacity(target_pool);
+
+    // Round 0 (General Well/Control-Point Anchors): when optional anchor hints are supplied
+    // (e.g., from workspace well markers), snap each resolvable anchor directly onto its nearest
+    // coherent reflector peak/trough near `(il, xl, z)` so dipping strata track through well ties
+    // on any survey while still obeying unconformity bounds, fault barriers, and `min_spacing`.
+    if !cfg.anchor_hints.is_empty() {
+        let mut sorted_hints: Vec<MheAnchorHint> = cfg
+            .anchor_hints
+            .iter()
+            .copied()
+            .filter(|h| h.z.is_finite() && h.z >= live_lo_f && h.z <= live_hi_f)
+            .collect();
+        sorted_hints.sort_by(|a, b| a.z.total_cmp(&b.z));
+
+        // Deduplicate closely spaced hints (`< 0.65 * min_spacing`) while preserving evenly spaced coverage
+        let hint_sep = (min_spacing * 0.65).max(4.0);
+        let mut dedup_hints: Vec<MheAnchorHint> = Vec::new();
+        for h in sorted_hints {
+            if dedup_hints.last().is_none_or(|prev| (h.z - prev.z).abs() >= hint_sep) {
+                dedup_hints.push(h);
+            }
+        }
+        // Leave room for at least 1 unanchored stratum when `num_horizons >= 3` and hints would saturate all slots
+        let max_anchor_seeds = if cfg.num_horizons >= 3 {
+            (cfg.num_horizons - 1).min(dedup_hints.len())
+        } else {
+            cfg.num_horizons.min(dedup_hints.len())
+        };
+        let chosen_hints: Vec<MheAnchorHint> = if dedup_hints.len() <= max_anchor_seeds {
+            dedup_hints
+        } else if max_anchor_seeds == 1 {
+            vec![dedup_hints[dedup_hints.len() / 2]]
+        } else {
+            (0..max_anchor_seeds)
+                .map(|k| {
+                    let idx = ((k as f32) * ((dedup_hints.len() - 1) as f32)
+                        / ((max_anchor_seeds - 1) as f32))
+                        .round() as usize;
+                    dedup_hints[idx.min(dedup_hints.len() - 1)]
+                })
+                .collect()
+        };
+
+        let snap_hw = ((min_spacing * 0.45).round() as isize).clamp(3, 7);
+        for hint in chosen_hints {
+            if selected_seeds.len() >= target_pool {
+                break;
+            }
+            // Attempt direct local trace snap around `(hint.il, hint.xl, hint.z)` when lateral coords exist
+            let mut best_local: Option<SeedCand> = None;
+            if let (Some(hil), Some(hxl)) = (hint.il, hint.xl)
+                && hil.is_finite()
+                && hxl.is_finite()
+            {
+                let ci = (hil.round() as isize).clamp(2, n_il.saturating_sub(3) as isize);
+                let cx = (hxl.round() as isize).clamp(2, n_xl.saturating_sub(3) as isize);
+                let cz = (hint.z.round() as isize).clamp(4, n_z.saturating_sub(5) as isize);
+                let mut best_val = 0.0f32;
+                for di in -2isize..=2 {
+                    let il = (ci + di).clamp(2, n_il.saturating_sub(3) as isize) as usize;
+                    for dx in -2isize..=2 {
+                        let xl = (cx + dx).clamp(2, n_xl.saturating_sub(3) as isize) as usize;
+                        let t_idx = il * n_xl + xl;
+                        let fl = first_live[t_idx];
+                        let ll = last_live[t_idx];
+                        if fl > ll {
+                            continue;
+                        }
+                        let z_lo_t = (fl + guard_top).max(4) as isize;
+                        let z_hi_t = (ll.saturating_sub(guard_bot).min(n_z.saturating_sub(5))) as isize;
+                        let trc = seismic.trace(il, xl);
+                        for dz in -snap_hw..=snap_hw {
+                            let zi = cz + dz;
+                            if zi < z_lo_t || zi > z_hi_t {
+                                continue;
+                            }
+                            let z = zi as usize;
+                            let (v0, v1, v2) = (trc[z - 1], trc[z], trc[z + 1]);
+                            let amp = if v1 >= v0 && v1 >= v2 && v1 > vol_rms * 0.30 {
+                                v1
+                            } else if v1 <= v0 && v1 <= v2 && (-v1) > vol_rms * 0.30 {
+                                -v1
+                            } else {
+                                continue;
+                            };
+                            if dyn_faults
+                                .nearest_fault_at(il as f32, xl as f32, z as f32, 3.0)
+                                .is_some()
+                            {
+                                continue;
+                            }
+                            let ep = planarity.get(il, xl, z).clamp(0.0, 1.0);
+                            if ep < 0.35 {
+                                continue;
+                            }
+                            let mut near_u = false;
+                            let mut pkg_id = 0usize;
+                            for u in &sorted_unconfs {
+                                if let Some(uz) = u.get(il, xl)
+                                    && uz.is_finite()
+                                {
+                                    if (uz - z as f32).abs() < 3.0 {
+                                        near_u = true;
+                                        break;
+                                    }
+                                    if (z as f32) > uz {
+                                        pkg_id += 1;
+                                    }
+                                }
+                            }
+                            if near_u {
+                                continue;
+                            }
+                            let denom = v0 - 2.0 * v1 + v2;
+                            let sub_z = if denom.abs() > 1e-6 {
+                                (z as f32 + (0.5 * (v0 - v2) / denom).clamp(-0.5, 0.5))
+                                    .clamp(3.0, (n_z - 4) as f32)
+                            } else {
+                                z as f32
+                            };
+                            let cand = SeedCand {
+                                score: (amp / vol_rms).min(3.5) * ep * ep,
+                                il,
+                                xl,
+                                z: sub_z,
+                                pkg_id,
+                            };
+                            if !is_distinct(&selected_seeds, &cand, hint_sep, false) {
+                                continue;
+                            }
+                            let z_dist = (sub_z - hint.z).abs();
+                            let lat_dist = ((di * di + dx * dx) as f32).sqrt();
+                            let w_sc = cand.score / (1.0 + 0.55 * z_dist + 0.25 * lat_dist);
+                            if w_sc > best_val {
+                                best_val = w_sc;
+                                best_local = Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback to best global candidate in the same stratigraphic package near `hint.z`
+            let picked = best_local.or_else(|| {
+                let pkg = unconf_meds.iter().filter(|&&uz| hint.z > uz).count();
+                let z_tol = (min_spacing * 0.65).max(5.5);
+                cands
+                    .iter()
+                    .filter(|c| {
+                        c.pkg_id == pkg
+                            && (c.z - hint.z).abs() <= z_tol
+                            && is_distinct(&selected_seeds, c, hint_sep, false)
+                    })
+                    .max_by(|a, b| {
+                        let sa = a.score / (1.0 + 0.45 * (a.z - hint.z).abs());
+                        let sb = b.score / (1.0 + 0.45 * (b.z - hint.z).abs());
+                        sa.total_cmp(&sb)
+                    })
+                    .copied()
+            });
+            if let Some(cand) = picked {
+                selected_seeds.push(cand);
+            }
+        }
+    }
+
+    // Round 1: pick #1 highest-scoring seed inside EACH vertical stratum (pure vertical separation first)
+    for &(pkg, za, zb) in &strata {
+        if selected_seeds.len() >= target_pool {
+            break;
+        }
+        let stratum_sep = min_spacing.min(((zb - za) * 0.75).max(4.0));
+        let found = cands
+            .iter()
+            .find(|c| {
+                c.pkg_id == pkg
+                    && c.z >= za
+                    && c.z <= zb
+                    && is_distinct(&selected_seeds, c, stratum_sep, false)
+            })
+            .or_else(|| {
+                cands.iter().find(|c| {
+                    c.pkg_id == pkg
+                        && c.z >= za
+                        && c.z <= zb
+                        && is_distinct(&selected_seeds, c, 2.5, true)
+                })
+            });
+        if let Some(&cand) = found {
+            selected_seeds.push(cand);
+        }
+    }
+    // Round 2: pick #2 backup seed inside each vertical stratum
+    for &(pkg, za, zb) in &strata {
+        if selected_seeds.len() >= target_pool {
+            break;
+        }
+        if let Some(&cand) = cands.iter().find(|c| {
+            c.pkg_id == pkg
+                && c.z >= za
+                && c.z <= zb
+                && is_distinct(&selected_seeds, c, pool_sep, true)
+        }) {
+            selected_seeds.push(cand);
+        }
+    }
+    // Backfill remaining pool slots by score (round-robin across packages)
+    let mut pkg_pass = 0usize;
+    while selected_seeds.len() < target_pool && pkg_pass < target_pool + 2 {
+        let mut added_any = false;
+        for pkg in 0..n_packages {
+            if selected_seeds.len() >= target_pool {
+                break;
+            }
+            if let Some(&cand) = cands
+                .iter()
+                .find(|c| c.pkg_id == pkg && is_distinct(&selected_seeds, c, pool_sep, true))
+            {
+                selected_seeds.push(cand);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+        pkg_pass += 1;
+    }
+
+    // 4. Resolve Pure-Mojo MHE global op (once for the whole stack!)
+    let mojo_mhe_opt = ops.and_then(|reg| {
+        reg.resolve_global_plugin("mojo.interp.mhe_horizon_3d", backend_policy).ok()
+    });
+    let mut used_mojo_mhe = false;
+    let mhe_params = ParamMap::new()
+        .with("use_multigrid", ParamValue::Bool(cfg.use_multigrid))
+        .with("max_shift_um", ParamValue::Int(cfg.max_shift_um as i64))
+        .with("corr_half_win", ParamValue::Int(cfg.corr_half_win as i64))
+        .with("coarse_grid_step", ParamValue::Int(cfg.coarse_grid_step as i64))
+        .with("corr_scale", ParamValue::Float(cfg.corr_scale))
+        .with("ep_power", ParamValue::Float(cfg.ep_power))
+        .with("sigma_smooth", ParamValue::Float(cfg.sigma_smooth))
+        .with("curv_weight", ParamValue::Float(0.04))
+        .with("ex_iters", ParamValue::Int(cfg.ex_iters as i64))
+        .with("cg_iters", ParamValue::Int(cfg.cg_iters as i64))
+        .with("cg_tol", ParamValue::Float(cfg.cg_tol));
+
+    let palette: [[f32; 4]; 8] = [
+        [0.24, 0.86, 0.54, 1.0],
+        [0.26, 0.72, 0.98, 1.0],
+        [0.64, 0.56, 0.98, 1.0],
+        [0.98, 0.84, 0.28, 1.0],
+        [0.18, 0.86, 0.84, 1.0],
+        [0.96, 0.52, 0.68, 1.0],
+        [0.58, 0.92, 0.34, 1.0],
+        [0.98, 0.62, 0.32, 1.0],
+    ];
+
+    let mut conformable: Vec<Horizon3D> = Vec::new();
+    let max_z = (n_z.saturating_sub(1)) as f32;
+
+    for cand in &selected_seeds {
+        if conformable.len() >= cfg.num_horizons {
+            break;
+        }
+        ctx.check_cancelled()?;
+        // Skip if an already-extracted horizon or unconformity passes within `min_spacing * 0.65` at this seed
+        let overlaps_existing = conformable
+            .iter()
+            .chain(sorted_unconfs.iter())
+            .any(|h| {
+                h.get(cand.il, cand.xl)
+                    .is_some_and(|hz| (hz - cand.z).abs() < min_spacing * 0.65)
+            });
+        if overlaps_existing {
+            continue;
+        }
+
+        let h_idx = conformable.len();
+        let name = format!("MHE Horizon {}", h_idx + 1);
+        let color = palette[h_idx % palette.len()];
+        let mut hor = Horizon3D::new(&name, n_il, n_xl, color);
+        if cfg.num_horizons >= 2 {
+            hor.color_by_depth = false;
+            hor.color_mode = seis_interp::HorizonColorMode::SolidColor;
+        }
+        hor.seeds.push(SeedPoint {
+            il_idx: cand.il,
+            xl_idx: cand.xl,
+            z_idx: cand.z,
+        });
+
+        let mut extracted_via_mojo = false;
+        if let Some(ref g_op) = mojo_mhe_opt {
+            let mut seeds_grid = Grid2D::empty_nan(n_il, n_xl);
+            seeds_grid.set(cand.il, cand.xl, cand.z);
+            let inputs = [seismic, dip_il, dip_xl, planarity];
+            let grids = [seeds_grid.as_view()];
+            match g_op.execute_global_surface(&inputs, &grids, &[], &mhe_params, survey, ctx) {
+                Ok(mut out_grids) if !out_grids.is_empty() => {
+                    let g = out_grids.remove(0);
+                    hor.ensure_metadata_grids();
+                    for idx in 0..(n_il * n_xl) {
+                        let zv = g.values[idx];
+                        if zv.is_finite() {
+                            hor.z_grid[idx] = zv.clamp(0.0, max_z);
+                            hor.provenance_grid[idx] = PickProvenance::Tracked;
+                        }
+                    }
+                    hor.provenance_grid[cand.il * n_xl + cand.xl] = PickProvenance::Seed;
+                    used_mojo_mhe = true;
+                    extracted_via_mojo = true;
+                }
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                _ => {}
+            }
+        }
+
+        if !extracted_via_mojo {
+            // Portable Rust fallback: seismic-guided dip trend + continuous reflector lock
+            hor.set(cand.il, cand.xl, cand.z);
+            let gcfg = HorizonGridConfig {
+                algorithm: GridAlgorithm::DipGuidedTrend,
+                scope: GridScope::FullSurvey,
+                max_hole_size: None,
+                max_search_radius: (n_il.max(n_xl) as f32).max(64.0),
+                respect_faults: false,
+                despike_before: false,
+                follow_seismic_trend: true,
+                snap_to_seismic: cfg.use_multigrid,
+                ..Default::default()
+            };
+            let trend = SeismicTrendInputs {
+                seismic: Some(seismic),
+                dip_il: Some(dip_il),
+                dip_xl: Some(dip_xl),
+                coherence: Some(planarity),
+            };
+            let _ = grid_horizon_seismic_guided(
+                &mut hor, survey, faults, None, trend, &gcfg, None, None,
+            );
+        }
+
+        // Mask out any horizon cells that drifted into dead-zero water column or bottom mute
+        hor.ensure_metadata_grids();
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let idx = il * n_xl + xl;
+                let zv = hor.z_grid[idx];
+                if !zv.is_finite() {
+                    continue;
+                }
+                let fl = first_live[idx];
+                let ll = last_live[idx];
+                if fl > ll || zv < (fl as f32) - 1.0 || zv > (ll as f32) + 1.0 {
+                    hor.z_grid[idx] = f32::NAN;
+                    hor.provenance_grid[idx] = PickProvenance::Clipped;
+                    hor.set_termination(idx, TerminationKind::LowSnrDropout, Some("mute_boundary"));
+                }
+            }
+        }
+
+        // Clip strictly against upper & lower unconformity boundaries (zero leakage across unconformities!)
+        let upper_u: Vec<&Horizon3D> = sorted_unconfs
+            .iter()
+            .filter(|u| u.get(cand.il, cand.xl).is_some_and(|uz| uz < cand.z - 2.0))
+            .collect();
+        let lower_u: Vec<&Horizon3D> = sorted_unconfs
+            .iter()
+            .filter(|u| u.get(cand.il, cand.xl).is_some_and(|lz| lz > cand.z + 2.0))
+            .collect();
+
+        hor.ensure_metadata_grids();
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let idx = il * n_xl + xl;
+                let zv = hor.z_grid[idx];
+                if !zv.is_finite() {
+                    continue;
+                }
+                let mut clipped_upper: Option<&str> = None;
+                for u in &upper_u {
+                    if let Some(uz) = u.get(il, xl)
+                        && uz.is_finite()
+                        && zv <= uz + 1.5
+                    {
+                        clipped_upper = Some(u.name.as_str());
+                        break;
+                    }
+                }
+                if let Some(uname) = clipped_upper {
+                    hor.z_grid[idx] = f32::NAN;
+                    hor.provenance_grid[idx] = PickProvenance::Clipped;
+                    hor.set_termination(idx, TerminationKind::UnconformityTruncation, Some(uname));
+                    continue;
+                }
+                let mut clipped_lower: Option<&str> = None;
+                for l in &lower_u {
+                    if let Some(lz) = l.get(il, xl)
+                        && lz.is_finite()
+                        && zv >= lz - 1.5
+                    {
+                        clipped_lower = Some(l.name.as_str());
+                        break;
+                    }
+                }
+                if let Some(lname) = clipped_lower {
+                    hor.z_grid[idx] = f32::NAN;
+                    hor.provenance_grid[idx] = PickProvenance::Clipped;
+                    hor.set_termination(idx, TerminationKind::OnlapDownlap, Some(lname));
+                }
+            }
+        }
+
+        // Mask out excluded geobodies (salt diapirs)
+        for gb in exclude_geobodies {
+            for [vi, vx, vz] in &gb.voxels {
+                let (ii, xx) = (vi as usize, vx as usize);
+                if ii < n_il
+                    && xx < n_xl
+                    && let Some(hz) = hor.get(ii, xx)
+                    && (hz - vz as f32).abs() <= 2.5
+                {
+                    let idx = ii * n_xl + xx;
+                    hor.z_grid[idx] = f32::NAN;
+                    hor.set_termination(idx, TerminationKind::BodyContact, Some(&gb.name));
+                }
+            }
+        }
+
+        // Clean isolated cycle-skip spikes without bridging faults
+        let barrier = build_continuous_fault_barriers(n_il, n_xl, &hor.z_grid, faults, 1.5, false);
+        let region = InterpGridRegion::full_survey(survey);
+        let _ = despike_horizon_grid(
+            hor.z_grid.as_mut_slice(),
+            &barrier.wall,
+            n_il,
+            n_xl,
+            &region,
+            None,
+            3.5,
+        );
+
+        let cov_pct = 100.0 * hor.pick_count() as f32 / (n_il * n_xl).max(1) as f32;
+        if cov_pct < cfg.min_coverage_pct {
+            continue;
+        }
+
+        // Reflector-support falsification gate: reject localized stratigraphic anomalies
+        // (narrow channels / lenses inside transparent shale) that extrapolate across
+        // mostly zero-amplitude / wrong-polarity background and would poison RGT flattening!
+        let seed_tr = seismic.trace(cand.il, cand.xl);
+        let sz0 = (cand.z.floor() as usize).min(n_z.saturating_sub(1));
+        let sz1 = (sz0 + 1).min(n_z.saturating_sub(1));
+        let sf = (cand.z - sz0 as f32).clamp(0.0, 1.0);
+        let seed_amp = seed_tr[sz0] * (1.0 - sf) + seed_tr[sz1] * sf;
+        let seed_sign = if seed_amp >= 0.0 { 1.0f32 } else { -1.0f32 };
+        let live_thresh = 0.12 * vol_rms;
+        let mut picked_total = 0usize;
+        let mut live_same_pol = 0usize;
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let zv = hor.z_grid[il * n_xl + xl];
+                if !zv.is_finite() {
+                    continue;
+                }
+                picked_total += 1;
+                let tr = seismic.trace(il, xl);
+                let z0 = (zv.floor().max(0.0) as usize).min(n_z.saturating_sub(1));
+                let z1 = (z0 + 1).min(n_z.saturating_sub(1));
+                let frac = (zv - z0 as f32).clamp(0.0, 1.0);
+                let amp = tr[z0] * (1.0 - frac) + tr[z1] * frac;
+                if amp * seed_sign >= live_thresh {
+                    live_same_pol += 1;
+                }
+            }
+        }
+        let same_pol_frac = live_same_pol as f32 / picked_total.max(1) as f32;
+        if same_pol_frac < 0.24 {
+            continue;
+        }
+        // Reject if > 30% of tracked cells collapse onto an already-accepted conformable horizon
+        let dup_conf = conformable.iter().any(|prev| {
+            let mut both = 0usize;
+            let mut close = 0usize;
+            for idx in 0..(n_il * n_xl) {
+                let za = hor.z_grid[idx];
+                let zb = prev.z_grid[idx];
+                if za.is_finite() && zb.is_finite() {
+                    both += 1;
+                    if (za - zb).abs() <= 2.5 {
+                        close += 1;
+                    }
+                }
+            }
+            both >= 12 && (close as f32 / both as f32) > 0.30
+        });
+        if dup_conf {
+            continue;
+        }
+
+        let med_z = median_horizon_z(&hor).unwrap_or(cand.z);
+        let z_phys = survey.z.value_at(med_z.round() as usize);
+        hor.name = format!(
+            "MHE Horizon {} ({:.0} {})",
+            conformable.len() + 1,
+            z_phys,
+            survey.z_domain.unit_label()
+        );
+        conformable.push(hor);
+    }
+
+    // 5. Merge unconformities + conformable horizons in strict chronostratigraphic age order
+    let conformable_count = conformable.len();
+    let unconformity_count = sorted_unconfs.len();
+    let mut all_horizons: Vec<Horizon3D> = sorted_unconfs;
+    all_horizons.extend(conformable);
+    all_horizons.sort_by(|a, b| {
+        let ma = median_horizon_z(a).unwrap_or(0.0);
+        let mb = median_horizon_z(b).unwrap_or(0.0);
+        ma.total_cmp(&mb)
+    });
+
+    // Enforce zero stratigraphic crossings across ALL pairs (including across NaN gaps and unconformities)
+    for i in 0..all_horizons.len() {
+        for j in (i + 1)..all_horizons.len() {
+            let (left, right) = all_horizons.split_at_mut(j);
+            let upper = &mut left[i];
+            let lower = &mut right[0];
+            let n = upper.z_grid.len().min(lower.z_grid.len());
+            if lower.surface_kind.is_unconformity() && !upper.surface_kind.is_unconformity() {
+                let uz = upper.z_grid.as_mut_slice();
+                let lz = lower.z_grid.as_slice();
+                for idx in 0..n {
+                    if uz[idx].is_finite() && lz[idx].is_finite() && uz[idx] > lz[idx] - 1.0 {
+                        uz[idx] = f32::NAN;
+                    }
+                }
+            } else {
+                let uz = upper.z_grid.as_slice();
+                let lz = lower.z_grid.as_mut_slice();
+                for idx in 0..n {
+                    if uz[idx].is_finite() && lz[idx].is_finite() && lz[idx] < uz[idx] + 1.0 {
+                        lz[idx] = f32::NAN;
+                    }
+                }
+            }
+        }
+    }
+    for (rank, h) in all_horizons.iter_mut().enumerate() {
+        h.age_rank = Some(rank as i32);
+    }
+
+    // 6. Verify every horizon with HorizonOracle + extract fault-horizon heave polygons
+    let mut oracle_reports = Vec::with_capacity(all_horizons.len());
+    for (i, h) in all_horizons.iter().enumerate() {
+        let others: Vec<Horizon3D> = all_horizons
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .map(|(_, o)| o.clone())
+            .collect();
+        oracle_reports.push(verify_horizon_oracle(h, seismic, survey, &[], &others));
+    }
+
+    let mut heave_polygons = Vec::new();
+    for flt in faults {
+        for h in &all_horizons {
+            if let Some(cut) = intersect_fault_with_horizon(flt, h, survey)
+                && let Some(poly) = cut.to_polygon_3d(flt.color)
+            {
+                heave_polygons.push(poly);
+            }
+        }
+    }
+
+    Ok(MheStackReconResult {
+        horizons: all_horizons,
+        oracle_reports,
+        heave_polygons,
+        used_mojo_mhe,
+        conformable_count,
+        unconformity_count,
+    })
+}
+
+fn median_horizon_z(h: &Horizon3D) -> Option<f32> {
+    let mut zs: Vec<f32> = h.z_grid.iter().copied().filter(|v| v.is_finite()).collect();
+    if zs.is_empty() {
+        return None;
+    }
+    zs.sort_by(|a, b| a.total_cmp(b));
+    Some(zs[zs.len() / 2])
+}
+
+pub struct MheHorizonStackOperator {
+    descriptor: OperatorDescriptor,
+    ops: Option<Arc<OperatorRegistry>>,
+}
+
+impl MheHorizonStackOperator {
+    pub fn with_registry(ops: Arc<OperatorRegistry>) -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.interp.mhe_horizon_stack"),
+                version: 1,
+                name: "Multi-Horizon MHE Stack (Wu & Fomel 2018)".into(),
+                category: OperatorCategory::Surface,
+                description: "One-click unconformity-bounded multi-horizon Wu & Fomel (2018) MHE stack: computes 3D slopes once, auto-seeds spaced reflectors across every stratigraphic package, tracks all fault-jumping 3D surfaces in Pure Mojo, and extracts fault-horizon cutoffs.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic").optional_port()],
+                outputs: vec![PortSpec {
+                    key: "horizons".into(),
+                    label: "MHE Horizon Stack".into(),
+                    kind: PortKind::Horizon,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::int("num_horizons", "Number of Horizons", 8, 1, 16),
+                    ParamSpec::float("min_spacing_samples", "Min Vertical Spacing (samp)", 8.0, 4.0, 32.0),
+                    ParamSpec::bool("use_multigrid", "Multi-Grid DTW Correlations", true),
+                    ParamSpec::int("max_shift_um", "Max DTW Lag (samples)", 10, 2, 40),
+                    ParamSpec::int("corr_half_win", "Corr Half-Window (samples)", 18, 6, 48),
+                    ParamSpec::int("coarse_grid_step", "Coarse Grid Step (traces)", 10, 2, 32),
+                    ParamSpec::int("ex_iters", "Outer Iterations", 12, 1, 30),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec![
+                    "mhe_stack".into(),
+                    "mhe_horizon_stack".into(),
+                    "multi_horizon_mhe".into(),
+                ],
+                doc: None,
+            },
+            ops: Some(ops),
+        }
+    }
+}
+
+impl Operator for MheHorizonStackOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_vol(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let survey = ws.survey.clone();
+
+        let s0 = ctx.scope(0.0, 0.15, "Loading bounded seismic volume & workspace constraints");
+        let recon = crate::extra_ops::read_recon_volume(raw.store.as_ref(), &survey, 12_000_000, ctx)?;
+        let strides = recon.strides;
+        let reuse_full = strides == [1, 1, 1] && survey.total_samples() <= 16_000_000;
+        let spec = seis_attrib::compute_amplitude_spectrum(&recon.brick, recon.survey.z.step.max(1.0));
+        s0.finish();
+
+        let s1 = ctx.scope(0.15, 0.35, "Computing shared 3D local slopes & planarity");
+        let (dip_il, dip_xl, planarity) = if reuse_full
+            && let (Some(di), Some(dx), Some(coh)) = (
+                ws.volume_by_role(VolumeRole::DipInline),
+                ws.volume_by_role(VolumeRole::DipCrossline),
+                ws.volume_by_role(VolumeRole::StructureCoherence),
+            ) {
+            let samp = TrcKeyZSampling::full(&survey);
+            (
+                di.store.read_brick(samp),
+                dx.store.read_brick(samp),
+                coh.store.read_brick(samp),
+            )
+        } else {
+            let d = compute_structure_tensor_dip(&recon.brick, &DipConfig::default());
+            (d.dip_il, d.dip_xl, d.coherence)
+        };
+        s1.finish();
+
+        // Scale existing visible unconformities & faults into recon grid coordinates
+        let recon_unconfs: Vec<Horizon3D> = ws
+            .horizons
+            .iter()
+            .filter(|h| h.visible && h.surface_kind.is_unconformity())
+            .map(|h| {
+                if strides == [1, 1, 1] {
+                    h.clone()
+                } else {
+                    let mut hs = Horizon3D::new(&h.name, recon.survey.n_il(), recon.survey.n_xl(), h.color);
+                    hs.surface_kind = h.surface_kind;
+                    for ri in 0..recon.survey.n_il() {
+                        for rx in 0..recon.survey.n_xl() {
+                            let fi = (ri * strides[0]).min(survey.n_il() - 1);
+                            let fx = (rx * strides[1]).min(survey.n_xl() - 1);
+                            if let Some(z) = h.get(fi, fx)
+                                && z.is_finite()
+                            {
+                                hs.set(ri, rx, z / strides[2] as f32);
+                            }
+                        }
+                    }
+                    hs
+                }
+            })
+            .collect();
+        let recon_faults: Vec<FaultSurface> = ws
+            .faults
+            .iter()
+            .filter(|f| f.visible && f.sticks.len() >= 2)
+            .map(|f| {
+                let mut fc = f.clone();
+                if strides != [1, 1, 1] {
+                    for st in &mut fc.sticks {
+                        for pt in &mut st.points {
+                            pt[0] /= strides[0] as f32;
+                            pt[1] /= strides[1] as f32;
+                            pt[2] /= strides[2] as f32;
+                        }
+                    }
+                }
+                fc
+            })
+            .collect();
+
+        let cfg = MheStackConfig {
+            num_horizons: p.get_usize("num_horizons", 8).clamp(1, 16),
+            min_spacing_samples: p.get_f32("min_spacing_samples", 8.0).clamp(4.0, 32.0),
+            use_multigrid: p.get_bool("use_multigrid", true),
+            max_shift_um: p.get_usize("max_shift_um", 10).clamp(2, 40),
+            corr_half_win: p.get_usize("corr_half_win", 18).clamp(6, 48),
+            coarse_grid_step: p.get_usize("coarse_grid_step", 10).clamp(2, 32),
+            ex_iters: p.get_usize("ex_iters", 12).clamp(1, 30),
+            dominant_freq_hz: (spec.dominant_freq_hz > 2.0).then_some(spec.dominant_freq_hz),
+            ..Default::default()
+        };
+
+        let s2 = ctx.scope(0.35, 0.90, "Extracting unconformity-bounded MHE horizon stack");
+        let stack_res = extract_mhe_horizon_stack_recon(
+            &recon.brick,
+            &dip_il,
+            &dip_xl,
+            &planarity,
+            &recon_unconfs,
+            &recon_faults,
+            &[],
+            &recon.survey,
+            &cfg,
+            self.ops.as_deref(),
+            req.backend_policy,
+            ctx,
+        )?;
+        s2.finish();
+
+        let s3 = ctx.scope(0.90, 1.0, "Lifting horizons to full grid & streaming draped amplitudes");
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            self.descriptor.safety_tier,
+        );
+        let mut extracted_names = Vec::new();
+        let mut lifted_stack: Vec<Horizon3D> = stack_res
+            .horizons
+            .into_iter()
+            .filter(|h| !h.surface_kind.is_unconformity())
+            .map(|h_recon| crate::extra_ops::lift_horizon_to_full(h_recon, strides, &survey))
+            .collect();
+        if strides != [1, 1, 1] {
+            for hi in 0..lifted_stack.len() {
+                let upper_z = if hi > 0 {
+                    Some(lifted_stack[hi - 1].z_grid.as_slice().to_vec())
+                } else {
+                    None
+                };
+                let lower_z = if hi + 1 < lifted_stack.len() {
+                    Some(lifted_stack[hi + 1].z_grid.as_slice().to_vec())
+                } else {
+                    None
+                };
+                crate::extra_ops::refine_lifted_horizon_on_store(
+                    raw.store.as_ref(),
+                    &survey,
+                    &mut lifted_stack[hi],
+                    strides,
+                    upper_z.as_deref(),
+                    lower_z.as_deref(),
+                    ctx,
+                )?;
+            }
+        }
+        for mut h_full in lifted_stack {
+            if let Ok(draped) = crate::extra_ops::extract_horizon_attribute_streaming_store(
+                raw.store.as_ref(),
+                &survey,
+                &h_full,
+                HorizonAttrMode::Amplitude,
+                ctx,
+            ) {
+                h_full.draped_attr = draped.values.into();
+            }
+            extracted_names.push(h_full.name.clone());
+            delta.upsert_horizons.push(h_full);
+        }
+        for mut poly in stack_res.heave_polygons {
+            crate::extra_ops::lift_polygon_to_full(&mut poly, strides, &survey);
+            delta.upsert_polygons.push(poly);
+        }
+        s3.finish();
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let backend_tag = if stack_res.used_mojo_mhe {
+            "Mojo ABI v3"
+        } else {
+            "Rust CPU"
+        };
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "Multi-Horizon MHE Stack [{backend_tag}]: {} horizon(s), {} heave polygon(s) ({ms:.0} ms)",
+            extracted_names.len(),
+            delta.upsert_polygons.len()
+        );
+        delta.ui_hints = UiCommitHints {
+            select_horizon_name: extracted_names.first().cloned(),
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!(
+                "MHE Stack · {} horizons ({ms:.0} ms)",
+                extracted_names.len()
+            )),
+            reveal_new_interp_objects: true,
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "operator_id": self.descriptor.id.as_str(),
+            "backend": backend_tag,
+            "used_mojo_mhe": stack_res.used_mojo_mhe,
+            "horizons_extracted": extracted_names,
+            "heave_polygons": delta.upsert_polygons.len(),
+            "unconformity_bounds": stack_res.unconformity_count,
+            "strides": strides,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+/// Register all Phase-3 quantitative interpretation, fault-swarm, inversion, ML, MHE & global RGT
 /// Tier-2 [`Operator`]s into `catalog`.
 pub fn register_phase3_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(ColoredInversionOperator::new()));
@@ -3871,4 +5961,122 @@ pub fn register_phase3_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(MultiHorizonRgtOperator::with_registry(Arc::clone(
         &catalog.ops,
     ))));
+    catalog.register_operator(Arc::new(MheHorizonOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
+    catalog.register_operator(Arc::new(UnfaultVolumeOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
+    catalog.register_operator(Arc::new(MheHorizonStackOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
+}
+
+#[cfg(test)]
+mod stratified_mhe_tests {
+    use super::*;
+    use seis_attrib::{DipConfig, compute_structure_tensor_dip};
+    use seis_core::{RangeStep, ZDomain, ZRange};
+
+    #[test]
+    fn mhe_stack_skips_mute_edges_stratifies_depth_and_masks_dead_mute_cells() {
+        let (n_il, n_xl, n_z) = (28, 24, 120);
+        let survey = SurvInfo {
+            name: "StratifiedLiveMuteTest".into(),
+            inline: RangeStep::new(100, 100 + n_il as i32 - 1, 1),
+            crossline: RangeStep::new(200, 200 + n_xl as i32 - 1, 1),
+            z: ZRange::new(0.0, 4.0, n_z),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let ricker = |dt: f32, f: f32| -> f32 {
+            let a = std::f32::consts::PI * f * dt;
+            let a2 = a * a;
+            (1.0 - 2.0 * a2) * (-a2).exp()
+        };
+        let mut seis = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let top_mute = 16usize;
+                let bot_mute = 104usize - (il / 4);
+                for z in top_mute..=bot_mute {
+                    let zf = z as f32;
+                    // Huge seafloor reflector right at the top mute edge + 4 interior reflectors
+                    let seafloor = 4.0 * ricker(zf - 18.0, 0.16);
+                    let r1 = 1.0 * ricker(zf - 32.0, 0.14);
+                    let r2 = 1.0 * ricker(zf - 52.0, 0.14);
+                    let r3 = 1.0 * ricker(zf - 72.0, 0.14);
+                    let r4 = 1.0 * ricker(zf - 90.0, 0.14);
+                    seis.set(il, xl, z, seafloor + r1 + r2 + r3 + r4);
+                }
+            }
+        }
+        let dip = compute_structure_tensor_dip(&seis, &DipConfig::default());
+        let cfg = MheStackConfig {
+            num_horizons: 4,
+            min_spacing_samples: 8.0,
+            use_multigrid: true,
+            max_shift_um: 6,
+            corr_half_win: 10,
+            coarse_grid_step: 6,
+            ex_iters: 8,
+            ..Default::default()
+        };
+        let ctx = ExecContext::default();
+        let res = extract_mhe_horizon_stack_recon(
+            &seis,
+            &dip.dip_il,
+            &dip.dip_xl,
+            &dip.coherence,
+            &[],
+            &[],
+            &[],
+            &survey,
+            &cfg,
+            None,
+            seis_ops::BackendPolicy::Force(seis_ops::BackendKind::RustCpu),
+            &ctx,
+        )
+        .expect("stratified MHE stack succeeds");
+
+        assert!(
+            res.conformable_count >= 3,
+            "Expected >= 3 stratified interior horizons, got {}",
+            res.conformable_count
+        );
+        let meds: Vec<f32> = res
+            .horizons
+            .iter()
+            .filter_map(median_horizon_z)
+            .collect();
+        // Zero horizons seeded on the loud seafloor mute edge (z=18)!
+        assert!(
+            meds.iter().all(|&m| m >= 24.0),
+            "Seafloor mute edge must not burn horizon slots, got medians {meds:?}"
+        );
+        // Horizons must span shallow to deep (no 50+ sample gap!)
+        let span = meds.last().copied().unwrap_or(0.0) - meds.first().copied().unwrap_or(0.0);
+        assert!(
+            span >= 35.0,
+            "Stratified horizons must cover shallow-to-deep interior Z span (got span={span:.1}, meds={meds:?})"
+        );
+        // No finite horizon pick may sit deep inside dead water column or dead bottom mute
+        for h in &res.horizons {
+            for il in 0..n_il {
+                let bot_mute = 104usize - (il / 4);
+                for xl in 0..n_xl {
+                    if let Some(z) = h.get(il, xl) {
+                        assert!(
+                            z >= 14.0 && z <= (bot_mute as f32) + 2.0,
+                            "Horizon '{}' leaked into dead mute at ({il},{xl}): z={z:.2} (bot_mute={bot_mute})",
+                            h.name
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

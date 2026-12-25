@@ -1,6 +1,8 @@
 use seis_core::SurvInfo;
 use serde::{Deserialize, Serialize};
 
+use crate::horizon::Horizon3D;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WellMarker {
     pub name: String,
@@ -499,6 +501,181 @@ fn parse_las_curve_def(line: &str) -> Option<(String, String)> {
     Some((mnem, unit))
 }
 
+/// Matched formation marker tie between a wellbore pick and an interpreted 3D horizon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WellMarkerHorizonTie {
+    pub well_name: String,
+    pub marker_name: String,
+    pub marker_z_phys: f32,
+    pub horizon_name: String,
+    pub horizon_z_phys: f32,
+    pub residual_phys: f32, // horizon_z - marker_z
+}
+
+/// Summary calibration report matching all in-window well formation markers to horizons.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WellHorizonTieReport {
+    pub ties: Vec<WellMarkerHorizonTie>,
+    pub matched_markers: usize,
+    pub total_in_window_markers: usize,
+    pub mean_abs_residual_phys: f32,
+    pub rmse_phys: f32,
+}
+
+fn interpolate_trajectory_il_xl_at_z(trajectory: &[[f32; 3]], z_idx: f32) -> (f32, f32) {
+    if trajectory.len() == 1 {
+        return (trajectory[0][0], trajectory[0][1]);
+    }
+    for w in trajectory.windows(2) {
+        let z0 = w[0][2];
+        let z1 = w[1][2];
+        let lo = z0.min(z1);
+        let hi = z0.max(z1);
+        if z_idx >= lo && z_idx <= hi {
+            let dz = z1 - z0;
+            let t = if dz.abs() > 1e-5 {
+                ((z_idx - z0) / dz).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return (
+                w[0][0] + (w[1][0] - w[0][0]) * t,
+                w[0][1] + (w[1][1] - w[0][1]) * t,
+            );
+        }
+    }
+    let first = trajectory[0];
+    let last = trajectory[trajectory.len() - 1];
+    if (z_idx - first[2]).abs() <= (z_idx - last[2]).abs() {
+        (first[0], first[1])
+    } else {
+        (last[0], last[1])
+    }
+}
+
+fn sample_horizon_bilinear(h: &Horizon3D, il_f: f32, xl_f: f32) -> Option<f32> {
+    if h.n_il == 0 || h.n_xl == 0 || !il_f.is_finite() || !xl_f.is_finite() {
+        return None;
+    }
+    let max_il = (h.n_il - 1) as f32;
+    let max_xl = (h.n_xl - 1) as f32;
+    if il_f < -0.5 || xl_f < -0.5 || il_f > max_il + 0.5 || xl_f > max_xl + 0.5 {
+        return None;
+    }
+    let il_c = il_f.clamp(0.0, max_il);
+    let xl_c = xl_f.clamp(0.0, max_xl);
+    let i0 = il_c.floor() as usize;
+    let x0 = xl_c.floor() as usize;
+    let i1 = (i0 + 1).min(h.n_il - 1);
+    let x1 = (x0 + 1).min(h.n_xl - 1);
+    let fi = il_c - i0 as f32;
+    let fx = xl_c - x0 as f32;
+
+    let corners = [
+        (i0, x0, (1.0 - fi) * (1.0 - fx)),
+        (i1, x0, fi * (1.0 - fx)),
+        (i0, x1, (1.0 - fi) * fx),
+        (i1, x1, fi * fx),
+    ];
+    let mut z_sum = 0.0f64;
+    let mut w_sum = 0.0f64;
+    for (ci, cx, w) in corners {
+        if w <= 0.0 {
+            continue;
+        }
+        if let Some(z) = h.get(ci, cx) {
+            z_sum += (z as f64) * (w as f64);
+            w_sum += w as f64;
+        }
+    }
+    if w_sum > 1e-6 {
+        Some((z_sum / w_sum) as f32)
+    } else {
+        None
+    }
+}
+
+/// Evaluate every horizon at each well's trajectory `(il_idx, xl_idx)` using bilinear interpolation
+/// of finite 2×2 picks, match every in-window formation marker to the nearest horizon within
+/// `max_residual_phys`, and compute exact MAE and RMSE calibration residuals.
+pub fn tie_horizons_to_wells(
+    horizons: &[Horizon3D],
+    wells: &[WellBore],
+    survey: &SurvInfo,
+    max_residual_phys: f32,
+) -> WellHorizonTieReport {
+    let z_a = survey.z.start;
+    let z_b = survey.z.stop();
+    let z_lo = z_a.min(z_b);
+    let z_hi = z_a.max(z_b);
+    let z_step = survey.z.step.max(1e-6);
+    let max_res = max_residual_phys.abs();
+
+    let mut ties = Vec::new();
+    let mut total_in_window_markers = 0usize;
+
+    for well in wells {
+        if well.trajectory.is_empty() {
+            continue;
+        }
+        for marker in &well.markers {
+            if !marker.z_value.is_finite() || marker.z_value < z_lo || marker.z_value > z_hi {
+                continue;
+            }
+            total_in_window_markers += 1;
+
+            let m_z_idx = (marker.z_value - survey.z.start) / z_step;
+            let (il_f, xl_f) = interpolate_trajectory_il_xl_at_z(&well.trajectory, m_z_idx);
+
+            let mut best: Option<WellMarkerHorizonTie> = None;
+            for h in horizons {
+                let Some(hz_idx) = sample_horizon_bilinear(h, il_f, xl_f) else {
+                    continue;
+                };
+                let horizon_z_phys = survey.z.start + hz_idx * z_step;
+                let residual_phys = horizon_z_phys - marker.z_value;
+                if residual_phys.abs() <= max_res
+                    && best
+                        .as_ref()
+                        .is_none_or(|b| residual_phys.abs() < b.residual_phys.abs())
+                {
+                    best = Some(WellMarkerHorizonTie {
+                        well_name: well.name.clone(),
+                        marker_name: marker.name.clone(),
+                        marker_z_phys: marker.z_value,
+                        horizon_name: h.name.clone(),
+                        horizon_z_phys,
+                        residual_phys,
+                    });
+                }
+            }
+            if let Some(tie) = best {
+                ties.push(tie);
+            }
+        }
+    }
+
+    let matched_markers = ties.len();
+    let (mean_abs_residual_phys, rmse_phys) = if matched_markers > 0 {
+        let sum_abs: f64 = ties.iter().map(|t| t.residual_phys.abs() as f64).sum();
+        let sum_sq: f64 = ties.iter().map(|t| (t.residual_phys as f64).powi(2)).sum();
+        (
+            (sum_abs / matched_markers as f64) as f32,
+            (sum_sq / matched_markers as f64).sqrt() as f32,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    WellHorizonTieReport {
+        ties,
+        matched_markers,
+        total_in_window_markers,
+        mean_abs_residual_phys,
+        rmse_phys,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +764,83 @@ mod tests {
         assert!((well.logs[0].values[0] - 65.2).abs() < 1e-3);
         assert!(well.logs[0].values[1].is_nan());
         assert!((well.logs[0].values[2] - 42.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tie_horizons_to_wells_bilinearly_interpolates_and_computes_mae_rmse() {
+        let survey = SurvInfo {
+            name: "WellTieTest".into(),
+            inline: RangeStep::new(100, 119, 1),
+            crossline: RangeStep::new(200, 219, 1),
+            z: ZRange::new(1000.0, 4.0, 100), // 1000..1396 ms
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+
+        // Planar dipping horizons:
+        // H1(il, xl) = 20.0 + 0.5 * il + 0.25 * xl
+        // H2(il, xl) = 60.0 + 0.25 * il
+        let mut h1 = Horizon3D::new("TopReservoir", 20, 20, [0.2, 0.9, 0.4, 1.0]);
+        let mut h2 = Horizon3D::new("BaseReservoir", 20, 20, [0.3, 0.6, 1.0, 1.0]);
+        for il in 0..20 {
+            for xl in 0..20 {
+                h1.set(il, xl, 20.0 + 0.5 * il as f32 + 0.25 * xl as f32);
+                h2.set(il, xl, 60.0 + 0.25 * il as f32);
+            }
+        }
+
+        // Deviated well crossing fractional grid coordinates:
+        // At z_idx = 25.0 (1100 ms): il = 5.5, xl = 8.0 -> H1_idx = 20 + 2.75 + 2.0 = 24.75 -> 1099.0 ms (res = -1.0 ms)
+        // At z_idx = 62.0 (1248 ms): il = 12.0, xl = 10.0 -> H2_idx = 60 + 3.0 = 63.0 -> 1252.0 ms (res = +4.0 ms)
+        // Plus one in-window unmatched marker at 1350 ms (no horizon within 10 ms),
+        // and one out-of-window marker at 1600 ms (must NOT count in total_in_window_markers!).
+        let well = WellBore {
+            name: "DEV-1".into(),
+            color: [1.0, 0.9, 0.2, 1.0],
+            visible: true,
+            trajectory: vec![
+                [5.5, 8.0, 25.0],
+                [12.0, 10.0, 62.0],
+                [14.0, 11.0, 90.0],
+            ],
+            z_values: vec![1100.0, 1248.0, 1360.0],
+            logs: Vec::new(),
+            markers: vec![
+                WellMarker {
+                    name: "M_Top".into(),
+                    z_value: 1100.0,
+                    color: [1.0, 0.0, 0.0, 1.0],
+                },
+                WellMarker {
+                    name: "M_Base".into(),
+                    z_value: 1248.0,
+                    color: [0.0, 1.0, 0.0, 1.0],
+                },
+                WellMarker {
+                    name: "M_DeepUnmatched".into(),
+                    z_value: 1350.0,
+                    color: [0.0, 0.0, 1.0, 1.0],
+                },
+                WellMarker {
+                    name: "M_OutOfWindow".into(),
+                    z_value: 1600.0,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                },
+            ],
+        };
+
+        let rep = tie_horizons_to_wells(&[h1, h2], &[well], &survey, 10.0);
+        assert_eq!(rep.total_in_window_markers, 3);
+        assert_eq!(rep.matched_markers, 2);
+        assert_eq!(rep.ties[0].horizon_name, "TopReservoir");
+        assert!((rep.ties[0].residual_phys - (-1.0)).abs() < 1e-3);
+        assert_eq!(rep.ties[1].horizon_name, "BaseReservoir");
+        assert!((rep.ties[1].residual_phys - 4.0).abs() < 1e-3);
+        assert!((rep.mean_abs_residual_phys - 2.5).abs() < 1e-3);
+        let expected_rmse = ((1.0f32 + 16.0) / 2.0).sqrt();
+        assert!((rep.rmse_phys - expected_rmse).abs() < 1e-3);
     }
 }

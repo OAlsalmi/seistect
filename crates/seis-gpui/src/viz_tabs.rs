@@ -531,6 +531,246 @@ impl WindowVisibility {
     }
 }
 
+/// Curated 1-click 3D interpretation presentation presets (100% volume- & survey-agnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Scene3dPreset {
+    /// Clean studio showcase: IL+XL slices, faults, key horizons (unconformities + evenly spaced
+    /// anchors as translucent glass), primary target geobodies (salt/channels/chimneys/mounds),
+    /// and sleek channel thalwegs & user polygons without redundant filled closure/outline clutter.
+    #[default]
+    Clean,
+    /// Structural framework focus: fault planes, salt diapirs, key horizons (glass), and fault heave rims.
+    Structural,
+    /// Stratigraphic architecture focus: all horizons (distinct colors), channels, mounds & MTC glass.
+    Stratigraphic,
+    /// Traps & Fluids focus: closures (crisp rims + subtle tint), gas DHIs, chimneys, salt & faults.
+    Traps,
+    /// All interpreted layers visible simultaneously with translucent glass horizons & sleek polygon rims.
+    All,
+}
+
+impl Scene3dPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Clean,
+        Self::Structural,
+        Self::Stratigraphic,
+        Self::Traps,
+        Self::All,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Structural => "Struct",
+            Self::Stratigraphic => "Strat",
+            Self::Traps => "Traps",
+            Self::All => "All",
+        }
+    }
+}
+
+/// Result of applying a curated [`Scene3dPreset`] to a survey's interpretation objects.
+pub struct Curated3dVis {
+    pub horizons: Vec<bool>,
+    pub faults: Vec<bool>,
+    pub geobodies: Vec<bool>,
+    pub polygons: Vec<bool>,
+    pub horizon_opacity: f32,
+    pub polygon_style: seis_interp::PolygonStyle3D,
+}
+
+/// Compute clean, volume-agnostic per-object 3D visibility, horizon glass opacity, and polygon style
+/// for any [`Scene3dPreset`].
+pub fn compute_curated_3d_visibility(
+    horizons: &[seis_interp::Horizon3D],
+    faults: &[seis_interp::FaultSurface],
+    geobodies: &[seis_interp::Geobody3D],
+    polygons: &[seis_interp::Polygon3D],
+    structures: &[seis_interp::GeologicalStructure],
+    preset: Scene3dPreset,
+) -> Curated3dVis {
+    use seis_interp::{GeometryRef, PolygonStyle3D};
+
+    // Helper: pick up to `max_count` well-spaced horizons (always keeping ALL unconformities!).
+    let pick_key_horizons = |max_count: usize| -> Vec<bool> {
+        let n = horizons.len();
+        if n <= max_count {
+            return vec![true; n];
+        }
+        let mut vis = vec![false; n];
+        let mut selected = 0usize;
+        for (i, h) in horizons.iter().enumerate() {
+            if h.surface_kind.is_unconformity() {
+                vis[i] = true;
+                selected += 1;
+            }
+        }
+        let rem = max_count.saturating_sub(selected);
+        if rem > 0 {
+            let candidates: Vec<usize> = (0..n).filter(|&i| !vis[i]).collect();
+            if candidates.len() <= rem {
+                for i in candidates {
+                    vis[i] = true;
+                }
+            } else if rem == 1 {
+                vis[candidates[candidates.len() / 2]] = true;
+            } else {
+                for k in 0..rem {
+                    let pos = (k * (candidates.len() - 1)) / (rem - 1);
+                    vis[candidates[pos]] = true;
+                }
+            }
+        }
+        vis
+    };
+
+    let gb_kind = |gb: &seis_interp::Geobody3D| -> String {
+        let gref = GeometryRef::Geobody(gb.name.clone());
+        if let Some(st) = structures.iter().find(|s| s.members.contains(&gref)) {
+            return st.kind.to_ascii_lowercase();
+        }
+        gb.name.to_ascii_lowercase()
+    };
+
+    let is_salt = |k: &str| k.contains("salt") || k.contains("diapir");
+    let is_channel = |k: &str| k.contains("channel") || k.contains("fan") || k.contains("turbidite");
+    let is_chimney = |k: &str| k.contains("chimney");
+    let is_mound = |k: &str| k.contains("mound") || k.contains("reef") || k.contains("carbonate");
+    let is_mtc = |k: &str| k.contains("mtc") || k.contains("slump") || k.contains("mass");
+    let is_dhi = |k: &str| k.contains("dhi") || k.contains("gas show") || k.contains("amplitude anomaly");
+
+    let poly_duplicates_gb = |p: &seis_interp::Polygon3D, gb_vis: &[bool]| -> bool {
+        let pref = GeometryRef::Polygon(p.name.clone());
+        structures.iter().any(|st| {
+            st.members.contains(&pref)
+                && st.members.iter().any(|m| match m {
+                    GeometryRef::Geobody(gn) => geobodies
+                        .iter()
+                        .enumerate()
+                        .any(|(gi, g)| g.name == *gn && gb_vis.get(gi).copied().unwrap_or(false)),
+                    _ => false,
+                })
+        })
+    };
+
+    let is_closure_poly = |p: &seis_interp::Polygon3D| {
+        p.category.eq_ignore_ascii_case("Closure") || p.name.to_ascii_lowercase().contains("closure")
+    };
+    let is_fault_heave_poly = |p: &seis_interp::Polygon3D| {
+        p.category.eq_ignore_ascii_case("Fault Polygon")
+            || p.name.to_ascii_lowercase().starts_with("fault heave:")
+    };
+    let is_channel_poly = |p: &seis_interp::Polygon3D| {
+        p.category.eq_ignore_ascii_case("Channel") || p.name.to_ascii_lowercase().contains("channel")
+    };
+
+    match preset {
+        Scene3dPreset::Clean => {
+            let hor_vis = pick_key_horizons(4);
+            let vis_h_cnt = hor_vis.iter().filter(|&&v| v).count();
+            let flt_vis = vec![true; faults.len()];
+            let gb_vis: Vec<bool> = geobodies
+                .iter()
+                .map(|gb| {
+                    let k = gb_kind(gb);
+                    // Keep primary 3D targets visible; sprawling MTC/DHI background envelopes
+                    // stay 1 click away in `Traps` / `All` so the 3D scene stays crisp!
+                    !is_mtc(&k) && !is_dhi(&k)
+                })
+                .collect();
+            let poly_vis: Vec<bool> = polygons
+                .iter()
+                .map(|p| {
+                    if is_closure_poly(p) || is_fault_heave_poly(p) {
+                        return false;
+                    }
+                    if p.closed && poly_duplicates_gb(p, &gb_vis) {
+                        return false;
+                    }
+                    // Keep open thalweg spines + manual user polygons visible!
+                    true
+                })
+                .collect();
+            Curated3dVis {
+                horizons: hor_vis,
+                faults: flt_vis,
+                geobodies: gb_vis,
+                polygons: poly_vis,
+                horizon_opacity: if vis_h_cnt >= 3 { 0.58 } else { 0.96 },
+                polygon_style: PolygonStyle3D::SubtleTint,
+            }
+        }
+        Scene3dPreset::Structural => {
+            let hor_vis = pick_key_horizons(4);
+            let flt_vis = vec![true; faults.len()];
+            let gb_vis: Vec<bool> = geobodies.iter().map(|gb| is_salt(&gb_kind(gb))).collect();
+            let poly_vis: Vec<bool> = polygons.iter().map(is_fault_heave_poly).collect();
+            Curated3dVis {
+                horizons: hor_vis,
+                faults: flt_vis,
+                geobodies: gb_vis,
+                polygons: poly_vis,
+                horizon_opacity: 0.68,
+                polygon_style: PolygonStyle3D::Outline,
+            }
+        }
+        Scene3dPreset::Stratigraphic => {
+            let hor_vis = vec![true; horizons.len()];
+            let flt_vis = vec![false; faults.len()];
+            let gb_vis: Vec<bool> = geobodies
+                .iter()
+                .map(|gb| {
+                    let k = gb_kind(gb);
+                    is_channel(&k) || is_mound(&k) || is_mtc(&k)
+                })
+                .collect();
+            let poly_vis: Vec<bool> = polygons
+                .iter()
+                .map(|p| is_channel_poly(p) || p.category.eq_ignore_ascii_case("Carbonate Mound"))
+                .collect();
+            Curated3dVis {
+                horizons: hor_vis,
+                faults: flt_vis,
+                geobodies: gb_vis,
+                polygons: poly_vis,
+                horizon_opacity: if horizons.len() >= 4 { 0.74 } else { 0.95 },
+                polygon_style: PolygonStyle3D::Outline,
+            }
+        }
+        Scene3dPreset::Traps => {
+            let hor_vis = pick_key_horizons(3);
+            let flt_vis = vec![true; faults.len()];
+            let gb_vis: Vec<bool> = geobodies
+                .iter()
+                .map(|gb| {
+                    let k = gb_kind(gb);
+                    is_salt(&k) || is_chimney(&k) || is_dhi(&k) || is_channel(&k) || is_mound(&k)
+                })
+                .collect();
+            let poly_vis: Vec<bool> = polygons
+                .iter()
+                .map(|p| is_closure_poly(p) || (!p.closed && is_channel_poly(p)))
+                .collect();
+            Curated3dVis {
+                horizons: hor_vis,
+                faults: flt_vis,
+                geobodies: gb_vis,
+                polygons: poly_vis,
+                horizon_opacity: 0.56,
+                polygon_style: PolygonStyle3D::SubtleTint,
+            }
+        }
+        Scene3dPreset::All => Curated3dVis {
+            horizons: vec![true; horizons.len()],
+            faults: vec![true; faults.len()],
+            geobodies: vec![true; geobodies.len()],
+            polygons: vec![true; polygons.len()],
+            horizon_opacity: if horizons.len() >= 3 { 0.58 } else { 0.96 },
+            polygon_style: PolygonStyle3D::Outline,
+        },
+    }
+}
+
 /// An open visualization window tab (3D Scene, 2D Section, 2D Map, Well Log, or Wheeler Window).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VizWindow {

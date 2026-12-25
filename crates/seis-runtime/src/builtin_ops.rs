@@ -1928,3 +1928,105 @@ pub fn build_default_catalog(wgpu_backend: Option<Arc<WgpuComputeBackend>>) -> A
     crate::phase3_ops::register_phase3_operators(&catalog);
     catalog
 }
+
+/// Metadata returned when the prebuilt Pure-Mojo ABI v3 shared library (`mojo/libseis_mojo_v3.so`)
+/// is automatically discovered and mounted into a [`RuntimeCatalog`].
+#[derive(Debug, Clone)]
+pub struct MojoAutoMountInfo {
+    pub plugin_id: seis_ops::PluginId,
+    pub so_path: std::path::PathBuf,
+    pub n_brick_kernels: usize,
+    pub n_grid_kernels: usize,
+    pub n_global_ops: usize,
+    pub total_ops: usize,
+}
+
+/// Locate a prebuilt Pure-Mojo Plugin ABI v3 shared library (`mojo/libseis_mojo_v3.so`)
+/// across `SEISTECT_MOJO_PLUGIN`, an optional `search_root`, the current working directory (and
+/// up to 3 parent directories), and the executable directory / repository root.
+pub fn detect_prebuilt_mojo_v3_plugin(search_root: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Ok(env_so) = std::env::var("SEISTECT_MOJO_PLUGIN") {
+        let p = std::path::PathBuf::from(env_so.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(sr) = search_root {
+        roots.push(sr.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..4 {
+            if let Some(d) = cur {
+                roots.push(d.to_path_buf());
+                cur = d.parent();
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("libseis_mojo_v3.so");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        let mut cur = Some(dir);
+        for _ in 0..4 {
+            if let Some(d) = cur {
+                roots.push(d.to_path_buf());
+                cur = d.parent();
+            }
+        }
+    }
+    for root in roots {
+        let cand = root.join("mojo").join("libseis_mojo_v3.so");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Build the default SeisTect [`RuntimeCatalog`] and automatically mount `mojo/libseis_mojo_v3.so`
+/// if present, returning `(catalog, mount_info, human_log)`. Shared by desktop GPUI, headless CLI,
+/// and `WorkspaceKernel` / MCP so all three entrypoints run identical Rust + Mojo operators.
+pub fn build_default_catalog_with_mojo(
+    wgpu_backend: Option<Arc<WgpuComputeBackend>>,
+    search_root: Option<&std::path::Path>,
+) -> (Arc<RuntimeCatalog>, Option<MojoAutoMountInfo>, String) {
+    let catalog = build_default_catalog(wgpu_backend);
+    if let Some(so_path) = detect_prebuilt_mojo_v3_plugin(search_root) {
+        match seis_ops::LoadedPlugin::load(&so_path) {
+            Ok(bundle) => {
+                let n_brick = bundle.brick_kernels.len();
+                let n_grid = bundle.grid_kernels.len();
+                let n_global = bundle.global_ops.len();
+                let total = n_brick + n_grid + n_global;
+                let pid = catalog.ops.mount_plugin(bundle);
+                let log = format!(
+                    "Auto-mounted Pure Mojo ABI v3 ({total} ops: {n_brick} brick, {n_grid} surface, {n_global} global) from {}",
+                    so_path.display()
+                );
+                let info = MojoAutoMountInfo {
+                    plugin_id: pid,
+                    so_path,
+                    n_brick_kernels: n_brick,
+                    n_grid_kernels: n_grid,
+                    n_global_ops: n_global,
+                    total_ops: total,
+                };
+                return (catalog, Some(info), log);
+            }
+            Err(err) => {
+                let log = format!("Found {} but failed to mount: {err}", so_path.display());
+                return (catalog, None, log);
+            }
+        }
+    }
+    (
+        catalog,
+        None,
+        "Prebuilt mojo/libseis_mojo_v3.so not found — using Rust CPU backends".into(),
+    )
+}

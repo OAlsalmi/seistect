@@ -495,21 +495,65 @@ impl SeisWorkstation {
         if any_mut {
             self.has_unsaved_changes = true;
             self.normalize_all_window_vis();
-            if delta.ui_hints.reveal_new_interp_objects
-                && let Some(tab) = self.active_viz_window_mut()
-                && !tab.is_surface_viewer()
-            {
-                for v in &mut tab.vis.horizons {
-                    *v = true;
+            if delta.ui_hints.reveal_new_interp_objects {
+                let use_curated_3d = self.horizons.len() > 4
+                    || self.polygons.len() > 6
+                    || self.geobodies.len() > 6;
+                let curated_3d = if use_curated_3d {
+                    Some(crate::viz_tabs::compute_curated_3d_visibility(
+                        &self.horizons,
+                        &self.faults,
+                        &self.geobodies,
+                        &self.polygons,
+                        &self.structures,
+                        crate::viz_tabs::Scene3dPreset::Clean,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(ref cur) = curated_3d {
+                    self.scene_3d_preset = crate::viz_tabs::Scene3dPreset::Clean;
+                    self.horizon_opacity_3d = cur.horizon_opacity;
+                    self.polygon_style_3d = cur.polygon_style;
                 }
-                for v in &mut tab.vis.geobodies {
-                    *v = true;
-                }
-                for v in &mut tab.vis.faults {
-                    *v = true;
-                }
-                for v in &mut tab.vis.polygons {
-                    *v = true;
+                for (ti, tab) in self.viz_tabs.iter_mut().enumerate() {
+                    if tab.kind == crate::viz_tabs::VizWindowKind::Scene3D {
+                        if let Some(ref cur) = curated_3d {
+                            tab.vis.horizons = cur.horizons.clone();
+                            tab.vis.faults = cur.faults.clone();
+                            tab.vis.geobodies = cur.geobodies.clone();
+                            tab.vis.polygons = cur.polygons.clone();
+                            if ti == self.active_viz_tab {
+                                for (h, &v) in self.horizons.iter_mut().zip(cur.horizons.iter()) {
+                                    h.visible = v;
+                                }
+                                for (f, &v) in self.faults.iter_mut().zip(cur.faults.iter()) {
+                                    f.visible = v;
+                                }
+                                for (g, &v) in self.geobodies.iter_mut().zip(cur.geobodies.iter()) {
+                                    g.visible = v;
+                                }
+                                for (p, &v) in self.polygons.iter_mut().zip(cur.polygons.iter()) {
+                                    p.visible = v;
+                                }
+                            }
+                        } else {
+                            tab.vis.horizons.fill(true);
+                            tab.vis.geobodies.fill(true);
+                            tab.vis.faults.fill(true);
+                            tab.vis.polygons.fill(true);
+                        }
+                    } else if matches!(
+                        tab.kind,
+                        crate::viz_tabs::VizWindowKind::Section2D
+                            | crate::viz_tabs::VizWindowKind::Map2D
+                    ) && !tab.is_surface_viewer()
+                    {
+                        tab.vis.horizons.fill(true);
+                        tab.vis.geobodies.fill(true);
+                        tab.vis.faults.fill(true);
+                        tab.vis.polygons.fill(true);
+                    }
                 }
             }
         }

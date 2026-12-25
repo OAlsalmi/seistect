@@ -913,8 +913,8 @@ impl FaultLikelihoodKernel {
                     ),
                 ],
                 params: vec![
-                    ParamSpec::float("min_dip_deg", "Min Fault Dip", 50.0, 25.0, 80.0).with_unit("deg"),
-                    ParamSpec::float("max_dip_deg", "Max Fault Dip", 85.0, 45.0, 90.0).with_unit("deg"),
+                    ParamSpec::float("min_dip_deg", "Min Fault Dip", 32.0, 20.0, 80.0).with_unit("deg"),
+                    ParamSpec::float("max_dip_deg", "Max Fault Dip", 87.0, 45.0, 90.0).with_unit("deg"),
                     ParamSpec::int("strike_steps", "Strike Steps", 12, 6, 36),
                     ParamSpec::int("dip_steps", "Dip Steps", 5, 2, 12),
                     ParamSpec::float("power", "Sharpness Exponent p", 4.0, 1.0, 8.0),
@@ -1048,11 +1048,18 @@ impl BrickKernel for FaultLikelihoodKernel {
                 Ok(())
             })?;
 
-        // 3. Build candidate (strike, dip) orientations and scan fault-oriented semblance!
+        // 3. Build candidate full 360° right-hand-rule (strike, dip) orientations using TRUE
+        // physical bin/sample spacing `[d_il, d_xl, dz_m]` so steep faults (`35°..87°`) on
+        // anisotropic real surveys (e.g. 25m traces × 4m Z) map to their exact voxel-space
+        // planes instead of scanning flat 5°–15° bedding reflectors!
+        let d_il = ctx.spacing[0].max(1.0);
+        let d_xl = ctx.spacing[1].max(1.0);
+        let dz_m = ctx.spacing[2].max(0.5);
+        let n_az = (prep.strike_steps * 2).clamp(12, 36);
         let mut orientations: Vec<(f32, f32, [f32; 3], [f32; 3])> =
-            Vec::with_capacity(prep.strike_steps * prep.dip_steps);
-        for si in 0..prep.strike_steps {
-            let phi_deg = (si as f32) * (180.0 / prep.strike_steps as f32);
+            Vec::with_capacity(n_az * prep.dip_steps);
+        for si in 0..n_az {
+            let phi_deg = (si as f32) * (360.0 / n_az as f32);
             let phi = phi_deg.to_radians();
             let us = [phi.cos(), phi.sin(), 0.0];
             for di in 0..prep.dip_steps {
@@ -1061,10 +1068,18 @@ impl BrickKernel for FaultLikelihoodKernel {
                 } else {
                     0.5
                 };
-                let theta_deg = prep.min_dip_deg + frac * (prep.max_dip_deg - prep.min_dip_deg);
-                let theta = theta_deg.to_radians();
-                let ud = [-phi.sin() * theta.cos(), phi.cos() * theta.cos(), theta.sin()];
-                orientations.push((phi_deg, theta_deg, us, ud));
+                let phys_dip_deg =
+                    (prep.min_dip_deg + frac * (prep.max_dip_deg - prep.min_dip_deg)).clamp(15.0, 89.2);
+                let phys_dip_rad = phys_dip_deg.to_radians();
+                let run_m = dz_m / phys_dip_rad.tan().max(1e-4);
+                let di_per_z = -phi.sin() * run_m / d_il;
+                let dx_per_z = phi.cos() * run_m / d_xl;
+                let ulen = (di_per_z * di_per_z + dx_per_z * dx_per_z + 1.0).sqrt();
+                let ud = [di_per_z / ulen, dx_per_z / ulen, 1.0 / ulen];
+                // Exact voxel-space dip angle orthogonal to `nf = [-sin(phi)sin(θ), cos(phi)sin(θ), -cos(θ)]`
+                // so downstream OSV voting, thinning, and Fault Skinning trace the exact same 3D plane!
+                let theta_vox_deg = (1.0f32).atan2(di_per_z.hypot(dx_per_z)).to_degrees();
+                orientations.push((phi_deg, theta_vox_deg, us, ud));
             }
         }
 
@@ -1072,12 +1087,26 @@ impl BrickKernel for FaultLikelihoodKernel {
         let mut strike_raw = vec![0.0f32; n_vox];
         let mut dip_raw = vec![prep.min_dip_deg; n_vox];
 
-        // Precompute raw per-voxel disorder `1 - sem_0` so unbroken reflectors (`disorder < 0.06`
-        // across the local 3-sample vertical core) skip the expensive 3D orientation scan.
+        // Precompute raw per-voxel disorder `1 - sem_0` with a global energy floor so
+        // water-column / top-mute / zero-amplitude dust (`d ~ 1e-6`) never scores fake `FL = 1.0`!
+        let mut mean_den_sum = 0.0f64;
+        let mut mean_den_cnt = 0usize;
+        for &d in &s_den {
+            if d.is_finite() && d > 1e-12 {
+                mean_den_sum += d as f64;
+                mean_den_cnt += 1;
+            }
+        }
+        let global_mean_den = if mean_den_cnt > 0 {
+            (mean_den_sum / mean_den_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        let den_floor = (0.006 * global_mean_den).max(1e-10);
         let mut raw_dis = vec![0.0f32; n_vox];
         for idx in 0..n_vox {
             let d = s_den[idx];
-            raw_dis[idx] = if d > 1e-12 {
+            raw_dis[idx] = if d > den_floor {
                 (1.0 - (s_num[idx] / d).clamp(0.0, 1.0)).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -1125,7 +1154,7 @@ impl BrickKernel for FaultLikelihoodKernel {
                                     d_acc += sample_trilinear_3d(&s_den, n_il, n_xl, n_z, fi, fx, fz);
                                 }
                             }
-                            let sem = if d_acc > 1e-12 {
+                            let sem = if d_acc > den_floor * 2.5 {
                                 (n_acc / d_acc).clamp(0.0, 1.0)
                             } else {
                                 1.0

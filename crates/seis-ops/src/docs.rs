@@ -349,6 +349,67 @@ pub fn builtin_algorithm_doc(op_id: &str) -> Option<AlgorithmDoc> {
                 "Lavialle, O., Pop, S., Germain, C., Donias, M., Guillon, S., Keskes, N., & Berthoumieu, Y. (2007). Seismic fault preserving diffusion. Journal of Applied Geophysics, 61(2), 132–141.",
             ],
         ),
+        "seis.attrib.sof_diffusion" => doc(
+            "Hale (2009) Structure-Oriented Fault-Preserving Diffusion solving a symmetric positive-definite anisotropic diffusion PDE strictly along dipping reflector planes while halting diffusion across fault discontinuities.",
+            "(I + α · ∇ᵀ D ∇) u = f,   α = ½ σ²\nD = w · (I − u₁ u₁ᵀ),   w = e_p^p · (1 − FL)²\nwhere u₁ is the unit reflector normal and e_p is local planarity.",
+            "Removes random seismic noise smoothly along dipping strata while preserving razor-sharp fault breaks and faithful thin-bed amplitudes—avoiding Kuwahara blocky artifacts.",
+            &[
+                "Hale, D. (2009). Structure-oriented smoothing and semblance. CWP Report 635, Colorado School of Mines.",
+                "Fehmers, G. C., & Höcker, C. F. W. (2003). Fast structural interpretation with structure-oriented filtering. Geophysics, 68(4), 1286–1293.",
+            ],
+        ),
+        "seis.attrib.unconformity_likelihood" => doc(
+            "Wu & Hale (2015) Asymmetric Structure-Tensor Unconformity Likelihood computing strictly one-sided upward (causal) and downward (anti-causal) structure tensors to detect polarity-independent angular unconformities.",
+            "T⁻(z) = CausalSmooth(∇x ∇xᵀ; z' < z),   T⁺(z) = AntiCausalSmooth(∇x ∇xᵀ; z' > z)\nθ = arccos(|n⁻_phys · n⁺_phys|)\nUL = clamp(sin θ / sin θ_sat, 0, 1)^p · √(e_p⁻ · e_p⁺)",
+            "Peaks sharply at erosional truncations and onlap surfaces even where seismic reflection polarity flips laterally across truncated sub-crop beds, while staying near zero inside conformable intervals and chaotic salt cores.",
+            &[
+                "Wu, X., & Hale, D. (2015). 3D seismic image processing for unconformities. Geophysics, 80(4), IM41–IM51.",
+            ],
+        ),
+        "seis.attrib.fault_osv" => doc(
+            "Wu & Fomel (2018) Optimal Surface Voting (OSV): extracts orientation-modulated local optimal fault patches via 2D dynamic programming around high-likelihood seeds and votes onto a continuous 3D fault surface probability cube.",
+            "For each seed (p₀, φ₀, θ₀): L(s, d, n) = FL(p₀ + s u_s + d u_d + n u_n) · cos²(Δφ) · cos²(Δθ)\nn*(s, d) = argmax_{|Δn|≤1} Σ L(s, d, n(s, d))   →   Vote(p(s, d, n*)) += q_surf · w_taper",
+            "Bridges gaps and noise dropouts along true fault surfaces while suppressing isolated noise and keeping intersecting opposite-dipping conjugate X-faults cleanly separated.",
+            &[
+                "Wu, X., & Fomel, S. (2018). Automatic fault interpretation with optimal surface voting. Geophysics, 83(5), O67–O77.",
+                "Hale, D. (2013). Methods to compute fault images, extract fault surfaces, and estimate fault throws from 3D seismic images. Geophysics, 78(2), O33–O43.",
+            ],
+        ),
+        "seis.attrib.footprint_suppress" => doc(
+            "Adaptive 2D kx–ky spectral acquisition footprint notch filter suppressing periodic inline/crossline striping on time and flattened stratal slices while leaving oblique geology and channels intact.",
+            "F(k_il, k_xl) = FFT2D[x(il, xl, z)]\nFor on-axis high-wavenumber spikes (k_il = 0 or k_xl = 0, |k| ≥ k_min) exceeding R · P_bg:\nF ← F · (1 − s · (P − R·P_bg) / P)",
+            "Eliminates linear survey-grid striping that otherwise mimics straight channels or vertical faults on flattened stratal slices.",
+            &[
+                "Marfurt, K. J., Scheet, R. M., Sharp, J. A., & Harper, M. G. (1998). Suppression of the acquisition footprint for seismic sequence attribute mapping. Geophysics, 63(3), 1024–1035.",
+            ],
+        ),
+        "seis.attrib.frangi_vesselness" => doc(
+            "2D Multi-Scale Frangi Hessian Vesselness evaluated per stratal Z-slice to illuminate meandering fluvial/submarine channels, oxbows, and tributaries while suppressing flat sheet reflectors and circular blobs.",
+            "H_σ = σ² · ∇²_xy (G_σ * I)   with eigenvalues |λ₁| ≤ |λ₂|\nR_B = |λ₁| / |λ₂|,   S = √(λ₁² + λ₂²)\nV_σ = exp(−R_B² / 2β²) · (1 − exp(−S² / 2c²))   (for bright ridge λ₂ < 0);   V = max_σ V_σ",
+            "Run on flattened Sweetness, RMS Energy, or GSD Spectral slices before closed bank-to-bank channel polygon extraction so sheet sands and circular bright spots are rejected cleanly.",
+            &[
+                "Frangi, A. F., Niessen, W. J., Vincken, K. L., & Viergever, M. A. (1998). Multiscale vessel enhancement filtering. MICCAI 1998, LNCS 1496, 130–137.",
+                "Posamentier, H. W. (2004). Seismic geomorphology: Imaging elements of depositional systems from shelf to deep basin using 3D seismic data. Geological Society of London Memoirs, 29, 11–24.",
+            ],
+        ),
+        "seis.attrib.gas_chimney" => doc(
+            "3D Gas Chimney / Fluid-Escape Pipe Likelihood combining dip-invariant 3D gradient structure-tensor chaos, dip-tolerant waveform decorrelation, lateral ring amplitude dimming, and vertical column contrast relative to horizontal background.",
+            "D(x) = 0.55 · C_GST(x) + 0.45 · (1 − S_4nb(x))\nV_col(x) = avg_{|Δz| ≤ z_half} [ D(x) · (0.65 + 0.45 · clamp(1 − RMS(x)/RMS_ring(x), 0, 1)) ]\nL_chimney(x) = clamp(1.65 · max(0, V_col(x) − 0.85 · avg_{ring} V_col), 0, 1)",
+            "Isolates sub-vertical fluid-escape pipes and gas chimneys (e.g. above salt domes or deep faults) while suppressing flat chaotic beds and dead mute zones.",
+            &[
+                "Meldahl, P., Heggland, R., Bril, B., & de Groot, P. (2001). Identifying faults and gas chimneys using multiattributes and neural networks. The Leading Edge, 20(5), 474–482.",
+                "Tingdahl, K. M., Bril, A. H., & de Groot, P. F. (2001). Improving seismic chimney detection using directional attributes. Journal of Petroleum Science and Engineering, 29(3–4), 205–211.",
+            ],
+        ),
+        "seis.attrib.local_chaos_texture" => doc(
+            "3D Local Chaos & GLCM-Proxy Texture Volume combining rotationally invariant 3D gradient structure-tensor disorder with normalized lateral Laplacian roughness over a bounded ±r_xy × ±r_z window.",
+            "C_GST = 1 − √(clamp((3·‖J‖_F² / tr(J)² − 1) / 2, 0, 1))\nR_lap = clamp(√(avg[(∇²_xy x)²] / (avg[x²] + ε)), 0, 1)\nT_chaos = clamp(0.65 · C_GST + 0.35 · R_lap, 0, 1)",
+            "Quantifies internal reflector disorder for separating chaotic salt diapirs, tabular mass-transport complex (MTC) slumps, and unsupervised 3D seismic facies from continuous layered strata.",
+            &[
+                "Randen, T., Pedersen, S. I., & Sønneland, L. (2001). Automatic extraction of fault surfaces from three-dimensional seismic data. SEG Technical Program Expanded Abstracts, 551–554.",
+                "Chopra, S., & Marfurt, K. J. (2007). Seismic Attributes for Prospect Identification and Reservoir Characterization. SEG Geophysical Developments Series No. 11.",
+            ],
+        ),
 
         // =========================================================================
         // 2D SURFACE KERNELS & HORIZON / FAULT OPERATORS
@@ -392,6 +453,33 @@ pub fn builtin_algorithm_doc(op_id: &str) -> Option<AlgorithmDoc> {
             "r(u, v) = Σ (u − ū)(v − v̄) / (‖u − ū‖·‖v − v̄‖) ≥ r_min\nPriority-queue wavefront expansion ordered by highest correlation; edges crossing any FaultSurface are blocked.",
             "Drop seeds on both sides of major faults to track separate fault blocks cleanly without cycle-skipping across throw gaps.",
             &["Dorn, G. A. (1998). Modern 3-D seismic interpretation. The Leading Edge, 17(9), 1262–1272."],
+        ),
+        "seis.interp.mhe_horizon" | "mojo.interp.mhe_horizon_3d" => doc(
+            "Least-squares 3D horizon extraction combining local structure-tensor reflection slopes with multi-grid Dynamic Time Warping (DTW) trace correlations in Pure Mojo ABI v3.",
+            "Minimize Σ w²(‖∇_xy z − p(x, z)‖² ) + Σ_{(p,m)} s_{pm}·w_{pm}²·((z_m − z_p) − u_{pm}^{DTW})²\nSolved via outer fixed-point updates + Preconditioned CG with symmetric local-smoothing preconditioner M = C·S_il·S_xl(2σ)·S_il·C pinning all control points.",
+            "Tracks phase-consistent reflectors automatically across major faults and discontinuities from as few as a single seed point: coarse-grid DTW correlations bridge throws where local slopes break down.",
+            &[
+                "Wu, X., & Fomel, S. (2018). Least-squares horizons with local slopes and multigrid correlations. Geophysics, 83(4), IM29–IM40.",
+                "Hale, D. (2013). Dynamic warping of seismic images. Geophysics, 78(2), S105–S115.",
+            ],
+        ),
+        "seis.interp.mhe_horizon_stack" => doc(
+            "One-click unconformity-bounded multi-horizon Wu & Fomel (2018) MHE stack: computes 3D local slopes once, partitions the volume by angular unconformities, auto-seeds vertically spaced prominent reflectors, extracts all fault-jumping 3D surfaces in Pure Mojo, and emits fault-horizon cutoffs & heave polygons.",
+            "For each unconformity-bounded package [z_top, z_bot] and spaced seed k:\nz_k* = argmin_z Σ w²‖∇_xy z − p‖² + Σ_{(p,m)} s_{pm} w_{pm}² ((z_m − z_p) − u_{pm}^{DTW})²\nClipped strictly to unconformities with monotonic stratigraphic age ordering.",
+            "Builds a complete basin-wide horizon framework across fault blocks in a single run without losing events at faults or leaking conformable horizons across erosional unconformities.",
+            &[
+                "Wu, X., & Fomel, S. (2018). Least-squares horizons with local slopes and multigrid correlations. Geophysics, 83(4), IM29–IM40.",
+                "Wu, X., & Hale, D. (2015). 3D seismic image processing for unconformities. Geophysics, 80(4), IM41–IM51.",
+            ],
+        ),
+        "seis.interp.unfault_volume" => doc(
+            "Wu & Hale (2016) 3D Fault Throw Estimation & Least-Squares Unfaulting: estimates dip-compensated cross-fault throws via strain-bounded 1D DTW along every 3D fault mesh, solves a fault-decoupled SPD shift volume with zero smoothing across fault planes, and resamples a healed unfaulted seismic cube + bijective inverse map.",
+            "Minimize Σ_{(p,q)∉F} w_sm(u_p − u_q)² + Σ_{(a,b)∈Slips} w_slip((u_a − u_b) + t_z(a,b))² + ε Σ u_p²\nU(il, xl, z) = MonotonicProject(z + u(il, xl, z));   S_unfaulted(z_u) = Sinc8[S_orig(U⁻¹(z_u))]",
+            "Heals reflector offsets across every fault while preserving regional structural dip, making downstream horizon picking and global RGT flattening dramatically cleaner—and allowing exact re-faulting back to original structural space.",
+            &[
+                "Wu, X., & Hale, D. (2016). 3D seismic image processing for faults. Geophysics, 81(2), IM1–IM11.",
+                "Hale, D. (2013). Dynamic warping of seismic images. Geophysics, 78(2), S105–S115.",
+            ],
         ),
         "seis.interp.fault_cutoffs" => doc(
             "Intersects continuous 3D fault surface meshes with an interpreted horizon to measure vertical throw, lateral heave, kinematic style, and closed heave polygons.",
@@ -512,10 +600,17 @@ pub fn builtin_algorithm_doc(op_id: &str) -> Option<AlgorithmDoc> {
             ],
         ),
         "seis.detect.full_survey_pipeline" => doc(
-            "End-to-end whole-volume autonomous interpretation: Spectrum QC → Attributes (GST Dip/Coherence, Sweetness, Curvature, Fault Likelihood) → 3D Faults → Stratigraphic Surfaces & Unconformities → 3D Channels → Salt/Gas DHIs → Closures → Well-Top Auto-Tie → Synthesis & Story.",
-            "Adaptive multi-stage DAG reusing existing workspace attributes/horizons/faults/wells under one unified cancellable Job & Undo checkpoint.",
-            "Best 1-click starting point on any 3D survey — run all domains together or toggle specific targets (Attributes, Surfaces, Faults, Channels, Closures, Salt/DHI).",
-            &["Chopra, S., & Marfurt, K. J. (2007). Seismic Attributes for Prospect Identification and Reservoir Characterization. SEG."],
+            "One-click, closed-loop, self-improving 8-stage 3-domain seismic interpretation: (0) Spectrum QC + kx-ky Footprint Audit/Notch + Hale SOF Diffusion → (1) GST Dip/Coherence + 360° FaultLikelihood + OSV + Unconformity Likelihood → (2) Fault Skinning + Salt + Wu & Hale 3D Unfaulting → (3) Polarity-Independent Unconformities → (4) Unconformity-Bounded MHE Multi-Horizon Stack + Exact Re-Faulting → (5) Constrained Global RGT Flattening → (6) Flattened Multi-Scale Frangi Vesselness + Closed Bank-to-Bank Channel Polygons + RGT⁻¹ Restoration → (7) Closures, Gated Gas DHIs, Well-Top Auto-Tie, Multi-Oracle Score Q & Monotonic Tier-1 Self-Improvement.",
+            "Original → Unfaulted (U_fault) → Flattened/Wheeler (RGT) → Original (U_fault⁻¹ ∘ RGT⁻¹)\nQ = 100 · (0.35·S_fw + 0.15·S_flt + 0.10·S_unc + 0.15·S_unf + 0.15·S_rgt + 0.10·S_ch);   accept patch iff Q_after > Q_before + 0.25",
+            "Best 1-click starting point on any 3D survey — executes all 8 stages with stage-cached partial re-runs and strict monotonic rollback under one cancellable Job & Undo checkpoint, automatically using Pure-Mojo ABI v3 kernels when loaded.",
+            &[
+                "Hale, D. (2009). Structure-oriented smoothing and semblance. CWP-635.",
+                "Wu, X., & Hale, D. (2015). Horizon volumes with interpreted constraints & Unconformity likelihood. Geophysics, 80(2).",
+                "Wu, X., & Hale, D. (2016). 3D seismic image processing for unfaulting and unfolding. Geophysics, 81(2), IM35–IM47.",
+                "Wu, X., & Fomel, S. (2018). Automatic fault interpretation with optimal surface voting. Geophysics, 83(5), O67–O82.",
+                "Wu, X., & Hale, D. (2016). Automatically interpreting all horizons simultaneously (MHE). Geophysics.",
+                "Frangi, A. F., et al. (1998). Multiscale vessel enhancement filtering. MICCAI, 130–137.",
+            ],
         ),
         "seis.ml.pca" => doc(
             "Multi-Attribute Principal Component Analysis: compresses correlated seismic attributes into 3 orthogonal Principal Component cubes (PC1, PC2, PC3).",

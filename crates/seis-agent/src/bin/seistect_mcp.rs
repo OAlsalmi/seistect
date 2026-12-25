@@ -10,6 +10,8 @@ fn main() {
         .unwrap_or(false);
     let mut root: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
+    let mut volume_spec: Option<String> = None;
+    let mut storage_dir: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -19,6 +21,17 @@ fn main() {
             "--socket" => {
                 if let Some(p) = args.next() {
                     socket_override = Some(PathBuf::from(p));
+                }
+            }
+            "--volume" => {
+                if let Some(v) = args.next() {
+                    volume_spec = Some(v);
+                    headless = true;
+                }
+            }
+            "--storage-dir" => {
+                if let Some(d) = args.next() {
+                    storage_dir = Some(PathBuf::from(d));
                 }
             }
             other if !other.starts_with('-') && root.is_none() => {
@@ -32,7 +45,15 @@ fn main() {
         .or_else(|| std::env::var_os("SEISTECT_WORKSPACE").map(PathBuf::from))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut server = if headless {
-        let kernel = WorkspaceKernel::load_f3_or_synthetic(&workspace_root);
+        let kernel = if let Some(ref spec) = volume_spec {
+            WorkspaceKernel::load_from_volume_spec(spec, &workspace_root, storage_dir.as_deref())
+                .unwrap_or_else(|err| {
+                    eprintln!("[seistect-mcp] Failed to load --volume '{spec}': {err}");
+                    std::process::exit(1);
+                })
+        } else {
+            WorkspaceKernel::load_f3_or_synthetic(&workspace_root)
+        };
         McpServer::new(kernel)
     } else {
         let sock = socket_override.unwrap_or_else(default_socket_path);

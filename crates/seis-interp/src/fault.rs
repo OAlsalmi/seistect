@@ -1131,6 +1131,9 @@ pub fn intersect_fault_with_horizon(
         return None;
     }
     let z_mean = (z_sum / z_cnt as f64) as f32;
+    let d_il_m = survey.il_step_meters() as f32;
+    let d_xl_m = survey.xl_step_meters() as f32;
+    let dz_m = survey.z_step_meters_nominal() as f32;
 
     // For each strike column `c` of the lofted fault surface, find the exact Z crossing where the
     // fault column pierces the horizon surface (using local horizon interpolation near the column).
@@ -1210,23 +1213,20 @@ pub fn intersect_fault_with_horizon(
         trace_points.push(hit);
 
         // Compute apparent dip angle from downward fault tangent `tang`
-        let horiz_m = (tang[0] * survey.inline_bin_size)
-            .hypot(tang[1] * survey.crossline_bin_size);
-        let vert_units = tang[2].abs() * survey.z.step;
-        // Convert time (ms) with nominal 2000 m/s half-velocity (1 m per ms) for intuitive dip angle
-        let vert_m = match survey.z_domain {
-            seis_core::ZDomain::TimeMs => vert_units * 1.0,
-            seis_core::ZDomain::DepthMeters => vert_units,
-            seis_core::ZDomain::DepthFeet => vert_units * 0.3048,
-        };
+        let horiz_m = (tang[0] * d_il_m).hypot(tang[1] * d_xl_m);
+        let vert_m = tang[2].abs() * dz_m;
         if vert_m > 1e-4 || horiz_m > 1e-4 {
             dip_angles.push(vert_m.atan2(horiz_m).to_degrees());
         }
 
         // Probe both sides perpendicular to strike (`+normal` and `-normal`) to find exact
         // footwall & hanging-wall horizon cutoffs + throw & heave!
+        // Bound the perpendicular search physically (<= 450 m, 3..=10 grid cells) so patchy
+        // unconformity erosion gaps on coarse/strided grids never inflate into km-wide fake heaves.
+        let d_perp_m = (normal[0] * d_il_m).hypot(normal[1] * d_xl_m).max(1.0);
+        let max_heave_steps = (450.0 / d_perp_m).round().clamp(3.0, 10.0) as usize;
         let probe_side = |sign: f32| -> Option<([f32; 3], f32)> {
-            for step in 1..=14 {
+            for step in 1..=max_heave_steps {
                 let d = step as f32 * sign;
                 let qi = (hit[0] + normal[0] * d).round();
                 let qx = (hit[1] + normal[1] * d).round();
@@ -1260,14 +1260,12 @@ pub fn intersect_fault_with_horizon(
             hangingwall_cutoff.push(hw);
 
             // Heave distance between footwall & hanging-wall cutoffs in meters
-            let dil_m = (hw[0] - fw[0]) * survey.inline_bin_size;
-            let dxl_m = (hw[1] - fw[1]) * survey.crossline_bin_size;
+            let dil_m = (hw[0] - fw[0]) * d_il_m;
+            let dxl_m = (hw[1] - fw[1]) * d_xl_m;
             let gap_bins = (d_pos + d_neg - 1.0).max(0.5);
-            let heave_m = dil_m.hypot(dxl_m).max(
-                gap_bins
-                    * (normal[0] * survey.inline_bin_size)
-                        .hypot(normal[1] * survey.crossline_bin_size),
-            );
+            let heave_m = dil_m
+                .hypot(dxl_m)
+                .max(gap_bins * (normal[0] * d_il_m).hypot(normal[1] * d_xl_m));
             heaves_m.push(heave_m);
 
             // Check normal vs reverse kinematics: if fault dips toward the deeper (hanging-wall) side => normal fault!
@@ -1311,8 +1309,8 @@ pub fn intersect_fault_with_horizon(
     // Total trace length in meters
     let mut trace_length_m = 0.0f32;
     for w in trace_points.windows(2) {
-        let di = (w[1][0] - w[0][0]) * survey.inline_bin_size;
-        let dx = (w[1][1] - w[0][1]) * survey.crossline_bin_size;
+        let di = (w[1][0] - w[0][0]) * d_il_m;
+        let dx = (w[1][1] - w[0][1]) * d_xl_m;
         trace_length_m += di.hypot(dx);
     }
 

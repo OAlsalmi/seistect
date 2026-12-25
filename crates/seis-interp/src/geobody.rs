@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use seis_core::{SliceAxis, SurvInfo, VolumeBrick, VoxelRuns, ZDomain};
+use seis_core::{SliceAxis, SurvInfo, VolumeBrick, VoxelRuns};
 use serde::{Deserialize, Serialize};
 
 /// 3D connected-component voxel geobody (channel, bright spot, gas chimney, salt body)
@@ -111,14 +111,7 @@ pub fn extract_geobodies(
     }
     .max(1e-5);
 
-    let dz_m = match survey.z_domain {
-        ZDomain::DepthMeters => survey.z.step as f64,
-        ZDomain::DepthFeet => (survey.z.step as f64) * 0.3048,
-        // Nominal 2000 m/s average velocity -> 1 m per ms of two-way time
-        ZDomain::TimeMs => survey.z.step as f64,
-    };
-    let voxel_vol_m3 =
-        (survey.inline_bin_size as f64) * (survey.crossline_bin_size as f64) * dz_m;
+    let voxel_vol_m3 = survey.voxel_volume_m3();
 
     let mut visited = vec![false; total];
     let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
@@ -250,7 +243,7 @@ pub fn extract_geobodies(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seis_core::{RangeStep, ZRange};
+    use seis_core::{RangeStep, ZDomain, ZRange};
 
     #[test]
     fn geobody_extractor_isolates_two_anomalies_and_computes_grv() {

@@ -4629,6 +4629,11 @@ impl SeisWorkstation {
             provenance: &mut self.agent_provenance,
             geology_memory: &mut self.geology_memory,
             next_seq: &mut self.agent_next_seq,
+            catalog: self.op_catalog.as_ref(),
+            output_storage: seis_ops::OutputStorage::BrickedDir {
+                dir: self.project.volumes_dir(),
+                brick_dim: seis_io::DEFAULT_BRICK_DIM,
+            },
         }
     }
 

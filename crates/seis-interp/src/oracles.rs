@@ -1414,7 +1414,8 @@ pub struct FaultOracleReport {
     pub z_span_samples: f32,
     pub fault_strike_deg: f32,
     pub fault_dip_deg: f32,
-    /// `sqrt(λ3 / λ2)` from 3D physical PCA (`< 0.35` = crisp planar/curviplanar sheet; `> 0.50` = volumetric blob).
+    /// Geometry- and stride-invariant physical plane thickness-to-width ratio (`sigma_normal / sigma_width_minor`;
+    /// `< 0.35` = crisp planar/curviplanar sheet; `> 0.50` = volumetric blob).
     pub thickness_to_width_ratio: f32,
     /// Median cross-cutting angle (degrees) between fault normal and local host bedding normal.
     pub bedding_cross_angle_deg: f32,
@@ -1535,6 +1536,181 @@ fn sample_trace_linear_oracle(trc: &[f32], z: f32) -> f32 {
     trc[i0] * (1.0 - f) + trc[i1] * f
 }
 
+/// Pure-geometry 3D voxel-space PCA thickness-to-width ratio (`sqrt(lambda_min / lambda_mid)`).
+///
+/// Prefer [`fault_physical_planarity_ratio`] for geometry- and stride-invariant planarity across
+/// rectangular bins and strided reconnaissance volumes.
+pub fn fault_voxel_planarity_ratio(fault: &crate::fault::FaultSurface) -> f32 {
+    let pts: Vec<[f32; 3]> = if let Some(mesh) = fault.build_grid_mesh(6, 16) {
+        mesh.points
+    } else {
+        fault
+            .sticks
+            .iter()
+            .flat_map(|s| s.points.iter().copied())
+            .collect()
+    };
+    if pts.len() < 4 {
+        return 1.0;
+    }
+    let nf = pts.len() as f64;
+    let mut mean_vox = [0.0f64; 3];
+    for p in &pts {
+        mean_vox[0] += p[0] as f64;
+        mean_vox[1] += p[1] as f64;
+        mean_vox[2] += p[2] as f64;
+    }
+    mean_vox[0] /= nf;
+    mean_vox[1] /= nf;
+    mean_vox[2] /= nf;
+    let mut cov_vox = [[0.0f64; 3]; 3];
+    for p in &pts {
+        let q = [
+            p[0] as f64 - mean_vox[0],
+            p[1] as f64 - mean_vox[1],
+            p[2] as f64 - mean_vox[2],
+        ];
+        for r in 0..3 {
+            for c in 0..3 {
+                cov_vox[r][c] += q[r] * q[c];
+            }
+        }
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            cov_vox[r][c] /= nf.max(1.0);
+        }
+    }
+    let (evals_vox, _) = eigen_sym_3x3(cov_vox);
+    (evals_vox[2].max(0.0) / evals_vox[1].max(1e-9)).sqrt() as f32
+}
+
+/// Compute physical plane thickness-to-width ratio (`sigma_normal / sigma_width_minor`) by
+/// projecting centered physical meter offsets onto covariant normal `n_phys` vs. its orthogonal
+/// tangent plane.
+fn fault_physical_planarity_from_pts(
+    pts: &[[f32; 3]],
+    mean_vox: [f64; 3],
+    n_phys: [f64; 3],
+    d_il: f64,
+    d_xl: f64,
+    dz_m: f64,
+) -> f32 {
+    if pts.len() < 4 {
+        return 1.0;
+    }
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let normalize = |v: [f64; 3]| -> [f64; 3] {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+        [v[0] / len, v[1] / len, v[2] / len]
+    };
+    let ref_axis = if n_phys[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let t1 = normalize(cross(n_phys, ref_axis));
+    let t2 = normalize(cross(n_phys, t1));
+
+    let nf = pts.len() as f64;
+    let mut var_n = 0.0f64;
+    let mut c11 = 0.0f64;
+    let mut c22 = 0.0f64;
+    let mut c12 = 0.0f64;
+    for p in pts {
+        let q_m = [
+            (p[0] as f64 - mean_vox[0]) * d_il,
+            (p[1] as f64 - mean_vox[1]) * d_xl,
+            (p[2] as f64 - mean_vox[2]) * dz_m,
+        ];
+        let pn = q_m[0] * n_phys[0] + q_m[1] * n_phys[1] + q_m[2] * n_phys[2];
+        let p1 = q_m[0] * t1[0] + q_m[1] * t1[1] + q_m[2] * t1[2];
+        let p2 = q_m[0] * t2[0] + q_m[1] * t2[1] + q_m[2] * t2[2];
+        var_n += pn * pn;
+        c11 += p1 * p1;
+        c22 += p2 * p2;
+        c12 += p1 * p2;
+    }
+    var_n /= nf;
+    c11 /= nf;
+    c22 /= nf;
+    c12 /= nf;
+
+    let var_w = (0.5 * ((c11 + c22) - (c11 - c22).hypot(2.0 * c12))).max(1e-6);
+    (var_n.max(0.0) / var_w.max(1e-9)).sqrt() as f32
+}
+
+/// Geometry- and stride-invariant physical plane thickness-to-width ratio (`sigma_normal / sigma_width_minor`).
+/// Uses the covariant voxel-PCA normal `n_phys` (immune to anisotropic axis swap) and projects
+/// centered physical meter offsets onto `n_phys` vs. the orthogonal tangent plane.
+pub fn fault_physical_planarity_ratio(fault: &crate::fault::FaultSurface, survey: &SurvInfo) -> f32 {
+    let pts: Vec<[f32; 3]> = if let Some(mesh) = fault.build_grid_mesh(6, 16) {
+        mesh.points
+    } else {
+        fault
+            .sticks
+            .iter()
+            .flat_map(|s| s.points.iter().copied())
+            .collect()
+    };
+    if pts.len() < 4 {
+        return 1.0;
+    }
+    let d_il = survey.il_step_meters();
+    let d_xl = survey.xl_step_meters();
+    let dz_m = survey.z_step_meters_nominal();
+
+    let nf = pts.len() as f64;
+    let mut mean_vox = [0.0f64; 3];
+    for p in &pts {
+        mean_vox[0] += p[0] as f64;
+        mean_vox[1] += p[1] as f64;
+        mean_vox[2] += p[2] as f64;
+    }
+    mean_vox[0] /= nf;
+    mean_vox[1] /= nf;
+    mean_vox[2] /= nf;
+
+    let mut cov_vox = [[0.0f64; 3]; 3];
+    for p in &pts {
+        let q = [
+            p[0] as f64 - mean_vox[0],
+            p[1] as f64 - mean_vox[1],
+            p[2] as f64 - mean_vox[2],
+        ];
+        for r in 0..3 {
+            for c in 0..3 {
+                cov_vox[r][c] += q[r] * q[c];
+            }
+        }
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            cov_vox[r][c] /= nf.max(1.0);
+        }
+    }
+    let (_, evecs_vox) = eigen_sym_3x3(cov_vox);
+    let n_vox = evecs_vox[2];
+    let n_phys_raw = [n_vox[0] / d_il, n_vox[1] / d_xl, n_vox[2] / dz_m];
+    let n_len = (n_phys_raw[0] * n_phys_raw[0]
+        + n_phys_raw[1] * n_phys_raw[1]
+        + n_phys_raw[2] * n_phys_raw[2])
+        .sqrt()
+        .max(1e-12);
+    let n_phys = [
+        n_phys_raw[0] / n_len,
+        n_phys_raw[1] / n_len,
+        n_phys_raw[2] / n_len,
+    ];
+    fault_physical_planarity_from_pts(&pts, mean_vox, n_phys, d_il, d_xl, dz_m)
+}
+
 /// Run the **Fault Integrity & Fault-vs-Bedding Oracle** on an interpreted [`FaultSurface`].
 ///
 /// Rejects dipping beds, angular unconformities, and volumetric noise/salt blobs that do not
@@ -1551,13 +1727,10 @@ pub fn verify_fault_oracle(
     min_bedding_cross_angle_deg: f32,
 ) -> FaultOracleReport {
     let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
-    let d_il = (survey.inline_bin_size as f64).max(1.0);
-    let d_xl = (survey.crossline_bin_size as f64).max(1.0);
-    let (dz_m, time_caveat) = match survey.z_domain {
-        seis_core::ZDomain::DepthMeters => (survey.z.step as f64, false),
-        seis_core::ZDomain::DepthFeet => (survey.z.step as f64 * 0.3048, false),
-        seis_core::ZDomain::TimeMs => (survey.z.step as f64, true), // nominal 2000 m/s (1 ms TWT = 1 m)
-    };
+    let d_il = survey.il_step_meters();
+    let d_xl = survey.xl_step_meters();
+    let dz_m = survey.z_step_meters_nominal();
+    let time_caveat = matches!(survey.z_domain, seis_core::ZDomain::TimeMs);
 
     let pts: Vec<[f32; 3]> = if let Some(mesh) = fault.build_grid_mesh(6, 16) {
         mesh.points
@@ -1592,66 +1765,85 @@ pub fn verify_fault_oracle(
         };
     }
 
-    // 1. 3D physical PCA -> sheet planarity & plane normal
+    // 1. 3D voxel-space PCA -> isotropic grid quantization noise -> covariant physical plane normal!
+    // Running PCA in voxel coordinates prevents severe grid anisotropy (e.g. 200m x 175m x 12ms
+    // strided recon grids) from swapping the smallest eigenvector to Z and misreporting steep
+    // faults as flat bedding.
     let mut z_min = f32::INFINITY;
     let mut z_max = f32::NEG_INFINITY;
-    let mut mean = [0.0f64; 3];
+    let mut mean_vox = [0.0f64; 3];
     for p in &pts {
         z_min = z_min.min(p[2]);
         z_max = z_max.max(p[2]);
-        mean[0] += p[0] as f64 * d_il;
-        mean[1] += p[1] as f64 * d_xl;
-        mean[2] += p[2] as f64 * dz_m;
+        mean_vox[0] += p[0] as f64;
+        mean_vox[1] += p[1] as f64;
+        mean_vox[2] += p[2] as f64;
     }
     let nf = pts.len() as f64;
-    mean[0] /= nf;
-    mean[1] /= nf;
-    mean[2] /= nf;
+    mean_vox[0] /= nf;
+    mean_vox[1] /= nf;
+    mean_vox[2] /= nf;
 
-    let mut cov = [[0.0f64; 3]; 3];
+    let mut cov_vox = [[0.0f64; 3]; 3];
     for p in &pts {
         let q = [
-            p[0] as f64 * d_il - mean[0],
-            p[1] as f64 * d_xl - mean[1],
-            p[2] as f64 * dz_m - mean[2],
+            p[0] as f64 - mean_vox[0],
+            p[1] as f64 - mean_vox[1],
+            p[2] as f64 - mean_vox[2],
         ];
         for r in 0..3 {
             for c in 0..3 {
-                cov[r][c] += q[r] * q[c];
+                cov_vox[r][c] += q[r] * q[c];
             }
         }
     }
     for r in 0..3 {
         for c in 0..3 {
-            cov[r][c] /= nf.max(1.0);
+            cov_vox[r][c] /= nf.max(1.0);
         }
     }
 
-    let (evals, evecs) = eigen_sym_3x3(cov);
-    let l2 = evals[1].max(1e-9);
-    let l3 = evals[2].max(0.0);
-    let thickness_to_width_ratio = (l3 / l2).sqrt() as f32;
+    let (_, evecs_vox) = eigen_sym_3x3(cov_vox);
 
-    // Smallest eigenvector is the physical normal to the fault plane
-    let mut n_fault = evecs[2];
-    let n_len = (n_fault[0] * n_fault[0] + n_fault[1] * n_fault[1] + n_fault[2] * n_fault[2])
+    // Smallest eigenvector is the voxel-space plane normal (covector); transform covariantly
+    // into physical meters via inverse spacing `[1/d_il, 1/d_xl, 1/dz_m]`.
+    let n_vox = evecs_vox[2];
+    let n_phys_raw = [n_vox[0] / d_il, n_vox[1] / d_xl, n_vox[2] / dz_m];
+    let n_len = (n_phys_raw[0] * n_phys_raw[0]
+        + n_phys_raw[1] * n_phys_raw[1]
+        + n_phys_raw[2] * n_phys_raw[2])
         .sqrt()
         .max(1e-12);
-    n_fault = [n_fault[0] / n_len, n_fault[1] / n_len, n_fault[2] / n_len];
+    let n_fault = [
+        n_phys_raw[0] / n_len,
+        n_phys_raw[1] / n_len,
+        n_phys_raw[2] / n_len,
+    ];
+    let thickness_to_width_ratio =
+        fault_physical_planarity_from_pts(&pts, mean_vox, n_fault, d_il, d_xl, dz_m);
     let fault_dip_deg = n_fault[2].abs().clamp(0.0, 1.0).acos().to_degrees() as f32;
 
-    // Horizontal normal & strike direction in grid space
-    let h_len = n_fault[0].hypot(n_fault[1]);
-    let (nh_il, nh_xl, sh_il, sh_xl) = if h_len > 1e-5 {
-        let ni = (n_fault[0] / h_len) as f32;
-        let nx = (n_fault[1] / h_len) as f32;
+    // Horizontal normal & strike step directions in GRID INDEX SPACE (from `n_vox[0..2]`) so
+    // stepping ±2..3 traces along `nh` moves perpendicular to the fault trace in grid indices
+    // and stepping along `sh` stays parallel to the fault trace on the same fault block.
+    let h_vox_len = n_vox[0].hypot(n_vox[1]);
+    let (nh_il, nh_xl, sh_il, sh_xl) = if h_vox_len > 1e-5 {
+        let ni = (n_vox[0] / h_vox_len) as f32;
+        let nx = (n_vox[1] / h_vox_len) as f32;
         (ni, nx, -nx, ni)
     } else {
         (1.0f32, 0.0f32, 0.0f32, 1.0f32)
     };
-    let fault_strike_deg = ((sh_xl as f64).atan2(sh_il as f64).to_degrees()
-        + survey.azimuth_deg as f64)
-        .rem_euclid(180.0) as f32;
+
+    // Physical strike azimuth uses the physical horizontal strike vector `(-n_fault[1], n_fault[0])`.
+    let h_phys_len = n_fault[0].hypot(n_fault[1]);
+    let fault_strike_deg = if h_phys_len > 1e-5 {
+        let sp_il = -n_fault[1] / h_phys_len;
+        let sp_xl = n_fault[0] / h_phys_len;
+        (sp_xl.atan2(sp_il).to_degrees() + survey.azimuth_deg as f64).rem_euclid(180.0) as f32
+    } else {
+        (90.0 + survey.azimuth_deg as f64).rem_euclid(180.0) as f32
+    };
 
     // 2. Sample flanking host bedding dips & dip-compensated cross-fault seismic break
     let stride = (pts.len() / 48).max(1);
@@ -1915,7 +2107,7 @@ pub fn verify_fault_oracle(
     }
     if time_caveat {
         diagnostics.push(
-            "TimeMs domain without velocity model: apparent dip uses nominal 2000 m/s (1 ms = 1 m)."
+            "TimeMs domain without velocity model: apparent dip uses nominal 3000 m/s (1.5 m/ms)."
                 .into(),
         );
     }
@@ -1973,6 +2165,502 @@ pub struct CrossFaultHorizonCorrelation {
     pub mean_heave_m: f32,
     pub cross_block_waveform_corr: f32,
     pub consistent: bool,
+}
+
+/// Quantitative oracle report verifying whether a candidate unconformity surface truly
+/// separates discordant dipping stratigraphic packages (rather than a conformable reflector
+/// or noise bump).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnconformityOracleReport {
+    pub horizon_name: String,
+    pub coverage_pct: f32,
+    pub median_discordance_deg: f32,
+    pub p75_discordance_deg: f32,
+    pub median_above_dip_deg: f32,
+    pub median_below_dip_deg: f32,
+    pub median_ul_score: f32,
+    #[serde(default)]
+    pub p75_ul_score: f32,
+    pub discordant_cell_pct: f32,
+    pub suggested_kind: String,
+    pub quality_score: f32,
+    pub passed: bool,
+    pub rejection_reasons: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Verify a candidate unconformity surface using strictly one-sided above vs. below physical
+/// bedding normals (plus optional Wu & Hale 2015 `unconformity_likelihood` cube).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_unconformity_oracle(
+    horizon: &Horizon3D,
+    seismic: &VolumeBrick,
+    dip_il: Option<&VolumeBrick>,
+    dip_xl: Option<&VolumeBrick>,
+    unconformity_likelihood: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    min_discordance_deg: f32,
+) -> UnconformityOracleReport {
+    let (n_il, n_xl, n_z) = (seismic.layout.n_il, seismic.layout.n_xl, seismic.layout.n_z);
+    let total_cells = (horizon.n_il * horizon.n_xl).max(1);
+    let coverage_pct = 100.0 * (horizon.pick_count() as f32) / (total_cells as f32);
+
+    if n_il < 5 || n_xl < 5 || n_z < 16 || horizon.pick_count() < 8 {
+        return UnconformityOracleReport {
+            horizon_name: horizon.name.clone(),
+            coverage_pct,
+            median_discordance_deg: 0.0,
+            p75_discordance_deg: 0.0,
+            median_above_dip_deg: 0.0,
+            median_below_dip_deg: 0.0,
+            median_ul_score: 0.0,
+            p75_ul_score: 0.0,
+            discordant_cell_pct: 0.0,
+            suggested_kind: "Conformable".into(),
+            quality_score: 0.0,
+            passed: false,
+            rejection_reasons: vec!["Insufficient volume size or unconformity pick coverage.".into()],
+            diagnostics: vec!["Insufficient data for unconformity oracle.".into()],
+        };
+    }
+
+    let d_il = survey.il_step_meters();
+    let d_xl = survey.xl_step_meters();
+    let dz_m = survey.z_step_meters_nominal();
+    let s_il = dz_m / d_il;
+    let s_xl = dz_m / d_xl;
+
+    let step_il = (n_il / 24).max(1);
+    let step_xl = (n_xl / 24).max(1);
+    let mut discs = Vec::new();
+    let mut above_dips = Vec::new();
+    let mut below_dips = Vec::new();
+    let mut ul_scores = Vec::new();
+    let mut discordant_hits = 0usize;
+
+    for il in (2..n_il.saturating_sub(2)).step_by(step_il) {
+        for xl in (2..n_xl.saturating_sub(2)).step_by(step_xl) {
+            let Some(hz) = horizon.get(il, xl) else {
+                continue;
+            };
+            if !hz.is_finite() {
+                continue;
+            }
+            let zi = (hz.round() as usize).clamp(6, n_z.saturating_sub(7));
+            let (mut ai_s, mut ax_s, mut ca) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut bi_s, mut bx_s, mut cb) = (0.0f64, 0.0f64, 0.0f64);
+            for off in 2usize..=5 {
+                let za = zi - off;
+                let zb = zi + off;
+                let (pai, pax) = if let (Some(di), Some(dx)) = (dip_il, dip_xl) {
+                    (di.get(il, xl, za), dx.get(il, xl, za))
+                } else {
+                    local_seismic_bedding_dip(seismic, il, xl, za)
+                };
+                if pai.is_finite() && pax.is_finite() {
+                    ai_s += pai as f64;
+                    ax_s += pax as f64;
+                    ca += 1.0;
+                }
+                let (pbi, pbx) = if let (Some(di), Some(dx)) = (dip_il, dip_xl) {
+                    (di.get(il, xl, zb), dx.get(il, xl, zb))
+                } else {
+                    local_seismic_bedding_dip(seismic, il, xl, zb)
+                };
+                if pbi.is_finite() && pbx.is_finite() {
+                    bi_s += pbi as f64;
+                    bx_s += pbx as f64;
+                    cb += 1.0;
+                }
+            }
+            if ca < 1.0 || cb < 1.0 {
+                continue;
+            }
+            let (pai, pax) = (ai_s / ca, ax_s / ca);
+            let (pbi, pbx) = (bi_s / cb, bx_s / cb);
+
+            let na_x = pai * s_il;
+            let na_y = pax * s_xl;
+            let na_l = (na_x * na_x + na_y * na_y + 1.0).sqrt();
+            let na = [na_x / na_l, na_y / na_l, -1.0 / na_l];
+            let dip_a_deg = (1.0 / na_l).clamp(0.0, 1.0).acos().to_degrees() as f32;
+
+            let nb_x = pbi * s_il;
+            let nb_y = pbx * s_xl;
+            let nb_l = (nb_x * nb_x + nb_y * nb_y + 1.0).sqrt();
+            let nb = [nb_x / nb_l, nb_y / nb_l, -1.0 / nb_l];
+            let dip_b_deg = (1.0 / nb_l).clamp(0.0, 1.0).acos().to_degrees() as f32;
+
+            let dot = (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2])
+                .abs()
+                .clamp(0.0, 1.0);
+            let disc_deg = dot.acos().to_degrees() as f32;
+            discs.push(disc_deg);
+            above_dips.push(dip_a_deg);
+            below_dips.push(dip_b_deg);
+            if disc_deg >= min_discordance_deg * 0.70 {
+                discordant_hits += 1;
+            }
+
+            if let Some(ul) = unconformity_likelihood {
+                let mut best_u = 0.0f32;
+                for dz in -1isize..=1 {
+                    let qz = (zi as isize + dz).clamp(0, n_z as isize - 1) as usize;
+                    let v = ul.get(il, xl, qz);
+                    if v.is_finite() && v > best_u {
+                        best_u = v;
+                    }
+                }
+                ul_scores.push(best_u);
+            }
+        }
+    }
+
+    if discs.len() < 4 {
+        return UnconformityOracleReport {
+            horizon_name: horizon.name.clone(),
+            coverage_pct,
+            median_discordance_deg: 0.0,
+            p75_discordance_deg: 0.0,
+            median_above_dip_deg: 0.0,
+            median_below_dip_deg: 0.0,
+            median_ul_score: 0.0,
+            p75_ul_score: 0.0,
+            discordant_cell_pct: 0.0,
+            suggested_kind: "Conformable".into(),
+            quality_score: 0.0,
+            passed: false,
+            rejection_reasons: vec!["Insufficient interior picked cells for unconformity audit.".into()],
+            diagnostics: vec!["Too few interior cells.".into()],
+        };
+    }
+
+    discs.sort_by(|a, b| a.total_cmp(b));
+    above_dips.sort_by(|a, b| a.total_cmp(b));
+    below_dips.sort_by(|a, b| a.total_cmp(b));
+    ul_scores.sort_by(|a, b| a.total_cmp(b));
+
+    let median_discordance_deg = discs[discs.len() / 2];
+    let p75_discordance_deg = discs[(discs.len() * 3 / 4).min(discs.len() - 1)];
+    let median_above_dip_deg = above_dips[above_dips.len() / 2];
+    let median_below_dip_deg = below_dips[below_dips.len() / 2];
+    let p75_above_dip_deg = above_dips[(above_dips.len() * 3 / 4).min(above_dips.len() - 1)];
+    let p75_below_dip_deg = below_dips[(below_dips.len() * 3 / 4).min(below_dips.len() - 1)];
+    let median_ul_score = if ul_scores.is_empty() {
+        0.0
+    } else {
+        ul_scores[ul_scores.len() / 2]
+    };
+    let p75_ul_score = if ul_scores.is_empty() {
+        0.0
+    } else {
+        ul_scores[(ul_scores.len() * 3 / 4).min(ul_scores.len() - 1)]
+    };
+    let discordant_cell_pct = 100.0 * (discordant_hits as f32) / (discs.len() as f32);
+
+    let mut rejection_reasons = Vec::new();
+    let min_disc = min_discordance_deg.clamp(2.5, 45.0);
+    if coverage_pct < 10.0 {
+        rejection_reasons.push(format!(
+            "Coverage {:.1}% < 10.0% minimum for a regional unconformity surface.",
+            coverage_pct
+        ));
+    }
+    let ul_supports = unconformity_likelihood.is_some() && median_ul_score >= 0.28;
+    let global_passes =
+        (median_discordance_deg >= min_disc && discordant_cell_pct >= 40.0) || ul_supports;
+    let localized_passes = p75_discordance_deg >= min_disc * 1.15
+        && discordant_cell_pct >= 22.0
+        && (unconformity_likelihood.is_none() || p75_ul_score >= 0.24);
+    if !global_passes && !localized_passes {
+        if median_discordance_deg < min_disc && p75_discordance_deg < min_disc * 1.15 {
+            rejection_reasons.push(format!(
+                "Above-vs-below dip discordance too low (med {:.1}° < {:.1}°, p75 {:.1}° < {:.1}°; resembles a conformable reflector).",
+                median_discordance_deg,
+                min_disc,
+                p75_discordance_deg,
+                min_disc * 1.15
+            ));
+        }
+        if discordant_cell_pct < 22.0
+            || (median_discordance_deg >= min_disc && discordant_cell_pct < 40.0)
+        {
+            rejection_reasons.push(format!(
+                "Only {:.0}% of sampled cells exhibit angular discordance (need >= 40% globally or >= 22% with p75 >= {:.1}°).",
+                discordant_cell_pct,
+                min_disc * 1.15
+            ));
+        }
+        if unconformity_likelihood.is_some()
+            && median_ul_score < 0.28
+            && p75_ul_score < 0.24
+            && rejection_reasons.is_empty()
+        {
+            rejection_reasons.push(format!(
+                "Unconformity likelihood too weak (med {:.2}, p75 {:.2} < 0.24).",
+                median_ul_score, p75_ul_score
+            ));
+        }
+        if rejection_reasons.is_empty() {
+            rejection_reasons.push(format!(
+                "Failed global (med {:.1}°, {:.0}% cells) and localized (p75 {:.1}°, p75 UL {:.2}) unconformity criteria.",
+                median_discordance_deg, discordant_cell_pct, p75_discordance_deg, p75_ul_score
+            ));
+        }
+    }
+
+    let passed = rejection_reasons.is_empty();
+    let suggested_kind = if !passed {
+        "Conformable".to_string()
+    } else if median_below_dip_deg >= median_above_dip_deg + 1.2
+        || (!global_passes && p75_below_dip_deg >= p75_above_dip_deg + 1.2)
+    {
+        "ErosionalUnconformity".to_string()
+    } else if median_above_dip_deg >= median_below_dip_deg + 1.2
+        || (!global_passes && p75_above_dip_deg >= p75_below_dip_deg + 1.2)
+    {
+        "OnlapBase".to_string()
+    } else {
+        "ErosionalUnconformity".to_string()
+    };
+
+    let eff_disc = if global_passes {
+        median_discordance_deg
+    } else {
+        median_discordance_deg.max(p75_discordance_deg * 0.78)
+    };
+    let eff_ul = if global_passes {
+        median_ul_score
+    } else {
+        median_ul_score.max(p75_ul_score * 0.85)
+    };
+    let disc_sc = (eff_disc / (min_disc * 2.5)).clamp(0.0, 1.0);
+    let cov_sc = (coverage_pct / 75.0).clamp(0.0, 1.0);
+    let frac_sc = (discordant_cell_pct / 85.0).clamp(0.0, 1.0);
+    let ul_sc = if unconformity_likelihood.is_some() {
+        eff_ul.clamp(0.0, 1.0)
+    } else {
+        disc_sc
+    };
+    let quality_score = (0.35 * disc_sc + 0.25 * frac_sc + 0.25 * ul_sc + 0.15 * cov_sc)
+        .clamp(0.0, 1.0);
+
+    let mut diagnostics = Vec::new();
+    if passed {
+        let mode_note = if global_passes {
+            "regional"
+        } else {
+            "localized angular truncation"
+        };
+        diagnostics.push(format!(
+            "Verified {} ({mode_note}: med {:.1}°, p75 {:.1}°, above dip {:.1}° vs below dip {:.1}°, {:.0}% discordant cells, UL med={:.2}/p75={:.2}, cov={:.1}%).",
+            suggested_kind,
+            median_discordance_deg,
+            p75_discordance_deg,
+            median_above_dip_deg,
+            median_below_dip_deg,
+            discordant_cell_pct,
+            median_ul_score,
+            p75_ul_score,
+            coverage_pct
+        ));
+    } else {
+        diagnostics.extend(rejection_reasons.iter().cloned());
+    }
+
+    UnconformityOracleReport {
+        horizon_name: horizon.name.clone(),
+        coverage_pct,
+        median_discordance_deg,
+        p75_discordance_deg,
+        median_above_dip_deg,
+        median_below_dip_deg,
+        median_ul_score,
+        p75_ul_score,
+        discordant_cell_pct,
+        suggested_kind,
+        quality_score,
+        passed,
+        rejection_reasons,
+        diagnostics,
+    }
+}
+
+/// Quantitative oracle report certifying whether a detected channel system & closed bank
+/// polygon exhibit genuine bank-to-overbank attribute contrast, realistic geomorphology, and
+/// freedom from inline/crossline acquisition footprint striping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelOracleReport {
+    pub channel_name: String,
+    pub inside_mean_energy: f32,
+    pub overbank_mean_energy: f32,
+    pub bank_contrast_ratio: f32,
+    pub aspect_ratio: f32,
+    pub sinuosity: f32,
+    pub azimuth_deg: f32,
+    pub footprint_suspect: bool,
+    pub closed_margin_vertices: usize,
+    pub quality_score: f32,
+    pub passed: bool,
+    pub rejection_reasons: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
+/// Verify an extracted channel geobody + closed bank margin polygon on the flattened (or native)
+/// attribute cube (`energy_vol`, e.g. Sweetness / RMS Envelope / Vesselness).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_channel_oracle(
+    channel_name: &str,
+    geobody: &crate::geobody::Geobody3D,
+    margin_polygon: &crate::polygon::Polygon3D,
+    energy_vol: &VolumeBrick,
+    aspect_ratio: f32,
+    sinuosity: f32,
+    azimuth_deg: f32,
+) -> ChannelOracleReport {
+    let (n_il, n_xl, n_z) = (
+        energy_vol.layout.n_il,
+        energy_vol.layout.n_xl,
+        energy_vol.layout.n_z,
+    );
+    if geobody.voxels.is_empty() || n_il < 4 || n_xl < 4 || n_z < 2 {
+        return ChannelOracleReport {
+            channel_name: channel_name.to_string(),
+            inside_mean_energy: 0.0,
+            overbank_mean_energy: 0.0,
+            bank_contrast_ratio: 1.0,
+            aspect_ratio,
+            sinuosity,
+            azimuth_deg,
+            footprint_suspect: false,
+            closed_margin_vertices: margin_polygon.vertices.len(),
+            quality_score: 0.0,
+            passed: false,
+            rejection_reasons: vec!["Empty channel geobody or volume.".into()],
+            diagnostics: vec!["Insufficient channel voxels.".into()],
+        };
+    }
+
+    // Build 2D footprint map `(il, xl) -> mean_z` for interior vs overbank halo comparison
+    let mut inside_cells: std::collections::HashMap<(usize, usize), (f32, usize)> =
+        std::collections::HashMap::new();
+    let mut in_sum = 0.0f64;
+    let mut in_cnt = 0usize;
+    for [vi, vx, vz] in &geobody.voxels {
+        let (il, xl, z) = (vi as usize, vx as usize, vz as usize);
+        if il < n_il && xl < n_xl && z < n_z {
+            let v = energy_vol.get(il, xl, z);
+            if v.is_finite() {
+                in_sum += v.abs() as f64;
+                in_cnt += 1;
+            }
+            let e = inside_cells.entry((il, xl)).or_insert((0.0, 0));
+            e.0 += z as f32;
+            e.1 += 1;
+        }
+    }
+
+    // Sample overbank halo 2..=4 traces outside channel banks at the exact same stratal Z!
+    let mut halo_seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut out_sum = 0.0f64;
+    let mut out_cnt = 0usize;
+    for (&(il, xl), &(z_sum, z_c)) in &inside_cells {
+        let zm = ((z_sum / z_c.max(1) as f32).round() as usize).min(n_z - 1);
+        for di in -4isize..=4 {
+            for dx in -4isize..=4 {
+                let d2 = di * di + dx * dx;
+                if !(4..=16).contains(&d2) {
+                    continue;
+                }
+                let ni = il as isize + di;
+                let nx = xl as isize + dx;
+                if ni < 0 || nx < 0 || (ni as usize) >= n_il || (nx as usize) >= n_xl {
+                    continue;
+                }
+                let key = (ni as usize, nx as usize);
+                if inside_cells.contains_key(&key) || !halo_seen.insert(key) {
+                    continue;
+                }
+                let v = energy_vol.get(key.0, key.1, zm);
+                if v.is_finite() {
+                    out_sum += v.abs() as f64;
+                    out_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let inside_mean = (in_sum / in_cnt.max(1) as f64) as f32;
+    let overbank_mean = (out_sum / out_cnt.max(1) as f64) as f32;
+    let contrast = if overbank_mean > 1e-6 {
+        inside_mean / overbank_mean
+    } else if inside_mean > 1e-6 {
+        2.5
+    } else {
+        1.0
+    };
+
+    // Footprint suspect: dead-straight (sinuosity < 1.03) locked strictly to 0° or 90° (±3.5°)
+    let az_mod = azimuth_deg.rem_euclid(180.0);
+    let near_axis = az_mod <= 3.5 || (180.0 - az_mod) <= 3.5 || (az_mod - 90.0).abs() <= 3.5;
+    let footprint_suspect = near_axis && sinuosity < 1.03;
+
+    let mut rejection_reasons = Vec::new();
+    if contrast < 1.18 {
+        rejection_reasons.push(format!(
+            "Weak bank-to-overbank contrast ({contrast:.2}x < 1.18x); resembles flat sheet noise."
+        ));
+    }
+    if aspect_ratio < 1.8 {
+        rejection_reasons.push(format!(
+            "Low planform elongation (aspect {aspect_ratio:.2}:1 < 1.8:1); resembles circular mound/blob."
+        ));
+    }
+    if !margin_polygon.closed || margin_polygon.vertices.len() < 4 {
+        rejection_reasons.push("Closed channel bank margin polygon has < 4 vertices.".into());
+    }
+    if footprint_suspect {
+        rejection_reasons.push(format!(
+            "Straight axis-aligned trend (az={az_mod:.1}°, sinuosity={sinuosity:.2}); suspected acquisition footprint."
+        ));
+    }
+
+    let passed = rejection_reasons.is_empty();
+    let c_sc = ((contrast - 1.0) / 1.5).clamp(0.0, 1.0);
+    let a_sc = ((aspect_ratio - 1.5) / 4.0).clamp(0.0, 1.0);
+    let s_sc = ((sinuosity - 1.0) / 0.5).clamp(0.0, 1.0);
+    let fp_pen = if footprint_suspect { 0.35 } else { 0.0 };
+    let quality_score = (0.45 * c_sc + 0.35 * a_sc + 0.20 * s_sc - fp_pen).clamp(0.0, 1.0);
+
+    let diagnostics = if passed {
+        vec![format!(
+            "Verified channel '{}' (bank contrast {:.2}x, aspect {:.1}:1, sinuosity {:.2}, az {:.0}°, {} margin vertices).",
+            channel_name,
+            contrast,
+            aspect_ratio,
+            sinuosity,
+            az_mod,
+            margin_polygon.vertices.len()
+        )]
+    } else {
+        rejection_reasons.clone()
+    };
+
+    ChannelOracleReport {
+        channel_name: channel_name.to_string(),
+        inside_mean_energy: inside_mean,
+        overbank_mean_energy: overbank_mean,
+        bank_contrast_ratio: contrast,
+        aspect_ratio,
+        sinuosity,
+        azimuth_deg: az_mod,
+        footprint_suspect,
+        closed_margin_vertices: margin_polygon.vertices.len(),
+        quality_score,
+        passed,
+        rejection_reasons,
+        diagnostics,
+    }
 }
 
 /// Global Structural & Stratigraphic Framework Oracle report cross-validating all faults,
@@ -2332,5 +3020,340 @@ mod tests {
         drop(res);
         let _ = std::fs::remove_file(&flat_path);
         let _ = std::fs::remove_file(&rgt_path);
+    }
+
+    #[test]
+    fn fault_oracle_covariant_pca_handles_heavily_anisotropic_strided_grid() {
+        // Heavily anisotropic Poseidon-like recon grid: d_il=200m, d_xl=175m, dz=12ms (16.7:1 aspect!)
+        let (n_il, n_xl, n_z) = (32, 32, 64);
+        let survey = SurvInfo {
+            name: "AnisoReconTest".into(),
+            inline: RangeStep::new(100, 100 + (n_il as i32 - 1) * 8, 8),
+            crossline: RangeStep::new(200, 200 + (n_xl as i32 - 1) * 7, 7),
+            z: ZRange::new(0.0, 12.0, n_z),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 200.0,
+            crossline_bin_size: 175.0,
+            azimuth_deg: 0.0,
+        };
+
+        // 1. Steep 65° fault striking along IL, dipping in +XL over z_span = 14 samples (z = 22..36).
+        // Physical dip = 65° -> d_xl_per_z = (dz_m / tan(65°)) / d_xl.
+        let d_xl_m = survey.xl_step_meters() as f32;
+        let dz_m = survey.z_step_meters_nominal() as f32;
+        let dip_65_slope_xl_per_z = (dz_m / 65.0f32.to_radians().tan()) / d_xl_m;
+        let xl_fault_at = |z: f32| -> f32 { 15.0 + dip_65_slope_xl_per_z * (z - 22.0) };
+
+        let mut seis = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let throw_samples = 6.0f32;
+        let ricker = |dz: f32| -> f32 {
+            let u = dz / 2.0;
+            (1.0 - 2.0 * u * u) * (-(u * u)).exp()
+        };
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                for z in 0..n_z {
+                    let zf = z as f32;
+                    let shift = if (xl as f32) > xl_fault_at(zf) {
+                        throw_samples
+                    } else {
+                        0.0
+                    };
+                    let mut val = 0.0f32;
+                    for &zb in &[18.0f32, 28.0, 38.0, 48.0] {
+                        val += ricker(zf - (zb + shift));
+                    }
+                    seis.set(il, xl, z, val);
+                    dip_il.set(il, xl, z, 0.0);
+                    dip_xl.set(il, xl, z, 0.0);
+                }
+            }
+        }
+
+        // Build steep 65° fault surface with realistic ±0.35-cell lateral recon jitter across sticks!
+        // (Old physical-space PCA swapped the smallest eigenvector to Z here and reported dip ~ 5°!)
+        let mut steep_fault = crate::fault::FaultSurface::new("Steep65Fault", [1.0, 0.2, 0.2, 1.0]);
+        for (si, &il) in [6.0f32, 11.0, 16.0, 21.0, 26.0].iter().enumerate() {
+            let jitter = if si % 2 == 0 { 0.35 } else { -0.35 };
+            steep_fault.sticks.push(crate::fault::FaultStick {
+                points: vec![
+                    [il, xl_fault_at(22.0) + jitter, 22.0],
+                    [il, xl_fault_at(29.0) - jitter * 0.3, 29.0],
+                    [il, xl_fault_at(36.0) + jitter, 36.0],
+                ],
+            });
+        }
+        let steep_rep = verify_fault_oracle(
+            &steep_fault,
+            &seis,
+            Some(&dip_il),
+            Some(&dip_xl),
+            &survey,
+            &[],
+            28.0,
+            24.0,
+        );
+        assert!(
+            steep_rep.passed,
+            "65° fault on anisotropic 200x175x12 grid MUST pass fault oracle: {:?}",
+            steep_rep
+        );
+        assert!(
+            (steep_rep.fault_dip_deg - 65.0).abs() < 8.0,
+            "expected fault_dip_deg ≈ 65° (NOT ~5° axis-swap!), got {:.1}°",
+            steep_rep.fault_dip_deg
+        );
+
+        // 2. 10° dipping reflector on the EXACT SAME heavily anisotropic grid MUST STILL be rejected!
+        // Physical dip = 10° -> dz_per_xl = tan(10°) * d_xl / dz_m.
+        let dz_per_xl_10 = 10.0f32.to_radians().tan() * d_xl_m / dz_m;
+        let mut seis_bed = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_xl_bed = VolumeBrick::zeros(n_il, n_xl, n_z);
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                for z in 0..n_z {
+                    let zf = z as f32;
+                    let mut val = 0.0f32;
+                    for &z0 in &[16.0f32, 30.0, 44.0] {
+                        let zb = z0 + dz_per_xl_10 * (xl as f32 - 16.0);
+                        val += ricker(zf - zb);
+                    }
+                    seis_bed.set(il, xl, z, val);
+                    dip_xl_bed.set(il, xl, z, dz_per_xl_10);
+                }
+            }
+        }
+        let mut bed_fault = crate::fault::FaultSurface::new("DippingBed10", [1.0, 0.5, 0.0, 1.0]);
+        for &il in &[6.0f32, 14.0, 22.0, 28.0] {
+            bed_fault.sticks.push(crate::fault::FaultStick {
+                points: vec![
+                    [il, 11.0, 30.0 + dz_per_xl_10 * (11.0 - 16.0)],
+                    [il, 16.0, 30.0],
+                    [il, 21.0, 30.0 + dz_per_xl_10 * (21.0 - 16.0)],
+                ],
+            });
+        }
+        let bed_rep = verify_fault_oracle(
+            &bed_fault,
+            &seis_bed,
+            Some(&dip_il),
+            Some(&dip_xl_bed),
+            &survey,
+            &[],
+            28.0,
+            24.0,
+        );
+        assert!(
+            !bed_rep.passed,
+            "10° dipping reflector on anisotropic grid MUST be rejected: {:?}",
+            bed_rep
+        );
+        assert!(
+            (bed_rep.fault_dip_deg - 10.0).abs() < 2.0,
+            "expected dipping reflector dip ≈ 10°, got {:.1}°",
+            bed_rep.fault_dip_deg
+        );
+    }
+
+    #[test]
+    fn unconformity_oracle_accepts_localized_25pct_angular_truncation_in_time_ms() {
+        let (n_il, n_xl, n_z) = (28, 28, 80);
+        let survey = SurvInfo {
+            name: "LocalizedUnconfTest".into(),
+            inline: RangeStep::new(100, 100 + n_il as i32 - 1, 1),
+            crossline: RangeStep::new(200, 200 + n_xl as i32 - 1, 1),
+            z: ZRange::new(0.0, 4.0, n_z),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut seis = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_il = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut dip_xl = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut ul = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let mut unconf = Horizon3D::new("LocalizedUnconf", n_il, n_xl, [1.0, 0.7, 0.2, 1.0]);
+        let mut flat_h = Horizon3D::new("ConformableFlat", n_il, n_xl, [0.2, 0.8, 0.5, 1.0]);
+
+        let z_u = 36usize;
+        // Localized tilted anticline/fault-block covering ~27% of interior traces (xl in 19..26)
+        // With TimeMs 1.5 m/ms scaling (dz_m = 6.0 m, d_xl = 25.0 m):
+        // p_xl = 0.65 -> physical dip = atan(0.65 * 6 / 25) = 8.87 deg (vs 5.94 deg with old 1.0 scaling!)
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                unconf.set(il, xl, z_u as f32);
+                flat_h.set(il, xl, 16.0);
+                let in_anticline = (19..=25).contains(&xl);
+                for z in 0..n_z {
+                    seis.set(il, xl, z, (z as f32 * 0.6).sin());
+                    dip_il.set(il, xl, z, 0.0);
+                    if z > z_u && in_anticline {
+                        dip_xl.set(il, xl, z, 0.65);
+                    } else {
+                        dip_xl.set(il, xl, z, 0.0);
+                    }
+                    if in_anticline && z.abs_diff(z_u) <= 1 {
+                        ul.set(il, xl, z, 0.42);
+                    } else {
+                        ul.set(il, xl, z, 0.04);
+                    }
+                }
+            }
+        }
+
+        let rep = verify_unconformity_oracle(
+            &unconf,
+            &seis,
+            Some(&dip_il),
+            Some(&dip_xl),
+            Some(&ul),
+            &survey,
+            6.5,
+        );
+        assert!(
+            rep.passed,
+            "localized ~27% angular truncation should pass unconformity oracle: {:?}",
+            rep
+        );
+        assert!(
+            rep.median_discordance_deg < 2.0,
+            "median should reflect correlative conformity elsewhere, got {:.2}°",
+            rep.median_discordance_deg
+        );
+        assert!(
+            rep.p75_discordance_deg > 8.0,
+            "p75 discordance should reflect TimeMs 1.5x scaling (~8.9°), got {:.2}°",
+            rep.p75_discordance_deg
+        );
+        assert!(
+            rep.p75_ul_score >= 0.24 && rep.discordant_cell_pct >= 22.0,
+            "expected localized UL & discordant cell support: {:?}",
+            rep
+        );
+        assert_eq!(rep.suggested_kind, "ErosionalUnconformity");
+
+        // Negative control: flat conformable horizon MUST still fail!
+        let flat_rep = verify_unconformity_oracle(
+            &flat_h,
+            &seis,
+            Some(&dip_il),
+            Some(&dip_xl),
+            Some(&ul),
+            &survey,
+            6.5,
+        );
+        assert!(
+            !flat_rep.passed,
+            "flat conformable horizon MUST fail unconformity oracle: {:?}",
+            flat_rep
+        );
+    }
+
+    #[test]
+    fn fault_physical_planarity_is_invariant_across_anisotropic_strides_and_rectangular_bins() {
+        let full_survey = SurvInfo {
+            name: "RectMarineFull".into(),
+            inline: RangeStep::new(1000, 1511, 1),
+            crossline: RangeStep::new(2000, 2511, 1),
+            z: ZRange::new(0.0, 4.0, 600),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 12.50,    // xl_step_meters = 12.50 m
+            crossline_bin_size: 18.75, // il_step_meters = 18.75 m
+            azimuth_deg: 25.0,
+        };
+        let d_il = full_survey.il_step_meters() as f32;
+        let d_xl = full_survey.xl_step_meters() as f32;
+        let dz_m = full_survey.z_step_meters_nominal() as f32;
+
+        // Build a physically defined dipping fault plane (dip ~60°, oblique strike) with a subtle
+        // physical listric curvature (non-zero planarity ~0.04) defined purely in physical meters.
+        let make_fault_on = |strides: [usize; 3]| -> (crate::fault::FaultSurface, SurvInfo) {
+            let s = full_survey.strided(strides);
+            let s_il = strides[0] as f32;
+            let s_xl = strides[1] as f32;
+            let s_z = strides[2] as f32;
+            let mut flt = crate::fault::FaultSurface::new("PlanarOblique", [1.0, 0.2, 0.2, 1.0]);
+            for si in 0..6 {
+                let u_m = 600.0 + si as f32 * 480.0; // strike span ~2400 m
+                let mut pts = Vec::new();
+                for zk in 0..5 {
+                    let z_m = 480.0 + zk as f32 * 240.0; // vertical span 960 m
+                    let v_norm_m = 1400.0 + (z_m - 480.0) / 60.0f32.to_radians().tan();
+                    // Rotate oblique strike 30 deg in physical meters
+                    let cos30 = 30.0f32.to_radians().cos();
+                    let sin30 = 30.0f32.to_radians().sin();
+                    let x_il_m = u_m * cos30 - v_norm_m * sin30;
+                    let x_xl_m = u_m * sin30 + v_norm_m * cos30;
+                    let il_full = x_il_m / d_il;
+                    let xl_full = x_xl_m / d_xl;
+                    let z_full = z_m / dz_m;
+                    pts.push([il_full / s_il, xl_full / s_xl, z_full / s_z]);
+                }
+                flt.sticks.push(crate::fault::FaultStick { points: pts });
+            }
+            (flt, s)
+        };
+
+        let (flt_full, s_full) = make_fault_on([1, 1, 1]);
+        let (flt_873, s_873) = make_fault_on([8, 7, 3]);
+        let (flt_351, s_351) = make_fault_on([3, 5, 1]);
+
+        let r_full = fault_physical_planarity_ratio(&flt_full, &s_full);
+        let r_873 = fault_physical_planarity_ratio(&flt_873, &s_873);
+        let r_351 = fault_physical_planarity_ratio(&flt_351, &s_351);
+
+        assert!(
+            r_full < 0.01 && r_873 < 0.01 && r_351 < 0.01,
+            "planar fault must have near-zero physical planarity ratio: full={r_full}, [8,7,3]={r_873}, [3,5,1]={r_351}"
+        );
+        assert!(
+            (r_full - r_873).abs() < 1e-3,
+            "planarity drifted between full-res ({r_full}) and [8,7,3] ({r_873})"
+        );
+        assert!(
+            (r_full - r_351).abs() < 1e-3,
+            "planarity drifted between full-res ({r_full}) and [3,5,1] ({r_351})"
+        );
+
+        // Also test a curved listric fault with finite non-zero physical curvature (~0.06)
+        let make_curved_on = |strides: [usize; 3]| -> (crate::fault::FaultSurface, SurvInfo) {
+            let s = full_survey.strided(strides);
+            let s_il = strides[0] as f32;
+            let s_xl = strides[1] as f32;
+            let s_z = strides[2] as f32;
+            let mut flt = crate::fault::FaultSurface::new("ListricCurved", [1.0, 0.3, 0.2, 1.0]);
+            for si in 0..6 {
+                let il_m = 600.0 + si as f32 * 450.0;
+                let mut pts = Vec::new();
+                for zk in 0..5 {
+                    let frac = zk as f32 / 4.0; // 0..1
+                    let z_m = 480.0 + frac * 960.0;
+                    // Smooth listric parabolic curvature: 60 m mid-depth sag
+                    let xl_m = 1600.0 + 480.0 * frac + 90.0 * (frac - 0.5).powi(2);
+                    pts.push([(il_m / d_il) / s_il, (xl_m / d_xl) / s_xl, (z_m / dz_m) / s_z]);
+                }
+                flt.sticks.push(crate::fault::FaultStick { points: pts });
+            }
+            (flt, s)
+        };
+        let (c_full, cs_full) = make_curved_on([1, 1, 1]);
+        let (c_873, cs_873) = make_curved_on([8, 7, 3]);
+        let (c_351, cs_351) = make_curved_on([3, 5, 1]);
+        let rc_full = fault_physical_planarity_ratio(&c_full, &cs_full);
+        let rc_873 = fault_physical_planarity_ratio(&c_873, &cs_873);
+        let rc_351 = fault_physical_planarity_ratio(&c_351, &cs_351);
+        assert!(
+            rc_full > 0.02 && rc_full < 0.20,
+            "expected finite listric planarity ratio, got {rc_full}"
+        );
+        assert!(
+            (rc_full - rc_873).abs() < 1e-3 && (rc_full - rc_351).abs() < 1e-3,
+            "curved listric planarity must remain invariant across strides: full={rc_full:.5}, [8,7,3]={rc_873:.5}, [3,5,1]={rc_351:.5}"
+        );
     }
 }

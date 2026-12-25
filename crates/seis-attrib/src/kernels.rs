@@ -1326,8 +1326,8 @@ pub fn attribute_kind_to_operator_call(kind: &AttributeKind) -> Option<(&'static
     }
 }
 
-/// Register all 37 built-in Rust CPU seismic attribute, conditioning, texture, spectral,
-/// structural & fault-likelihood [`BrickKernel`]s into `registry`.
+/// Register all 39 built-in Rust CPU seismic attribute, conditioning, texture, spectral,
+/// structural, geobody & fault-likelihood [`BrickKernel`]s into `registry`.
 pub fn register_builtin_attribute_kernels(registry: &OperatorRegistry) {
     let cpu: Arc<dyn ComputeBackend> = Arc::new(RustCpuBackend);
     for (desc, builder) in all_single_attr_defs() {
@@ -1346,6 +1346,9 @@ pub fn register_builtin_attribute_kernels(registry: &OperatorRegistry) {
     registry.register_brick_kernel(Arc::new(IsaMatchingPursuitKernel::new()));
     crate::advanced_trace::register_phase1_trace_kernels(registry);
     crate::advanced_structural::register_phase2_structural_kernels(registry);
+    crate::milestone1::register_milestone1_kernels(registry);
+    crate::milestone3::register_milestone3_kernels(registry);
+    crate::geobody_kernels::register_geobody_attribute_kernels(registry);
 }
 
 /// Register hardware-accelerated `wgpu` Compute Shader backends directly under the canonical

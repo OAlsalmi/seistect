@@ -561,11 +561,7 @@ impl TiledBrickExecutor {
         let kctx = KernelCtx {
             cancel,
             progress: &noop_scope,
-            spacing: [
-                survey.crossline_bin_size,
-                survey.inline_bin_size,
-                survey.z.step.max(1e-3),
-            ],
+            spacing: survey.kernel_spacing(),
         };
         kernel.eval_tile_erased(prepared.as_ref(), &in_views, &mut out_views, &kctx)?;
         drop(out_views);
@@ -665,11 +661,7 @@ impl TiledBrickExecutor {
         let kctx = KernelCtx {
             cancel,
             progress: &scope,
-            spacing: [
-                survey.crossline_bin_size,
-                survey.inline_bin_size,
-                survey.z.step.max(1e-3),
-            ],
+            spacing: survey.kernel_spacing(),
         };
         kernel.eval_tile_erased(prepared.as_ref(), &in_views, &mut out_views, &kctx)?;
         drop(out_views);

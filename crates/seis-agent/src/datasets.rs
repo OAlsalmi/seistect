@@ -67,17 +67,9 @@ pub fn try_load_f3_dataset() -> Option<LoadedF3Dataset> {
     try_load_f3_dataset_from(None)
 }
 
-/// Load the real open-source Netherlands Offshore F3 Block 3D seismic volume (`.sbrk` mmap)
-/// along with all 4 real F3 exploration wells, tracked regional horizons, and unified starter
-/// `GeologicalStructure`s (Horizons, Salt Diapir, Gas Sand, Fault) so both GUI and headless agents
-/// share the exact same identifiers and geometry.
-pub fn try_load_f3_dataset_from(workspace_root: Option<&Path>) -> Option<LoadedF3Dataset> {
-    let f3_dir = locate_f3_dir(workspace_root)?;
-    let sbrk_path = f3_dir.join("f3_netherlands_3d.sbrk");
-    let vol = BrickedVolume::open(&sbrk_path).ok()?;
-    let survey = vol.survey().clone();
-    let brick_dim = vol.brick_dim();
-
+/// Load only the 4 real Netherlands F3 exploration wells (LAS logs + formation markers)
+/// mapped into `survey` grid coordinates, without creating any legacy starter horizons or faults.
+pub fn load_f3_wells_from_dir(f3_dir: &Path, survey: &SurvInfo) -> Vec<WellBore> {
     let well_specs: &[(&str, &str, f32, f32, [f32; 4])] = &[
         (
             "F02-1",
@@ -114,18 +106,32 @@ pub fn try_load_f3_dataset_from(workspace_root: Option<&Path>) -> Option<LoadedF
     for &(code, display_name, il_num, xl_num, color) in well_specs {
         let las_path = raw_wells_dir.join(format!("{code}_logs.las"));
         if let Ok(las_text) = std::fs::read_to_string(&las_path) {
-            let (il_f, xl_f) = il_xl_to_grid(&survey, il_num, xl_num);
-            if let Ok(mut wb) = parse_las_2_0(&las_text, display_name, il_f, xl_f, &survey) {
+            let (il_f, xl_f) = il_xl_to_grid(survey, il_num, xl_num);
+            if let Ok(mut wb) = parse_las_2_0(&las_text, display_name, il_f, xl_f, survey) {
                 wb.name = display_name.to_string();
                 wb.color = color;
                 let markers_path = raw_wells_dir.join(format!("{code}_markers.txt"));
                 if let Ok(m_text) = std::fs::read_to_string(&markers_path) {
-                    wb.markers = parse_well_markers_txt(&m_text, &survey);
+                    wb.markers = parse_well_markers_txt(&m_text, survey);
                 }
                 wells.push(wb);
             }
         }
     }
+    wells
+}
+
+/// Load the real open-source Netherlands Offshore F3 Block 3D seismic volume (`.sbrk` mmap)
+/// along with all 4 real F3 exploration wells, tracked regional horizons, and unified starter
+/// `GeologicalStructure`s (Horizons, Salt Diapir, Gas Sand, Fault) so both GUI and headless agents
+/// share the exact same identifiers and geometry.
+pub fn try_load_f3_dataset_from(workspace_root: Option<&Path>) -> Option<LoadedF3Dataset> {
+    let f3_dir = locate_f3_dir(workspace_root)?;
+    let sbrk_path = f3_dir.join("f3_netherlands_3d.sbrk");
+    let vol = BrickedVolume::open(&sbrk_path).ok()?;
+    let survey = vol.survey().clone();
+    let brick_dim = vol.brick_dim();
+    let wells = load_f3_wells_from_dir(&f3_dir, &survey);
 
     let full_brick = vol.read_brick(survey.full_sampling());
     let mut mpe_cfg = TrackerConfig::default();

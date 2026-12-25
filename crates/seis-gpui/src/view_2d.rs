@@ -2727,10 +2727,15 @@ impl SeisWorkstation {
             }
         }
 
-        // Precompute visible Polygon3D overlays (all polygons projected in plan-view on Map/ZSlice,
-        // or vertices near the current Inline/Crossline section).
+        // Precompute visible Polygon3D overlays:
+        // - On Z-Slices (non-horizon-map), filter polygons by Z proximity to `idx` so polygons
+        //   from unrelated depths never pile up flat on top of every Z-slice!
+        // - On Horizon Maps (`is_map` with non-ZSlice mode), filter closures/heaves to the active horizon.
+        // - On vertical Inline/Crossline sections, project vertices near the slice plane.
         let editing_fault_2d = self.interaction_mode == InteractionMode::PickFaultStick;
         let editing_polygon_2d = self.interaction_mode == InteractionMode::PickPolygon;
+        let z_slice_poly_tol = (survey.n_z() as f32 * 0.04).clamp(6.0, 24.0);
+        let active_hor_name = self.horizons.get(self.active_horizon).map(|h| h.name.as_str());
         let mut polygon_overlays: Vec<(u32, bool, bool, bool, Vec<(f32, f32)>, String)> = Vec::new();
         if show_overlays && !well_composite && !is_surface_viewer {
             for (p_i, poly) in self.polygons.iter().enumerate() {
@@ -2745,6 +2750,23 @@ impl SeisWorkstation {
                 let col = rgba_f32_to_hex(poly.color);
                 let mut pts = Vec::with_capacity(poly.vertices.len());
                 if axis == SliceAxis::ZSlice {
+                    if !is_map || matches!(map_mode, Map2DMode::ZSlice | Map2DMode::SpectralRgb) {
+                        // Keep polygons whose Z span intersects `idx ± z_slice_poly_tol` (always keep active polygon when editing!)
+                        if !(editing_polygon_2d && is_active_poly)
+                            && let Some((_, _, [z_lo, z_hi])) = poly.grid_bounds()
+                        {
+                            let cur_z = idx as f32;
+                            if cur_z < z_lo - z_slice_poly_tol || cur_z > z_hi + z_slice_poly_tol {
+                                continue;
+                            }
+                        }
+                    } else if let Some(ah_name) = active_hor_name
+                        && (poly.category.eq_ignore_ascii_case("Closure")
+                            || poly.category.eq_ignore_ascii_case("Fault Polygon"))
+                        && !poly.name.contains(ah_name)
+                    {
+                        continue;
+                    }
                     for v in &poly.vertices {
                         pts.push((v[1] / n_xl_m1, v[0] / n_il_m1));
                     }
@@ -5206,12 +5228,12 @@ impl SeisWorkstation {
                                 }
                                 fpb.close();
                                 if let Ok(path) = fpb.build() {
-                                    let fill_rgba = ((*col) << 8) | 0x36;
+                                    let fill_rgba = ((*col) << 8) | 0x22;
                                     window.paint_path(path, rgba(fill_rgba));
                                 }
                             }
                             if pts.len() >= 2 {
-                                let mut pb = PathBuilder::stroke(px(2.2));
+                                let mut pb = PathBuilder::stroke(px(1.8));
                                 for (i, &(u, v)) in pts.iter().enumerate() {
                                     let p = point(px(ox + u * w), px(oy + v * h));
                                     if i == 0 {
@@ -5726,11 +5748,11 @@ impl SeisWorkstation {
                 let (ci_val, _, _) = self.effective_contour_params();
                 let z_unit = survey.z_domain.unit_label();
                 let grid_meta = format!(
-                    "CI: {:.0} {}  ·  Grid: {:.0}×{:.0} m",
+                    "CI: {:.0} {}  ·  Grid: {:.1}×{:.1} m",
                     ci_val,
                     z_unit,
-                    survey.inline_bin_size.abs(),
-                    survey.crossline_bin_size.abs()
+                    survey.il_step_meters(),
+                    survey.xl_step_meters()
                 );
                 canvas_host = canvas_host.child(
                     div()
@@ -5848,8 +5870,8 @@ impl SeisWorkstation {
             if let Some((_, _, _, _, _, _, rw_px, _)) = rect_mapping
                 && rw_px > 40.0
             {
-                let total_width_m =
-                    (survey.n_xl().saturating_sub(1).max(1) as f32) * survey.crossline_bin_size.abs().max(1.0);
+                let total_width_m = (survey.n_xl().saturating_sub(1).max(1) as f32)
+                    * (survey.xl_step_meters() as f32);
                 let meters_per_px = total_width_m / rw_px;
                 let target_m = meters_per_px * 96.0;
                 let nice_lengths = [

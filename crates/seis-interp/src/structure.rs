@@ -408,16 +408,13 @@ pub struct HighlightState {
     /// Optional geological category filter spotlight (e.g. `"Salt Diapir"`, `"Fault"`, `"Gas Show"`).
     #[serde(default)]
     pub category_filter: Option<String>,
-    /// Render crisp floating callout badges on the 3D & 2D canvas.
-    #[serde(default = "default_true")]
+    /// Render crisp floating callout badges on the 3D & 2D canvas (spotlighted structures always
+    /// display badges even when global labels are off).
+    #[serde(default)]
     pub show_labels: bool,
     /// Opacity multiplier applied to non-spotlighted structures when spotlight is active.
     #[serde(default = "default_dim_opacity")]
     pub dim_opacity: f32,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_dim_opacity() -> f32 {
@@ -430,7 +427,7 @@ impl Default for HighlightState {
             active_structure_ids: Vec::new(),
             hovered_structure_id: None,
             category_filter: None,
-            show_labels: true,
+            show_labels: false,
             dim_opacity: default_dim_opacity(),
         }
     }
