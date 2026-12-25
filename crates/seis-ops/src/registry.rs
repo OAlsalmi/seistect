@@ -109,6 +109,7 @@ struct RegistryInner {
     slots: HashMap<OperatorId, RegisteredSlot>,
     aliases: HashMap<String, OperatorId>,
     plugins: HashMap<PluginId, String>,
+    named_plugins: HashMap<String, PluginId>,
 }
 
 /// Thread-safe universal catalog mapping every [`OperatorId`] to its contract (`OperatorDescriptor`)
@@ -135,6 +136,7 @@ impl OperatorRegistry {
                 slots: HashMap::new(),
                 aliases: HashMap::new(),
                 plugins: HashMap::new(),
+                named_plugins: HashMap::new(),
             }),
             version: AtomicU64::new(1),
             next_plugin_id: AtomicU64::new(1),
@@ -195,6 +197,30 @@ impl OperatorRegistry {
     pub fn replace_plugin(&self, pid: PluginId, bundle: LoadedPluginBundle) {
         self.unmount_plugin(pid);
         self.mount_plugin_with_id(pid, bundle);
+    }
+
+    /// Mount or hot-replace a named custom plugin (e.g. an agent-authored Mojo kernel keyed by
+    /// `"mojo.agent.my_filter"`) WITHOUT touching the core built-in Mojo plugin or other custom
+    /// plugins. Multiple distinct agent plugins can remain mounted simultaneously for DAG fusion.
+    pub fn mount_or_replace_named_plugin(
+        &self,
+        plugin_key: &str,
+        bundle: LoadedPluginBundle,
+    ) -> PluginId {
+        let key = plugin_key.trim().to_ascii_lowercase();
+        let existing = {
+            let guard = self.inner.read().expect("OperatorRegistry poisoned");
+            guard.named_plugins.get(&key).copied()
+        };
+        let pid = if let Some(pid) = existing {
+            self.replace_plugin(pid, bundle);
+            pid
+        } else {
+            self.mount_plugin(bundle)
+        };
+        let mut guard = self.inner.write().expect("OperatorRegistry poisoned");
+        guard.named_plugins.insert(key, pid);
+        pid
     }
 
     fn mount_plugin_with_id(&self, pid: PluginId, bundle: LoadedPluginBundle) {

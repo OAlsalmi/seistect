@@ -5893,6 +5893,7 @@ dependencies = [
  "seis-interp",
  "seis-io",
  "seis-ops",
+ "seis-render",
  "seis-runtime",
  "serde",
  "serde_json",
@@ -5964,6 +5965,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "rayon",
+ "rustfft",
  "seis-core",
  "seis-io",
  "seis-ops",

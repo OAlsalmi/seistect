@@ -1610,6 +1610,142 @@ impl SeisWorkstation {
         self.status_msg = format!("Pinned {pin_lbl} to Agent Chat with viewport snapshot");
     }
 
+    /// Attach a user-drawn 2D canvas ROI box ("Draw-to-Ask") directly into Agent Chat with exact
+    /// physical & grid bounds, intersecting wells/structures, live 3D spotlight frame, and snapshot PNG.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_roi_to_agent_chat(
+        &mut self,
+        tab_idx: usize,
+        il0: usize,
+        il1: usize,
+        xl0: usize,
+        xl1: usize,
+        z0: usize,
+        z1: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.volume.survey().clone();
+        let max_il = s.n_il().saturating_sub(1);
+        let max_xl = s.n_xl().saturating_sub(1);
+        let max_z = s.n_z().saturating_sub(1);
+        let (il_lo, il_hi) = (il0.min(il1).min(max_il), il0.max(il1).min(max_il));
+        let (xl_lo, xl_hi) = (xl0.min(xl1).min(max_xl), xl0.max(xl1).min(max_xl));
+        let (z_lo, z_hi) = (z0.min(z1).min(max_z), z0.max(z1).min(max_z));
+        let il_mid = (il_lo + il_hi) / 2;
+        let xl_mid = (xl_lo + xl_hi) / 2;
+        let z_mid = (z_lo + z_hi) / 2;
+
+        let il_p0 = s.inline.value_at(il_lo);
+        let il_p1 = s.inline.value_at(il_hi);
+        let xl_p0 = s.crossline.value_at(xl_lo);
+        let xl_p1 = s.crossline.value_at(xl_hi);
+        let z_p0 = s.z.value_at(z_lo);
+        let z_p1 = s.z.value_at(z_hi);
+        let unit = s.z_domain.unit_label();
+
+        self.spatial_chat_pin = Some((
+            il_mid as f32,
+            xl_mid as f32,
+            z_mid as f32,
+            format!("ROI IL {il_p0}-{il_p1} / XL {xl_p0}-{xl_p1}"),
+        ));
+        self.set_agent_canvas_activity(
+            "draw_to_ask_roi",
+            format!("User ROI: IL {il_p0}–{il_p1}, XL {xl_p0}–{xl_p1}, Z {z_p0:.0}–{z_p1:.0} {unit}"),
+            Some([il_mid, xl_mid, z_mid]),
+            Some(([il_lo, xl_lo, z_lo], [il_hi, xl_hi, z_hi])),
+            false,
+        );
+        self.dirty_interp = true;
+        self.mark_frame_dirty();
+
+        // Collect nearby / intersecting structures & wells for zero-hallucination context.
+        let mut nearby_structs: Vec<String> = self
+            .structures
+            .iter()
+            .filter(|st| {
+                st.visible
+                    && st.roi_max[0] >= il_lo
+                    && st.roi_min[0] <= il_hi
+                    && st.roi_max[1] >= xl_lo
+                    && st.roi_min[1] <= xl_hi
+                    && st.roi_max[2] >= z_lo
+                    && st.roi_min[2] <= z_hi
+            })
+            .take(5)
+            .map(|st| format!("{} ({})", st.name, st.kind))
+            .collect();
+        nearby_structs.dedup();
+        let nearby_wells: Vec<String> = self
+            .wells
+            .iter()
+            .filter(|w| {
+                w.visible
+                    && w.trajectory.iter().any(|p| {
+                        let wi = p[0].round().max(0.0) as usize;
+                        let wx = p[1].round().max(0.0) as usize;
+                        wi >= il_lo && wi <= il_hi && wx >= xl_lo && wx <= xl_hi
+                    })
+            })
+            .take(4)
+            .map(|w| w.name.clone())
+            .collect();
+
+        // Attach annotated viewport snapshot to Agent Chat.
+        let tab_info = self
+            .viz_tabs
+            .get(tab_idx)
+            .map(|t| (t.kind, t.map_mode, t.title.clone()));
+        let mut attached = false;
+        if let Some((VizWindowKind::Map2D, mm, title)) = &tab_info
+            && mm.is_surface_mode()
+            && !matches!(mm, Map2DMode::HorizonProbeRgb)
+        {
+            let tmp_png = std::env::temp_dir().join(format!(
+                "seistect_roi_ask_{il_lo}_{il_hi}_{xl_lo}_{xl_hi}.png"
+            ));
+            if self.export_map_tab_cartographic_png(tab_idx, &tmp_png).is_ok()
+                && let Ok(bytes) = std::fs::read(&tmp_png)
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let raw = ChatImage {
+                    mime_type: "image/png".to_string(),
+                    data_base64: b64,
+                    label: Some(format!("{title} · ROI IL {il_p0}-{il_p1}")),
+                    file_path: Some(tmp_png.to_string_lossy().to_string()),
+                };
+                self.agent_chat
+                    .pending_images
+                    .push(UiChatImage::from_chat_image(raw));
+                attached = true;
+            }
+        }
+        if !attached {
+            self.attach_live_viewport_to_chat();
+        }
+
+        let mut context_bits = Vec::new();
+        if !nearby_structs.is_empty() {
+            context_bits.push(format!("structures=[{}]", nearby_structs.join(", ")));
+        }
+        if !nearby_wells.is_empty() {
+            context_bits.push(format!("wells=[{}]", nearby_wells.join(", ")));
+        }
+        let ctx_suffix = if context_bits.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", context_bits.join("; "))
+        };
+        let prompt = format!(
+            "Analyze drawn ROI IL {il_p0}–{il_p1}, XL {xl_p0}–{xl_p1}, Z {z_p0:.0}–{z_p1:.0} {unit} (grid IL {il_lo}..{il_hi}, XL {xl_lo}..{xl_hi}, Z {z_lo}..{z_hi}){ctx_suffix}: "
+        );
+        self.insert_text_into_chat_composer(&prompt, window, cx);
+        self.status_msg = format!(
+            "Sent drawn ROI (IL {il_p0}–{il_p1}, XL {xl_p0}–{xl_p1}) to Agent Chat"
+        );
+    }
+
     /// Open the Agent Chat dock (if closed), switch to the Chat tab, append/insert `text` into the composer, and focus it.
     pub fn insert_text_into_chat_composer(
         &mut self,
@@ -5115,6 +5251,156 @@ impl SeisWorkstation {
                             );
                         }
                         card = card.child(pill_row);
+                    }
+                }
+
+                // Clickable Spatial Evidence & Workflow Action Chips (Fly-to hotspot, Switch Branch, Toggle ΔZ Diff)
+                {
+                    let mut focus_chips: Vec<[usize; 3]> = Vec::new();
+                    for tc in tool_calls {
+                        if let Some(pt) = tc.focus_grid
+                            && !focus_chips.contains(&pt)
+                            && focus_chips.len() < 4
+                        {
+                            focus_chips.push(pt);
+                        }
+                    }
+                    let has_diff = self.horizons.iter().any(|h| h.prev_z_grid.is_some());
+                    let text_lc = text.to_ascii_lowercase();
+                    let branch_chips: Vec<String> = self
+                        .scenarios
+                        .branches
+                        .iter()
+                        .filter(|b| {
+                            !b.name.eq_ignore_ascii_case(&self.scenarios.active_branch)
+                                && text_lc.contains(&b.name.to_ascii_lowercase())
+                        })
+                        .take(3)
+                        .map(|b| b.name.clone())
+                        .collect();
+                    let show_diff_chip = has_diff
+                        && (text_lc.contains("diff")
+                            || text_lc.contains("retrack")
+                            || text_lc.contains("smooth")
+                            || text_lc.contains("Δz"));
+
+                    if !focus_chips.is_empty() || !branch_chips.is_empty() || show_diff_chip {
+                        let survey_ref = self.volume.survey();
+                        let mut ev_row = div().flex().flex_wrap().gap(px(4.)).pt(px(2.));
+                        for (ci, pt) in focus_chips.into_iter().enumerate() {
+                            let il_v = survey_ref.inline.value_at(pt[0].min(survey_ref.n_il().saturating_sub(1)));
+                            let xl_v = survey_ref.crossline.value_at(pt[1].min(survey_ref.n_xl().saturating_sub(1)));
+                            let z_v = survey_ref.z.value_at(pt[2].min(survey_ref.n_z().saturating_sub(1)));
+                            let z_u = survey_ref.z_domain.unit_label();
+                            ev_row = ev_row.child(
+                                div()
+                                    .id(("chat-ev-fly", mi * 100 + ci))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(0x38bdf822))
+                                    .border_1()
+                                    .border_color(rgba(0x38bdf888))
+                                    .hover(|s| s.bg(rgba(0x38bdf844)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0x7dd3fc))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let sv = this.volume.survey().clone();
+                                            this.focus_grid_point(pt);
+                                            this.camera.target = seis_interp::grid_to_scene(
+                                                &sv,
+                                                pt[0] as f32,
+                                                pt[1] as f32,
+                                                pt[2] as f32,
+                                                this.z_exaggeration,
+                                            );
+                                            this.sync_camera_to_3d_tabs();
+                                            this.set_agent_canvas_activity(
+                                                "evidence_chip",
+                                                format!("Focused IL {il_v} · XL {xl_v} · {z_v:.0} {z_u}"),
+                                                Some(pt),
+                                                None,
+                                                false,
+                                            );
+                                            this.mark_frame_dirty();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("⌖ IL {il_v} · XL {xl_v} · {z_v:.0} {z_u}")),
+                            );
+                        }
+                        for (bi, bname) in branch_chips.into_iter().enumerate() {
+                            let bn_click = bname.clone();
+                            ev_row = ev_row.child(
+                                div()
+                                    .id(("chat-ev-branch", mi * 100 + bi))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(0x7c3aed28))
+                                    .border_1()
+                                    .border_color(rgba(0xa78bfa88))
+                                    .hover(|s| s.bg(rgba(0x7c3aed55)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0xd8b4fe))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let live = this.snapshot_workspace();
+                                            if let Ok(restored) =
+                                                this.scenarios.switch_branch(&bn_click, &live)
+                                            {
+                                                this.push_undo_checkpoint(
+                                                    format!("Switch branch -> {bn_click}"),
+                                                    None,
+                                                );
+                                                this.restore_workspace_snapshot(restored);
+                                                this.push_toast(
+                                                    ToastLevel::Info,
+                                                    format!("Switched to branch '{bn_click}'"),
+                                                );
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("⎇ Switch: {bname}")),
+                            );
+                        }
+                        if show_diff_chip {
+                            let diff_on = self.show_horizon_diff_3d;
+                            ev_row = ev_row.child(
+                                div()
+                                    .id(("chat-ev-diff", mi))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(if diff_on { rgba(0x0ea5e955) } else { rgba(0x0ea5e922) })
+                                    .border_1()
+                                    .border_color(rgba(0x38bdf888))
+                                    .hover(|s| s.bg(rgba(0x0ea5e944)))
+                                    .cursor_pointer()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(0xbae6fd))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.show_horizon_diff_3d = !this.show_horizon_diff_3d;
+                                            this.dirty_interp = true;
+                                            this.mark_frame_dirty();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if diff_on { "ΔZ Diff: ON" } else { "ΔZ Inspect Diff" }),
+                            );
+                        }
+                        card = card.child(ev_row);
                     }
                 }
 

@@ -476,6 +476,7 @@ pub fn load_horizons_binary(ws: &ProjectWorkspace) -> Result<Vec<Horizon3D>, Str
             termination_ref_ids: seis_core::CowVec::new(),
             backing_z_path: abs.is_file().then_some(abs),
             cached_pick_count,
+            prev_z_grid: None,
         });
     }
     Ok(out)
@@ -1207,10 +1208,25 @@ impl SeisWorkstation {
                 .map_err(|e| e.to_string())?;
         }
 
-        // 3. Write Agent Chat history + geological memory + provenance log
+        // 3. Write Agent Chat history + geological memory + provenance log + scenarios + Mojo kernel library
         save_chat_history(&self.project, &self.agent_chat.messages)?;
         save_geology_memory(&self.project, &self.geology_memory)?;
         save_provenance_jsonl(&self.project, &self.agent_provenance)?;
+        if !self.scenarios.is_default_single_branch() {
+            let live_snap = self.snapshot_workspace();
+            self.scenarios.sync_active(&live_snap);
+            write_json_atomic(
+                &self.project.interp_dir().join("scenarios.json"),
+                &self.scenarios,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if !self.saved_mojo_kernels.is_empty() {
+            seis_agent::save_project_mojo_kernels(
+                &self.project.kernels_dir(),
+                &self.saved_mojo_kernels,
+            )?;
+        }
 
         // 4. Write UI/window layout + project manifest atomically
         let layout = self.build_layout_state();
@@ -1420,10 +1436,17 @@ impl SeisWorkstation {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok());
 
-        // 4. Load Agent Chat history, durable geological memory & provenance
+        // 4. Load Agent Chat history, durable geological memory, provenance, scenarios & Mojo kernels
         let chat_messages = load_chat_history(&ws);
         let geology_memory = load_geology_memory(&ws);
         let provenance = load_provenance_jsonl(&ws);
+        let scenarios: seis_agent::ScenarioStore =
+            read_json_or_default(&ws.interp_dir().join("scenarios.json"));
+        let (saved_mojo_kernels, kernel_mount_logs) =
+            seis_agent::load_and_mount_project_mojo_kernels(&ws.kernels_dir(), self.op_catalog.as_ref());
+        for line in kernel_mount_logs {
+            eprintln!("[project-kernels] {line}");
+        }
         let has_autosave = ws.autosave_path().is_file();
 
         // 5. Swap live workstation state cleanly
@@ -1542,6 +1565,8 @@ impl SeisWorkstation {
         self.structures = structures;
         self.synthesis = synthesis;
         self.geology_memory = geology_memory;
+        self.scenarios = scenarios;
+        self.saved_mojo_kernels = saved_mojo_kernels;
         self.highlight.clear();
         self.highlight.show_labels = false;
         self.scene_3d_preset = crate::viz_tabs::Scene3dPreset::Clean;
@@ -1899,6 +1924,8 @@ impl SeisWorkstation {
         self.structures.clear();
         self.synthesis = GeologicalSynthesis::default();
         self.geology_memory = seis_agent::ProjectGeologicalMemory::default();
+        self.scenarios = seis_agent::ScenarioStore::new();
+        self.saved_mojo_kernels.clear();
         self.highlight.clear();
         self.highlight.show_labels = false;
         self.scene_3d_preset = crate::viz_tabs::Scene3dPreset::Clean;
@@ -2328,9 +2355,16 @@ pub fn save_headless_kernel_as_project(
         write_json_atomic(&ws.interp_dir().join("story.json"), story).map_err(|e| e.to_string())?;
     }
 
-    // Write durable geological memory & provenance log
+    // Write durable geological memory, provenance log, scenarios & Mojo kernel library
     save_geology_memory(&ws, &kernel.geology_memory)?;
     save_provenance_jsonl(&ws, &kernel.provenance)?;
+    if !kernel.scenarios.is_default_single_branch() {
+        write_json_atomic(&ws.interp_dir().join("scenarios.json"), &kernel.scenarios)
+            .map_err(|e| e.to_string())?;
+    }
+    if !kernel.saved_mojo_kernels.is_empty() {
+        seis_agent::save_project_mojo_kernels(&ws.kernels_dir(), &kernel.saved_mojo_kernels)?;
+    }
 
     // Build ready-to-inspect 3D (curated Clean preset) + 2D Inline + 2D Z-Slice layout
     let well_curves: Vec<usize> = kernel.wells.iter().map(|w| w.logs.len()).collect();

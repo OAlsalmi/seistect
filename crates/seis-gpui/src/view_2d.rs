@@ -2800,6 +2800,36 @@ impl SeisWorkstation {
             }
         }
 
+        let roi_ask_box_uv: Option<(f32, f32, f32, f32)> =
+            if !well_composite
+                && let Some((d_tab, d_axis, p0, p1)) = self.roi_ask_drag
+                && d_tab == tab_idx
+                && d_axis == axis
+            {
+                Some(match axis {
+                    SliceAxis::ZSlice => (
+                        p0[1] / n_xl_m1,
+                        p0[0] / n_il_m1,
+                        p1[1] / n_xl_m1,
+                        p1[0] / n_il_m1,
+                    ),
+                    SliceAxis::Inline => (
+                        p0[1] / n_xl_m1,
+                        p0[2] / n_z_m1,
+                        p1[1] / n_xl_m1,
+                        p1[2] / n_z_m1,
+                    ),
+                    SliceAxis::Crossline => (
+                        p0[0] / n_il_m1,
+                        p0[2] / n_z_m1,
+                        p1[0] / n_il_m1,
+                        p1[2] / n_z_m1,
+                    ),
+                })
+            } else {
+                None
+            };
+
         // Precompute 2D projection of the selected surface-interpretation grid region
         let grid_box_uv: Option<(f32, f32, f32, f32, usize, usize)> = if !well_composite
             && ((!is_surface_viewer && self.show_interp_grid_box)
@@ -3621,7 +3651,55 @@ impl SeisWorkstation {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                    if let Some((d_tab, d_axis, p0, p1)) = this.roi_ask_drag.take() {
+                        let s = this.volume.survey();
+                        let max_il = s.n_il().saturating_sub(1);
+                        let max_xl = s.n_xl().saturating_sub(1);
+                        let max_z = s.n_z().saturating_sub(1);
+                        let span_il = (p1[0] - p0[0]).abs();
+                        let span_xl = (p1[1] - p0[1]).abs();
+                        let span_z = (p1[2] - p0[2]).abs();
+                        if span_il.max(span_xl).max(span_z) < 2.0 {
+                            this.pin_location_to_agent_chat(d_tab, p0[0], p0[1], p0[2], window, cx);
+                        } else {
+                            let (il0, il1) = match d_axis {
+                                SliceAxis::Inline => {
+                                    let c = p0[0].round().max(0.0) as usize;
+                                    (c.saturating_sub(8), (c + 8).min(max_il))
+                                }
+                                _ => (
+                                    p0[0].min(p1[0]).round().max(0.0) as usize,
+                                    p0[0].max(p1[0]).round().max(0.0) as usize,
+                                ),
+                            };
+                            let (xl0, xl1) = match d_axis {
+                                SliceAxis::Crossline => {
+                                    let c = p0[1].round().max(0.0) as usize;
+                                    (c.saturating_sub(8), (c + 8).min(max_xl))
+                                }
+                                _ => (
+                                    p0[1].min(p1[1]).round().max(0.0) as usize,
+                                    p0[1].max(p1[1]).round().max(0.0) as usize,
+                                ),
+                            };
+                            let (z0, z1) = match d_axis {
+                                SliceAxis::ZSlice => {
+                                    let c = p0[2].round().max(0.0) as usize;
+                                    (c.saturating_sub(10), (c + 10).min(max_z))
+                                }
+                                _ => (
+                                    p0[2].min(p1[2]).round().max(0.0) as usize,
+                                    p0[2].max(p1[2]).round().max(0.0) as usize,
+                                ),
+                            };
+                            this.pin_roi_to_agent_chat(d_tab, il0, il1, xl0, xl1, z0, z1, window, cx);
+                        }
+                        if this.interaction_mode == InteractionMode::PinToChat {
+                            this.interaction_mode = InteractionMode::Navigate;
+                        }
+                        cx.notify();
+                    }
                     if this.stretch_2d_drag.take().is_some() {
                         this.last_interact_at = None;
                         cx.notify();
@@ -3734,6 +3812,29 @@ impl SeisWorkstation {
                 } else if this.pan_2d_last_pos.is_some() {
                     this.pan_2d_last_pos = None;
                     this.last_interact_at = None;
+                }
+
+                // Live left-drag rectangle update for Draw-to-Ask ROI mode
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some((d_tab, d_axis, p0, _)) = this.roi_ask_drag
+                        && d_tab == tab_idx
+                        && d_axis == axis
+                        && !well_composite
+                        && let Some((u, v)) = screen_to_2d_uv(
+                            bounds_move.get(),
+                            ev.position,
+                            natural_aspect,
+                            fit_aspect_2d,
+                            zoom_xy,
+                            pan_2d,
+                        )
+                        && let Some((il1, xl1, z1)) =
+                            this.uv_to_2d_grid(axis, well_composite, arbitrary_line, u, v)
+                    {
+                        this.roi_ask_drag = Some((d_tab, d_axis, p0, [il1, xl1, z1]));
+                        cx.notify();
+                        return;
+                    }
                 }
 
                 // Live left-drag rectangle update for SelectInterpGrid mode
@@ -3934,9 +4035,14 @@ impl SeisWorkstation {
                         return;
                     };
                     if ev.modifiers.control || this.interaction_mode == InteractionMode::PinToChat {
-                        this.pin_location_to_agent_chat(tab_idx, il_f, xl_f, z_f, window, cx);
-                        if this.interaction_mode == InteractionMode::PinToChat {
-                            this.interaction_mode = InteractionMode::Navigate;
+                        if !well_composite {
+                            this.roi_ask_drag =
+                                Some((tab_idx, axis, [il_f, xl_f, z_f], [il_f, xl_f, z_f]));
+                        } else {
+                            this.pin_location_to_agent_chat(tab_idx, il_f, xl_f, z_f, window, cx);
+                            if this.interaction_mode == InteractionMode::PinToChat {
+                                this.interaction_mode = InteractionMode::Navigate;
+                            }
                         }
                         cx.notify();
                         return;
@@ -5277,6 +5383,25 @@ impl SeisWorkstation {
                             }
                         }
 
+                        // Live Draw-to-Ask ROI Drag Box (cyan glow)
+                        if let Some((ru0, rv0, ru1, rv1)) = roi_ask_box_uv {
+                            let x0 = ox + ru0.min(ru1) * w;
+                            let x1 = ox + ru0.max(ru1) * w;
+                            let y0 = oy + rv0.min(rv1) * h;
+                            let y1 = oy + rv0.max(rv1) * h;
+                            let bw_r = (x1 - x0).max(2.0);
+                            let bh_r = (y1 - y0).max(2.0);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(px(x0), px(y0)), gpui::size(px(bw_r), px(bh_r))),
+                                rgba(0x22d3ee30),
+                            ));
+                            window.paint_quad(gpui::outline(
+                                Bounds::new(point(px(x0), px(y0)), gpui::size(px(bw_r), px(bh_r))),
+                                rgba(0x22d3eeff),
+                                gpui::BorderStyle::Dashed,
+                            ));
+                        }
+
                         // Selected Surface-Interpretation Grid Region Box
                         if let Some((gu0, gv0, gu1, gv1, step_u, step_v)) = grid_box_uv {
                             let x0 = ox + gu0.min(gu1) * w;
@@ -5494,7 +5619,7 @@ impl SeisWorkstation {
                         .child(mode_pill("v2d-pt", InteractionMode::PickPoint, "Point"))
                         .child(mode_pill("v2d-poly", InteractionMode::PickPolygon, "Polygon"))
                         .child(mode_pill("v2d-grid", InteractionMode::SelectInterpGrid, "Grid"))
-                        .child(mode_pill("v2d-pin-chat", InteractionMode::PinToChat, "✦ Pin"))
+                        .child(mode_pill("v2d-pin-chat", InteractionMode::PinToChat, "✦ Ask ROI"))
                         .child(div().w(px(1.)).h(px(12.)).bg(c(BORDER_SUBTLE)).mx(px(2.)))
                         .child(
                             div()

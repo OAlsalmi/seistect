@@ -262,12 +262,21 @@ impl SeisWorkstation {
             flags.volumes_changed = true;
         }
 
-        for hor in delta.upsert_horizons.drain(..) {
+        for mut hor in delta.upsert_horizons.drain(..) {
             if let Some(pos) = self
                 .horizons
                 .iter()
                 .position(|h| h.name.eq_ignore_ascii_case(&hor.name))
             {
+                let old = &self.horizons[pos];
+                if hor.prev_z_grid.is_none()
+                    && old.n_il == hor.n_il
+                    && old.n_xl == hor.n_xl
+                    && !old.z_grid.is_empty()
+                    && old.z_grid.as_slice() != hor.z_grid.as_slice()
+                {
+                    hor.prev_z_grid = Some(old.z_grid.clone());
+                }
                 self.horizons[pos] = hor;
             } else {
                 self.horizons.push(hor);
@@ -314,6 +323,22 @@ impl SeisWorkstation {
             flags.interp_changed = true;
         }
 
+        for well in delta.upsert_wells.drain(..) {
+            if let Some(pos) = self
+                .wells
+                .iter()
+                .position(|w| w.name.eq_ignore_ascii_case(&well.name))
+            {
+                self.wells[pos] = well;
+            } else {
+                self.wells.push(well);
+            }
+            self.log_tie_cache.clear();
+            self.log_synth_cache.clear();
+            self.well_section_cache_key = None;
+            flags.interp_changed = true;
+        }
+
         if let Some(bodies) = delta.replace_geobodies.take() {
             self.geobodies = bodies;
             self.tree_open_geobodies = true;
@@ -335,6 +360,19 @@ impl SeisWorkstation {
 
         if let Some(hyps) = delta.replace_hypotheses.take() {
             self.hypotheses = hyps;
+            self.tree_open_hypotheses = true;
+            flags.hypotheses_changed = true;
+        }
+        for hyp in delta.upsert_hypotheses.drain(..) {
+            if let Some(pos) = self
+                .hypotheses
+                .iter()
+                .position(|h| h.id == hyp.id || h.title.eq_ignore_ascii_case(&hyp.title))
+            {
+                self.hypotheses[pos] = hyp;
+            } else {
+                self.hypotheses.push(hyp);
+            }
             self.tree_open_hypotheses = true;
             flags.hypotheses_changed = true;
         }

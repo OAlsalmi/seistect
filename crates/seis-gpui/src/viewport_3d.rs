@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Bounds, Context, Corners, ElementId, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta,
@@ -882,6 +883,16 @@ impl SeisWorkstation {
         let well_vis = self.wells.iter().any(|w| w.visible);
         let hor_glass = self.horizon_opacity_3d < 0.85;
         let show_contours = self.show_horizon_contours;
+        let has_horizon_diff = self.horizons.iter().any(|h| h.prev_z_grid.is_some());
+        let show_hdiff = self.show_horizon_diff_3d;
+        let proposed_count = self
+            .structures
+            .iter()
+            .filter(|s| s.visible && s.status == seis_interp::StructureStatus::Proposed)
+            .count();
+        let show_branch_chip = !self.scenarios.is_default_single_branch();
+        let active_branch_name = self.scenarios.active_branch.clone();
+        let branch_count = self.scenarios.branches.len().max(1);
 
         div()
             .absolute()
@@ -1042,6 +1053,130 @@ impl SeisWorkstation {
                     )
                     .child(if hor_glass { "Glass" } else { "Solid" }),
             )
+            .when(has_horizon_diff, |el| {
+                el.child(
+                    div()
+                        .id("chip-horizon-diff")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(glass_chip_bg(0x38bdf8, show_hdiff))
+                        .border_1()
+                        .border_color(glass_chip_border(0x38bdf8, show_hdiff))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(if show_hdiff {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.show_horizon_diff_3d = !this.show_horizon_diff_3d;
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                cx.notify();
+                            }),
+                        )
+                        .child("ΔZ Diff"),
+                )
+            })
+            .when(proposed_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("chip-accept-drafts")
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(glass_chip_bg(0x34d399, true))
+                        .border_1()
+                        .border_color(glass_chip_border(0x34d399, true))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let mut n = 0usize;
+                                for st in &mut this.structures {
+                                    if st.status == seis_interp::StructureStatus::Proposed {
+                                        st.status = seis_interp::StructureStatus::Confirmed;
+                                        n += 1;
+                                    }
+                                }
+                                for h in &mut this.hypotheses {
+                                    if h.status == seis_interp::FindingStatus::Proposed {
+                                        h.status = seis_interp::FindingStatus::Accepted;
+                                    }
+                                }
+                                this.dirty_interp = true;
+                                this.mark_frame_dirty();
+                                this.push_toast(
+                                    crate::state::ToastLevel::Success,
+                                    format!("Accepted {n} proposed draft structure(s)"),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("✓ Accept Drafts ({proposed_count})")),
+                )
+            })
+            .when(show_branch_chip, |d| {
+                d.child(
+                    div()
+                        .id("chip-scenario-branch")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(rgba(0x7c3aed44))
+                        .border_1()
+                        .border_color(rgba(0xa78bfa99))
+                        .hover(|s| s.bg(rgba(0x7c3aed66)))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.scenarios.branches.len() >= 2 {
+                                    let cur_idx = this
+                                        .scenarios
+                                        .branches
+                                        .iter()
+                                        .position(|b| {
+                                            b.name.eq_ignore_ascii_case(&this.scenarios.active_branch)
+                                        })
+                                        .unwrap_or(0);
+                                    let next_name = this.scenarios.branches
+                                        [(cur_idx + 1) % this.scenarios.branches.len()]
+                                    .name
+                                    .clone();
+                                    let live = this.snapshot_workspace();
+                                    if let Ok(restored) =
+                                        this.scenarios.switch_branch(&next_name, &live)
+                                    {
+                                        this.push_undo_checkpoint(
+                                            format!("Switch branch -> {next_name}"),
+                                            None,
+                                        );
+                                        this.restore_workspace_snapshot(restored);
+                                        this.push_toast(
+                                            crate::state::ToastLevel::Info,
+                                            format!("Switched to scenario branch '{next_name}'"),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("⎇ {active_branch_name} ({branch_count})")),
+                )
+            })
             .child(
                 div()
                     .id("chip-contours")

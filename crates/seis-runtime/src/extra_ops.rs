@@ -11,22 +11,28 @@ use seis_core::{
     ColormapPreset, RangeStep, SliceAxis, SurvInfo, TrcKeyZSampling, VolumeBrick, ZDomain,
 };
 use seis_interp::{
-    AutoStratigraphyConfig, ChannelDetectInputs, ChannelDetectParams, DhiDetectContext,
-    FaultExtractParams, FaultSurface, Geobody3D, GeologicalStructure, GeologicalSynthesis,
+    ActiveContourParams, AutoStratigraphyConfig, ChannelDetectInputs,
+    ChannelDetectParams, DhiDetectContext, EvidenceItem, FaultExtractParams, FaultSurface,
+    FindingStatus, Geobody3D, GeologicalHypothesis, GeologicalStructure, GeologicalSynthesis,
     GeometryRef, Horizon3D, HorizonAttrMode, HorizonAttributeMap, HorizonTracker,
     OrientedFaultInputs, PickProvenance, Polygon3D, SeedPoint, StratigraphyInputs,
-    StructureScanMode, StructureScanParams, TrackerConfig, WellBore, auto_interpret_stratigraphy,
-    compute_isopach, compute_well_tie_oracle, detect_channels, detect_gas_dhi_anomalies_gated,
+    StructureRenderMode, StructureScanMode, StructureScanParams, StructureStatus,
+    SurgicalRetrackParams, TrackEvent, TrackerConfig, WaveletExtractionMode, WellBore,
+    WellTieStudioParams, apply_well_tie_calibration, auto_interpret_stratigraphy,
+    classify_stratal_terminations_and_paraconformities, compute_isopach, compute_well_tie_oracle,
+    default_color_for_structure_kind, detect_channels, detect_gas_dhi_anomalies_gated,
     detect_horizon_closures_with_faults, detect_salt_diapirs, extract_fault_surfaces_oriented,
-    extract_geobodies, run_frequency_sweep_forward_model,
+    extract_geobodies, refine_geobody_active_contour, retrack_horizon_roi,
+    run_frequency_sweep_forward_model, run_visual_critique_audit, run_well_tie_studio,
     seismic_structure_scan, tie_horizons_to_wells, verify_horizon_oracle, verify_rgt_oracle_store,
     verify_stratigraphic_framework_oracle,
 };
 use seis_io::{DEFAULT_BRICK_DIM, InMemoryVolume, VolumeId, VolumeRole, VolumeStore};
 use seis_ops::{
     BrickKernel, BrickView, BrickViewMut, DisplayHints, EnumChoice, ExecContext, ExecutionHint,
-    JobClass, KernelCtx, OpError, OperatorCategory, OperatorDescriptor, OperatorId, OutputStorage,
-    ParamMap, ParamSpec, PortKind, PortSpec, SafetyTier, SbrkOutputGuard,
+    JobClass, KernelCtx, OpError, OperatorCategory, OperatorDag, OperatorDagNode,
+    OperatorDescriptor, OperatorId, OperatorRegistry, OutputStorage, ParamMap, ParamSpec,
+    PortKind, PortSpec, SafetyTier, SbrkOutputGuard,
 };
 use serde_json::json;
 
@@ -4818,6 +4824,1482 @@ impl Operator for StratigraphicFrameworkOracleOperator {
 }
 
 /// Register all 18 additional QC, Surface, Detection, Channel, Stratigraphy, and Full-Survey Tier-2 [`Operator`]s.
+// =================================================================================================
+// 20. Tile-Fused Multi-Kernel Operator DAG (`seis.dag.execute`)
+// =================================================================================================
+
+pub struct ExecuteDagOperator {
+    descriptor: OperatorDescriptor,
+    registry: Arc<OperatorRegistry>,
+}
+
+impl ExecuteDagOperator {
+    pub fn with_registry(registry: Arc<OperatorRegistry>) -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.dag.execute"),
+                version: 1,
+                name: "Tile-Fused Operator DAG".into(),
+                category: OperatorCategory::Custom,
+                description: "Executes an arbitrary directed acyclic graph of registered Rust/wgpu/Mojo BrickKernels tile-fused in a single bounded-memory streaming pass (automatic halo summation, zero intermediate full-cube RAM allocations).".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Primary Input Volume").optional_port()],
+                outputs: vec![PortSpec::volume("out", "Fused DAG Output Volume")],
+                params: vec![
+                    ParamSpec::string("dag_spec", "DAG Spec JSON", "{}", false),
+                    ParamSpec::string(
+                        "volume_bindings",
+                        "Input Key -> Volume ID/Name JSON",
+                        "{}",
+                        true,
+                    )
+                    .advanced(),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec!["run_dag".into(), "operator_dag".into(), "fused_dag".into()],
+                doc: None,
+            },
+            registry,
+        }
+    }
+}
+
+impl Operator for ExecuteDagOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let dag_json = p.get_str("dag_spec", "{}");
+        let dag: OperatorDag = serde_json::from_str(dag_json)
+            .map_err(|e| OpError::Validation(format!("Invalid dag_spec JSON: {e}")))?;
+        let bindings_json = p.get_str("volume_bindings", "{}");
+        let bindings_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(bindings_json).unwrap_or_default();
+
+        let default_vol = resolve_input_volume(req, ws, "seismic", None)?;
+        let mut dag_inputs: std::collections::HashMap<String, Arc<dyn VolumeStore>> =
+            std::collections::HashMap::new();
+        for node in &dag.nodes {
+            if let OperatorDagNode::InputVolume { key } = node {
+                if dag_inputs.contains_key(key) {
+                    continue;
+                }
+                let resolved_store = if let Some(bval) = bindings_map.get(key) {
+                    if let Some(vid) = bval.as_u64() {
+                        ws.volume_by_id(VolumeId(vid as usize))
+                            .map(|e| Arc::clone(&e.store))
+                    } else if let Some(vname) = bval.as_str() {
+                        ws.volumes
+                            .iter()
+                            .find(|e| e.meta.name.eq_ignore_ascii_case(vname))
+                            .map(|e| Arc::clone(&e.store))
+                    } else {
+                        None
+                    }
+                } else if let Some(InputBinding::Volume { id }) = req.inputs.get(key) {
+                    ws.volume_by_id(VolumeId(*id)).map(|e| Arc::clone(&e.store))
+                } else {
+                    None
+                };
+                let store = resolved_store.unwrap_or_else(|| Arc::clone(&default_vol.store));
+                dag_inputs.insert(key.clone(), store);
+            }
+        }
+
+        let output_name = req
+            .output_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if dag.name.trim().is_empty() {
+                    "Fused DAG Volume".into()
+                } else {
+                    dag.name.clone()
+                }
+            });
+
+        // Bounded-memory invariant: never run OperatorDag InMemory on >16M-voxel cubes.
+        let safe_storage = match &ctx.storage {
+            OutputStorage::InMemory if ws.survey.total_samples() > 16_000_000 => {
+                let dir = std::env::temp_dir().join("seistect_dag_sbrk");
+                let _ = std::fs::create_dir_all(&dir);
+                OutputStorage::BrickedDir {
+                    dir,
+                    brick_dim: DEFAULT_BRICK_DIM,
+                }
+            }
+            other => other.clone(),
+        };
+        let safe_ctx = ExecContext {
+            cancel: ctx.cancel.clone(),
+            progress: ctx.progress.clone(),
+            storage: safe_storage,
+        };
+
+        let out = dag.execute_fused(
+            &self.registry,
+            &dag_inputs,
+            &output_name,
+            req.backend_policy,
+            &safe_ctx,
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let n_nodes = dag.nodes.len();
+        let node_ops: Vec<String> = dag
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                OperatorDagNode::Invoke { operator_id, .. } => Some(operator_id.0.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            format!("Fused DAG: {output_name}"),
+            self.descriptor.safety_tier,
+        );
+        delta.upsert_volumes.push(DeltaVolumeOutput {
+            port_key: out.port_key,
+            name: out.name.clone(),
+            role: out.role,
+            default_colormap: out.colormap,
+            symmetric: out.symmetric,
+            storage_label: out.storage_label.clone(),
+            provenance: out.provenance.clone(),
+            store: out.store,
+            sbrk_path: out.sbrk_path,
+        });
+        delta.elapsed_ms = elapsed_ms;
+        delta.provenance_summary = format!(
+            "Executed tile-fused DAG '{}' ({} ops: {}) in {elapsed_ms:.0} ms [{}]",
+            output_name,
+            node_ops.len(),
+            node_ops.join(" -> "),
+            out.storage_label
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            canvas_summary: Some(format!("DAG: {output_name} ({} ops)", node_ops.len())),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "dag_name": dag.name,
+            "output_name": output_name,
+            "node_count": n_nodes,
+            "operators": node_ops,
+            "storage": out.storage_label,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 21. Kernel-to-Interpretation Bridge (`seis.interp.extract_from_volume`)
+// =================================================================================================
+
+fn convex_hull_2d_pts(mut pts: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    if pts.len() <= 3 {
+        return pts;
+    }
+    pts.sort_by(|a, b| {
+        a[0].total_cmp(&b[0])
+            .then_with(|| a[1].total_cmp(&b[1]))
+    });
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+    if pts.len() <= 3 {
+        return pts;
+    }
+    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| -> f32 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut lower: Vec<[f32; 2]> = Vec::new();
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f32; 2]> = Vec::new();
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+pub struct ExtractFromVolumeOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl ExtractFromVolumeOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.interp.extract_from_volume"),
+                version: 1,
+                name: "Extract Interpretation from Attribute/Mojo Volume".into(),
+                category: OperatorCategory::Detection,
+                description: "Kernel-to-Interpretation bridge: extracts connected 3D Geobodies, closed horizontal perimeter polygons, GeologicalStructures, and a GeologicalHypothesis from ANY computed attribute, fused DAG, or custom Mojo kernel volume (bounded-memory .sbrk streaming).".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Target Attribute / Mojo Volume").optional_port()],
+                outputs: vec![PortSpec {
+                    key: "geobodies".into(),
+                    label: "Extracted Interpretations".into(),
+                    kind: PortKind::Geobodies,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::enumeration(
+                        "mode",
+                        "Threshold Mode",
+                        "high_sigma",
+                        vec![
+                            EnumChoice::new("high_sigma", "High Anomaly (> mean + k*std)"),
+                            EnumChoice::new("low_sigma", "Low Anomaly (< mean - k*std)"),
+                            EnumChoice::new("abs_sigma", "Abs Anomaly (|v - mean| > k*std)"),
+                            EnumChoice::new("threshold_above", "Absolute Above (> threshold)"),
+                            EnumChoice::new("threshold_below", "Absolute Below (< threshold)"),
+                        ],
+                    ),
+                    ParamSpec::float("threshold", "Threshold (Sigma or Raw)", 2.0, -1e6, 1e6),
+                    ParamSpec::int("min_voxels", "Min Voxels (full-grid equiv)", 25, 4, 500_000),
+                    ParamSpec::int("max_bodies", "Max Bodies", 6, 1, 32),
+                    ParamSpec::string(
+                        "classification",
+                        "Geological Classification",
+                        "Custom Anomaly",
+                        true,
+                    ),
+                    ParamSpec::string("name_prefix", "Object Name Prefix", "", true),
+                    ParamSpec::bool("create_polygons", "Create Perimeter Polygons", true),
+                    ParamSpec::bool("create_hypothesis", "Emit Hypothesis & Structures", true),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec![
+                    "extract_from_volume".into(),
+                    "kernel_to_interp".into(),
+                    "mojo_to_geobodies".into(),
+                ],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for ExtractFromVolumeOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for ExtractFromVolumeOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let vol = resolve_input_volume(req, ws, "seismic", None)?;
+        let recon = read_recon_volume(vol.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
+        ctx.check_cancelled()?;
+
+        let mode = p.get_str("mode", "high_sigma").to_ascii_lowercase();
+        let thr_param = p.get_f32("threshold", 2.0);
+        let min_vox_full = p.get_usize("min_voxels", 25).max(4);
+        let max_bodies = p.get_usize("max_bodies", 6).clamp(1, 32);
+        let classification = p.get_str("classification", "Custom Anomaly").trim().to_string();
+        let name_prefix_raw = p.get_str("name_prefix", "").trim().to_string();
+        let name_prefix = if name_prefix_raw.is_empty() {
+            format!("{} Body", vol.meta.name)
+        } else {
+            name_prefix_raw
+        };
+        let create_polygons = p.get_bool("create_polygons", true);
+        let create_hypothesis = p.get_bool("create_hypothesis", true);
+
+        let stride_vol = (recon.strides[0] * recon.strides[1] * recon.strides[2]).max(1);
+        let min_vox_recon = (min_vox_full / stride_vol).max(4);
+
+        // Compute volume mean and std over finite non-zero samples.
+        let mut sum = 0.0f64;
+        let mut sum2 = 0.0f64;
+        let mut cnt = 0usize;
+        for &v in &recon.brick.data {
+            if v.is_finite() {
+                sum += v as f64;
+                sum2 += (v as f64) * (v as f64);
+                cnt += 1;
+            }
+        }
+        let mean = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+        let std = if cnt > 1 {
+            ((sum2 / cnt as f64) - (mean as f64) * (mean as f64))
+                .max(0.0)
+                .sqrt() as f32
+        } else {
+            1.0
+        };
+        let inv_std = std.max(1e-6).recip();
+
+        // Transform brick into a normalized positive-score field for unified extraction.
+        let (n_il, n_xl, n_z) = (
+            recon.brick.layout.n_il,
+            recon.brick.layout.n_xl,
+            recon.brick.layout.n_z,
+        );
+        let mut score_brick = VolumeBrick::zeros(n_il, n_xl, n_z);
+        let effective_thr = match mode.as_str() {
+            "high_sigma" => {
+                for (dst, &v) in score_brick.data.iter_mut().zip(recon.brick.data.iter()) {
+                    *dst = if v.is_finite() { (v - mean) * inv_std } else { 0.0 };
+                }
+                thr_param
+            }
+            "low_sigma" => {
+                for (dst, &v) in score_brick.data.iter_mut().zip(recon.brick.data.iter()) {
+                    *dst = if v.is_finite() { (mean - v) * inv_std } else { 0.0 };
+                }
+                thr_param
+            }
+            "abs_sigma" => {
+                for (dst, &v) in score_brick.data.iter_mut().zip(recon.brick.data.iter()) {
+                    *dst = if v.is_finite() {
+                        (v - mean).abs() * inv_std
+                    } else {
+                        0.0
+                    };
+                }
+                thr_param.abs()
+            }
+            "threshold_below" => {
+                for (dst, &v) in score_brick.data.iter_mut().zip(recon.brick.data.iter()) {
+                    *dst = if v.is_finite() { thr_param - v } else { 0.0 };
+                }
+                1e-6
+            }
+            _ => {
+                // threshold_above
+                for (dst, &v) in score_brick.data.iter_mut().zip(recon.brick.data.iter()) {
+                    *dst = if v.is_finite() { v - thr_param } else { 0.0 };
+                }
+                1e-6
+            }
+        };
+
+        ctx.check_cancelled()?;
+        let mut bodies = extract_geobodies(
+            &score_brick,
+            &recon.survey,
+            effective_thr,
+            false,
+            min_vox_recon,
+            max_bodies,
+            format!("{} ({mode} thr={thr_param:.2})", vol.meta.name),
+        );
+
+        let base_color = default_color_for_structure_kind(&classification);
+        let next_struct_id = ws.structures.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let next_hyp_id = ws.structures.len() + 1;
+
+        let mut polygons_out = Vec::new();
+        let mut structures_out = Vec::new();
+        let mut hypotheses_out = Vec::new();
+        let mut body_summaries = Vec::new();
+
+        for (idx, gb) in bodies.iter_mut().enumerate() {
+            lift_geobody_to_full(gb, recon.strides, &ws.survey);
+            gb.name = format!("{name_prefix} {}", idx + 1);
+            gb.color = base_color;
+
+            let vox_cnt = gb.voxel_count();
+            let vol_km3 = gb.gross_rock_volume_m3 / 1e9;
+            let z_top = ws.survey.z.value_at(gb.bbox_min[2]);
+            let z_bot = ws.survey.z.value_at(gb.bbox_max[2]);
+            let z_unit = ws.survey.z_domain.unit_label();
+            let focus = [
+                (gb.centroid_grid[0].round() as usize).min(ws.survey.n_il().saturating_sub(1)),
+                (gb.centroid_grid[1].round() as usize).min(ws.survey.n_xl().saturating_sub(1)),
+                (gb.centroid_grid[2].round() as usize).min(ws.survey.n_z().saturating_sub(1)),
+            ];
+
+            let mut members = vec![GeometryRef::Geobody(gb.name.clone())];
+            let mut poly_area_km2 = 0.0f64;
+
+            if create_polygons {
+                // Collect unique (il, xl) footprint points and extract crisp 2D convex hull perimeter.
+                let mut seen_xy: std::collections::HashSet<(usize, usize)> =
+                    std::collections::HashSet::new();
+                let mut pts2d: Vec<[f32; 2]> = Vec::new();
+                for [il, xl, _z] in gb.voxels.iter() {
+                    if seen_xy.insert((il as usize, xl as usize)) {
+                        pts2d.push([il as f32, xl as f32]);
+                    }
+                }
+                let hull = convex_hull_2d_pts(pts2d);
+                if hull.len() >= 3 {
+                    let poly_name = format!("{} Outline", gb.name);
+                    let mut poly = Polygon3D::new(&poly_name, &classification, base_color);
+                    poly.closed = true;
+                    poly.filled = false;
+                    let z_mid = gb.centroid_grid[2];
+                    for [il_f, xl_f] in hull {
+                        poly.add_vertex(il_f, xl_f, z_mid);
+                    }
+                    poly_area_km2 = poly.metrics(&ws.survey).area_km2;
+                    poly.notes = format!(
+                        "Auto-extracted perimeter from {} ({mode} thr={thr_param:.2}), area={poly_area_km2:.2} km²",
+                        vol.meta.name
+                    );
+                    members.push(GeometryRef::Polygon(poly_name));
+                    polygons_out.push(poly);
+                }
+            }
+
+            let summary = format!(
+                "{classification} from '{}' ({mode} thr={thr_param:.2}): {vox_cnt} vox, {vol_km3:.4} km³, area {poly_area_km2:.2} km², Z={z_top:.0}-{z_bot:.0} {z_unit}, peak={:.2}",
+                vol.meta.name, gb.peak_value
+            );
+
+            if create_hypothesis {
+                let mut st = GeologicalStructure::new(
+                    next_struct_id + idx,
+                    gb.name.clone(),
+                    classification.clone(),
+                    focus,
+                );
+                st.color = base_color;
+                st.status = StructureStatus::Proposed;
+                st.render_mode = StructureRenderMode::Glass;
+                st.opacity = 0.65;
+                st.confidence = (0.55 + (gb.snr.min(6.0) / 15.0)).clamp(0.55, 0.94);
+                st.summary = summary.clone();
+                st.roi_min = gb.bbox_min;
+                st.roi_max = gb.bbox_max;
+                st.members = members;
+                st.provenance = format!("ExtractFromVolume({})", vol.meta.name);
+                st.evidence.push(EvidenceItem::detector(
+                    "custom_kernel_extraction",
+                    summary.clone(),
+                    Some(gb.peak_value),
+                ));
+                structures_out.push(st);
+            }
+
+            body_summaries.push(json!({
+                "name": gb.name,
+                "voxels": vox_cnt,
+                "volume_km3": vol_km3,
+                "area_km2": poly_area_km2,
+                "z_range": [z_top, z_bot],
+                "focus_grid": focus,
+                "peak_score": gb.peak_value,
+                "snr": gb.snr,
+            }));
+        }
+
+        if create_hypothesis && !bodies.is_empty() {
+            let lead = &bodies[0];
+            let focus = [
+                (lead.centroid_grid[0].round() as usize).min(ws.survey.n_il().saturating_sub(1)),
+                (lead.centroid_grid[1].round() as usize).min(ws.survey.n_xl().saturating_sub(1)),
+                (lead.centroid_grid[2].round() as usize).min(ws.survey.n_z().saturating_sub(1)),
+            ];
+            let linked: Vec<String> = bodies.iter().map(|b| b.name.clone()).collect();
+            hypotheses_out.push(GeologicalHypothesis {
+                id: next_hyp_id,
+                title: format!("{} ({} bodies)", name_prefix, bodies.len()),
+                classification: classification.clone(),
+                claim: format!(
+                    "Extracted {} {} body(ies) from '{}' using {mode} (thr={thr_param:.2}); largest is {:.4} km³ (peak score {:.2}).",
+                    bodies.len(),
+                    classification,
+                    vol.meta.name,
+                    lead.gross_rock_volume_m3 / 1e9,
+                    lead.peak_value
+                ),
+                status: FindingStatus::Proposed,
+                confidence: (0.60 + (lead.snr.min(5.0) / 14.0)).clamp(0.60, 0.92),
+                roi_min: lead.bbox_min,
+                roi_max: lead.bbox_max,
+                focus_grid: focus,
+                linked_objects: linked,
+                evidence: vec![EvidenceItem::detector(
+                    "kernel_to_interpretation",
+                    format!(
+                        "Volume '{}' stats: mean={mean:.4}, std={std:.4}, extracted {} connected 3D bodies",
+                        vol.meta.name,
+                        bodies.len()
+                    ),
+                    Some(lead.peak_value),
+                )],
+                provenance: format!("seis.interp.extract_from_volume({})", vol.meta.name),
+            });
+        }
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let n_b = bodies.len();
+        let n_p = polygons_out.len();
+        let n_s = structures_out.len();
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            format!("Extract {classification} from {}", vol.meta.name),
+            self.descriptor.safety_tier,
+        );
+        delta.upsert_geobodies = bodies;
+        delta.upsert_polygons = polygons_out;
+        delta.upsert_structures = structures_out;
+        delta.upsert_hypotheses = hypotheses_out;
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "Extracted {n_b} geobody(ies), {n_p} outline polygon(s), {n_s} structure(s) from '{}' ({ms:.0} ms)",
+            vol.meta.name
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            reveal_new_interp_objects: n_b > 0,
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "volume": vol.meta.name,
+            "mode": mode,
+            "threshold": thr_param,
+            "volume_mean": mean,
+            "volume_std": std,
+            "geobody_count": n_b,
+            "polygon_count": n_p,
+            "structure_count": n_s,
+            "bodies": body_summaries,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 22. Seismic Data Health & Conditioning Pre-Scan (`seis.qc.data_health_scan`)
+// =================================================================================================
+
+pub struct DataHealthScanOperator {
+    descriptor: OperatorDescriptor,
+    registry: Arc<OperatorRegistry>,
+}
+
+impl DataHealthScanOperator {
+    pub fn with_registry(registry: Arc<OperatorRegistry>) -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.qc.data_health_scan"),
+                version: 1,
+                name: "Seismic Data Health & Conditioning Scan".into(),
+                category: OperatorCategory::QualityControl,
+                description: "Bounded-memory pre-interpretation diagnostic auditing spectral bandwidth, AGC vs. true-amplitude gain status, statistical phase rotation (kurtosis maximization), inline/crossline acquisition footprint striping, trace-to-trace SNR, and top/bottom mute envelope — with optional 1-click tile-fused auto-conditioning.".into(),
+                safety_tier: SafetyTier::ReadOnly,
+                job_class: JobClass::InteractiveFast,
+                inputs: vec![PortSpec::volume("seismic", "Seismic Volume").optional_port()],
+                outputs: vec![PortSpec::volume("conditioned", "Conditioned Seismic (Optional)").optional_port()],
+                params: vec![
+                    ParamSpec::bool("auto_condition", "Auto-Run Conditioning DAG if Needed", false),
+                    ParamSpec::bool("activate", "Activate Conditioned Volume", false).advanced(),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec!["data_health_scan".into(), "health_scan".into(), "signal_audit".into()],
+                doc: None,
+            },
+            registry,
+        }
+    }
+}
+
+/// Compact 1D discrete Hilbert-like quadrature FIR (15-tap odd antisymmetric kernel) for fast
+/// statistical phase-rotation scanning without external FFT allocation.
+fn hilbert_quadrature_1d(trc: &[f32]) -> Vec<f32> {
+    let n = trc.len();
+    let mut q = vec![0.0f32; n];
+    let taps: [(isize, f32); 4] = [
+        (1, 2.0 / std::f32::consts::PI),
+        (3, 2.0 / (3.0 * std::f32::consts::PI) * 0.85),
+        (5, 2.0 / (5.0 * std::f32::consts::PI) * 0.60),
+        (7, 2.0 / (7.0 * std::f32::consts::PI) * 0.30),
+    ];
+    for z in 0..n {
+        let mut acc = 0.0f32;
+        for &(k, w) in &taps {
+            let zm = z as isize - k;
+            let zp = z as isize + k;
+            let vm = if zm >= 0 { trc[zm as usize] } else { 0.0 };
+            let vp = if zp < n as isize { trc[zp as usize] } else { 0.0 };
+            acc += w * (vm - vp);
+        }
+        q[z] = acc;
+    }
+    q
+}
+
+impl Operator for DataHealthScanOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let recon = read_recon_volume_full_z(raw.store.as_ref(), &ws.survey, 2_800_000, ctx)?;
+        ctx.check_cancelled()?;
+
+        let (n_il, n_xl, n_z) = (
+            recon.brick.layout.n_il,
+            recon.brick.layout.n_xl,
+            recon.brick.layout.n_z,
+        );
+        let dt_ms = if ws.survey.z_domain == ZDomain::TimeMs {
+            ws.survey.z.step.max(0.25)
+        } else {
+            // Nominal 2000 m/s conversion for depth-domain spectral reference
+            (ws.survey.z.step / 1.0).max(0.5)
+        };
+        let spec = compute_amplitude_spectrum(&recon.brick, dt_ms);
+
+        // 1. Dead traces, live top/bottom mute bounds, and lateral trace RMS distribution.
+        let mut dead_traces = 0usize;
+        let total_traces = (n_il * n_xl).max(1);
+        let mut trace_rms_vals = Vec::with_capacity(total_traces);
+        let mut z_energy = vec![0.0f64; n_z];
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                let trc = recon.brick.trace(il, xl);
+                let mut ss = 0.0f64;
+                for (z, &v) in trc.iter().enumerate() {
+                    if v.is_finite() {
+                        let v2 = (v as f64) * (v as f64);
+                        ss += v2;
+                        z_energy[z] += v2;
+                    }
+                }
+                let trms = (ss / n_z.max(1) as f64).sqrt() as f32;
+                if trms <= 1e-6 {
+                    dead_traces += 1;
+                } else {
+                    trace_rms_vals.push(trms);
+                }
+            }
+        }
+        let max_ze = z_energy.iter().copied().fold(0.0f64, f64::max).max(1e-12);
+        let live_z_top = z_energy
+            .iter()
+            .position(|&e| e > max_ze * 0.02)
+            .unwrap_or(0);
+        let live_z_bot = z_energy
+            .iter()
+            .rposition(|&e| e > max_ze * 0.02)
+            .unwrap_or(n_z.saturating_sub(1));
+        let live_z_span = live_z_bot.saturating_sub(live_z_top) + 1;
+
+        // 2. AGC vs. True-Amplitude detection via sliding vertical & lateral RMS CV.
+        let rms_cv_xy = if trace_rms_vals.len() >= 8 {
+            let mu = trace_rms_vals.iter().map(|&x| x as f64).sum::<f64>()
+                / trace_rms_vals.len() as f64;
+            let var = trace_rms_vals
+                .iter()
+                .map(|&x| {
+                    let d = x as f64 - mu;
+                    d * d
+                })
+                .sum::<f64>()
+                / trace_rms_vals.len() as f64;
+            (var.sqrt() / mu.max(1e-9)) as f32
+        } else {
+            0.5
+        };
+
+        let z_trim = (live_z_span / 10).max(2);
+        let z_agc_lo = (live_z_top + z_trim).min(live_z_bot);
+        let z_agc_hi = live_z_bot.saturating_sub(z_trim).max(z_agc_lo);
+        let agc_span = z_agc_hi.saturating_sub(z_agc_lo) + 1;
+        let win_z = (agc_span / 6).clamp(6, 48);
+        let mut vert_cvs = Vec::new();
+        let step_il = (n_il / 12).max(1);
+        let step_xl = (n_xl / 12).max(1);
+        for il in (n_il / 8..n_il.saturating_sub(n_il / 8).max(1)).step_by(step_il) {
+            for xl in (n_xl / 8..n_xl.saturating_sub(n_xl / 8).max(1)).step_by(step_xl) {
+                let trc = recon.brick.trace(il, xl);
+                let mut w_rms = Vec::new();
+                let mut z = z_agc_lo;
+                while z + win_z <= z_agc_hi + 1 {
+                    let mut s2 = 0.0f64;
+                    for &v in &trc[z..z + win_z] {
+                        if v.is_finite() {
+                            s2 += (v as f64) * (v as f64);
+                        }
+                    }
+                    let r = (s2 / win_z as f64).sqrt();
+                    if r > 1e-6 {
+                        w_rms.push(r);
+                    }
+                    z += (win_z / 2).max(1);
+                }
+                if w_rms.len() >= 4 {
+                    let mu = w_rms.iter().sum::<f64>() / w_rms.len() as f64;
+                    let var = w_rms
+                        .iter()
+                        .map(|&r| {
+                            let d = r - mu;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / w_rms.len() as f64;
+                    vert_cvs.push((var.sqrt() / mu.max(1e-9)) as f32);
+                }
+            }
+        }
+        vert_cvs.sort_by(|a, b| a.total_cmp(b));
+        let rms_cv_z = if vert_cvs.is_empty() {
+            0.5
+        } else {
+            vert_cvs[vert_cvs.len() / 2]
+        };
+        // AGC / trace-equalized seismic tightly flattens lateral trace RMS (<8%) and interior
+        // vertical sliding-window RMS (unlike true-amplitude seismic with natural lateral geology).
+        let is_agc_normalized =
+            (rms_cv_z < 0.28 && rms_cv_xy < 0.18) || (rms_cv_xy < 0.08 && rms_cv_z < 0.35);
+
+        // 3. Statistical Phase Rotation Estimate (Kurtosis maximization over -90..+90 deg).
+        let mut best_phase_deg = 0.0f32;
+        let mut best_kurt = f64::NEG_INFINITY;
+        let mut sampled_trcs: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        for il in (0..n_il).step_by((n_il / 8).max(1)) {
+            for xl in (0..n_xl).step_by((n_xl / 8).max(1)) {
+                let trc = recon.brick.trace(il, xl);
+                if live_z_bot > live_z_top + 8 {
+                    let sub = &trc[live_z_top..=live_z_bot];
+                    let q = hilbert_quadrature_1d(sub);
+                    sampled_trcs.push((sub.to_vec(), q));
+                }
+            }
+        }
+        if !sampled_trcs.is_empty() {
+            for deg in (-90i32..=90).step_by(15) {
+                let rad = (deg as f32).to_radians();
+                let (c, s) = (rad.cos(), rad.sin());
+                let mut m2 = 0.0f64;
+                let mut m4 = 0.0f64;
+                let mut cnt = 0usize;
+                for (trc, q) in &sampled_trcs {
+                    for (&x, &h) in trc.iter().zip(q.iter()) {
+                        let y = (x * c + h * s) as f64;
+                        let y2 = y * y;
+                        m2 += y2;
+                        m4 += y2 * y2;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 && m2 > 1e-12 {
+                    let kurt = (m4 / cnt as f64) / ((m2 / cnt as f64).powi(2));
+                    if kurt > best_kurt {
+                        best_kurt = kurt;
+                        best_phase_deg = deg as f32;
+                    }
+                }
+            }
+        }
+        let is_near_zero_phase = best_phase_deg.abs() <= 20.0;
+
+        // 4. Inline / Crossline Acquisition Footprint Striping Index on 3 interior live Z-slices.
+        let z_probes = [
+            live_z_top + live_z_span / 4,
+            live_z_top + live_z_span / 2,
+            live_z_top + (live_z_span * 3) / 4,
+        ];
+        let mut fp_il_sum = 0.0f64;
+        let mut fp_xl_sum = 0.0f64;
+        let mut fp_cnt = 0usize;
+        for &zp in &z_probes {
+            let z = zp.min(n_z.saturating_sub(1));
+            let mut mean_all = 0.0f64;
+            let mut row_means = vec![0.0f64; n_il];
+            let mut col_means = vec![0.0f64; n_xl];
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let v = recon.brick.get(il, xl, z).abs() as f64;
+                    mean_all += v;
+                    row_means[il] += v;
+                    col_means[xl] += v;
+                }
+            }
+            mean_all /= total_traces as f64;
+            for r in &mut row_means {
+                *r /= n_xl.max(1) as f64;
+            }
+            for c in &mut col_means {
+                *c /= n_il.max(1) as f64;
+            }
+            let mut total_var = 0.0f64;
+            for il in 0..n_il {
+                for xl in 0..n_xl {
+                    let d = recon.brick.get(il, xl, z).abs() as f64 - mean_all;
+                    total_var += d * d;
+                }
+            }
+            total_var /= total_traces as f64;
+            if total_var > 1e-12 {
+                // High-frequency alternating stripe energy (adjacent row/col difference variance)
+                let mut il_hf = 0.0f64;
+                for w in row_means.windows(2) {
+                    let d = w[1] - w[0];
+                    il_hf += 0.5 * d * d;
+                }
+                il_hf /= row_means.len().saturating_sub(1).max(1) as f64;
+                let mut xl_hf = 0.0f64;
+                for w in col_means.windows(2) {
+                    let d = w[1] - w[0];
+                    xl_hf += 0.5 * d * d;
+                }
+                xl_hf /= col_means.len().saturating_sub(1).max(1) as f64;
+                fp_il_sum += (il_hf / total_var).sqrt().min(1.0);
+                fp_xl_sum += (xl_hf / total_var).sqrt().min(1.0);
+                fp_cnt += 1;
+            }
+        }
+        let fp_il = if fp_cnt > 0 { (fp_il_sum / fp_cnt as f64) as f32 } else { 0.0 };
+        let fp_xl = if fp_cnt > 0 { (fp_xl_sum / fp_cnt as f64) as f32 } else { 0.0 };
+        let footprint_index = fp_il.max(fp_xl);
+        let footprint_axis = if footprint_index < 0.14 {
+            "none"
+        } else if fp_il >= fp_xl {
+            "inline"
+        } else {
+            "crossline"
+        };
+        let has_acquisition_footprint = footprint_index >= 0.14;
+
+        // 5. Trace-to-trace Coherent SNR Estimate.
+        let mut r_sum = 0.0f64;
+        let mut r_cnt = 0usize;
+        for il in (0..n_il).step_by((n_il / 16).max(1)) {
+            for xl in (0..n_xl.saturating_sub(1)).step_by((n_xl / 16).max(1)) {
+                let ta = recon.brick.trace(il, xl);
+                let tb = recon.brick.trace(il, xl + 1);
+                let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+                for z in live_z_top..=live_z_bot {
+                    let a = ta[z] as f64;
+                    let b = tb[z] as f64;
+                    ab += a * b;
+                    aa += a * a;
+                    bb += b * b;
+                }
+                let den = (aa * bb).sqrt();
+                if den > 1e-9 {
+                    r_sum += (ab / den).clamp(0.0, 0.995);
+                    r_cnt += 1;
+                }
+            }
+        }
+        let mean_adj_r = if r_cnt > 0 {
+            (r_sum / r_cnt as f64) as f32
+        } else {
+            0.5
+        };
+        let snr_linear = (mean_adj_r / (1.0 - mean_adj_r).max(0.005)).max(0.01);
+        let snr_db = 10.0 * snr_linear.log10();
+        let dead_trace_pct = 100.0 * (dead_traces as f32 / total_traces as f32);
+
+        // 6. Ranked Conditioning Recommendations.
+        let mut recommendations: Vec<String> = Vec::new();
+        if is_agc_normalized {
+            recommendations.push(format!(
+                "Volume appears AGC-normalized (vert RMS CV={rms_cv_z:.2}, lat CV={rms_cv_xy:.2}): treat isolated bright-spot amplitudes cautiously; require cross-cutting flat spots or true-amplitude Near/Far angle stacks for AVO/DHI confirmation."
+            ));
+        }
+        if has_acquisition_footprint {
+            recommendations.push(format!(
+                "Detected {footprint_axis}-axis acquisition footprint striping (index={footprint_index:.2}): run `seis.attrib.footprint_suppress` before extracting shallow channels or curvature."
+            ));
+        }
+        if snr_db < 4.5 {
+            recommendations.push(format!(
+                "Low trace-to-trace coherent SNR ({snr_db:.1} dB, adj r={mean_adj_r:.2}): run fault-preserving `seis.attrib.sof_diffusion` before fault extraction and MHE horizon tracking."
+            ));
+        }
+        if !is_near_zero_phase {
+            recommendations.push(format!(
+                "Statistical kurtosis scan indicates ~{best_phase_deg:+.0}° phase rotation: verify polarity/phase against well-tie synthetic (`seis.qc.verify_well_tie`) before horizon event picking."
+            ));
+        }
+        if recommendations.is_empty() {
+            recommendations.push(
+                "Signal health looks clean (good SNR, low footprint, near-zero phase); ready for full structural & stratigraphic interpretation.".into(),
+            );
+        }
+
+        // Optional 1-click tile-fused auto-conditioning DAG!
+        let auto_condition = p.get_bool("auto_condition", false);
+        let activate = p.get_bool("activate", false);
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            &self.descriptor.name,
+            if auto_condition {
+                SafetyTier::InterpretationEdit
+            } else {
+                SafetyTier::ReadOnly
+            },
+        );
+        let mut auto_dag_ops: Vec<String> = Vec::new();
+        if auto_condition && (has_acquisition_footprint || snr_db < 6.0) {
+            let mut nodes = vec![OperatorDagNode::InputVolume {
+                key: "seismic".into(),
+            }];
+            if has_acquisition_footprint {
+                nodes.push(OperatorDagNode::Invoke {
+                    operator_id: OperatorId::new("seis.attrib.footprint_suppress"),
+                    inputs: vec![nodes.len() - 1],
+                    output_port: 0,
+                    params: ParamMap::new(),
+                });
+                auto_dag_ops.push("seis.attrib.footprint_suppress".into());
+            }
+            if snr_db < 6.0 {
+                nodes.push(OperatorDagNode::Invoke {
+                    operator_id: OperatorId::new("seis.attrib.sof_diffusion"),
+                    inputs: vec![nodes.len() - 1],
+                    output_port: 0,
+                    params: ParamMap::new(),
+                });
+                auto_dag_ops.push("seis.attrib.sof_diffusion".into());
+            }
+            let dag = OperatorDag {
+                name: format!("{} (Health-Conditioned)", raw.meta.name),
+                output_node: nodes.len() - 1,
+                nodes,
+            };
+            let mut dag_in = std::collections::HashMap::new();
+            dag_in.insert("seismic".into(), Arc::clone(&raw.store));
+            let safe_storage = match &ctx.storage {
+                OutputStorage::InMemory if ws.survey.total_samples() > 16_000_000 => {
+                    let dir = std::env::temp_dir().join("seistect_health_sbrk");
+                    let _ = std::fs::create_dir_all(&dir);
+                    OutputStorage::BrickedDir {
+                        dir,
+                        brick_dim: DEFAULT_BRICK_DIM,
+                    }
+                }
+                other => other.clone(),
+            };
+            let safe_ctx = ExecContext {
+                cancel: ctx.cancel.clone(),
+                progress: ctx.progress.clone(),
+                storage: safe_storage,
+            };
+            let out = dag.execute_fused(
+                &self.registry,
+                &dag_in,
+                &format!("{} (Conditioned)", raw.meta.name),
+                req.backend_policy,
+                &safe_ctx,
+            )?;
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: out.port_key,
+                name: out.name,
+                role: VolumeRole::SeismicRaw,
+                default_colormap: ColormapPreset::ArStandard,
+                symmetric: true,
+                storage_label: out.storage_label,
+                provenance: out.provenance,
+                store: out.store,
+                sbrk_path: out.sbrk_path,
+            });
+            let _ = activate;
+        }
+
+        let live_z_top_phys = ws.survey.z.value_at(live_z_top);
+        let live_z_bot_phys = ws.survey.z.value_at(live_z_bot);
+        let z_unit = ws.survey.z_domain.unit_label();
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        delta.elapsed_ms = ms;
+        let nyquist_hz = 500.0 / dt_ms.max(0.25);
+        let octaves = if spec.bandwidth_low_hz > 0.5 && spec.bandwidth_high_hz > spec.bandwidth_low_hz {
+            (spec.bandwidth_high_hz / spec.bandwidth_low_hz).log2()
+        } else {
+            0.0
+        };
+        delta.provenance_summary = format!(
+            "Data Health Scan on '{}': f_dom={:.1} Hz, SNR={snr_db:.1} dB, AGC={}, phase~{best_phase_deg:+.0}°, footprint={footprint_index:.2} ({footprint_axis}), live Z={live_z_top_phys:.0}-{live_z_bot_phys:.0} {z_unit} ({ms:.0} ms)",
+            raw.meta.name, spec.dominant_freq_hz, is_agc_normalized
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "volume": raw.meta.name,
+            "dominant_hz": spec.dominant_freq_hz,
+            "bandwidth_hz": [spec.bandwidth_low_hz, spec.bandwidth_high_hz],
+            "octaves": octaves,
+            "nyquist_hz": nyquist_hz,
+            "is_agc_normalized": is_agc_normalized,
+            "rms_cv_vertical": rms_cv_z,
+            "rms_cv_lateral": rms_cv_xy,
+            "estimated_phase_deg": best_phase_deg,
+            "is_near_zero_phase": is_near_zero_phase,
+            "footprint_index": footprint_index,
+            "footprint_axis": footprint_axis,
+            "has_acquisition_footprint": has_acquisition_footprint,
+            "snr_db": snr_db,
+            "mean_adjacent_trace_corr": mean_adj_r,
+            "dead_trace_pct": dead_trace_pct,
+            "live_z_samples": [live_z_top, live_z_bot],
+            "live_z_phys": [live_z_top_phys, live_z_bot_phys],
+            "z_unit": z_unit,
+            "recommendations": recommendations,
+            "auto_conditioned_ops": auto_dag_ops,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 23. Localized Surgical Horizon Re-Tracking (`seis.interp.retrack_horizon_roi`)
+// =================================================================================================
+
+pub struct RetrackHorizonRoiOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl RetrackHorizonRoiOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.interp.retrack_horizon_roi"),
+                version: 1,
+                name: "Surgical ROI Horizon Re-Tracking".into(),
+                category: OperatorCategory::Surface,
+                description: "Localized surgical horizon re-tracking strictly inside an ROI box or polygon footprint: streams ONLY the local .sbrk sub-brick (<5 MB RAM), respects 3D fault barriers, feathers open borders, preserves exterior picks bit-for-bit, and automatically snapshots prev_z_grid for instant 2D/3D ΔZ visual diffs.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::InteractiveFast,
+                inputs: vec![
+                    PortSpec::volume("seismic", "Seismic Volume").optional_port(),
+                    PortSpec {
+                        key: "horizon".into(),
+                        label: "Target Horizon".into(),
+                        kind: PortKind::Horizon,
+                        optional: true,
+                        default_role: None,
+                        default_colormap: None,
+                        symmetric: None,
+                    },
+                ],
+                outputs: vec![PortSpec {
+                    key: "horizon".into(),
+                    label: "Updated Horizon".into(),
+                    kind: PortKind::Horizon,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::string("horizon_name", "Horizon Name", "", true),
+                    ParamSpec::int("il_min", "IL Min (grid idx)", 0, 0, 100_000),
+                    ParamSpec::int("il_max", "IL Max (grid idx)", 32, 0, 100_000),
+                    ParamSpec::int("xl_min", "XL Min (grid idx)", 0, 0, 100_000),
+                    ParamSpec::int("xl_max", "XL Max (grid idx)", 32, 0, 100_000),
+                    ParamSpec::string("polygon_name", "Optional Polygon Footprint Mask", "", true)
+                        .advanced(),
+                    ParamSpec::float("seed_il", "Optional Seed IL (-1 = auto)", -1.0, -1.0, 100_000.0)
+                        .advanced(),
+                    ParamSpec::float("seed_xl", "Optional Seed XL (-1 = auto)", -1.0, -1.0, 100_000.0)
+                        .advanced(),
+                    ParamSpec::float("seed_z", "Optional Seed Z idx (-1 = auto)", -1.0, -1.0, 100_000.0)
+                        .advanced(),
+                    ParamSpec::enumeration(
+                        "event",
+                        "Waveform Event",
+                        "peak",
+                        vec![
+                            EnumChoice::new("peak", "Peak (+)"),
+                            EnumChoice::new("trough", "Trough (-)"),
+                            EnumChoice::new("zero_pos_neg", "Zero Crossing (+ -> -)"),
+                            EnumChoice::new("zero_neg_pos", "Zero Crossing (- -> +)"),
+                        ],
+                    ),
+                    ParamSpec::float("min_correlation", "Min Correlation", 0.55, 0.05, 0.99),
+                    ParamSpec::int("max_dip_samples", "Max Dip (samples/trace)", 4, 1, 16),
+                    ParamSpec::bool("respect_faults", "Stop at 3D Fault Barriers", true),
+                    ParamSpec::int("feather_border", "Border Feather Width (cells)", 2, 0, 8)
+                        .advanced(),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec!["retrack_horizon_roi".into(), "surgical_retrack".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for RetrackHorizonRoiOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for RetrackHorizonRoiOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let mut hor = find_horizon_in_req(req, ws)?.clone();
+
+        let poly_name = p.get_str("polygon_name", "").trim();
+        let poly_opt = if !poly_name.is_empty() {
+            ws.polygons
+                .iter()
+                .find(|pl| pl.name.eq_ignore_ascii_case(poly_name))
+        } else {
+            None
+        };
+
+        let n_il = ws.survey.n_il();
+        let n_xl = ws.survey.n_xl();
+        let n_z = ws.survey.n_z();
+        let (mut il_min, mut il_max, mut xl_min, mut xl_max) = (
+            p.get_usize("il_min", 0).min(n_il.saturating_sub(1)),
+            p.get_usize("il_max", n_il.saturating_sub(1)).min(n_il.saturating_sub(1)),
+            p.get_usize("xl_min", 0).min(n_xl.saturating_sub(1)),
+            p.get_usize("xl_max", n_xl.saturating_sub(1)).min(n_xl.saturating_sub(1)),
+        );
+        if let Some(poly) = poly_opt
+            && !poly.vertices.is_empty()
+        {
+            let m = poly.metrics(&ws.survey);
+            il_min = (m.il_bounds[0].floor().max(0.0) as usize).min(n_il.saturating_sub(1));
+            il_max = (m.il_bounds[1].ceil().max(0.0) as usize).min(n_il.saturating_sub(1));
+            xl_min = (m.xl_bounds[0].floor().max(0.0) as usize).min(n_xl.saturating_sub(1));
+            xl_max = (m.xl_bounds[1].ceil().max(0.0) as usize).min(n_xl.saturating_sub(1));
+        }
+        let (il_lo, il_hi) = (il_min.min(il_max), il_min.max(il_max));
+        let (xl_lo, xl_hi) = (xl_min.min(xl_max), xl_min.max(xl_max));
+
+        // Bounded-memory streaming read of ONLY the ROI sub-brick (+2 cell halo)!
+        let b_il0 = il_lo.saturating_sub(2);
+        let b_il1 = (il_hi + 3).min(n_il);
+        let b_xl0 = xl_lo.saturating_sub(2);
+        let b_xl1 = (xl_hi + 3).min(n_xl);
+        let roi_brick = raw.store.read_brick(TrcKeyZSampling {
+            il_start: b_il0,
+            il_end: b_il1,
+            xl_start: b_xl0,
+            xl_end: b_xl1,
+            z_start: 0,
+            z_end: n_z,
+        });
+        ctx.check_cancelled()?;
+
+        let seed_il = p.get_f32("seed_il", -1.0);
+        let seed_xl = p.get_f32("seed_xl", -1.0);
+        let seed_z = p.get_f32("seed_z", -1.0);
+        let seed = if seed_il >= 0.0 && seed_xl >= 0.0 && seed_z >= 0.0 {
+            Some([seed_il, seed_xl, seed_z])
+        } else {
+            None
+        };
+        let event = match p.get_str("event", "peak").to_ascii_lowercase().as_str() {
+            "trough" => TrackEvent::Trough,
+            "zero_pos_neg" => TrackEvent::ZeroCrossingPosNeg,
+            "zero_neg_pos" => TrackEvent::ZeroCrossingNegPos,
+            _ => TrackEvent::Peak,
+        };
+        let sparams = SurgicalRetrackParams {
+            il_min: il_lo,
+            il_max: il_hi,
+            xl_min: xl_lo,
+            xl_max: xl_hi,
+            seed,
+            event,
+            min_correlation: p.get_f32("min_correlation", 0.55),
+            max_dip_samples: p.get_usize("max_dip_samples", 4),
+            corr_half_window: 6,
+            respect_faults: p.get_bool("respect_faults", true),
+            feather_border: p.get_usize("feather_border", 2),
+        };
+        let report = retrack_horizon_roi(
+            &mut hor,
+            &roi_brick,
+            b_il0,
+            b_xl0,
+            &ws.faults,
+            poly_opt,
+            &ws.survey,
+            &sparams,
+        )
+        .map_err(OpError::Validation)?;
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let h_name = hor.name.clone();
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            format!("Surgical Retrack: {h_name}"),
+            self.descriptor.safety_tier,
+        );
+        delta.upsert_horizons.push(hor);
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "Surgically re-tracked '{}' inside IL {il_lo}..{il_hi}, XL {xl_lo}..{xl_hi} ({} cells, corr {:.2}->{:.2}, {ms:.0} ms)",
+            h_name, report.tracked_cells, report.before_mean_corr, report.after_mean_corr
+        );
+        delta.ui_hints = UiCommitHints {
+            select_horizon_name: Some(h_name),
+            toast_message: Some(delta.provenance_summary.clone()),
+            ..Default::default()
+        };
+        delta.report_json = serde_json::to_value(&report).unwrap_or_else(|_| json!({ "ok": true }));
+        if let Some(obj) = delta.report_json.as_object_mut() {
+            obj.insert("elapsed_ms".into(), json!(ms));
+        }
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 24. Active-Contour Geobody Flank Refinement (`seis.interp.refine_geobody_active_contour`)
+// =================================================================================================
+
+pub struct RefineGeobodyActiveContourOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl RefineGeobodyActiveContourOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.interp.refine_geobody_active_contour"),
+                version: 1,
+                name: "Active-Contour Geobody Flank Refinement".into(),
+                category: OperatorCategory::Detection,
+                description: "3D Narrow-Band Core-to-Envelope Active Contour evolving a verified salt diapir or chaotic geobody core outward to its bright coherent reflector envelope with 3D curvature regularization, ceiling locks, and lateral illumination guards.".into(),
+                safety_tier: SafetyTier::InterpretationEdit,
+                job_class: JobClass::ComputeHeavy,
+                inputs: vec![PortSpec::volume("seismic", "Seismic Volume").optional_port()],
+                outputs: vec![PortSpec {
+                    key: "geobodies".into(),
+                    label: "Refined Geobody".into(),
+                    kind: PortKind::Geobodies,
+                    optional: false,
+                    default_role: None,
+                    default_colormap: None,
+                    symmetric: None,
+                }],
+                params: vec![
+                    ParamSpec::string("geobody_name", "Target Geobody Name (blank = largest)", "", true),
+                    ParamSpec::int("max_iters", "Max Active-Contour Iterations", 10, 1, 24),
+                    ParamSpec::float("max_expansion_ratio", "Max Volume Expansion Ratio", 3.2, 1.0, 8.0),
+                    ParamSpec::bool("respect_ceiling", "Lock Upper Ceiling (Prevent Chimney Bleed)", true),
+                    ParamSpec::float("max_flank_coherence", "Max Flank Coherence", 0.42, 0.15, 0.70),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                display: DisplayHints::default(),
+                aliases: vec!["refine_geobody".into(), "active_contour_geobody".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Default for RefineGeobodyActiveContourOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Operator for RefineGeobodyActiveContourOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let p = req.params.resolve_against(&self.descriptor.params)?;
+        let gname = p.get_str("geobody_name", "").trim();
+        let target_gb = if !gname.is_empty() {
+            ws.geobodies
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(gname))
+                .ok_or_else(|| OpError::MissingInput(format!("Geobody '{gname}' not found")))?
+        } else {
+            ws.geobodies
+                .iter()
+                .max_by_key(|g| g.voxel_count())
+                .ok_or_else(|| OpError::MissingInput("No geobody in workspace".into()))?
+        };
+        let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let recon = read_recon_volume(raw.store.as_ref(), &ws.survey, 4_200_000, ctx)?;
+        let coh_brick = ws
+            .volumes
+            .iter()
+            .find(|e| e.meta.name.to_ascii_lowercase().contains("coherence"))
+            .map(|e| {
+                if recon.strides == [1, 1, 1] {
+                    e.store.read_brick(TrcKeyZSampling::full(&ws.survey))
+                } else {
+                    read_recon_volume(e.store.as_ref(), &ws.survey, 4_200_000, ctx)
+                        .map(|r| r.brick)
+                        .unwrap_or_else(|_| VolumeBrick::zeros(1, 1, 1))
+                }
+            });
+        let coh_ref = coh_brick.as_ref().filter(|c| {
+            c.layout.n_il == recon.brick.layout.n_il
+                && c.layout.n_xl == recon.brick.layout.n_xl
+                && c.layout.n_z == recon.brick.layout.n_z
+        });
+
+        let mut work_gb = target_gb.clone();
+        if recon.strides != [1, 1, 1] {
+            let [si, sx, sz] = recon.strides;
+            let ds_vox: Vec<[u32; 3]> = work_gb
+                .voxels
+                .iter()
+                .map(|[i, x, z]| {
+                    [
+                        ((i as usize / si).min(recon.survey.n_il() - 1)) as u32,
+                        ((x as usize / sx).min(recon.survey.n_xl() - 1)) as u32,
+                        ((z as usize / sz).min(recon.survey.n_z() - 1)) as u32,
+                    ]
+                })
+                .collect();
+            let mut bmin = [usize::MAX; 3];
+            let mut bmax = [0usize; 3];
+            for &[vi, vx, vz] in &ds_vox {
+                bmin[0] = bmin[0].min(vi as usize);
+                bmin[1] = bmin[1].min(vx as usize);
+                bmin[2] = bmin[2].min(vz as usize);
+                bmax[0] = bmax[0].max(vi as usize);
+                bmax[1] = bmax[1].max(vx as usize);
+                bmax[2] = bmax[2].max(vz as usize);
+            }
+            work_gb.voxels = ds_vox.into();
+            work_gb.bbox_min = bmin;
+            work_gb.bbox_max = bmax;
+        }
+
+        let ac_params = ActiveContourParams {
+            max_iters: p.get_usize("max_iters", 10),
+            max_expansion_ratio: p.get_f32("max_expansion_ratio", 3.2),
+            respect_ceiling: p.get_bool("respect_ceiling", true),
+            avoid_lateral_edges: true,
+            border_margin: 1,
+            min_neighbor_support: 2,
+            max_flank_coherence: p.get_f32("max_flank_coherence", 0.42),
+        };
+        let report = refine_geobody_active_contour(
+            &mut work_gb,
+            &recon.brick,
+            coh_ref,
+            &recon.survey,
+            &ac_params,
+        );
+        lift_geobody_to_full(&mut work_gb, recon.strides, &ws.survey);
+
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let name = work_gb.name.clone();
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            format!("Active-Contour Refine: {name}"),
+            self.descriptor.safety_tier,
+        );
+        // Update linked structure ROI if present
+        if let Some(mut st) = ws
+            .structures
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            st.roi_min = work_gb.bbox_min;
+            st.roi_max = work_gb.bbox_max;
+            st.evidence.push(EvidenceItem::detector(
+                "active_contour_refinement",
+                format!(
+                    "Active-contour flank expansion: {} -> {} vox ({:.2}x, {} iters)",
+                    report.initial_voxels,
+                    report.final_voxels,
+                    report.expansion_ratio,
+                    report.iterations_run
+                ),
+                Some(report.expansion_ratio),
+            ));
+            delta.upsert_structures.push(st);
+        }
+        delta.upsert_geobodies.push(work_gb);
+        delta.elapsed_ms = ms;
+        delta.provenance_summary = format!(
+            "Active-contour refined '{}' ({} -> {} vox, {:.2}x in {} iters, {ms:.0} ms)",
+            name, report.initial_voxels, report.final_voxels, report.expansion_ratio, report.iterations_run
+        );
+        delta.ui_hints = UiCommitHints {
+            toast_message: Some(delta.provenance_summary.clone()),
+            ..Default::default()
+        };
+        delta.report_json = json!({
+            "geobody_name": name,
+            "report": report,
+            "elapsed_ms": ms,
+        });
+        Ok(delta)
+    }
+}
+
 pub fn register_extra_operators(catalog: &RuntimeCatalog) {
     catalog.register_operator(Arc::new(SpectrumQcOperator::new()));
     catalog.register_operator(Arc::new(VerifyHorizonOracleOperator::new()));
@@ -4839,6 +6321,750 @@ pub fn register_extra_operators(catalog: &RuntimeCatalog) {
     )));
     catalog.register_operator(Arc::new(AutoStratigraphyOperator::new()));
     catalog.register_operator(Arc::new(StratigraphicFrameworkOracleOperator::new()));
+    catalog.register_operator(Arc::new(ExecuteDagOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
+    catalog.register_operator(Arc::new(ExtractFromVolumeOperator::new()));
+    catalog.register_operator(Arc::new(DataHealthScanOperator::with_registry(Arc::clone(
+        &catalog.ops,
+    ))));
+    catalog.register_operator(Arc::new(RetrackHorizonRoiOperator::new()));
+    catalog.register_operator(Arc::new(RefineGeobodyActiveContourOperator::new()));
+    catalog.register_operator(Arc::new(WellTieStudioOperator::new()));
+    catalog.register_operator(Arc::new(ShueyAvoOperator::new()));
+    catalog.register_operator(Arc::new(SynthesizeAvoStacksOperator::new()));
+    catalog.register_operator(Arc::new(ClassifyTerminationsOperator::new()));
+    catalog.register_operator(Arc::new(VisualCritiqueOperator::new()));
+}
+
+// =================================================================================================
+// 24. Interactive Well-Tie & Synthetic Seismogram Studio (`seis.well.synthetic_tie`)
+// =================================================================================================
+
+pub struct WellTieStudioOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl Default for WellTieStudioOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WellTieStudioOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.well.synthetic_tie"),
+                version: 1,
+                name: "Well-Tie & Synthetic Seismogram Studio".into(),
+                description: "Extract statistical/deterministic/Ricker wavelet, synthesize acoustic-impedance seismogram, jointly optimize bulk shift & phase rotation, and apply strain-bounded stretch/squeeze T-D calibration.".into(),
+                category: OperatorCategory::WellLogs,
+                inputs: vec![PortSpec::volume("seismic", "Seismic Volume").optional_port()],
+                outputs: vec![],
+                params: vec![
+                    ParamSpec::string("well_name", "Well Name", "", true),
+                    ParamSpec::enumeration(
+                        "wavelet_mode",
+                        "Wavelet Mode",
+                        "statistical",
+                        vec![
+                            EnumChoice::new("statistical", "Statistical (Local Spectrum)"),
+                            EnumChoice::new("deterministic", "Deterministic (Wiener)"),
+                            EnumChoice::new("ricker", "Analytic Ricker"),
+                        ],
+                    ),
+                    ParamSpec::float("wavelet_hz", "Ricker Frequency (Hz)", 28.0, 6.0, 90.0),
+                    ParamSpec::int("max_bulk_shift_samples", "Max Bulk Shift (samples)", 16, 0, 64),
+                    ParamSpec::bool("optimize_phase", "Optimize Constant Phase Rotation", true),
+                    ParamSpec::bool("enable_stretch_squeeze", "Enable Smooth Stretch/Squeeze", true),
+                    ParamSpec::float("max_stretch_pct", "Max Velocity Strain (%)", 12.0, 1.0, 35.0),
+                    ParamSpec::bool("apply_calibration", "Apply T-D Shift to Well", false),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                job_class: JobClass::InteractiveFast,
+                safety_tier: SafetyTier::InterpretationEdit,
+                display: DisplayHints::default(),
+                aliases: vec!["well_tie_studio".into(), "synthetic_seismogram".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Operator for WellTieStudioOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let vol = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let full_survey = vol.store.survey();
+
+        let well_name_req = req.params.get_str("well_name", "");
+        let well = if !well_name_req.trim().is_empty() {
+            let q = well_name_req.trim().to_ascii_lowercase();
+            ws.wells
+                .iter()
+                .find(|w| w.name.eq_ignore_ascii_case(well_name_req.trim()))
+                .or_else(|| {
+                    ws.wells
+                        .iter()
+                        .find(|w| w.name.to_ascii_lowercase().contains(&q))
+                })
+                .ok_or_else(|| {
+                    OpError::MissingInput(format!("Well '{}' not found in workspace", well_name_req))
+                })?
+        } else {
+            ws.wells
+                .first()
+                .ok_or_else(|| OpError::MissingInput("No wells loaded in workspace".into()))?
+        };
+
+        // Read strictly bounded ±4 trace local sub-brick around wellbore (< 200 KB RAM even on 6 GB cubes!)
+        let n_il = full_survey.n_il().max(1);
+        let n_xl = full_survey.n_xl().max(1);
+        let n_z = full_survey.n_z().max(1);
+        let (mut il_min, mut il_max) = (n_il - 1, 0usize);
+        let (mut xl_min, mut xl_max) = (n_xl - 1, 0usize);
+        for &[fi, fx, _] in &well.trajectory {
+            let i = (fi.round().max(0.0) as usize).min(n_il - 1);
+            let x = (fx.round().max(0.0) as usize).min(n_xl - 1);
+            il_min = il_min.min(i);
+            il_max = il_max.max(i);
+            xl_min = xl_min.min(x);
+            xl_max = xl_max.max(x);
+        }
+        let pad = 4usize;
+        let il0 = il_min.saturating_sub(pad);
+        let il1 = (il_max + pad).min(n_il - 1);
+        let xl0 = xl_min.saturating_sub(pad);
+        let xl1 = (xl_max + pad).min(n_xl - 1);
+        let local_brick = vol.store.read_brick(TrcKeyZSampling {
+            il_start: il0,
+            il_end: il1 + 1,
+            xl_start: xl0,
+            xl_end: xl1 + 1,
+            z_start: 0,
+            z_end: n_z,
+        });
+        ctx.check_cancelled()?;
+
+        let params = WellTieStudioParams {
+            wavelet_mode: WaveletExtractionMode::parse(req.params.get_str("wavelet_mode", "statistical")),
+            wavelet_hz: req.params.get_f32("wavelet_hz", 28.0),
+            wavelet_half_samples: 24,
+            max_bulk_shift_samples: req.params.get_i64("max_bulk_shift_samples", 16) as isize,
+            optimize_phase: req.params.get_bool("optimize_phase", true),
+            enable_stretch_squeeze: req.params.get_bool("enable_stretch_squeeze", true),
+            max_stretch_pct: req.params.get_f32("max_stretch_pct", 12.0),
+            max_local_shift_samples: 6,
+            apply_calibration: req.params.get_bool("apply_calibration", false),
+        };
+
+        let report = run_well_tie_studio(well, &local_brick, il0, xl0, full_survey, &params);
+        let tier = if params.apply_calibration {
+            SafetyTier::InterpretationEdit
+        } else {
+            SafetyTier::ReadOnly
+        };
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            format!("Well-Tie Studio: {}", well.name),
+            tier,
+        );
+        if params.apply_calibration && !report.total_shift_z.is_empty() {
+            let cal_well = apply_well_tie_calibration(well, &report, full_survey);
+            delta.upsert_wells.push(cal_well);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        delta.elapsed_ms = elapsed_ms;
+        delta.provenance_summary = format!(
+            "Well-Tie '{}' ({}, {:.1} Hz): r {:.3} -> {:.3} (bulk {:+.1} {}, phase {:+.0}°){}",
+            well.name,
+            report.wavelet_mode,
+            report.wavelet_peak_hz,
+            report.initial_corr,
+            report.tied_corr,
+            report.optimal_bulk_shift_z,
+            report.z_unit,
+            report.optimal_phase_deg,
+            if params.apply_calibration { " [calibrated]" } else { "" }
+        );
+        delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+        delta.report_json = json!({
+            "ok": true,
+            "well_name": report.well_name,
+            "wavelet_mode": report.wavelet_mode,
+            "wavelet_peak_hz": report.wavelet_peak_hz,
+            "initial_corr": report.initial_corr,
+            "bulk_phase_corr": report.bulk_phase_corr,
+            "tied_corr": report.tied_corr,
+            "optimal_bulk_shift_samples": report.optimal_bulk_shift_samples,
+            "optimal_bulk_shift_z": report.optimal_bulk_shift_z,
+            "z_unit": report.z_unit,
+            "optimal_phase_deg": report.optimal_phase_deg,
+            "max_local_stretch_pct": report.max_local_stretch_pct,
+            "applied_calibration": report.applied_calibration,
+            "passed": report.passed,
+            "calibrated_markers": report.calibrated_markers,
+            "diagnostics": report.diagnostics,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 25. Multi-Angle Stack Shuey 2-Term AVO Inversion (`seis.avo.shuey_attributes`)
+// =================================================================================================
+
+pub struct ShueyAvoOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl Default for ShueyAvoOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShueyAvoOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.avo.shuey_attributes"),
+                version: 1,
+                name: "Shuey 2-Term Multi-Angle AVO".into(),
+                description: "Compute Intercept (I), Gradient (G), auto-calibrated Fluid Factor (FF), Scaled Poisson (I+G), and AVO Class I-IV volumes from Near/(Mid)/Far angle stacks in bounded memory.".into(),
+                category: OperatorCategory::WellLogs,
+                inputs: vec![
+                    PortSpec::volume("near", "Near Angle Stack").optional_port(),
+                    PortSpec::volume("mid", "Mid Angle Stack").optional_port(),
+                    PortSpec::volume("far", "Far Angle Stack").optional_port(),
+                ],
+                outputs: vec![
+                    PortSpec::volume_styled("intercept", "AVO Intercept (I)", VolumeRole::Attribute, ColormapPreset::SeismicRwb, true),
+                    PortSpec::volume_styled("gradient", "AVO Gradient (G)", VolumeRole::Attribute, ColormapPreset::SeismicBwr, true),
+                    PortSpec::volume_styled("fluid_factor", "AVO Fluid Factor (FF)", VolumeRole::Attribute, ColormapPreset::SeismicBwr, true),
+                    PortSpec::volume_styled("scaled_poisson", "AVO Scaled Poisson (I+G)", VolumeRole::Attribute, ColormapPreset::SeismicRwb, true),
+                    PortSpec::volume_styled("avo_class", "AVO Class (I-IV)", VolumeRole::Attribute, ColormapPreset::Turbo, false),
+                ],
+                params: vec![
+                    ParamSpec::float("theta_near_deg", "Near Angle (deg)", 10.0, 0.0, 30.0),
+                    ParamSpec::float("theta_mid_deg", "Mid Angle (deg)", 22.0, 5.0, 45.0),
+                    ParamSpec::float("theta_far_deg", "Far Angle (deg)", 35.0, 15.0, 60.0),
+                    ParamSpec::float("fluid_factor_sigma", "Fluid Factor Threshold (σ)", 2.0, 0.5, 6.0),
+                    ParamSpec::string("name_prefix", "Output Name Prefix", "", true),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                job_class: JobClass::ComputeHeavy,
+                safety_tier: SafetyTier::InterpretationEdit,
+                display: DisplayHints::default(),
+                aliases: vec!["shuey_avo".into(), "avo_attributes".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Operator for ShueyAvoOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+
+        let find_by_hint = |port: &str, keyword: &str| -> Option<&seis_io::VolumeEntry> {
+            if req.inputs.contains_key(port)
+                && let Ok(v) = resolve_input_volume(req, ws, port, None)
+            {
+                return Some(v);
+            }
+            ws.volumes
+                .iter()
+                .rev()
+                .find(|e| e.meta.name.to_ascii_lowercase().contains(keyword))
+        };
+
+        let near = find_by_hint("near", "near").ok_or_else(|| {
+            OpError::MissingInput(
+                "Near angle stack not found (bind `near` volume or run `seis.avo.synthesize_angle_stacks` first)".into(),
+            )
+        })?;
+        let far = find_by_hint("far", "far").ok_or_else(|| {
+            OpError::MissingInput(
+                "Far angle stack not found (bind `far` volume or run `seis.avo.synthesize_angle_stacks` first)".into(),
+            )
+        })?;
+        let mid = find_by_hint("mid", "mid").filter(|m| m.meta.id != near.meta.id && m.meta.id != far.meta.id);
+
+        let params = seis_attrib::AvoShueyParams {
+            theta_near_deg: req.params.get_f32("theta_near_deg", 10.0),
+            theta_mid_deg: mid.map(|_| req.params.get_f32("theta_mid_deg", 22.0)),
+            theta_far_deg: req.params.get_f32("theta_far_deg", 35.0),
+            fluid_factor_sigma: req.params.get_f32("fluid_factor_sigma", 2.0),
+            background_slope_override: None,
+        };
+        let prefix = req.params.get_str("name_prefix", "");
+
+        let avo = seis_attrib::compute_avo_shuey_streaming(
+            near.store.as_ref(),
+            mid.map(|m| m.store.as_ref()),
+            far.store.as_ref(),
+            &params,
+            prefix,
+            &ctx.storage,
+            ctx,
+        )?;
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            "Shuey 2-Term Multi-Angle AVO",
+            SafetyTier::InterpretationEdit,
+        );
+        let prov = format!(
+            "Shuey AVO ({:?} deg, k_bg={:.2}, FF_thr={:.1}σ)",
+            avo.summary.angles_deg, avo.summary.background_trend_slope, avo.summary.fluid_factor_sigma
+        );
+        for v in avo.volumes {
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: v.port_key,
+                name: v.name,
+                role: v.role,
+                storage_label: v.storage_label,
+                provenance: prov.clone(),
+                store: v.store,
+                sbrk_path: v.sbrk_path,
+                default_colormap: v.colormap,
+                symmetric: v.symmetric,
+            });
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        delta.elapsed_ms = elapsed_ms;
+        if req.activate_output {
+            // Activate Fluid Factor (index 2) by default when activating AVO output
+            delta.ui_hints.activate_volume_index = Some(2);
+        }
+        if let Some(foc) = avo.summary.top_class3_focus {
+            delta.ui_hints.focus_grid = Some(foc);
+        }
+        delta.provenance_summary = format!(
+            "Shuey AVO ({:?}°): wet slope k_bg={:.2} | Class III={} vox ({:.2}%), Class I={} vox ({:.2}%), Class II={} vox ({:.2}%) in {:.0} ms",
+            avo.summary.angles_deg,
+            avo.summary.background_trend_slope,
+            avo.summary.class_counts[3],
+            avo.summary.class_pct[3],
+            avo.summary.class_counts[1],
+            avo.summary.class_pct[1],
+            avo.summary.class_counts[2],
+            avo.summary.class_pct[2],
+            elapsed_ms
+        );
+        delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+        delta.report_json = json!({
+            "ok": true,
+            "near_volume": near.meta.name,
+            "mid_volume": mid.map(|m| m.meta.name.clone()),
+            "far_volume": far.meta.name,
+            "summary": avo.summary,
+            "output_names": delta.upsert_volumes.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 26. Synthetic Multi-Angle Stack Generator (`seis.avo.synthesize_angle_stacks`)
+// =================================================================================================
+
+pub struct SynthesizeAvoStacksOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl Default for SynthesizeAvoStacksOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SynthesizeAvoStacksOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.avo.synthesize_angle_stacks"),
+                version: 1,
+                name: "Synthesize Multi-Angle AVO Stacks".into(),
+                description: "Generate co-registered Near (10°), Mid (22°), and Far (35°) synthetic Shuey AVO stacks with Class III gas sand, Class I carbonate, and Class II phase-reversal anomalies.".into(),
+                category: OperatorCategory::WellLogs,
+                inputs: vec![],
+                outputs: vec![
+                    PortSpec::volume_styled("near", "Near Angle Stack (10°)", VolumeRole::SeismicRaw, ColormapPreset::ArStandard, true),
+                    PortSpec::volume_styled("mid", "Mid Angle Stack (22°)", VolumeRole::SeismicRaw, ColormapPreset::ArStandard, true),
+                    PortSpec::volume_styled("far", "Far Angle Stack (35°)", VolumeRole::SeismicRaw, ColormapPreset::ArStandard, true),
+                ],
+                params: vec![
+                    ParamSpec::bool("match_active_survey", "Match Active Survey Grid", true),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                job_class: JobClass::InteractiveFast,
+                safety_tier: SafetyTier::InterpretationEdit,
+                display: DisplayHints::default(),
+                aliases: vec!["synthesize_avo_stacks".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Operator for SynthesizeAvoStacksOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let match_active = req.params.get_bool("match_active_survey", true);
+        let active_survey = ws.active_volume().map(|v| v.store.survey());
+        let use_survey = if match_active
+            && let Some(s) = active_survey
+            && s.total_samples() <= 12_000_000
+        {
+            Some(s)
+        } else {
+            None
+        };
+        let (survey, near_b, mid_b, far_b) =
+            seis_attrib::generate_synthetic_avo_stacks(use_survey, 64, 64, 128);
+        ctx.check_cancelled()?;
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            "Synthesize Multi-Angle AVO Stacks",
+            SafetyTier::InterpretationEdit,
+        );
+        for (port, name, brick) in [
+            ("near", "Angle Stack Near (10°)", near_b),
+            ("mid", "Angle Stack Mid (22°)", mid_b),
+            ("far", "Angle Stack Far (35°)", far_b),
+        ] {
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: port.to_string(),
+                name: name.to_string(),
+                role: VolumeRole::SeismicRaw,
+                storage_label: "RAM Cube".to_string(),
+                provenance: "Shuey 2-Term Synthetic AVO Angle Stack".to_string(),
+                store: Arc::new(InMemoryVolume::new(survey.clone(), brick)),
+                sbrk_path: None,
+                default_colormap: ColormapPreset::ArStandard,
+                symmetric: true,
+            });
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        delta.elapsed_ms = elapsed_ms;
+        delta.provenance_summary = format!(
+            "Synthesized 3 AVO Angle Stacks (Near 10°, Mid 22°, Far 35°; {}x{}x{}) in {:.0} ms",
+            survey.n_il(),
+            survey.n_xl(),
+            survey.n_z(),
+            elapsed_ms
+        );
+        delta.report_json = json!({
+            "ok": true,
+            "dims": [survey.n_il(), survey.n_xl(), survey.n_z()],
+            "stacks": ["Angle Stack Near (10°)", "Angle Stack Mid (22°)", "Angle Stack Far (35°)"],
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 27. 3D Stratal Termination Density & Paraconformity Classifier (`seis.strat.termination_classify`)
+// =================================================================================================
+
+pub struct ClassifyTerminationsOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl Default for ClassifyTerminationsOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClassifyTerminationsOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.strat.termination_classify"),
+                version: 1,
+                name: "Stratal Termination & Paraconformity Classifier".into(),
+                description: "Classify 3D Onlap, Downlap, Truncation, and Toplap terminations across horizons, emit a signed Termination Density volume, and auto-promote low-angle downlap/onlap paraconformities.".into(),
+                category: OperatorCategory::Flattening,
+                inputs: vec![PortSpec::volume("seismic", "Seismic Volume").optional_port()],
+                outputs: vec![PortSpec::volume_styled(
+                    "termination_density",
+                    "Termination Density (Onlap/Downlap vs Truncation)",
+                    VolumeRole::Attribute,
+                    ColormapPreset::SeismicBwr,
+                    true,
+                )],
+                params: vec![
+                    ParamSpec::float("min_downlap_pct", "Min Termination Coverage (%)", 10.0, 2.0, 50.0),
+                    ParamSpec::float("min_discordance_deg", "Min Angular Convergence (deg)", 2.2, 1.0, 10.0),
+                    ParamSpec::bool("promote_sequence_boundaries", "Auto-Promote Low-Angle Sequence Boundaries", true),
+                    ParamSpec::bool("emit_volume", "Emit Termination Density Volume", false),
+                ],
+                execution: ExecutionHint::GlobalVolume,
+                job_class: JobClass::ComputeHeavy,
+                safety_tier: SafetyTier::InterpretationEdit,
+                display: DisplayHints::default(),
+                aliases: vec!["classify_terminations".into(), "paraconformity_classify".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Operator for ClassifyTerminationsOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let raw = resolve_input_volume(req, ws, "seismic", Some(VolumeRole::SeismicRaw))?;
+        let full_survey = raw.store.survey();
+
+        let recon = read_recon_volume(raw.store.as_ref(), full_survey, 4_200_000, ctx)?;
+        ctx.check_cancelled()?;
+
+        // Compute bounded local bedding slopes on recon brick (reusing full Dip cubes only if stride == 1)
+        let slopes = seis_attrib::compute_structure_tensor_slopes_brick(
+            &recon.brick,
+            &DipConfig::default(),
+        );
+        ctx.check_cancelled()?;
+
+        let (r_il, r_xl, _) = (
+            recon.brick.layout.n_il,
+            recon.brick.layout.n_xl,
+            recon.brick.layout.n_z,
+        );
+        let [s_il, s_xl, s_z] = recon.strides;
+        let mut recon_horizons: Vec<Horizon3D> = if recon.strides == [1, 1, 1] {
+            ws.horizons.clone()
+        } else {
+            ws.horizons
+                .iter()
+                .map(|h| {
+                    let mut dh = Horizon3D::new(h.name.clone(), r_il, r_xl, h.color);
+                    dh.surface_kind = h.surface_kind;
+                    dh.age_rank = h.age_rank;
+                    for ri in 0..r_il {
+                        let si = (ri * s_il).min(h.n_il.saturating_sub(1));
+                        for rx in 0..r_xl {
+                            let sx = (rx * s_xl).min(h.n_xl.saturating_sub(1));
+                            if let Some(z) = h.get(si, sx) {
+                                dh.set(ri, rx, z / s_z as f32);
+                            }
+                        }
+                    }
+                    dh
+                })
+                .collect()
+        };
+
+        let min_pct = req.params.get_f32("min_downlap_pct", 10.0);
+        let min_deg = req.params.get_f32("min_discordance_deg", 2.2);
+        let promote = req.params.get_bool("promote_sequence_boundaries", true);
+        let emit_vol = req.params.get_bool("emit_volume", false);
+
+        let mut res = classify_stratal_terminations_and_paraconformities(
+            &slopes.dip_il,
+            &slopes.dip_xl,
+            &mut recon_horizons,
+            &recon.survey,
+            min_pct,
+            min_deg,
+            promote,
+        );
+
+        // Lift focus coordinates back to full survey indices when strided
+        if recon.strides != [1, 1, 1] {
+            for p in &mut res.profiles {
+                if let Some([fi, fx, fz]) = p.focus_grid {
+                    p.focus_grid = Some([
+                        (fi * s_il).min(full_survey.n_il().saturating_sub(1)),
+                        (fx * s_xl).min(full_survey.n_xl().saturating_sub(1)),
+                        (fz * s_z).min(full_survey.n_z().saturating_sub(1)),
+                    ]);
+                }
+            }
+        }
+
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            "Stratal Termination & Paraconformity Classifier",
+            if res.upgraded_count > 0 || emit_vol {
+                SafetyTier::InterpretationEdit
+            } else {
+                SafetyTier::ReadOnly
+            },
+        );
+        // Apply upgraded SurfaceKind back onto full-resolution horizons cleanly
+        for (full_h, recon_h) in ws.horizons.iter().zip(recon_horizons.iter()) {
+            if full_h.surface_kind != recon_h.surface_kind {
+                let mut updated = full_h.clone();
+                updated.surface_kind = recon_h.surface_kind;
+                delta.upsert_horizons.push(updated);
+            }
+        }
+        if emit_vol && recon.strides == [1, 1, 1] {
+            delta.upsert_volumes.push(DeltaVolumeOutput {
+                port_key: "termination_density".into(),
+                name: "Termination Density (Onlap/Downlap vs Trunc)".into(),
+                role: VolumeRole::Attribute,
+                storage_label: "RAM Cube".into(),
+                provenance: "3D Stratal Termination Density".into(),
+                store: Arc::new(InMemoryVolume::new(
+                    full_survey.clone(),
+                    res.termination_volume,
+                )),
+                sbrk_path: None,
+                default_colormap: ColormapPreset::SeismicBwr,
+                symmetric: true,
+            });
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        delta.elapsed_ms = elapsed_ms;
+        delta.ui_hints.focus_grid = res.profiles.iter().find_map(|p| p.focus_grid);
+        delta.provenance_summary = format!(
+            "Classified terminations across {} horizon(s): {} promoted to sequence boundary in {:.0} ms",
+            res.profiles.len(),
+            res.upgraded_count,
+            elapsed_ms
+        );
+        delta.ui_hints.toast_message = Some(delta.provenance_summary.clone());
+        delta.report_json = json!({
+            "ok": true,
+            "horizon_count": res.profiles.len(),
+            "upgraded_count": res.upgraded_count,
+            "profiles": res.profiles,
+            "diagnostics": res.diagnostics,
+            "focus_grid": delta.ui_hints.focus_grid,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
+}
+
+// =================================================================================================
+// 28. Automated Visual & Geometric Critique Suite (`seis.qc.visual_critique`)
+// =================================================================================================
+
+pub struct VisualCritiqueOperator {
+    descriptor: OperatorDescriptor,
+}
+
+impl Default for VisualCritiqueOperator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VisualCritiqueOperator {
+    pub fn new() -> Self {
+        Self {
+            descriptor: OperatorDescriptor {
+                id: OperatorId::new("seis.qc.visual_critique"),
+                version: 1,
+                name: "Visual & Geometric Critique Audit".into(),
+                description: "Audit horizons, faults, polygons, and geobodies for staircase roughness, cycle-jump spikes, detached fault fragments, and unclosed polygons, emitting ready-to-run surgical fix proposals.".into(),
+                category: OperatorCategory::QualityControl,
+                inputs: vec![],
+                outputs: vec![],
+                params: vec![],
+                execution: ExecutionHint::GlobalVolume,
+                job_class: JobClass::InteractiveFast,
+                safety_tier: SafetyTier::ReadOnly,
+                display: DisplayHints::default(),
+                aliases: vec!["visual_critique".into(), "critique_interpretation".into()],
+                doc: None,
+            },
+        }
+    }
+}
+
+impl Operator for VisualCritiqueOperator {
+    fn descriptor(&self) -> &OperatorDescriptor {
+        &self.descriptor
+    }
+
+    fn execute(
+        &self,
+        _req: &OperatorRequest,
+        ws: &WorkspaceReadView,
+        ctx: &ExecContext,
+    ) -> Result<WorkspaceDelta, OpError> {
+        let t0 = Instant::now();
+        ctx.check_cancelled()?;
+        let rep = run_visual_critique_audit(
+            &ws.horizons,
+            &ws.faults,
+            &ws.polygons,
+            &ws.geobodies,
+            &ws.survey,
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let mut delta = WorkspaceDelta::empty(
+            self.descriptor.id.clone(),
+            "Visual & Geometric Critique Audit",
+            SafetyTier::ReadOnly,
+        );
+        delta.elapsed_ms = elapsed_ms;
+        delta.ui_hints.focus_grid = rep.primary_hotspot;
+        delta.provenance_summary = format!(
+            "Visual Critique: {:.1}/100 ({} flaw(s), {} high-severity) in {:.0} ms",
+            rep.visual_quality_score, rep.flaw_count, rep.high_severity_count, elapsed_ms
+        );
+        delta.report_json = json!({
+            "ok": true,
+            "critique": rep,
+            "focus_grid": delta.ui_hints.focus_grid,
+            "elapsed_ms": elapsed_ms,
+        });
+        Ok(delta)
+    }
 }
 
 #[cfg(test)]

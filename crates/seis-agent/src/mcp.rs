@@ -297,6 +297,13 @@ impl McpServer {
                 // so multimodal MCP clients (OpenCode, Pi, Claude, Cursor) see images directly.
                 if name == "seistect_capture_live_viewport"
                     || name == "seistect_render_visual_probe"
+                    || name == "seistect_mojo_compile_and_run"
+                    || name == "seistect_run_dag"
+                    || name == "seistect_manage_scenarios"
+                    || name == "seistect_well_tie_studio"
+                    || name == "seistect_compute_avo"
+                    || name == "seistect_classify_terminations"
+                    || name == "seistect_visual_critique"
                 {
                     let img_path = data
                         .get("path")
@@ -445,6 +452,29 @@ impl McpServer {
                 y_curve: args
                     .get("y_curve")
                     .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                preset: args
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                view: args
+                    .get("view")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                yaw_deg: args.get("yaw_deg").and_then(|v| v.as_f64()).map(|v| v as f32),
+                pitch_deg: args
+                    .get("pitch_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                distance: args
+                    .get("distance")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                show_slices: args.get("show_slices").and_then(|v| v.as_bool()),
+                show_horizon_diff: args
+                    .get("show_horizon_diff")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(|s| s.to_string()),
             },
             "seistect_run_discovery_scan" => AgentCommand::RunDiscoveryScan,
@@ -1291,6 +1321,487 @@ impl McpServer {
                     .filter(|s| !s.trim().is_empty())
                     .map(ToOwned::to_owned),
             },
+            "seistect_mojo_compile_and_run" => {
+                let source = args
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string parameter `source`".to_string())?
+                    .to_string();
+                let scaffold = match args.get("scaffold") {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value::<seis_ops::MojoKernelScaffold>(v.clone())
+                            .map_err(|e| format!("Invalid `scaffold` object: {e}"))?,
+                    ),
+                    _ => None,
+                };
+                AgentCommand::MojoCompileAndRun {
+                    source,
+                    scaffold,
+                    action: args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("preview_slice")
+                        .to_string(),
+                    volume_id: args
+                        .get("volume_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    horizon_name: args
+                        .get("horizon_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    params: args.get("params").cloned(),
+                    output_name: args
+                        .get("output_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    activate: args
+                        .get("activate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    preview_axis: args
+                        .get("preview_axis")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    preview_index: args
+                        .get("preview_index")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    preview_output_path: args
+                        .get("preview_output_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    save_to_project: args
+                        .get("save_to_project")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    skip_sandbox: args
+                        .get("skip_sandbox")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                }
+            }
+            "seistect_run_dag" => {
+                let nodes = args
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .ok_or_else(|| "Missing required array parameter `nodes`".to_string())?;
+                let default_out = nodes.len().saturating_sub(1);
+                AgentCommand::RunOperatorDag {
+                    name: args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Agent Fused DAG")
+                        .to_string(),
+                    nodes,
+                    output_node: args
+                        .get("output_node")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(default_out),
+                    volume_bindings: args.get("volume_bindings").cloned(),
+                    output_name: args
+                        .get("output_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    activate: args
+                        .get("activate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    backend_policy: args
+                        .get("backend_policy")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    preview_only: args
+                        .get("preview_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    preview_axis: args
+                        .get("preview_axis")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    preview_index: args
+                        .get("preview_index")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    preview_output_path: args
+                        .get("preview_output_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                }
+            }
+            "seistect_extract_from_volume" => AgentCommand::ExtractFromVolume {
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                mode: args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("high_sigma")
+                    .to_string(),
+                threshold: args
+                    .get("threshold")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.0) as f32,
+                min_voxels: args
+                    .get("min_voxels")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25) as usize,
+                max_bodies: args
+                    .get("max_bodies")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(6) as usize,
+                classification: args
+                    .get("classification")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Custom Anomaly")
+                    .to_string(),
+                name_prefix: args
+                    .get("name_prefix")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                create_polygons: args
+                    .get("create_polygons")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                create_hypothesis: args
+                    .get("create_hypothesis")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            },
+            "seistect_data_health_scan" => AgentCommand::DataHealthScan {
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                auto_condition: args
+                    .get("auto_condition")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                activate: args
+                    .get("activate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            },
+            "seistect_retrack_horizon_roi" => {
+                let seed = args.get("seed").and_then(|v| v.as_array()).and_then(|a| {
+                    if a.len() == 3 {
+                        Some([
+                            a[0].as_f64()? as f32,
+                            a[1].as_f64()? as f32,
+                            a[2].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+                AgentCommand::RetrackHorizonRoi {
+                    horizon_name: args["horizon_name"].as_str().unwrap_or("").to_string(),
+                    volume_id: args
+                        .get("volume_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    il_min: args.get("il_min").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    il_max: args.get("il_max").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    xl_min: args.get("xl_min").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    xl_max: args.get("xl_max").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    polygon_name: args
+                        .get("polygon_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    seed,
+                    event: args
+                        .get("event")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("peak")
+                        .to_string(),
+                    min_correlation: args
+                        .get("min_correlation")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.55) as f32,
+                    max_dip_samples: args
+                        .get("max_dip_samples")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(4) as usize,
+                    respect_faults: args
+                        .get("respect_faults")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    feather_border: args
+                        .get("feather_border")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2) as usize,
+                }
+            }
+            "seistect_refine_geobody" => AgentCommand::RefineGeobodyActiveContour {
+                geobody_name: args
+                    .get("geobody_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                max_iters: args
+                    .get("max_iters")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10) as usize,
+                max_expansion_ratio: args
+                    .get("max_expansion_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(3.2) as f32,
+                respect_ceiling: args
+                    .get("respect_ceiling")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                max_flank_coherence: args
+                    .get("max_flank_coherence")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.42) as f32,
+            },
+            "seistect_manage_scenarios" => {
+                let merge_kinds = args
+                    .get("merge_kinds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                AgentCommand::ManageScenarios {
+                    action: args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("list")
+                        .to_string(),
+                    name: args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    description: args
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    from_branch: args
+                        .get("from_branch")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    compare_with: args
+                        .get("compare_with")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    merge_kinds,
+                    switch: args.get("switch").and_then(|v| v.as_bool()).unwrap_or(true),
+                    compare_mode: args
+                        .get("compare_mode")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    slice_index: args
+                        .get("slice_index")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    preset: args
+                        .get("preset")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    view: args
+                        .get("view")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    output_path: args
+                        .get("output_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                }
+            }
+            "seistect_export_playbook" => AgentCommand::ExportPlaybook {
+                name: args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                output_path: args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| unique_temp_file("seistect_playbook", "json")),
+                include_mojo_kernels: args
+                    .get("include_mojo_kernels")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            },
+            "seistect_run_playbook" => AgentCommand::RunPlaybook {
+                playbook_path: args
+                    .get("playbook_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                playbook_json: args.get("playbook_json").cloned(),
+            },
+            "seistect_well_tie_studio" => AgentCommand::WellTieStudio {
+                well_name: args
+                    .get("well_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                wavelet_mode: args
+                    .get("wavelet_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("statistical")
+                    .to_string(),
+                wavelet_hz: args
+                    .get("wavelet_hz")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(28.0) as f32,
+                max_bulk_shift_samples: args
+                    .get("max_bulk_shift_samples")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(16) as isize,
+                optimize_phase: args
+                    .get("optimize_phase")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                enable_stretch_squeeze: args
+                    .get("enable_stretch_squeeze")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                max_stretch_pct: args
+                    .get("max_stretch_pct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(12.0) as f32,
+                apply_calibration: args
+                    .get("apply_calibration")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                output_path: args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
+            "seistect_compute_avo" => AgentCommand::ComputeAvo {
+                near_volume_id: args
+                    .get("near_volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                mid_volume_id: args
+                    .get("mid_volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                far_volume_id: args
+                    .get("far_volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                theta_near_deg: args
+                    .get("theta_near_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10.0) as f32,
+                theta_mid_deg: args
+                    .get("theta_mid_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                theta_far_deg: args
+                    .get("theta_far_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(35.0) as f32,
+                fluid_factor_sigma: args
+                    .get("fluid_factor_sigma")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.0) as f32,
+                synthesize_if_missing: args
+                    .get("synthesize_if_missing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                name_prefix: args
+                    .get("name_prefix")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                activate: args
+                    .get("activate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                output_path: args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
+            "seistect_classify_terminations" => AgentCommand::ClassifyTerminations {
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                min_downlap_pct: args
+                    .get("min_downlap_pct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10.0) as f32,
+                min_discordance_deg: args
+                    .get("min_discordance_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.2) as f32,
+                promote_sequence_boundaries: args
+                    .get("promote_sequence_boundaries")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                emit_volume: args
+                    .get("emit_volume")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                slice_axis: args
+                    .get("slice_axis")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+                slice_index: args
+                    .get("slice_index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                output_path: args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
+            "seistect_visual_critique" => AgentCommand::VisualCritique {
+                volume_id: args
+                    .get("volume_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                output_path: args
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned),
+            },
             other => return Err(format!("Unknown tool: {other}")),
         };
         Ok(cmd)
@@ -1557,17 +2068,24 @@ impl McpServer {
             }),
             json!({
                 "name": "seistect_render_visual_probe",
-                "description": "Render an annotated, coordinate-gridded, colorbar-banded PNG image for multimodal visual inspection. Surface kinds (horizon_structure, horizon_dip, horizon_azimuth, horizon_curvature, horizon_rms, horizon_amp, isopach) render publication-grade shaded-relief maps with smoothed elevation contours, fault cutoffs & throw ticks, structural closures, wells, North arrow, and physical scale bar.",
+                "description": "Render an annotated PNG image for multimodal visual inspection: 2D seismic sections (inline, crossline, zslice), cartographic surface maps (horizon_structure, horizon_dip, horizon_azimuth, horizon_curvature, horizon_rms, horizon_amp, isopach), 3-panel surface diff maps (horizon_diff showing Before | After | Signed ΔZ), well composites, crossplots, OR full hardware-accelerated 4x MSAA 3D scene renders (`kind: '3d_scene'` with curated presets, Fresnel glass horizons, blueprint draft Proposed overlays, and ΔZ ghost diffs).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["inline", "crossline", "zslice", "horizon_structure", "horizon_dip", "horizon_azimuth", "horizon_curvature", "horizon_rms", "horizon_amp", "isopach", "well_composite", "crossplot"] },
+                        "kind": { "type": "string", "enum": ["inline", "crossline", "zslice", "3d_scene", "horizon_diff", "horizon_structure", "horizon_dip", "horizon_azimuth", "horizon_curvature", "horizon_rms", "horizon_amp", "isopach", "well_composite", "crossplot"] },
                         "index": { "type": "integer" },
                         "output_path": { "type": "string" },
                         "volume_id": { "type": "integer" },
                         "horizon_name": { "type": "string" },
                         "x_curve": { "type": "string" },
-                        "y_curve": { "type": "string" }
+                        "y_curve": { "type": "string" },
+                        "preset": { "type": "string", "enum": ["clean", "structural", "stratigraphic", "traps", "all"], "description": "3D scene visibility preset when kind='3d_scene' (default 'clean')" },
+                        "view": { "type": "string", "enum": ["iso", "oblique", "top", "front", "interps_only"], "description": "3D camera preset when kind='3d_scene' (default 'iso')" },
+                        "yaw_deg": { "type": "number", "description": "Optional explicit 3D camera yaw angle in degrees" },
+                        "pitch_deg": { "type": "number", "description": "Optional explicit 3D camera pitch angle in degrees" },
+                        "distance": { "type": "number", "description": "Optional explicit 3D camera distance" },
+                        "show_slices": { "type": "boolean", "description": "Show IL+XL seismic slices inside 3D scene" },
+                        "show_horizon_diff": { "type": "string", "description": "Horizon name (or '*' for any edited horizon) to render in 3D signed ΔZ diff + ghost wireframe mode" }
                     },
                     "required": ["kind"]
                 }
@@ -2307,6 +2825,150 @@ impl McpServer {
                 }
             }),
             json!({
+                "name": "seistect_mojo_compile_and_run",
+                "description": "Write, compile, crash-sandbox-verify (in an isolated OS subprocess), hot-mount, preview, and optionally run an arbitrary Pure-Mojo 1.1+ ABI v3 seismic conditioning, attribute, or 2D horizon kernel WITHOUT clobbering core built-in Mojo operators. Pass either a full ABI v3 Mojo module OR a concise `compute_brick(inp: CTensorView, out_v: CTensorViewMut, p0..p3: Float32, ctx_addr: Int) -> Int32` / `compute_surface(grid_in, mask, grid_out, p0..p3, ctx_addr) -> Int32` body with `scaffold` (note: `out` is a reserved keyword in Mojo 1.1+, always name the output tensor `out_v`). Emits an inline Before|After|Difference visual comparison PNG on `preview_slice`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string", "description": "Pure Mojo 1.1+ code (full ABI v3 module OR `compute_brick`/`compute_surface` function when `scaffold` is supplied)" },
+                        "scaffold": {
+                            "type": "object",
+                            "description": "Optional auto-wrapper generating ABI v3 manifest & C-ABI exports around `compute_brick`/`compute_surface`",
+                            "properties": {
+                                "operator_id": { "type": "string", "description": "e.g. 'mojo.agent.spectral_whiten'" },
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "execution_kind": { "type": "string", "enum": ["pointwise", "stencil3d", "trace_column", "surface2d"] },
+                                "halo": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                                "colormap": { "type": "string", "enum": ["SeismicRwb", "ArStandard", "PetrelRwb", "SeismicBwr", "Grayscale", "Spectrum", "Viridis", "Turbo", "Coherence", "Terrain", "Roma", "PetrelStructure", "OpendTect", "Batlow"] },
+                                "symmetric": { "type": "boolean" },
+                                "helper_code": { "type": "string" },
+                                "params": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "key": { "type": "string" },
+                                            "label": { "type": "string" },
+                                            "param_type": { "type": "string", "enum": ["float", "int", "bool"] },
+                                            "default": { "type": "number" },
+                                            "min": { "type": "number" },
+                                            "max": { "type": "number" }
+                                        },
+                                        "required": ["key"]
+                                    }
+                                }
+                            },
+                            "required": ["operator_id"]
+                        },
+                        "action": { "type": "string", "enum": ["compile_and_verify", "preview_slice", "run_full"], "description": "Default 'preview_slice' (fast Before|After PNG before full .sbrk bake)" },
+                        "volume_id": { "type": "integer" },
+                        "horizon_name": { "type": "string", "description": "Target horizon name when running a `surface2d` kernel with action='run_full'" },
+                        "params": { "type": "object" },
+                        "output_name": { "type": "string" },
+                        "activate": { "type": "boolean" },
+                        "preview_axis": { "type": "string", "enum": ["inline", "crossline", "zslice"] },
+                        "preview_index": { "type": "integer" },
+                        "preview_output_path": { "type": "string" },
+                        "save_to_project": { "type": "boolean", "description": "Persist verified .mojo + .so inside project kernels/ library (default true)" }
+                    },
+                    "required": ["source"]
+                }
+            }),
+            json!({
+                "name": "seistect_run_dag",
+                "description": "Execute a tile-fused multi-kernel OperatorDag chaining any registered Rust, wgpu, built-in Mojo, and freshly mounted agent Mojo BrickKernels in ONE bounded-memory .sbrk streaming pass (automatic halo summation, zero full-cube intermediate RAM). Supports `preview_only: true` for instant Before|After slice PNG verification.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "nodes": {
+                            "type": "array",
+                            "description": "Topologically ordered DAG nodes: `{ \"kind\": \"input_volume\", \"key\": \"seismic\" }` or `{ \"kind\": \"invoke\", \"operator_id\": \"...\", \"inputs\": [0], \"output_port\": 0, \"params\": {} }`",
+                            "items": { "type": "object" }
+                        },
+                        "output_node": { "type": "integer", "description": "Index of output node (defaults to last node)" },
+                        "volume_bindings": { "type": "object", "description": "Optional map from input key (e.g. 'seismic') to volume_id or volume name" },
+                        "output_name": { "type": "string" },
+                        "activate": { "type": "boolean" },
+                        "backend_policy": { "type": "string", "enum": ["auto_fastest", "prefer_mojo", "prefer_gpu", "rust_cpu", "mojo_cpu", "wgpu_compute"] },
+                        "preview_only": { "type": "boolean" },
+                        "preview_axis": { "type": "string", "enum": ["inline", "crossline", "zslice"] },
+                        "preview_index": { "type": "integer" },
+                        "preview_output_path": { "type": "string" }
+                    },
+                    "required": ["nodes"]
+                }
+            }),
+            json!({
+                "name": "seistect_extract_from_volume",
+                "description": "Kernel-to-Interpretation bridge: extract connected 3D Geobodies, closed 2D/3D perimeter polygons, GeologicalStructures, and a GeologicalHypothesis from ANY computed attribute, fused DAG, or custom Mojo kernel volume (bounded-memory .sbrk streaming).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer", "description": "Target volume ID (defaults to active volume)" },
+                        "mode": { "type": "string", "enum": ["high_sigma", "low_sigma", "abs_sigma", "threshold_above", "threshold_below"] },
+                        "threshold": { "type": "number", "description": "Sigma multiplier (for *_sigma) or absolute threshold value (default 2.0)" },
+                        "min_voxels": { "type": "integer", "description": "Minimum full-grid-equivalent voxels (default 25)" },
+                        "max_bodies": { "type": "integer", "description": "Maximum ranked bodies to extract (default 6)" },
+                        "classification": { "type": "string", "description": "Geological category label (e.g. 'Channel', 'Carbonate Mound', 'Volcanic Sill', 'Gas Show', 'Custom Anomaly')" },
+                        "name_prefix": { "type": "string" },
+                        "create_polygons": { "type": "boolean" },
+                        "create_hypothesis": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_data_health_scan",
+                "description": "Pre-interpretation Seismic Data Health & Conditioning Diagnostic (bounded-memory): measures spectral bandwidth, AGC vs. true-amplitude gain normalization, statistical phase rotation, inline/crossline acquisition footprint striping, trace-to-trace SNR, and top/bottom mute envelope. Set `auto_condition: true` to automatically stream a tile-fused conditioning DAG when footprint or low SNR is detected.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer" },
+                        "auto_condition": { "type": "boolean", "description": "Automatically stream footprint_suppress / sof_diffusion conditioning DAG when issues are diagnosed" },
+                        "activate": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_retrack_horizon_roi",
+                "description": "Localized Surgical Horizon Re-Tracking strictly inside a bounding box `[il_min..il_max, xl_min..xl_max]` or `polygon_name` footprint. Streams ONLY the local ROI sub-brick (<5 MB RAM), respects 3D fault barriers, preserves exterior picks bit-for-bit, and records a signed ΔZ surface diff snapshot (`seistect_render_visual_probe(kind: 'horizon_diff')`).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_name": { "type": "string" },
+                        "volume_id": { "type": "integer" },
+                        "il_min": { "type": "integer" },
+                        "il_max": { "type": "integer" },
+                        "xl_min": { "type": "integer" },
+                        "xl_max": { "type": "integer" },
+                        "polygon_name": { "type": "string", "description": "Optional polygon whose footprint constrains the re-tracking patch" },
+                        "seed": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional explicit [il, xl, z_idx] seed inside ROI (auto-seeded from high-corr picks when omitted)" },
+                        "event": { "type": "string", "enum": ["peak", "trough", "zero_pos_neg", "zero_neg_pos"] },
+                        "min_correlation": { "type": "number" },
+                        "max_dip_samples": { "type": "integer" },
+                        "respect_faults": { "type": "boolean" },
+                        "feather_border": { "type": "integer" }
+                    },
+                    "required": ["horizon_name"]
+                }
+            }),
+            json!({
+                "name": "seistect_refine_geobody",
+                "description": "3D Narrow-Band Core-to-Envelope Active-Contour Geobody Refinement: evolves a verified salt diapir or chaotic geobody core outward to its bright coherent boundary reflector envelope with 3D curvature regularization, upper ceiling locks, and lateral illumination guards.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "geobody_name": { "type": "string", "description": "Target geobody name (defaults to largest geobody)" },
+                        "volume_id": { "type": "integer" },
+                        "max_iters": { "type": "integer" },
+                        "max_expansion_ratio": { "type": "number" },
+                        "respect_ceiling": { "type": "boolean" },
+                        "max_flank_coherence": { "type": "number" }
+                    }
+                }
+            }),
+            json!({
                 "name": "seistect_manage_story",
                 "description": "Read or author the interactive multi-chapter GeologicalStory (chapters, navigable StoryBeats linked to real workspace structures, focus slices, probe PNGs, oracle badges, and alternative/falsification hypotheses).",
                 "inputSchema": {
@@ -2338,6 +3000,119 @@ impl McpServer {
                 "name": "seistect_verify_framework",
                 "description": "Run the global Structural & Stratigraphic Framework Consistency Oracle across all faults (bedding cross-cut angle, 3D sheet planarity, cross-fault waveform break, multi-horizon throw consistency), all horizons (waveform consistency, illegal crossings, terminations), and cross-fault block waveform correlations.",
                 "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "seistect_manage_scenarios",
+                "description": "Geological Scenario Branching ('Git for Subsurface Models'): fork, switch, quantitatively compare (Framework Oracle + matched horizon ΔZ stats + 2-Up 2D/3D side-by-side comparison PNG), selectively merge, or delete alternative geological interpretations while sharing immutable `.sbrk` volumes in O(1).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "create", "switch", "compare", "merge", "delete"] },
+                        "name": { "type": "string", "description": "Branch name (or Branch A for compare, or source branch for merge)" },
+                        "description": { "type": "string" },
+                        "from_branch": { "type": "string", "description": "Source branch to fork from on `create` (default active)" },
+                        "compare_with": { "type": "string", "description": "Branch B name for `compare`" },
+                        "merge_kinds": { "type": "array", "items": { "type": "string" }, "description": "Optional selective merge object types: horizons, faults, geobodies, polygons, structures, hypotheses (empty = merge all)" },
+                        "switch": { "type": "boolean", "description": "Switch to newly created branch immediately (default true)" },
+                        "compare_mode": { "type": "string", "enum": ["2d_inline", "2d_crossline", "2d_zslice", "3d_scene"] },
+                        "slice_index": { "type": "integer" },
+                        "preset": { "type": "string", "enum": ["all", "clean", "structural", "stratigraphic", "traps"] },
+                        "view": { "type": "string", "enum": ["oblique_ne", "oblique_sw", "top", "inline", "crossline"] },
+                        "output_path": { "type": "string", "description": "Output PNG path for 2-Up visual scenario comparison" }
+                    },
+                    "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "seistect_export_playbook",
+                "description": "Freeze the current session's replayable interpretation workflow (operators, tile-fused DAGs, surgical edits, and saved Pure-Mojo kernels) into a deterministic, survey-portable JSON Playbook runnable in interactive or headless batch mode (`--playbook`).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "output_path": { "type": "string" },
+                        "include_mojo_kernels": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_run_playbook",
+                "description": "Execute a deterministic Interpretation Playbook JSON file (auto-compiling & crash-sandbox-verifying any bundled Mojo kernels and replaying every workflow step on the active survey).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "playbook_path": { "type": "string" },
+                        "playbook_json": { "type": "object" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_well_tie_studio",
+                "description": "Interactive Well-Tie & Synthetic Seismogram Studio: extracts statistical (local seismic spectrum), deterministic (Wiener), or Ricker wavelets, computes acoustic-impedance synthetics, jointly optimizes bulk shift (Δz) and constant phase rotation (Δφ) via Hilbert rotation, runs strain-bounded smooth stretch/squeeze, optionally applies calibrated T-D shifts to the well, and returns an inline 6-track Well-Tie Panel PNG.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "well_name": { "type": "string", "description": "Target wellbore name (defaults to first well)" },
+                        "volume_id": { "type": "integer" },
+                        "wavelet_mode": { "type": "string", "enum": ["statistical", "deterministic", "ricker"] },
+                        "wavelet_hz": { "type": "number" },
+                        "max_bulk_shift_samples": { "type": "integer" },
+                        "optimize_phase": { "type": "boolean" },
+                        "enable_stretch_squeeze": { "type": "boolean" },
+                        "max_stretch_pct": { "type": "number" },
+                        "apply_calibration": { "type": "boolean", "description": "Apply calibrated T-D shift directly to the well's trajectory & markers (reversible via Undo)" },
+                        "output_path": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_compute_avo",
+                "description": "Multi-Angle Stack Shuey 2-Term AVO & Rock-Physics Inversion: streams 2 or 3 co-registered angle stacks (Near, optional Mid, Far) in bounded memory to compute Intercept (I), Gradient (G), auto-calibrated background wet-trend Fluid Factor (FF = G - k_bg·I), Scaled Poisson (I+G), AVO Class I-IV volumes, and returns an inline I-vs-G Crossplot + Fluid Factor Section PNG.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "near_volume_id": { "type": "integer" },
+                        "mid_volume_id": { "type": "integer" },
+                        "far_volume_id": { "type": "integer" },
+                        "theta_near_deg": { "type": "number" },
+                        "theta_mid_deg": { "type": "number" },
+                        "theta_far_deg": { "type": "number" },
+                        "fluid_factor_sigma": { "type": "number" },
+                        "synthesize_if_missing": { "type": "boolean", "description": "If true and no angle stacks exist, synthesize calibrated Near/Mid/Far Shuey angle stacks for testing" },
+                        "name_prefix": { "type": "string" },
+                        "activate": { "type": "boolean" },
+                        "output_path": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_classify_terminations",
+                "description": "3D Seismic-Stratigraphic Termination & Paraconformity Classifier: computes Onlap, Downlap, Erosional Truncation, and Toplap percentages per horizon from physical bedding-dip convergence, automatically promotes low-angle downlap/onlap paraconformities (such as clinoform downlap sequence boundaries) to unconformities/sequence boundaries, and returns an inline stacked Structural + Chronostratigraphic Wheeler Diagram PNG.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer" },
+                        "min_downlap_pct": { "type": "number" },
+                        "min_discordance_deg": { "type": "number" },
+                        "promote_sequence_boundaries": { "type": "boolean" },
+                        "emit_volume": { "type": "boolean" },
+                        "slice_axis": { "type": "string", "enum": ["inline", "crossline"] },
+                        "slice_index": { "type": "integer" },
+                        "output_path": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "seistect_visual_critique",
+                "description": "Automated Visual & Geometric Critique Suite (VLM-in-the-Loop Ready): audits horizons, faults, polygons, and geobodies for staircase roughness, localized cycle-jump spikes away from faults, orphan fault fragments, and unclosed polygons; renders an inline 2x2 Visual Critique Contact Sheet PNG (Inline hotspot, Crossline hotspot, 3D Clean, 3D Structural) and emits executable surgical fix proposals.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "volume_id": { "type": "integer" },
+                        "output_path": { "type": "string" }
+                    }
+                }
             }),
             json!({
                 "name": "seistect_manage_memory",
@@ -2721,6 +3496,8 @@ mod tests {
                             undo: &mut g.undo,
                             provenance: &mut g.provenance,
                             geology_memory: &mut g.geology_memory,
+                            scenarios: &mut g.scenarios,
+                            saved_mojo_kernels: &mut g.saved_mojo_kernels,
                             next_seq: &mut seq,
                             catalog: g.catalog.as_ref(),
                             output_storage: g.output_storage.clone(),

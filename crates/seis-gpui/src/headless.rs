@@ -120,6 +120,7 @@ struct HeadlessConfig {
     ops: Vec<OpInvocation>,
     cmds: Vec<Value>,
     script_path: Option<PathBuf>,
+    playbook_paths: Vec<PathBuf>,
     assertions: ShipGateAssertions,
 }
 
@@ -150,6 +151,7 @@ impl Default for HeadlessConfig {
             ops: Vec::new(),
             cmds: Vec::new(),
             script_path: None,
+            playbook_paths: Vec::new(),
             assertions: ShipGateAssertions::default(),
         }
     }
@@ -199,6 +201,7 @@ EXECUTION PRIMITIVES (COMPOSABLE):
   --param key=value           Single typed parameter attached to the preceding `--op` (repeatable)
   --cmd '<AGENT_CMD_JSON>'    Execute any AgentCommand JSON directly (repeatable)
   --script <SCENARIO.JSON>    Run a declarative multi-step verification scenario file
+  --playbook <PLAYBOOK.JSON>  Replay a frozen Interpretation Playbook (with bundled Mojo kernels)
   --render-probes             Render 10-panel visual QC contact sheet + 2D horizon map PNGs
   --render-3d                 Render 4-angle hardware-accelerated 3D scene snapshots + 3D contact sheet PNGs
   --qc-slices                 Also render pre-interp raw sections + 25%/75% multi-slice QC + all horizon structure & dip maps
@@ -337,6 +340,9 @@ fn parse_args(args: &[String]) -> Result<Option<HeadlessConfig>, String> {
                 cfg.cmds.push(v);
             }
             "--script" => cfg.script_path = Some(PathBuf::from(next_val(&mut i, "--script")?)),
+            "--playbook" => cfg
+                .playbook_paths
+                .push(PathBuf::from(next_val(&mut i, "--playbook")?)),
             "--render-probes" => cfg.render_probes = true,
             "--render-3d" => cfg.render_3d = true,
             "--qc-slices" => {
@@ -764,6 +770,13 @@ fn render_contact_sheet_probes(
             horizon_name: horizon_name.clone(),
             x_curve: None,
             y_curve: None,
+            preset: None,
+            view: None,
+            yaw_deg: None,
+            pitch_deg: None,
+            distance: None,
+            show_slices: None,
+            show_horizon_diff: None,
         };
         let res = kernel.execute("headless", cmd)?;
         let (w, h, bytes, luma_std) = verify_png_has_visual_content(&out_path)?;
@@ -853,6 +866,13 @@ fn render_pre_interp_raw_probes(
             horizon_name: None,
             x_curve: None,
             y_curve: None,
+            preset: None,
+            view: None,
+            yaw_deg: None,
+            pitch_deg: None,
+            distance: None,
+            show_slices: None,
+            show_horizon_diff: None,
         };
         let res = kernel.execute("headless", cmd)?;
         let (w, h, bytes, luma_std) = verify_png_has_visual_content(&out_path)?;
@@ -1057,6 +1077,13 @@ fn render_extended_qc_probes(
             horizon_name: horizon_name.clone(),
             x_curve: None,
             y_curve: None,
+            preset: None,
+            view: None,
+            yaw_deg: None,
+            pitch_deg: None,
+            distance: None,
+            show_slices: None,
+            show_horizon_diff: None,
         };
         let res = kernel.execute("headless", cmd)?;
         let (w, h, bytes, luma_std) = verify_png_has_visual_content(&out_path)?;
@@ -1285,6 +1312,7 @@ fn render_3d_scene_probes(
                 polygon_style_3d: curated.polygon_style,
                 horizon_opacity: curated.horizon_opacity,
                 show_roi_brackets: false,
+                show_horizon_diff: None,
             },
         );
         let static_mv: Vec<MeshVertex> = static_geom
@@ -1798,6 +1826,23 @@ fn run_cli_inner(args: &[String]) -> Result<bool, String> {
                 )?);
             }
         }
+    }
+
+    // 1b. Execute CLI `--playbook` files (frozen reproducible workflows with bundled Mojo kernels)
+    for pb_path in &cfg.playbook_paths {
+        let res = kernel.execute(
+            "headless",
+            AgentCommand::RunPlaybook {
+                playbook_path: Some(pb_path.to_string_lossy().to_string()),
+                playbook_json: None,
+            },
+        )?;
+        collect_op_telemetry(&res);
+        step_results.push(json!({
+            "type": "playbook",
+            "path": pb_path.to_string_lossy(),
+            "result": res,
+        }));
     }
 
     // 2. Execute CLI `--op` / `--full-survey` invocations

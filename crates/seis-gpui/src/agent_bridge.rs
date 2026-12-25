@@ -420,6 +420,1148 @@ impl SeisWorkstation {
                 cx.notify();
                 return;
             }
+            AgentCommand::MojoCompileAndRun {
+                source,
+                scaffold,
+                action,
+                volume_id,
+                horizon_name,
+                params,
+                output_name,
+                activate,
+                preview_axis,
+                preview_index,
+                preview_output_path,
+                save_to_project,
+                skip_sandbox,
+            } => {
+                let ws_view = self.workspace_read_view();
+                let catalog = Arc::clone(&self.op_catalog);
+                let kernels_dir = self.project.kernels_dir();
+                let src = source.clone();
+                let sc = scaffold.clone();
+                let act = action.clone();
+                let vid = *volume_id;
+                let hname = horizon_name.clone();
+                let prm = params.clone();
+                let oname = output_name.clone();
+                let actv = *activate;
+                let paxis = preview_axis.clone();
+                let pidx = *preview_index;
+                let pout = preview_output_path.clone();
+                let save_proj = *save_to_project;
+                let skip_sb = *skip_sandbox;
+                let label_id = sc
+                    .as_ref()
+                    .map(|s| s.operator_id.clone())
+                    .unwrap_or_else(|| "custom_mojo".into());
+                if save_proj {
+                    let entry = seis_agent::SavedMojoKernel {
+                        operator_id: label_id.clone(),
+                        label: sc
+                            .as_ref()
+                            .map(|s| {
+                                if s.name.trim().is_empty() {
+                                    label_id.clone()
+                                } else {
+                                    s.name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| label_id.clone()),
+                        category: "Attribute".into(),
+                        execution_kind: sc
+                            .as_ref()
+                            .map(|s| s.execution_kind.clone())
+                            .unwrap_or_else(|| "stencil3d".into()),
+                        mojo_source: src.clone(),
+                        scaffold: sc.clone(),
+                        source_file: None,
+                        so_file: None,
+                        verified_mvox_s: None,
+                        created_unix_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    };
+                    if let Some(pos) = self
+                        .saved_mojo_kernels
+                        .iter()
+                        .position(|k| k.operator_id.eq_ignore_ascii_case(&label_id))
+                    {
+                        self.saved_mojo_kernels[pos] = entry;
+                    } else {
+                        self.saved_mojo_kernels.push(entry);
+                    }
+                    let _ = seis_agent::save_project_mojo_kernels(
+                        &kernels_dir,
+                        &self.saved_mojo_kernels,
+                    );
+                }
+                self.set_agent_canvas_activity(
+                    "mojo_compile_and_run",
+                    format!("{actor} · Compiling & verifying Mojo kernel {label_id}…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "mojo_compile_and_run".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.plugin.agent_mojo"),
+                    format!("[{actor}] Mojo Lab: {label_id}"),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        seis_agent::execute_mojo_compile_verify_and_run(
+                            catalog.as_ref(),
+                            &ws_view,
+                            ctx,
+                            &src,
+                            sc.as_ref(),
+                            &act,
+                            vid,
+                            hname.as_deref(),
+                            prm.as_ref(),
+                            oname.as_deref(),
+                            actv,
+                            paxis.as_deref(),
+                            pidx,
+                            pout.as_deref(),
+                            save_proj,
+                            skip_sb,
+                            &kernels_dir,
+                        )
+                        .map_err(seis_ops::OpError::from)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::RunOperatorDag {
+                name,
+                nodes,
+                output_node,
+                volume_bindings,
+                output_name,
+                activate,
+                backend_policy,
+                preview_only,
+                preview_axis,
+                preview_index,
+                preview_output_path,
+            } => {
+                let ws_view = self.workspace_read_view();
+                let catalog = Arc::clone(&self.op_catalog);
+                let nm = name.clone();
+                let nds = nodes.clone();
+                let out_n = *output_node;
+                let vbind = volume_bindings.clone();
+                let oname = output_name.clone();
+                let actv = *activate;
+                let bpol = backend_policy.clone();
+                let prev = *preview_only;
+                let paxis = preview_axis.clone();
+                let pidx = *preview_index;
+                let pout = preview_output_path.clone();
+                self.set_agent_canvas_activity(
+                    "run_operator_dag",
+                    format!("{actor} · Streaming fused DAG '{nm}'…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "run_operator_dag".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.dag.execute"),
+                    format!("[{actor}] Fused DAG: {nm}"),
+                    if prev {
+                        seis_ops::JobClass::InteractiveFast
+                    } else {
+                        seis_ops::JobClass::ComputeHeavy
+                    },
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        seis_agent::execute_operator_dag_command(
+                            catalog.as_ref(),
+                            &ws_view,
+                            ctx,
+                            &nm,
+                            &nds,
+                            out_n,
+                            vbind.as_ref(),
+                            oname.as_deref(),
+                            actv,
+                            bpol.as_deref(),
+                            prev,
+                            paxis.as_deref(),
+                            pidx,
+                            pout.as_deref(),
+                        )
+                        .map_err(seis_ops::OpError::from)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::ExtractFromVolume {
+                volume_id,
+                mode,
+                threshold,
+                min_voxels,
+                max_bodies,
+                classification,
+                name_prefix,
+                create_polygons,
+                create_hypothesis,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("mode", seis_ops::ParamValue::String(mode.clone()));
+                pmap.insert("threshold", seis_ops::ParamValue::Float(*threshold));
+                pmap.insert("min_voxels", seis_ops::ParamValue::Int(*min_voxels as i64));
+                pmap.insert("max_bodies", seis_ops::ParamValue::Int(*max_bodies as i64));
+                pmap.insert("classification", seis_ops::ParamValue::String(classification.clone()));
+                pmap.insert("create_polygons", seis_ops::ParamValue::Bool(*create_polygons));
+                pmap.insert("create_hypothesis", seis_ops::ParamValue::Bool(*create_hypothesis));
+                if let Some(pref) = name_prefix {
+                    pmap.insert("name_prefix", seis_ops::ParamValue::String(pref.clone()));
+                }
+                let mut req = seis_runtime::OperatorRequest::new("seis.interp.extract_from_volume")
+                    .with_params(pmap);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: *vid });
+                }
+                self.set_agent_canvas_activity(
+                    "extract_from_volume",
+                    format!("{actor} · Extracting {classification} geobodies…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "extract_from_volume".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Extract {classification}")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("ExtractFromVolume failed: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::DataHealthScan {
+                volume_id,
+                auto_condition,
+                activate,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("auto_condition", seis_ops::ParamValue::Bool(*auto_condition));
+                pmap.insert("activate", seis_ops::ParamValue::Bool(*activate));
+                let mut req = seis_runtime::OperatorRequest::new("seis.qc.data_health_scan")
+                    .with_params(pmap)
+                    .activate(*activate);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: *vid });
+                }
+                self.set_agent_canvas_activity(
+                    "data_health_scan",
+                    format!("{actor} · Running Seismic Data Health Pre-Scan…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "data_health_scan".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Seismic Health Scan")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("DataHealthScan failed: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::RetrackHorizonRoi {
+                horizon_name,
+                volume_id,
+                il_min,
+                il_max,
+                xl_min,
+                xl_max,
+                polygon_name,
+                seed,
+                event,
+                min_correlation,
+                max_dip_samples,
+                respect_faults,
+                feather_border,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("horizon_name", seis_ops::ParamValue::String(horizon_name.clone()));
+                pmap.insert("il_min", seis_ops::ParamValue::Int(*il_min as i64));
+                pmap.insert("il_max", seis_ops::ParamValue::Int(*il_max as i64));
+                pmap.insert("xl_min", seis_ops::ParamValue::Int(*xl_min as i64));
+                pmap.insert("xl_max", seis_ops::ParamValue::Int(*xl_max as i64));
+                if let Some(pn) = polygon_name {
+                    pmap.insert("polygon_name", seis_ops::ParamValue::String(pn.clone()));
+                }
+                if let Some([si, sx, sz]) = seed {
+                    pmap.insert("seed_il", seis_ops::ParamValue::Float(*si));
+                    pmap.insert("seed_xl", seis_ops::ParamValue::Float(*sx));
+                    pmap.insert("seed_z", seis_ops::ParamValue::Float(*sz));
+                }
+                pmap.insert("event", seis_ops::ParamValue::String(event.clone()));
+                pmap.insert("min_correlation", seis_ops::ParamValue::Float(*min_correlation));
+                pmap.insert("max_dip_samples", seis_ops::ParamValue::Int(*max_dip_samples as i64));
+                pmap.insert("respect_faults", seis_ops::ParamValue::Bool(*respect_faults));
+                pmap.insert("feather_border", seis_ops::ParamValue::Int(*feather_border as i64));
+                let mut req = seis_runtime::OperatorRequest::new("seis.interp.retrack_horizon_roi")
+                    .with_params(pmap)
+                    .with_input(
+                        "horizon",
+                        seis_runtime::InputBinding::Horizon {
+                            name: horizon_name.clone(),
+                        },
+                    );
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: *vid });
+                }
+                let max_z = self.volume.survey().n_z().saturating_sub(1);
+                self.set_agent_canvas_activity(
+                    "retrack_horizon_roi",
+                    format!("{actor} · Surgical re-track '{horizon_name}' (IL {il_min}..{il_max})…"),
+                    None,
+                    Some(([*il_min, *xl_min, 0], [*il_max, *xl_max, max_z])),
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "retrack_horizon_roi".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Surgical Retrack {horizon_name}")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("RetrackHorizonRoi failed: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::RefineGeobodyActiveContour {
+                geobody_name,
+                volume_id,
+                max_iters,
+                max_expansion_ratio,
+                respect_ceiling,
+                max_flank_coherence,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                if let Some(gn) = geobody_name {
+                    pmap.insert("geobody_name", seis_ops::ParamValue::String(gn.clone()));
+                }
+                pmap.insert("max_iters", seis_ops::ParamValue::Int(*max_iters as i64));
+                pmap.insert(
+                    "max_expansion_ratio",
+                    seis_ops::ParamValue::Float(*max_expansion_ratio),
+                );
+                pmap.insert("respect_ceiling", seis_ops::ParamValue::Bool(*respect_ceiling));
+                pmap.insert(
+                    "max_flank_coherence",
+                    seis_ops::ParamValue::Float(*max_flank_coherence),
+                );
+                let mut req = seis_runtime::OperatorRequest::new(
+                    "seis.interp.refine_geobody_active_contour",
+                )
+                .with_params(pmap);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: *vid });
+                }
+                self.set_agent_canvas_activity(
+                    "refine_geobody_active_contour",
+                    format!("{actor} · Active-contour flank refinement…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "refine_geobody_active_contour".into(),
+                };
+                if let Err(err) = self.submit_operator_job(
+                    req,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    Some(format!("[{actor}] Active-Contour Geobody Refine")),
+                    cx,
+                ) {
+                    self.agent_activity = None;
+                    self.push_toast(ToastLevel::Error, format!("RefineGeobody failed: {err}"));
+                }
+                cx.notify();
+                return;
+            }
+            AgentCommand::ManageScenarios {
+                action,
+                name,
+                compare_with,
+                compare_mode,
+                slice_index,
+                preset,
+                view,
+                output_path,
+                ..
+            } if action.eq_ignore_ascii_case("compare")
+                && (output_path.is_some() || compare_mode.is_some()) =>
+            {
+                let live_snap = self.snapshot_workspace();
+                let branch_a = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&self.scenarios.active_branch)
+                    .to_string();
+                let branch_b = match compare_with
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(b) => b.to_string(),
+                    None => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                            req_id,
+                            "ManageScenarios(compare) requires `compare_with`",
+                        ));
+                        return;
+                    }
+                };
+                let pair = (
+                    self.scenarios.branch_snapshot(&branch_a, &live_snap),
+                    self.scenarios.branch_snapshot(&branch_b, &live_snap),
+                );
+                let ((na, sa), (nb, sb)) = match pair {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => {
+                        let _ = call.reply_tx.send(LiveBridgeResponse::err(req_id, e));
+                        return;
+                    }
+                };
+                let store = Arc::clone(&self.volumes.active().store);
+                let wells = self.wells.clone();
+                let mode = compare_mode
+                    .as_deref()
+                    .unwrap_or("2d_inline")
+                    .trim()
+                    .to_ascii_lowercase();
+                let s_idx = *slice_index;
+                let preset_s = preset.clone().unwrap_or_else(|| "all".into());
+                let view_s = view.clone().unwrap_or_else(|| "oblique_ne".into());
+                let out_png = output_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!(
+                            "seistect_scenario_cmp_{}_{}.png",
+                            std::process::id(),
+                            req_id
+                        ))
+                    });
+                self.set_agent_canvas_activity(
+                    "manage_scenarios",
+                    format!("{actor} · Comparing scenarios '{na}' vs '{nb}'…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "manage_scenarios".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.scenario.compare"),
+                    format!("[{actor}] Compare '{na}' vs '{nb}'"),
+                    seis_ops::JobClass::InteractiveFast,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |_ctx| {
+                        let survey = store.survey();
+                        let cmp = seis_agent::compare_scenarios(
+                            store.as_ref(),
+                            &wells,
+                            &na,
+                            &sa,
+                            &nb,
+                            &sb,
+                        );
+                        let meta = if mode == "3d_scene" || mode == "3d" {
+                            let opts = seis_agent::Scene3dProbeOptions {
+                                preset: preset_s,
+                                view: view_s,
+                                width: 720,
+                                height: 520,
+                                ..seis_agent::Scene3dProbeOptions::default()
+                            };
+                            seis_agent::render_scenario_compare_3d_png(
+                                store.as_ref(),
+                                &na,
+                                &sa,
+                                &nb,
+                                &sb,
+                                &wells,
+                                &opts,
+                                &cmp.verdict,
+                                &out_png,
+                            )
+                        } else {
+                            let axis = if mode.contains("crossline") || mode == "xl" {
+                                SliceAxis::Crossline
+                            } else if mode.contains("zslice") || mode == "z" {
+                                SliceAxis::ZSlice
+                            } else {
+                                SliceAxis::Inline
+                            };
+                            let max_idx = match axis {
+                                SliceAxis::Inline => survey.n_il().saturating_sub(1),
+                                SliceAxis::Crossline => survey.n_xl().saturating_sub(1),
+                                SliceAxis::ZSlice => survey.n_z().saturating_sub(1),
+                            };
+                            let idx = s_idx.unwrap_or(max_idx / 2).min(max_idx);
+                            seis_agent::render_scenario_compare_2d_png(
+                                store.as_ref(),
+                                axis,
+                                idx,
+                                &na,
+                                &sa,
+                                &nb,
+                                &sb,
+                                &wells,
+                                ColormapPreset::ArStandard,
+                                true,
+                                &cmp.verdict,
+                                &out_png,
+                            )
+                        }
+                        .map_err(seis_ops::OpError::from)?;
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.scenario.compare"),
+                            format!("Compare '{na}' vs '{nb}'"),
+                            seis_ops::SafetyTier::ReadOnly,
+                        );
+                        delta.report_json = json!({
+                            "ok": true,
+                            "action": "compare",
+                            "comparison": cmp,
+                            "path": meta.path,
+                            "probe": meta,
+                            "execution_mode": "live_desktop",
+                        });
+                        delta.provenance_summary = format!("Compared scenarios '{na}' vs '{nb}'");
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::WellTieStudio {
+                well_name,
+                volume_id,
+                wavelet_mode,
+                wavelet_hz,
+                max_bulk_shift_samples,
+                optimize_phase,
+                enable_stretch_squeeze,
+                max_stretch_pct,
+                apply_calibration,
+                output_path,
+            } => {
+                let target_store = volume_id
+                    .and_then(|id| self.volumes.get(VolumeId(id)))
+                    .map(|e| Arc::clone(&e.store))
+                    .unwrap_or_else(|| Arc::clone(&self.volumes.active().store));
+                let well = if let Some(wn) = well_name {
+                    let q = wn.trim().to_ascii_lowercase();
+                    match self
+                        .wells
+                        .iter()
+                        .find(|w| w.name.eq_ignore_ascii_case(wn.trim()))
+                        .or_else(|| {
+                            self.wells
+                                .iter()
+                                .find(|w| w.name.to_ascii_lowercase().contains(&q))
+                        })
+                        .cloned()
+                    {
+                        Some(w) => w,
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                format!("Well '{wn}' not found"),
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    match self.wells.first().cloned() {
+                        Some(w) => w,
+                        None => {
+                            let _ = call.reply_tx.send(LiveBridgeResponse::err(
+                                req_id,
+                                "No wells loaded in workspace",
+                            ));
+                            return;
+                        }
+                    }
+                };
+                let wmode = wavelet_mode.clone();
+                let whz = *wavelet_hz;
+                let max_bulk = *max_bulk_shift_samples;
+                let opt_ph = *optimize_phase;
+                let do_ss = *enable_stretch_squeeze;
+                let max_str = *max_stretch_pct;
+                let apply_cal = *apply_calibration;
+                let out_png = output_path.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!(
+                        "seistect_well_tie_{}_{}.png",
+                        std::process::id(),
+                        req_id
+                    ))
+                });
+                let wlabel = well.name.clone();
+                self.set_agent_canvas_activity(
+                    "well_tie_studio",
+                    format!("{actor} · Running Well-Tie Studio on '{wlabel}'…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "well_tie_studio".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.well.synthetic_tie"),
+                    format!("[{actor}] Well-Tie Studio: {wlabel}"),
+                    seis_ops::JobClass::InteractiveFast,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |_ctx| {
+                        let survey = target_store.survey().clone();
+                        let (n_il, n_xl, n_z) = (survey.n_il().max(1), survey.n_xl().max(1), survey.n_z().max(1));
+                        let (mut il_min, mut il_max) = (n_il - 1, 0usize);
+                        let (mut xl_min, mut xl_max) = (n_xl - 1, 0usize);
+                        for &[fi, fx, _] in &well.trajectory {
+                            let i = (fi.round().max(0.0) as usize).min(n_il - 1);
+                            let x = (fx.round().max(0.0) as usize).min(n_xl - 1);
+                            il_min = il_min.min(i);
+                            il_max = il_max.max(i);
+                            xl_min = xl_min.min(x);
+                            xl_max = xl_max.max(x);
+                        }
+                        let pad = 4usize;
+                        let il0 = il_min.saturating_sub(pad);
+                        let il1 = (il_max + pad).min(n_il - 1);
+                        let xl0 = xl_min.saturating_sub(pad);
+                        let xl1 = (xl_max + pad).min(n_xl - 1);
+                        let local_brick = target_store.read_brick(TrcKeyZSampling {
+                            il_start: il0,
+                            il_end: il1 + 1,
+                            xl_start: xl0,
+                            xl_end: xl1 + 1,
+                            z_start: 0,
+                            z_end: n_z,
+                        });
+                        let params = seis_interp::WellTieStudioParams {
+                            wavelet_mode: seis_interp::WaveletExtractionMode::parse(&wmode),
+                            wavelet_hz: whz,
+                            wavelet_half_samples: 24,
+                            max_bulk_shift_samples: max_bulk,
+                            optimize_phase: opt_ph,
+                            enable_stretch_squeeze: do_ss,
+                            max_stretch_pct: max_str,
+                            max_local_shift_samples: 6,
+                            apply_calibration: apply_cal,
+                        };
+                        let report = seis_interp::run_well_tie_studio(
+                            &well,
+                            &local_brick,
+                            il0,
+                            xl0,
+                            &survey,
+                            &params,
+                        );
+                        let probe = if report.z_values_valid.len() >= 4 {
+                            Some(
+                                seis_agent::render_well_tie_studio_png(&report, &out_png)
+                                    .map_err(seis_ops::OpError::from)?,
+                            )
+                        } else {
+                            None
+                        };
+                        let tier = if apply_cal {
+                            seis_ops::SafetyTier::InterpretationEdit
+                        } else {
+                            seis_ops::SafetyTier::ReadOnly
+                        };
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.well.synthetic_tie"),
+                            format!("Well-Tie Studio: {}", well.name),
+                            tier,
+                        );
+                        if apply_cal && !report.total_shift_z.is_empty() {
+                            delta.upsert_wells.push(seis_interp::apply_well_tie_calibration(
+                                &well, &report, &survey,
+                            ));
+                        }
+                        delta.provenance_summary = format!(
+                            "Well-Tie '{}': r {:.3} -> {:.3} (bulk {:+.1} {}, phase {:+.0}°)",
+                            report.well_name,
+                            report.initial_corr,
+                            report.tied_corr,
+                            report.optimal_bulk_shift_z,
+                            report.z_unit,
+                            report.optimal_phase_deg
+                        );
+                        let mut rjson = json!({
+                            "ok": true,
+                            "well_name": report.well_name,
+                            "wavelet_mode": report.wavelet_mode,
+                            "wavelet_peak_hz": report.wavelet_peak_hz,
+                            "initial_corr": report.initial_corr,
+                            "bulk_phase_corr": report.bulk_phase_corr,
+                            "tied_corr": report.tied_corr,
+                            "optimal_bulk_shift_samples": report.optimal_bulk_shift_samples,
+                            "optimal_bulk_shift_z": report.optimal_bulk_shift_z,
+                            "optimal_phase_deg": report.optimal_phase_deg,
+                            "max_local_stretch_pct": report.max_local_stretch_pct,
+                            "applied_calibration": report.applied_calibration,
+                            "passed": report.passed,
+                            "calibrated_markers": report.calibrated_markers,
+                            "diagnostics": report.diagnostics,
+                            "execution_mode": "live_desktop",
+                        });
+                        if let Some(pm) = probe {
+                            rjson["path"] = json!(pm.path);
+                            rjson["probe"] = serde_json::to_value(&pm).unwrap_or(json!(null));
+                        }
+                        delta.report_json = rjson;
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::ComputeAvo {
+                near_volume_id,
+                mid_volume_id,
+                far_volume_id,
+                theta_near_deg,
+                theta_mid_deg,
+                theta_far_deg,
+                fluid_factor_sigma,
+                synthesize_if_missing,
+                name_prefix,
+                activate,
+                output_path,
+            } => {
+                let ws_view = self.workspace_read_view();
+                let n_vid = *near_volume_id;
+                let m_vid = *mid_volume_id;
+                let f_vid = *far_volume_id;
+                let tn = *theta_near_deg;
+                let tm = *theta_mid_deg;
+                let tf = *theta_far_deg;
+                let ff_sig = *fluid_factor_sigma;
+                let synth_missing = *synthesize_if_missing;
+                let prefix = name_prefix.clone().unwrap_or_default();
+                let actv = *activate;
+                let out_png = output_path.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!(
+                        "seistect_avo_crossplot_{}_{}.png",
+                        std::process::id(),
+                        req_id
+                    ))
+                });
+                self.set_agent_canvas_activity(
+                    "compute_avo",
+                    format!("{actor} · Running Shuey 2-Term Multi-Angle AVO…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "compute_avo".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.avo.shuey_attributes"),
+                    format!("[{actor}] Shuey Multi-Angle AVO"),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let find_s = |vid: Option<usize>, kw: &str| -> Option<Arc<dyn seis_io::VolumeStore>> {
+                            if let Some(id) = vid {
+                                return ws_view.volume_by_id(VolumeId(id)).map(|e| Arc::clone(&e.store));
+                            }
+                            ws_view
+                                .volumes
+                                .iter()
+                                .rev()
+                                .find(|e| e.meta.name.to_ascii_lowercase().contains(kw))
+                                .map(|e| Arc::clone(&e.store))
+                        };
+                        let mut extra_vols: Vec<seis_runtime::DeltaVolumeOutput> = Vec::new();
+                        let (mut near_s, mut mid_s, mut far_s) = (
+                            find_s(n_vid, "near"),
+                            find_s(m_vid, "mid"),
+                            find_s(f_vid, "far"),
+                        );
+                        if (near_s.is_none() || far_s.is_none()) && synth_missing {
+                            let active_s = ws_view.active_volume().map(|v| v.store.survey());
+                            let use_s = active_s.filter(|s| s.total_samples() <= 12_000_000);
+                            let (sv, nb, mb, fb) = seis_attrib::generate_synthetic_avo_stacks(use_s, 64, 64, 128);
+                            let na: Arc<dyn seis_io::VolumeStore> = Arc::new(seis_io::InMemoryVolume::new(sv.clone(), nb));
+                            let ma: Arc<dyn seis_io::VolumeStore> = Arc::new(seis_io::InMemoryVolume::new(sv.clone(), mb));
+                            let fa: Arc<dyn seis_io::VolumeStore> = Arc::new(seis_io::InMemoryVolume::new(sv, fb));
+                            for (pk, nm, st) in [
+                                ("near", "Angle Stack Near (10°)", Arc::clone(&na)),
+                                ("mid", "Angle Stack Mid (22°)", Arc::clone(&ma)),
+                                ("far", "Angle Stack Far (35°)", Arc::clone(&fa)),
+                            ] {
+                                extra_vols.push(seis_runtime::DeltaVolumeOutput {
+                                    port_key: pk.into(),
+                                    name: nm.into(),
+                                    role: VolumeRole::SeismicRaw,
+                                    storage_label: "RAM Cube".into(),
+                                    provenance: "Shuey Synthetic AVO Stack".into(),
+                                    store: st,
+                                    sbrk_path: None,
+                                    default_colormap: ColormapPreset::ArStandard,
+                                    symmetric: true,
+                                });
+                            }
+                            near_s = Some(na);
+                            mid_s = Some(ma);
+                            far_s = Some(fa);
+                        }
+                        let near_store = near_s.ok_or_else(|| {
+                            seis_ops::OpError::MissingInput("Near angle stack not found".into())
+                        })?;
+                        let far_store = far_s.ok_or_else(|| {
+                            seis_ops::OpError::MissingInput("Far angle stack not found".into())
+                        })?;
+                        let params = seis_attrib::AvoShueyParams {
+                            theta_near_deg: tn,
+                            theta_mid_deg: mid_s.as_ref().map(|_| tm.unwrap_or(22.0)),
+                            theta_far_deg: tf,
+                            fluid_factor_sigma: ff_sig,
+                            background_slope_override: None,
+                        };
+                        let avo = seis_attrib::compute_avo_shuey_streaming(
+                            near_store.as_ref(),
+                            mid_s.as_deref(),
+                            far_store.as_ref(),
+                            &params,
+                            &prefix,
+                            &ctx.storage,
+                            ctx,
+                        )?;
+                        let ff_store = Arc::clone(&avo.volumes[2].store);
+                        let cls_store = Arc::clone(&avo.volumes[4].store);
+                        let probe = seis_agent::render_avo_crossplot_probe_png(
+                            &avo.summary,
+                            ff_store.as_ref(),
+                            cls_store.as_ref(),
+                            &out_png,
+                        )
+                        .map_err(seis_ops::OpError::from)?;
+
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.avo.shuey_attributes"),
+                            "Shuey 2-Term Multi-Angle AVO",
+                            seis_ops::SafetyTier::InterpretationEdit,
+                        );
+                        let offset = extra_vols.len();
+                        delta.upsert_volumes.extend(extra_vols);
+                        let prov = format!(
+                            "Shuey AVO ({:?}°, k_bg={:.2})",
+                            avo.summary.angles_deg, avo.summary.background_trend_slope
+                        );
+                        for v in avo.volumes {
+                            delta.upsert_volumes.push(seis_runtime::DeltaVolumeOutput {
+                                port_key: v.port_key,
+                                name: v.name,
+                                role: v.role,
+                                storage_label: v.storage_label,
+                                provenance: prov.clone(),
+                                store: v.store,
+                                sbrk_path: v.sbrk_path,
+                                default_colormap: v.colormap,
+                                symmetric: v.symmetric,
+                            });
+                        }
+                        if actv {
+                            delta.ui_hints.activate_volume_index = Some(offset + 2);
+                        }
+                        delta.ui_hints.focus_grid = avo.summary.top_class3_focus;
+                        delta.provenance_summary = format!(
+                            "Shuey AVO ({:?}°): k_bg={:.2} | Class III={} ({:.2}%), Class I={} ({:.2}%)",
+                            avo.summary.angles_deg,
+                            avo.summary.background_trend_slope,
+                            avo.summary.class_counts[3],
+                            avo.summary.class_pct[3],
+                            avo.summary.class_counts[1],
+                            avo.summary.class_pct[1],
+                        );
+                        delta.report_json = json!({
+                            "ok": true,
+                            "summary": avo.summary,
+                            "path": probe.path,
+                            "probe": probe,
+                            "focus_grid": avo.summary.top_class3_focus,
+                            "execution_mode": "live_desktop",
+                        });
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::ClassifyTerminations {
+                volume_id,
+                min_downlap_pct,
+                min_discordance_deg,
+                promote_sequence_boundaries,
+                emit_volume,
+                slice_axis,
+                slice_index,
+                output_path,
+            } => {
+                let ws_view = self.workspace_read_view();
+                let catalog = Arc::clone(&self.op_catalog);
+                let vid = *volume_id;
+                let min_dl = *min_downlap_pct;
+                let min_deg = *min_discordance_deg;
+                let promote = *promote_sequence_boundaries;
+                let emit_vol = *emit_volume;
+                let ax_s = slice_axis.clone().unwrap_or_else(|| "inline".into());
+                let sidx_opt = *slice_index;
+                let out_png = output_path.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!(
+                        "seistect_wheeler_term_{}_{}.png",
+                        std::process::id(),
+                        req_id
+                    ))
+                });
+                self.set_agent_canvas_activity(
+                    "classify_terminations",
+                    format!("{actor} · Classifying 3D stratal terminations & Wheeler hiatuses…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "classify_terminations".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.strat.termination_classify"),
+                    format!("[{actor}] Classify Stratal Terminations"),
+                    seis_ops::JobClass::ComputeHeavy,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |ctx| {
+                        let mut pmap = seis_ops::ParamMap::new();
+                        pmap.insert("min_downlap_pct", seis_ops::ParamValue::Float(min_dl));
+                        pmap.insert("min_discordance_deg", seis_ops::ParamValue::Float(min_deg));
+                        pmap.insert("promote_sequence_boundaries", seis_ops::ParamValue::Bool(promote));
+                        pmap.insert("emit_volume", seis_ops::ParamValue::Bool(emit_vol));
+                        let mut req = seis_runtime::OperatorRequest::new("seis.strat.termination_classify")
+                            .with_params(pmap);
+                        if let Some(id) = vid {
+                            req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id });
+                        }
+                        let op = catalog.resolve_operator(req.operator_id.as_str(), req.backend_policy)?;
+                        let mut delta = op.execute(&req, &ws_view, ctx)?;
+                        let profiles: Vec<seis_interp::HorizonTerminationProfile> = delta
+                            .report_json
+                            .get("profiles")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        let raw_e = vid
+                            .and_then(|id| ws_view.volume_by_id(VolumeId(id)))
+                            .or_else(|| ws_view.primary_raw_volume())
+                            .ok_or_else(|| seis_ops::OpError::MissingInput("seismic".into()))?;
+                        let rgt_e = ws_view
+                            .paired_rgt_for(raw_e.meta.id)
+                            .or_else(|| ws_view.latest_volume_by_role(VolumeRole::RelativeGeologicTime));
+                        let ax = if ax_s.eq_ignore_ascii_case("crossline") || ax_s.eq_ignore_ascii_case("xl") {
+                            SliceAxis::Crossline
+                        } else {
+                            SliceAxis::Inline
+                        };
+                        let survey = raw_e.store.survey();
+                        let sidx = sidx_opt.unwrap_or_else(|| match ax {
+                            SliceAxis::Crossline => profiles
+                                .iter()
+                                .find_map(|p| p.focus_grid.map(|f| f[1]))
+                                .unwrap_or(survey.n_xl() / 2),
+                            _ => profiles
+                                .iter()
+                                .find_map(|p| p.focus_grid.map(|f| f[0]))
+                                .unwrap_or(survey.n_il() / 2),
+                        });
+                        let mut hors_render = ws_view.horizons.clone();
+                        for uh in &delta.upsert_horizons {
+                            if let Some(slot) = hors_render
+                                .iter_mut()
+                                .find(|h| h.name.eq_ignore_ascii_case(&uh.name))
+                            {
+                                *slot = uh.clone();
+                            }
+                        }
+                        let probe = seis_agent::render_wheeler_terminations_probe_png(
+                            raw_e.store.as_ref(),
+                            rgt_e.map(|r| r.store.as_ref()),
+                            ax,
+                            sidx,
+                            &hors_render,
+                            &ws_view.faults,
+                            &profiles,
+                            &out_png,
+                        )
+                        .map_err(seis_ops::OpError::from)?;
+                        if let Some(obj) = delta.report_json.as_object_mut() {
+                            obj.insert("path".into(), json!(probe.path));
+                            obj.insert("probe".into(), serde_json::to_value(&probe).unwrap_or(json!(null)));
+                            obj.insert("execution_mode".into(), json!("live_desktop"));
+                        }
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            AgentCommand::VisualCritique {
+                volume_id,
+                output_path,
+            } => {
+                let ws_view = self.workspace_read_view();
+                let vid = *volume_id;
+                let out_png = output_path.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!(
+                        "seistect_visual_critique_{}_{}.png",
+                        std::process::id(),
+                        req_id
+                    ))
+                });
+                self.set_agent_canvas_activity(
+                    "visual_critique",
+                    format!("{actor} · Running Visual & Geometric Critique Suite…"),
+                    None,
+                    None,
+                    true,
+                );
+                let origin = seis_runtime::JobOrigin::Agent {
+                    actor: actor.clone(),
+                    req_id,
+                    tool_name: "visual_critique".into(),
+                };
+                self.submit_closure_job(
+                    seis_ops::OperatorId::new("seis.qc.visual_critique"),
+                    format!("[{actor}] Visual Critique Dossier"),
+                    seis_ops::JobClass::InteractiveFast,
+                    origin,
+                    Some((req_id, call.reply_tx)),
+                    move |_ctx| {
+                        let raw_e = vid
+                            .and_then(|id| ws_view.volume_by_id(VolumeId(id)))
+                            .or_else(|| ws_view.primary_raw_volume())
+                            .ok_or_else(|| seis_ops::OpError::MissingInput("seismic".into()))?;
+                        let survey = raw_e.store.survey();
+                        let critique = seis_interp::run_visual_critique_audit(
+                            &ws_view.horizons,
+                            &ws_view.faults,
+                            &ws_view.polygons,
+                            &ws_view.geobodies,
+                            survey,
+                        );
+                        let probe = seis_agent::render_visual_critique_sheet_png(
+                            raw_e.store.as_ref(),
+                            &ws_view.horizons,
+                            &ws_view.faults,
+                            &ws_view.geobodies,
+                            &ws_view.polygons,
+                            &ws_view.wells,
+                            &ws_view.structures,
+                            &critique,
+                            &out_png,
+                        )
+                        .map_err(seis_ops::OpError::from)?;
+                        let mut delta = seis_runtime::WorkspaceDelta::empty(
+                            seis_ops::OperatorId::new("seis.qc.visual_critique"),
+                            "Visual Critique Dossier",
+                            seis_ops::SafetyTier::ReadOnly,
+                        );
+                        delta.ui_hints.focus_grid = critique.primary_hotspot;
+                        delta.provenance_summary = format!(
+                            "Visual Critique: {:.1}/100 ({} flaw(s), {} high-severity)",
+                            critique.visual_quality_score,
+                            critique.flaw_count,
+                            critique.high_severity_count
+                        );
+                        delta.report_json = json!({
+                            "ok": true,
+                            "critique": critique,
+                            "path": probe.path,
+                            "probe": probe,
+                            "focus_grid": critique.primary_hotspot,
+                            "execution_mode": "live_desktop",
+                        });
+                        Ok(delta)
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             AgentCommand::ComputeDipVolumes => {
                 let raw_entry = self.volumes.primary_raw();
                 let raw_id = raw_entry.meta.id.0;
@@ -2354,6 +3496,13 @@ impl SeisWorkstation {
                 horizon_name,
                 x_curve,
                 y_curve,
+                preset,
+                view,
+                yaw_deg,
+                pitch_deg,
+                distance,
+                show_slices,
+                show_horizon_diff,
             } => {
                 let entry = match *volume_id {
                     Some(id) => match self.volumes.get(VolumeId(id)) {
@@ -2379,6 +3528,16 @@ impl SeisWorkstation {
                 let geobodies_snap = self.geobodies.clone();
                 let polygons_snap = self.polygons.clone();
                 let wells_snap = self.wells.clone();
+                let structures_snap = self.structures.clone();
+                let preset_c = preset.clone();
+                let view_c = view.clone();
+                let yaw_c = *yaw_deg;
+                let pitch_c = *pitch_deg;
+                let dist_c = *distance;
+                let show_slices_c = *show_slices;
+                let show_hdiff_c = show_horizon_diff.clone();
+                let cur_slices = [self.il_idx, self.xl_idx, self.z_idx];
+                let agent_roi_snap = self.agent_activity.as_ref().and_then(|a| a.roi);
                 let origin = seis_runtime::JobOrigin::Agent {
                     actor: actor.clone(),
                     req_id,
@@ -2415,6 +3574,42 @@ impl SeisWorkstation {
                         let s = entry.store.survey();
                         let map_err = |e: String| seis_ops::OpError::Validation(e);
                         let meta = match kind_c.to_ascii_lowercase().as_str() {
+                            "3d_scene" | "3d" | "scene3d" => seis_agent::render_3d_scene_probe_png(
+                                entry.store.as_ref(),
+                                &horizons_snap,
+                                &faults_snap,
+                                &geobodies_snap,
+                                &polygons_snap,
+                                &wells_snap,
+                                &structures_snap,
+                                &seis_agent::Scene3dProbeOptions {
+                                    preset: preset_c.unwrap_or_else(|| "clean".into()),
+                                    view: view_c.unwrap_or_else(|| "iso".into()),
+                                    yaw_deg: yaw_c,
+                                    pitch_deg: pitch_c,
+                                    distance: dist_c,
+                                    slice_indices: Some(cur_slices),
+                                    show_slices: show_slices_c,
+                                    horizon_opacity: None,
+                                    polygon_style: None,
+                                    show_horizon_diff: show_hdiff_c,
+                                    agent_scan_roi: agent_roi_snap,
+                                    width: 1280,
+                                    height: 800,
+                                },
+                                &out_path_c,
+                            )
+                            .map_err(map_err)?,
+                            "horizon_diff" | "diff" => {
+                                let h = resolve_h(h_name_c.as_deref())?;
+                                let (m, _) = seis_agent::render_horizon_diff_probe_png(
+                                    h,
+                                    s,
+                                    &out_path_c,
+                                )
+                                .map_err(map_err)?;
+                                m
+                            }
                             "inline" => render_section_probe_annotated_png(
                                 entry.store.as_ref(),
                                 SliceAxis::Inline,
@@ -4628,6 +5823,8 @@ impl SeisWorkstation {
             undo: &mut self.undo_stack,
             provenance: &mut self.agent_provenance,
             geology_memory: &mut self.geology_memory,
+            scenarios: &mut self.scenarios,
+            saved_mojo_kernels: &mut self.saved_mojo_kernels,
             next_seq: &mut self.agent_next_seq,
             catalog: self.op_catalog.as_ref(),
             output_storage: seis_ops::OutputStorage::BrickedDir {

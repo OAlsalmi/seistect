@@ -19,58 +19,7 @@ use crate::theme::{
 };
 use crate::widgets::{card, icon_action_button, sleek_slider, toggle_switch};
 
-/// Configure `CONDA_PREFIX` and `MODULAR_HOME` on `cmd` when `mojo_bin` lives inside a
-/// Pixi/Conda environment (`<env>/bin/mojo` with `<env>/share/max`). Without `MODULAR_HOME`,
-/// Mojo 1.1+ cannot locate `std.mojoc` or CompilerRT when launched outside an activated shell.
-pub fn configure_mojo_env(cmd: &mut Command, mojo_bin: &Path) {
-    if let Some(bin_dir) = mojo_bin.parent()
-        && let Some(env_root) = bin_dir.parent()
-    {
-        let share_max = env_root.join("share/max");
-        if share_max.is_dir() {
-            cmd.env("CONDA_PREFIX", env_root);
-            cmd.env("MODULAR_HOME", share_max);
-        }
-    }
-}
-
-/// Locate the `mojo` CLI on PATH, in standard Modular / Pixi / Magic directories,
-/// or in the sibling `../flattener/.pixi/envs/default/bin/mojo` workspace environment.
-pub fn detect_mojo_cli() -> Option<PathBuf> {
-    if Command::new("mojo")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        return Some(PathBuf::from("mojo"));
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_cli) = std::env::var("MOJO_CLI") {
-        candidates.push(PathBuf::from(env_cli));
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(parent) = cwd.parent()
-    {
-        candidates.push(parent.join("flattener/.pixi/envs/default/bin/mojo"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(format!("{home}/Projects/flattener/.pixi/envs/default/bin/mojo")));
-        candidates.push(PathBuf::from(format!("{home}/.pixi/bin/mojo")));
-        candidates.push(PathBuf::from(format!("{home}/.modular/bin/mojo")));
-        candidates.push(PathBuf::from(format!("{home}/.magic/bin/mojo")));
-        candidates.push(PathBuf::from(format!("{home}/.local/bin/mojo")));
-    }
-    for p in candidates {
-        if p.exists() {
-            let mut cmd = Command::new(&p);
-            configure_mojo_env(&mut cmd, &p);
-            if cmd.arg("--version").output().is_ok_and(|o| o.status.success()) {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
+pub use seis_ops::{configure_mojo_env, detect_mojo_cli};
 
 /// Locate a native C compiler (`clang` / `gcc`) for building the ABI-identical C reference plugin.
 pub fn detect_native_cc() -> Option<String> {

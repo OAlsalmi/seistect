@@ -282,12 +282,31 @@ pub enum AgentCommand {
     },
     RenderVisualProbe {
         kind: String,
+        #[serde(default)]
         index: usize,
         output_path: String,
+        #[serde(default)]
         volume_id: Option<usize>,
+        #[serde(default)]
         horizon_name: Option<String>,
+        #[serde(default)]
         x_curve: Option<String>,
+        #[serde(default)]
         y_curve: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        view: Option<String>,
+        #[serde(default)]
+        yaw_deg: Option<f32>,
+        #[serde(default)]
+        pitch_deg: Option<f32>,
+        #[serde(default)]
+        distance: Option<f32>,
+        #[serde(default)]
+        show_slices: Option<bool>,
+        #[serde(default)]
+        show_horizon_diff: Option<String>,
     },
     RunDiscoveryScan,
     ListHypotheses,
@@ -829,6 +848,335 @@ pub enum AgentCommand {
         activate: bool,
         backend_policy: Option<String>,
     },
+    /// Author, compile, crash-sandbox-verify, hot-mount, preview, and optionally run an arbitrary
+    /// Pure-Mojo ABI v3 seismic/surface kernel on the active survey without clobbering core plugins.
+    MojoCompileAndRun {
+        source: String,
+        #[serde(default)]
+        scaffold: Option<seis_ops::MojoKernelScaffold>,
+        /// `"compile_and_verify"` | `"preview_slice"` | `"run_full"` (default `"preview_slice"`).
+        #[serde(default = "default_mojo_action")]
+        action: String,
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default)]
+        horizon_name: Option<String>,
+        #[serde(default)]
+        params: Option<serde_json::Value>,
+        #[serde(default)]
+        output_name: Option<String>,
+        #[serde(default)]
+        activate: bool,
+        #[serde(default)]
+        preview_axis: Option<String>,
+        #[serde(default)]
+        preview_index: Option<usize>,
+        #[serde(default)]
+        preview_output_path: Option<String>,
+        #[serde(default = "default_true_flag")]
+        save_to_project: bool,
+        #[serde(default)]
+        skip_sandbox: bool,
+    },
+    /// Execute a tile-fused multi-kernel `OperatorDag` (mixing Rust, wgpu, built-in Mojo, and
+    /// freshly compiled agent Mojo kernels) in a single bounded-memory streaming pass or fast slice preview.
+    RunOperatorDag {
+        name: String,
+        nodes: Vec<serde_json::Value>,
+        output_node: usize,
+        #[serde(default)]
+        volume_bindings: Option<serde_json::Value>,
+        #[serde(default)]
+        output_name: Option<String>,
+        #[serde(default)]
+        activate: bool,
+        #[serde(default)]
+        backend_policy: Option<String>,
+        #[serde(default)]
+        preview_only: bool,
+        #[serde(default)]
+        preview_axis: Option<String>,
+        #[serde(default)]
+        preview_index: Option<usize>,
+        #[serde(default)]
+        preview_output_path: Option<String>,
+    },
+    /// Kernel-to-Interpretation bridge: extract connected 3D Geobodies, closed perimeter polygons,
+    /// GeologicalStructures, and a GeologicalHypothesis from ANY computed attribute / DAG / custom Mojo volume.
+    ExtractFromVolume {
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default = "default_extract_mode")]
+        mode: String,
+        #[serde(default = "default_extract_thr")]
+        threshold: f32,
+        #[serde(default = "default_extract_min_vox")]
+        min_voxels: usize,
+        #[serde(default = "default_extract_max_bodies")]
+        max_bodies: usize,
+        #[serde(default = "default_extract_class")]
+        classification: String,
+        #[serde(default)]
+        name_prefix: Option<String>,
+        #[serde(default = "default_true_flag")]
+        create_polygons: bool,
+        #[serde(default = "default_true_flag")]
+        create_hypothesis: bool,
+    },
+    /// Bounded-memory pre-interpretation Seismic Data Health & Conditioning Diagnostic.
+    DataHealthScan {
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default)]
+        auto_condition: bool,
+        #[serde(default)]
+        activate: bool,
+    },
+    /// Localized surgical horizon re-tracking strictly inside a bounding box or polygon ROI.
+    RetrackHorizonRoi {
+        horizon_name: String,
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default)]
+        il_min: usize,
+        #[serde(default)]
+        il_max: usize,
+        #[serde(default)]
+        xl_min: usize,
+        #[serde(default)]
+        xl_max: usize,
+        #[serde(default)]
+        polygon_name: Option<String>,
+        #[serde(default)]
+        seed: Option<[f32; 3]>,
+        #[serde(default = "default_retrack_event")]
+        event: String,
+        #[serde(default = "default_retrack_corr")]
+        min_correlation: f32,
+        #[serde(default = "default_retrack_dip")]
+        max_dip_samples: usize,
+        #[serde(default = "default_true_flag")]
+        respect_faults: bool,
+        #[serde(default = "default_retrack_feather")]
+        feather_border: usize,
+    },
+    /// 3D Narrow-Band Core-to-Envelope Active-Contour Geobody Flank Refinement.
+    RefineGeobodyActiveContour {
+        #[serde(default)]
+        geobody_name: Option<String>,
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default = "default_ac_iters")]
+        max_iters: usize,
+        #[serde(default = "default_ac_exp")]
+        max_expansion_ratio: f32,
+        #[serde(default = "default_true_flag")]
+        respect_ceiling: bool,
+        #[serde(default = "default_ac_coh")]
+        max_flank_coherence: f32,
+    },
+    /// Geological Scenario Branching ("Git for Subsurface Models"): fork, switch, compare
+    /// (with Framework Oracle diff & 2-Up 2D/3D side-by-side comparison PNG), merge, or delete
+    /// alternative subsurface interpretations sharing immutable `.sbrk` volumes in O(1).
+    ManageScenarios {
+        /// `"list"` | `"create"` | `"switch"` | `"compare"` | `"merge"` | `"delete"`.
+        action: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        from_branch: Option<String>,
+        #[serde(default)]
+        compare_with: Option<String>,
+        #[serde(default)]
+        merge_kinds: Vec<String>,
+        #[serde(default = "default_true_flag")]
+        switch: bool,
+        /// Optional comparison render mode: `"2d_inline"` | `"2d_crossline"` | `"3d_scene"`.
+        #[serde(default)]
+        compare_mode: Option<String>,
+        #[serde(default)]
+        slice_index: Option<usize>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        view: Option<String>,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    /// Freeze the session's replayable interpretation provenance + saved Pure-Mojo kernels into
+    /// a deterministic, survey-portable JSON Playbook.
+    ExportPlaybook {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        output_path: String,
+        #[serde(default = "default_true_flag")]
+        include_mojo_kernels: bool,
+    },
+    /// Replay a deterministic Interpretation Playbook (auto-compiling & sandbox-verifying any
+    /// bundled Mojo kernels and executing every recorded step on the active survey).
+    RunPlaybook {
+        #[serde(default)]
+        playbook_path: Option<String>,
+        #[serde(default)]
+        playbook_json: Option<serde_json::Value>,
+    },
+    /// Interactive Well-Tie & Synthetic Seismogram Studio (wavelet extraction, joint bulk+phase
+    /// optimization, strain-bounded stretch/squeeze, optional T-D calibration & multi-track PNG).
+    WellTieStudio {
+        #[serde(default)]
+        well_name: Option<String>,
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default = "default_wavelet_mode")]
+        wavelet_mode: String,
+        #[serde(default = "default_wavelet_hz")]
+        wavelet_hz: f32,
+        #[serde(default = "default_bulk_lag")]
+        max_bulk_shift_samples: isize,
+        #[serde(default = "default_true_flag")]
+        optimize_phase: bool,
+        #[serde(default = "default_true_flag")]
+        enable_stretch_squeeze: bool,
+        #[serde(default = "default_max_stretch")]
+        max_stretch_pct: f32,
+        #[serde(default)]
+        apply_calibration: bool,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    /// Multi-Angle Stack Shuey 2-Term AVO Inversion (`Near`, optional `Mid`, `Far`) computing
+    /// Intercept (I), Gradient (G), auto-calibrated Fluid Factor (FF), Scaled Poisson, AVO Class
+    /// I-IV volumes, and an I-vs-G Crossplot + Fluid Factor diagnostic PNG.
+    ComputeAvo {
+        #[serde(default)]
+        near_volume_id: Option<usize>,
+        #[serde(default)]
+        mid_volume_id: Option<usize>,
+        #[serde(default)]
+        far_volume_id: Option<usize>,
+        #[serde(default = "default_theta_near")]
+        theta_near_deg: f32,
+        #[serde(default)]
+        theta_mid_deg: Option<f32>,
+        #[serde(default = "default_theta_far")]
+        theta_far_deg: f32,
+        #[serde(default = "default_ff_sigma")]
+        fluid_factor_sigma: f32,
+        #[serde(default)]
+        synthesize_if_missing: bool,
+        #[serde(default)]
+        name_prefix: Option<String>,
+        #[serde(default)]
+        activate: bool,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    /// 3D Stratal Termination Density & Low-Angle Paraconformity / Sequence-Boundary Classifier
+    /// (`Onlap`, `Downlap`, `Truncation`, `Toplap`) + stacked Structural/Wheeler PNG probe.
+    ClassifyTerminations {
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default = "default_min_dl_pct")]
+        min_downlap_pct: f32,
+        #[serde(default = "default_min_disc_deg")]
+        min_discordance_deg: f32,
+        #[serde(default = "default_true_flag")]
+        promote_sequence_boundaries: bool,
+        #[serde(default)]
+        emit_volume: bool,
+        #[serde(default)]
+        slice_axis: Option<String>,
+        #[serde(default)]
+        slice_index: Option<usize>,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    /// Automated Visual & Geometric Interpretation Critique Suite: audits horizons/faults/polygons
+    /// for staircases, cycle-jump spikes, orphan faults & degenerate polygons, renders a 2x2
+    /// diagnostic contact sheet PNG, and emits ready-to-run surgical repair proposals + VLM context.
+    VisualCritique {
+        #[serde(default)]
+        volume_id: Option<usize>,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+}
+
+fn default_min_dl_pct() -> f32 {
+    10.0
+}
+fn default_min_disc_deg() -> f32 {
+    2.2
+}
+
+fn default_wavelet_mode() -> String {
+    "statistical".into()
+}
+fn default_wavelet_hz() -> f32 {
+    28.0
+}
+fn default_bulk_lag() -> isize {
+    16
+}
+fn default_max_stretch() -> f32 {
+    12.0
+}
+fn default_theta_near() -> f32 {
+    10.0
+}
+fn default_theta_far() -> f32 {
+    35.0
+}
+fn default_ff_sigma() -> f32 {
+    2.0
+}
+
+fn default_retrack_event() -> String {
+    "peak".into()
+}
+fn default_retrack_corr() -> f32 {
+    0.55
+}
+fn default_retrack_dip() -> usize {
+    4
+}
+fn default_retrack_feather() -> usize {
+    2
+}
+fn default_ac_iters() -> usize {
+    10
+}
+fn default_ac_exp() -> f32 {
+    3.2
+}
+fn default_ac_coh() -> f32 {
+    0.42
+}
+
+fn default_mojo_action() -> String {
+    "preview_slice".into()
+}
+fn default_true_flag() -> bool {
+    true
+}
+fn default_extract_mode() -> String {
+    "high_sigma".into()
+}
+fn default_extract_thr() -> f32 {
+    2.0
+}
+fn default_extract_min_vox() -> usize {
+    25
+}
+fn default_extract_max_bodies() -> usize {
+    6
+}
+fn default_extract_class() -> String {
+    "Custom Anomaly".into()
 }
 
 impl AgentCommand {
@@ -923,6 +1271,13 @@ impl AgentCommand {
             | Self::SaveProject { .. }
             | Self::ExportReport { .. } => SafetyTier::DestructiveOrDisk,
 
+            Self::DataHealthScan { auto_condition, .. } => {
+                if *auto_condition {
+                    SafetyTier::InterpretationEdit
+                } else {
+                    SafetyTier::ReadOnly
+                }
+            }
             Self::ComputeDipVolumes
             | Self::ComputeSweetnessDag
             | Self::ComputeAttributeVolume { .. }
@@ -942,7 +1297,41 @@ impl AgentCommand {
             | Self::DetectSaltAndDhi { .. }
             | Self::DetectChannels { .. }
             | Self::InterpretFullSurvey { .. }
-            | Self::RunOperator { .. } => SafetyTier::InterpretationEdit,
+            | Self::RunOperator { .. }
+            | Self::MojoCompileAndRun { .. }
+            | Self::RunOperatorDag { .. }
+            | Self::ExtractFromVolume { .. }
+            | Self::RetrackHorizonRoi { .. }
+            | Self::RefineGeobodyActiveContour { .. }
+            | Self::RunPlaybook { .. } => SafetyTier::InterpretationEdit,
+            Self::ManageScenarios { action, .. } => {
+                if matches!(action.as_str(), "list" | "compare") {
+                    SafetyTier::ReadOnly
+                } else {
+                    SafetyTier::InterpretationEdit
+                }
+            }
+            Self::WellTieStudio { apply_calibration, .. } => {
+                if *apply_calibration {
+                    SafetyTier::InterpretationEdit
+                } else {
+                    SafetyTier::ReadOnly
+                }
+            }
+            Self::ComputeAvo { .. } => SafetyTier::InterpretationEdit,
+            Self::ClassifyTerminations {
+                promote_sequence_boundaries,
+                emit_volume,
+                ..
+            } => {
+                if *promote_sequence_boundaries || *emit_volume {
+                    SafetyTier::InterpretationEdit
+                } else {
+                    SafetyTier::ReadOnly
+                }
+            }
+            Self::VisualCritique { .. } => SafetyTier::ReadOnly,
+            Self::ExportPlaybook { .. } => SafetyTier::DestructiveOrDisk,
         }
     }
 
@@ -1020,6 +1409,19 @@ impl AgentCommand {
             Self::ExportReport { .. } => "export_report",
             Self::ListOperators { .. } => "list_operators",
             Self::RunOperator { .. } => "run_operator",
+            Self::MojoCompileAndRun { .. } => "mojo_compile_and_run",
+            Self::RunOperatorDag { .. } => "run_operator_dag",
+            Self::ExtractFromVolume { .. } => "extract_from_volume",
+            Self::DataHealthScan { .. } => "data_health_scan",
+            Self::RetrackHorizonRoi { .. } => "retrack_horizon_roi",
+            Self::RefineGeobodyActiveContour { .. } => "refine_geobody_active_contour",
+            Self::ManageScenarios { .. } => "manage_scenarios",
+            Self::ExportPlaybook { .. } => "export_playbook",
+            Self::RunPlaybook { .. } => "run_playbook",
+            Self::WellTieStudio { .. } => "well_tie_studio",
+            Self::ComputeAvo { .. } => "compute_avo",
+            Self::ClassifyTerminations { .. } => "classify_terminations",
+            Self::VisualCritique { .. } => "visual_critique",
         }
     }
 }
@@ -1055,6 +1457,8 @@ pub struct DomainViewMut<'a> {
     pub undo: &'a mut WorkspaceUndoStack,
     pub provenance: &'a mut Vec<ProvenanceEntry>,
     pub geology_memory: &'a mut ProjectGeologicalMemory,
+    pub scenarios: &'a mut crate::scenarios::ScenarioStore,
+    pub saved_mojo_kernels: &'a mut Vec<crate::scenarios::SavedMojoKernel>,
     pub next_seq: &'a mut u64,
     pub catalog: &'a seis_runtime::RuntimeCatalog,
     pub output_storage: seis_ops::OutputStorage,
@@ -1079,6 +1483,8 @@ pub struct WorkspaceKernel {
     pub undo: WorkspaceUndoStack,
     pub provenance: Vec<ProvenanceEntry>,
     pub geology_memory: ProjectGeologicalMemory,
+    pub scenarios: crate::scenarios::ScenarioStore,
+    pub saved_mojo_kernels: Vec<crate::scenarios::SavedMojoKernel>,
     pub catalog: Arc<seis_runtime::RuntimeCatalog>,
     pub mojo_mount: Option<seis_runtime::MojoAutoMountInfo>,
     pub mojo_mount_log: String,
@@ -1153,6 +1559,8 @@ impl WorkspaceKernel {
             undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
+            scenarios: crate::scenarios::ScenarioStore::new(),
+            saved_mojo_kernels: Vec::new(),
             catalog,
             mojo_mount,
             mojo_mount_log,
@@ -1211,6 +1619,8 @@ impl WorkspaceKernel {
             undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
             provenance: Vec::new(),
             geology_memory: ProjectGeologicalMemory::default(),
+            scenarios: crate::scenarios::ScenarioStore::new(),
+            saved_mojo_kernels: Vec::new(),
             catalog,
             mojo_mount,
             mojo_mount_log,
@@ -1568,12 +1978,20 @@ impl WorkspaceKernel {
         if activate && let Some(&first_id) = vol_ids.first() {
             self.volumes.set_active(VolumeId(first_id));
         }
-        for hor in delta.upsert_horizons.drain(..) {
+        for mut hor in delta.upsert_horizons.drain(..) {
             if let Some(slot) = self
                 .horizons
                 .iter_mut()
                 .find(|h| h.name.eq_ignore_ascii_case(&hor.name))
             {
+                if hor.prev_z_grid.is_none()
+                    && slot.n_il == hor.n_il
+                    && slot.n_xl == hor.n_xl
+                    && !slot.z_grid.is_empty()
+                    && slot.z_grid.as_slice() != hor.z_grid.as_slice()
+                {
+                    hor.prev_z_grid = Some(slot.z_grid.clone());
+                }
                 *slot = hor;
             } else {
                 self.horizons.push(hor);
@@ -1616,6 +2034,18 @@ impl WorkspaceKernel {
             }
             flags.interp_changed = true;
         }
+        for well in delta.upsert_wells.drain(..) {
+            if let Some(slot) = self
+                .wells
+                .iter_mut()
+                .find(|w| w.name.eq_ignore_ascii_case(&well.name))
+            {
+                *slot = well;
+            } else {
+                self.wells.push(well);
+            }
+            flags.interp_changed = true;
+        }
         if let Some(bodies) = delta.replace_geobodies.take() {
             self.geobodies = bodies;
             flags.geobodies_changed = true;
@@ -1634,6 +2064,18 @@ impl WorkspaceKernel {
         }
         if let Some(hyps) = delta.replace_hypotheses.take() {
             self.hypotheses = hyps;
+            flags.hypotheses_changed = true;
+        }
+        for hyp in delta.upsert_hypotheses.drain(..) {
+            if let Some(slot) = self
+                .hypotheses
+                .iter_mut()
+                .find(|h| h.id == hyp.id || h.title.eq_ignore_ascii_case(&hyp.title))
+            {
+                *slot = hyp;
+            } else {
+                self.hypotheses.push(hyp);
+            }
             flags.hypotheses_changed = true;
         }
         for st in delta.upsert_structures.drain(..) {
@@ -1711,6 +2153,8 @@ impl WorkspaceKernel {
                 undo: WorkspaceUndoStack::new(DEFAULT_MAX_UNDO_STEPS),
                 provenance: Vec::new(),
                 geology_memory: ProjectGeologicalMemory::default(),
+                scenarios: crate::scenarios::ScenarioStore::new(),
+                saved_mojo_kernels: Vec::new(),
                 catalog,
                 mojo_mount,
                 mojo_mount_log,
@@ -1740,6 +2184,8 @@ impl WorkspaceKernel {
             undo: &mut self.undo,
             provenance: &mut self.provenance,
             geology_memory: &mut self.geology_memory,
+            scenarios: &mut self.scenarios,
+            saved_mojo_kernels: &mut self.saved_mojo_kernels,
             next_seq: &mut self.next_seq,
             catalog: self.catalog.as_ref(),
             output_storage: self.output_storage.clone(),
@@ -1809,6 +2255,12 @@ impl<'a> DomainViewMut<'a> {
     ) -> Result<(serde_json::Value, MutationFlags), String> {
         let t0 = Instant::now();
         let mut flags = MutationFlags::default();
+        let prov_len_before = self.provenance.len();
+        let replay_cmd_json = if crate::scenarios::is_playbook_replayable_command(cmd.name()) {
+            serde_json::to_value(&cmd).ok()
+        } else {
+            None
+        };
         // Automatically record a reversible Undo checkpoint before every interpretation-mutating
         // command (except ManageStructures/SeismicStructureScan which push richer checkpoints, and UndoTurn).
         if matches!(
@@ -2672,6 +3124,13 @@ impl<'a> DomainViewMut<'a> {
                 horizon_name,
                 x_curve,
                 y_curve,
+                preset,
+                view,
+                yaw_deg,
+                pitch_deg,
+                distance,
+                show_slices,
+                show_horizon_diff,
             } => {
                 let entry = match volume_id {
                     Some(id) => self
@@ -2880,6 +3339,53 @@ impl<'a> DomainViewMut<'a> {
                     (self.horizons, self.faults, self.geobodies, self.polygons)
                 };
                 let meta = match kind_lc.as_str() {
+                    "3d_scene" | "3d" | "scene3d" => crate::render_3d_scene_probe_png(
+                        entry.store.as_ref(),
+                        self.horizons,
+                        self.faults,
+                        self.geobodies,
+                        self.polygons,
+                        self.wells,
+                        self.structures,
+                        &crate::Scene3dProbeOptions {
+                            preset: preset.unwrap_or_else(|| "clean".into()),
+                            view: view.unwrap_or_else(|| "iso".into()),
+                            yaw_deg,
+                            pitch_deg,
+                            distance,
+                            slice_indices: None,
+                            show_slices,
+                            horizon_opacity: None,
+                            polygon_style: None,
+                            show_horizon_diff,
+                            agent_scan_roi: None,
+                            width: 1280,
+                            height: 800,
+                        },
+                        out_p,
+                    )?,
+                    "horizon_diff" | "diff" => {
+                        let h = resolve_probe_horizon(self.horizons, horizon_name.as_deref())?;
+                        let s = entry.store.survey();
+                        let (m, _stats) = crate::render_horizon_diff_probe_png(h, s, out_p)?;
+                        m
+                    }
+                    "wheeler_terminations" | "wheeler" => {
+                        let rgt_e = self
+                            .volumes
+                            .paired_rgt_for(entry.meta.id)
+                            .or_else(|| self.volumes.get_latest_by_role(VolumeRole::RelativeGeologicTime));
+                        crate::render_wheeler_terminations_probe_png(
+                            entry.store.as_ref(),
+                            rgt_e.map(|r| r.store.as_ref()),
+                            SliceAxis::Inline,
+                            index,
+                            self.horizons,
+                            self.faults,
+                            &[],
+                            out_p,
+                        )?
+                    }
                     "inline" => render_section_probe_annotated_png(
                         entry.store.as_ref(),
                         SliceAxis::Inline,
@@ -6524,113 +7030,7 @@ impl<'a> DomainViewMut<'a> {
                 };
                 let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
 
-                if delta.needs_undo_snapshot() {
-                    let snap = self.snapshot();
-                    self.undo.push(&delta.operator_label, None, snap);
-                }
-
-                let mut vol_ids = Vec::new();
-                for out in delta.upsert_volumes.drain(..) {
-                    let id = self.volumes.upsert(
-                        out.name,
-                        out.role,
-                        out.storage_label,
-                        out.provenance,
-                        out.store,
-                    );
-                    vol_ids.push(id.0);
-                    flags.volumes_changed = true;
-                }
-                if activate && let Some(&first_id) = vol_ids.first() {
-                    self.volumes.set_active(VolumeId(first_id));
-                }
-                for hor in delta.upsert_horizons.drain(..) {
-                    if let Some(slot) = self
-                        .horizons
-                        .iter_mut()
-                        .find(|h| h.name.eq_ignore_ascii_case(&hor.name))
-                    {
-                        *slot = hor;
-                    } else {
-                        self.horizons.push(hor);
-                    }
-                    flags.interp_changed = true;
-                }
-                for flt in delta.upsert_faults.drain(..) {
-                    if let Some(slot) = self
-                        .faults
-                        .iter_mut()
-                        .find(|f| f.name.eq_ignore_ascii_case(&flt.name))
-                    {
-                        *slot = flt;
-                    } else {
-                        self.faults.push(flt);
-                    }
-                    flags.interp_changed = true;
-                }
-                for poly in delta.upsert_polygons.drain(..) {
-                    if let Some(slot) = self
-                        .polygons
-                        .iter_mut()
-                        .find(|p| p.name.eq_ignore_ascii_case(&poly.name))
-                    {
-                        *slot = poly;
-                    } else {
-                        self.polygons.push(poly);
-                    }
-                    flags.interp_changed = true;
-                }
-                for ps in delta.upsert_point_sets.drain(..) {
-                    if let Some(slot) = self
-                        .point_sets
-                        .iter_mut()
-                        .find(|p| p.name.eq_ignore_ascii_case(&ps.name))
-                    {
-                        *slot = ps;
-                    } else {
-                        self.point_sets.push(ps);
-                    }
-                    flags.interp_changed = true;
-                }
-                if let Some(bodies) = delta.replace_geobodies.take() {
-                    *self.geobodies = bodies;
-                    flags.geobodies_changed = true;
-                }
-                for gb in delta.upsert_geobodies.drain(..) {
-                    if let Some(slot) = self
-                        .geobodies
-                        .iter_mut()
-                        .find(|g| g.id == gb.id || g.name.eq_ignore_ascii_case(&gb.name))
-                    {
-                        *slot = gb;
-                    } else {
-                        self.geobodies.push(gb);
-                    }
-                    flags.geobodies_changed = true;
-                }
-                if let Some(hyps) = delta.replace_hypotheses.take() {
-                    *self.hypotheses = hyps;
-                    flags.hypotheses_changed = true;
-                }
-                for st in delta.upsert_structures.drain(..) {
-                    if let Some(slot) = self
-                        .structures
-                        .iter_mut()
-                        .find(|s| s.id == st.id || s.name.eq_ignore_ascii_case(&st.name))
-                    {
-                        *slot = st;
-                    } else {
-                        self.structures.push(st);
-                    }
-                    flags.interp_changed = true;
-                    flags.structures_changed = true;
-                }
-                if let Some(synth) = delta.update_synthesis.take() {
-                    *self.synthesis = synth;
-                    flags.interp_changed = true;
-                    flags.structures_changed = true;
-                }
-
+                let vol_ids = self.commit_delta_in_view(&mut delta, activate, &mut flags);
                 self.record_provenance(
                     actor,
                     "run_operator",
@@ -6645,9 +7045,2046 @@ impl<'a> DomainViewMut<'a> {
                 }
                 delta.report_json
             }
+
+            AgentCommand::MojoCompileAndRun {
+                source,
+                scaffold,
+                action,
+                volume_id,
+                horizon_name,
+                params,
+                output_name,
+                activate,
+                preview_axis,
+                preview_index,
+                preview_output_path,
+                save_to_project,
+                skip_sandbox,
+            } => {
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                )
+                .with_structures(self.structures.clone())
+                .with_point_sets(self.point_sets.clone());
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let kernels_dir = match &self.output_storage {
+                    seis_ops::OutputStorage::BrickedDir { dir, .. } => {
+                        dir.parent().map(|p| p.join("kernels")).unwrap_or_else(|| dir.join("kernels"))
+                    }
+                    seis_ops::OutputStorage::InMemory => {
+                        std::env::temp_dir().join("seistect_agent_kernels")
+                    }
+                };
+                let mut delta = execute_mojo_compile_verify_and_run(
+                    self.catalog,
+                    &ws,
+                    &ctx,
+                    &source,
+                    scaffold.as_ref(),
+                    &action,
+                    volume_id,
+                    horizon_name.as_deref(),
+                    params.as_ref(),
+                    output_name.as_deref(),
+                    activate,
+                    preview_axis.as_deref(),
+                    preview_index,
+                    preview_output_path.as_deref(),
+                    save_to_project,
+                    skip_sandbox,
+                    &kernels_dir,
+                )?;
+                let vol_ids = self.commit_delta_in_view(&mut delta, activate, &mut flags);
+                // Persist compiled Mojo kernel into project kernel library for reload & playbook export
+                if let Some(op_id_str) = delta
+                    .report_json
+                    .get("operator_id")
+                    .and_then(|v| v.as_str())
+                {
+                    let label = scaffold
+                        .as_ref()
+                        .map(|s| {
+                            if s.name.trim().is_empty() {
+                                op_id_str.to_string()
+                            } else {
+                                s.name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| op_id_str.to_string());
+                    let category = "Attribute".to_string();
+                    let execution_kind = scaffold
+                        .as_ref()
+                        .map(|s| s.execution_kind.clone())
+                        .unwrap_or_else(|| "stencil3d".to_string());
+                    let source_file = delta
+                        .report_json
+                        .get("source_path")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let so_file = delta
+                        .report_json
+                        .get("so_path")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let mvox = delta
+                        .report_json
+                        .get("verify_report")
+                        .and_then(|v| v.get("operators"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|o| o.get("mvox_per_sec"))
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32);
+                    let entry = crate::scenarios::SavedMojoKernel {
+                        operator_id: op_id_str.to_string(),
+                        label,
+                        category,
+                        execution_kind,
+                        mojo_source: source.clone(),
+                        scaffold: scaffold.clone(),
+                        source_file,
+                        so_file,
+                        verified_mvox_s: mvox,
+                        created_unix_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    };
+                    if let Some(pos) = self
+                        .saved_mojo_kernels
+                        .iter()
+                        .position(|k| k.operator_id.eq_ignore_ascii_case(op_id_str))
+                    {
+                        self.saved_mojo_kernels[pos] = entry;
+                    } else {
+                        self.saved_mojo_kernels.push(entry);
+                    }
+                    if save_to_project {
+                        let _ = crate::scenarios::save_project_mojo_kernels(
+                            &kernels_dir,
+                            self.saved_mojo_kernels,
+                        );
+                    }
+                }
+                self.record_provenance(
+                    actor,
+                    "mojo_compile_and_run",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                    if !vol_ids.is_empty() {
+                        obj.insert("volume_ids".into(), json!(vol_ids));
+                    }
+                }
+                delta.report_json
+            }
+
+            AgentCommand::RunOperatorDag {
+                name,
+                nodes,
+                output_node,
+                volume_bindings,
+                output_name,
+                activate,
+                backend_policy,
+                preview_only,
+                preview_axis,
+                preview_index,
+                preview_output_path,
+            } => {
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                )
+                .with_structures(self.structures.clone())
+                .with_point_sets(self.point_sets.clone());
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = execute_operator_dag_command(
+                    self.catalog,
+                    &ws,
+                    &ctx,
+                    &name,
+                    &nodes,
+                    output_node,
+                    volume_bindings.as_ref(),
+                    output_name.as_deref(),
+                    activate,
+                    backend_policy.as_deref(),
+                    preview_only,
+                    preview_axis.as_deref(),
+                    preview_index,
+                    preview_output_path.as_deref(),
+                )?;
+                let vol_ids = self.commit_delta_in_view(&mut delta, activate, &mut flags);
+                self.record_provenance(
+                    actor,
+                    "run_operator_dag",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                    if !vol_ids.is_empty() {
+                        obj.insert("volume_ids".into(), json!(vol_ids));
+                    }
+                }
+                delta.report_json
+            }
+
+            AgentCommand::ExtractFromVolume {
+                volume_id,
+                mode,
+                threshold,
+                min_voxels,
+                max_bodies,
+                classification,
+                name_prefix,
+                create_polygons,
+                create_hypothesis,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("mode", seis_ops::ParamValue::String(mode));
+                pmap.insert("threshold", seis_ops::ParamValue::Float(threshold));
+                pmap.insert("min_voxels", seis_ops::ParamValue::Int(min_voxels as i64));
+                pmap.insert("max_bodies", seis_ops::ParamValue::Int(max_bodies as i64));
+                pmap.insert("classification", seis_ops::ParamValue::String(classification));
+                pmap.insert("create_polygons", seis_ops::ParamValue::Bool(create_polygons));
+                pmap.insert("create_hypothesis", seis_ops::ParamValue::Bool(create_hypothesis));
+                if let Some(pref) = name_prefix {
+                    pmap.insert("name_prefix", seis_ops::ParamValue::String(pref));
+                }
+                let mut req = seis_runtime::OperatorRequest::new("seis.interp.extract_from_volume")
+                    .with_params(pmap);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let op = self
+                    .catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                )
+                .with_structures(self.structures.clone())
+                .with_point_sets(self.point_sets.clone());
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+                let vol_ids = self.commit_delta_in_view(&mut delta, false, &mut flags);
+                self.record_provenance(
+                    actor,
+                    "extract_from_volume",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                    if !vol_ids.is_empty() {
+                        obj.insert("volume_ids".into(), json!(vol_ids));
+                    }
+                }
+                delta.report_json
+            }
+
+            AgentCommand::DataHealthScan {
+                volume_id,
+                auto_condition,
+                activate,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("auto_condition", seis_ops::ParamValue::Bool(auto_condition));
+                pmap.insert("activate", seis_ops::ParamValue::Bool(activate));
+                let mut req = seis_runtime::OperatorRequest::new("seis.qc.data_health_scan")
+                    .with_params(pmap)
+                    .activate(activate);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let op = self
+                    .catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                );
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+                let vol_ids = self.commit_delta_in_view(&mut delta, activate, &mut flags);
+                self.record_provenance(
+                    actor,
+                    "data_health_scan",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                    if !vol_ids.is_empty() {
+                        obj.insert("volume_ids".into(), json!(vol_ids));
+                    }
+                }
+                delta.report_json
+            }
+
+            AgentCommand::RetrackHorizonRoi {
+                horizon_name,
+                volume_id,
+                il_min,
+                il_max,
+                xl_min,
+                xl_max,
+                polygon_name,
+                seed,
+                event,
+                min_correlation,
+                max_dip_samples,
+                respect_faults,
+                feather_border,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("horizon_name", seis_ops::ParamValue::String(horizon_name.clone()));
+                pmap.insert("il_min", seis_ops::ParamValue::Int(il_min as i64));
+                pmap.insert("il_max", seis_ops::ParamValue::Int(il_max as i64));
+                pmap.insert("xl_min", seis_ops::ParamValue::Int(xl_min as i64));
+                pmap.insert("xl_max", seis_ops::ParamValue::Int(xl_max as i64));
+                if let Some(pn) = polygon_name {
+                    pmap.insert("polygon_name", seis_ops::ParamValue::String(pn));
+                }
+                if let Some([si, sx, sz]) = seed {
+                    pmap.insert("seed_il", seis_ops::ParamValue::Float(si));
+                    pmap.insert("seed_xl", seis_ops::ParamValue::Float(sx));
+                    pmap.insert("seed_z", seis_ops::ParamValue::Float(sz));
+                }
+                pmap.insert("event", seis_ops::ParamValue::String(event));
+                pmap.insert("min_correlation", seis_ops::ParamValue::Float(min_correlation));
+                pmap.insert("max_dip_samples", seis_ops::ParamValue::Int(max_dip_samples as i64));
+                pmap.insert("respect_faults", seis_ops::ParamValue::Bool(respect_faults));
+                pmap.insert("feather_border", seis_ops::ParamValue::Int(feather_border as i64));
+                let mut req = seis_runtime::OperatorRequest::new("seis.interp.retrack_horizon_roi")
+                    .with_params(pmap)
+                    .with_input("horizon", seis_runtime::InputBinding::Horizon { name: horizon_name });
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let op = self
+                    .catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                );
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+                let _ = self.commit_delta_in_view(&mut delta, false, &mut flags);
+                self.record_provenance(
+                    actor,
+                    "retrack_horizon_roi",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                }
+                delta.report_json
+            }
+
+            AgentCommand::RefineGeobodyActiveContour {
+                geobody_name,
+                volume_id,
+                max_iters,
+                max_expansion_ratio,
+                respect_ceiling,
+                max_flank_coherence,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                if let Some(gn) = geobody_name {
+                    pmap.insert("geobody_name", seis_ops::ParamValue::String(gn));
+                }
+                pmap.insert("max_iters", seis_ops::ParamValue::Int(max_iters as i64));
+                pmap.insert(
+                    "max_expansion_ratio",
+                    seis_ops::ParamValue::Float(max_expansion_ratio),
+                );
+                pmap.insert("respect_ceiling", seis_ops::ParamValue::Bool(respect_ceiling));
+                pmap.insert(
+                    "max_flank_coherence",
+                    seis_ops::ParamValue::Float(max_flank_coherence),
+                );
+                let mut req = seis_runtime::OperatorRequest::new(
+                    "seis.interp.refine_geobody_active_contour",
+                )
+                .with_params(pmap);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let op = self
+                    .catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                )
+                .with_structures(self.structures.clone());
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+                let _ = self.commit_delta_in_view(&mut delta, false, &mut flags);
+                self.record_provenance(
+                    actor,
+                    "refine_geobody_active_contour",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                }
+                delta.report_json
+            }
+
+            AgentCommand::ManageScenarios {
+                action,
+                name,
+                description,
+                from_branch,
+                compare_with,
+                merge_kinds,
+                switch,
+                compare_mode,
+                slice_index,
+                preset,
+                view,
+                output_path,
+            } => {
+                let act = action.trim().to_ascii_lowercase();
+                let live_snap = self.snapshot();
+                match act.as_str() {
+                    "list" => {
+                        let summaries = self.scenarios.list_summaries(&live_snap);
+                        json!({
+                            "ok": true,
+                            "action": "list",
+                            "active_branch": self.scenarios.active_branch,
+                            "branches": summaries,
+                            "execution_mode": execution_mode,
+                        })
+                    }
+                    "create" | "fork" => {
+                        let branch_name = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "ManageScenarios(create) requires `name`".to_string())?;
+                        let desc = description.as_deref().unwrap_or("");
+                        let switched_snap = self.scenarios.create_branch(
+                            branch_name,
+                            desc,
+                            from_branch.as_deref(),
+                            &live_snap,
+                            switch,
+                        )?;
+                        if let Some(snap) = switched_snap {
+                            self.undo
+                                .push(format!("{actor}: branch->{branch_name}"), None, live_snap);
+                            self.restore_snapshot(snap);
+                            flags.interp_changed = true;
+                            flags.geobodies_changed = true;
+                            flags.hypotheses_changed = true;
+                            flags.structures_changed = true;
+                        }
+                        let summary = format!(
+                            "Created scenario branch '{}' (active='{}')",
+                            branch_name, self.scenarios.active_branch
+                        );
+                        self.record_provenance(
+                            actor,
+                            "manage_scenarios",
+                            summary.clone(),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        let cur = self.snapshot();
+                        json!({
+                            "ok": true,
+                            "action": "create",
+                            "branch": branch_name,
+                            "active_branch": self.scenarios.active_branch,
+                            "summary": summary,
+                            "branches": self.scenarios.list_summaries(&cur),
+                            "execution_mode": execution_mode,
+                        })
+                    }
+                    "switch" | "checkout" => {
+                        let target = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "ManageScenarios(switch) requires `name`".to_string())?;
+                        let prev_active = self.scenarios.active_branch.clone();
+                        let next_snap = self.scenarios.switch_branch(target, &live_snap)?;
+                        self.undo.push(
+                            format!("{actor}: switch {prev_active}->{target}"),
+                            None,
+                            live_snap,
+                        );
+                        self.restore_snapshot(next_snap);
+                        flags.interp_changed = true;
+                        flags.geobodies_changed = true;
+                        flags.hypotheses_changed = true;
+                        flags.structures_changed = true;
+                        let summary = format!(
+                            "Switched scenario branch '{}' -> '{}'",
+                            prev_active, self.scenarios.active_branch
+                        );
+                        self.record_provenance(
+                            actor,
+                            "manage_scenarios",
+                            summary.clone(),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        let cur = self.snapshot();
+                        json!({
+                            "ok": true,
+                            "action": "switch",
+                            "previous_branch": prev_active,
+                            "active_branch": self.scenarios.active_branch,
+                            "summary": summary,
+                            "branches": self.scenarios.list_summaries(&cur),
+                            "execution_mode": execution_mode,
+                        })
+                    }
+                    "compare" => {
+                        let branch_a = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&self.scenarios.active_branch)
+                            .to_string();
+                        let branch_b = compare_with
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "ManageScenarios(compare) requires `compare_with`".to_string()
+                            })?
+                            .to_string();
+                        let (na, sa) = self.scenarios.branch_snapshot(&branch_a, &live_snap)?;
+                        let (nb, sb) = self.scenarios.branch_snapshot(&branch_b, &live_snap)?;
+                        let store = self.volumes.active_store();
+                        let survey = store.survey();
+                        let cmp = crate::scenarios::compare_scenarios(
+                            store,
+                            self.wells,
+                            &na,
+                            &sa,
+                            &nb,
+                            &sb,
+                        );
+
+                        let mut probe_meta: Option<crate::VisualProbeMeta> = None;
+                        if output_path.is_some() || compare_mode.is_some() {
+                            let mode = compare_mode
+                                .as_deref()
+                                .unwrap_or("2d_inline")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let out_png = output_path
+                                .as_deref()
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| {
+                                    let seq =
+                                        AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    std::env::temp_dir().join(format!(
+                                        "seistect_scenario_cmp_{}_{}.png",
+                                        std::process::id(),
+                                        seq
+                                    ))
+                                });
+                            if mode == "3d_scene" || mode == "3d" {
+                                let opts = crate::Scene3dProbeOptions {
+                                    preset: preset.unwrap_or_else(|| "all".to_string()),
+                                    view: view.unwrap_or_else(|| "oblique_ne".to_string()),
+                                    width: 720,
+                                    height: 520,
+                                    ..crate::Scene3dProbeOptions::default()
+                                };
+                                probe_meta = Some(crate::render_scenario_compare_3d_png(
+                                    store,
+                                    &na,
+                                    &sa,
+                                    &nb,
+                                    &sb,
+                                    self.wells,
+                                    &opts,
+                                    &cmp.verdict,
+                                    &out_png,
+                                )?);
+                            } else {
+                                let axis = if mode.contains("crossline") || mode == "xl" {
+                                    SliceAxis::Crossline
+                                } else if mode.contains("zslice") || mode == "z" {
+                                    SliceAxis::ZSlice
+                                } else {
+                                    SliceAxis::Inline
+                                };
+                                let max_idx = match axis {
+                                    SliceAxis::Inline => survey.n_il().saturating_sub(1),
+                                    SliceAxis::Crossline => survey.n_xl().saturating_sub(1),
+                                    SliceAxis::ZSlice => survey.n_z().saturating_sub(1),
+                                };
+                                let idx = slice_index.unwrap_or(max_idx / 2).min(max_idx);
+                                probe_meta = Some(crate::render_scenario_compare_2d_png(
+                                    store,
+                                    axis,
+                                    idx,
+                                    &na,
+                                    &sa,
+                                    &nb,
+                                    &sb,
+                                    self.wells,
+                                    seis_core::ColormapPreset::ArStandard,
+                                    true,
+                                    &cmp.verdict,
+                                    &out_png,
+                                )?);
+                            }
+                        }
+
+                        let mut res = json!({
+                            "ok": true,
+                            "action": "compare",
+                            "comparison": cmp,
+                            "execution_mode": execution_mode,
+                        });
+                        if let Some(pm) = probe_meta {
+                            res["path"] = json!(pm.path);
+                            res["probe"] = serde_json::to_value(&pm).unwrap_or(json!(null));
+                        }
+                        res
+                    }
+                    "merge" => {
+                        let source_name = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "ManageScenarios(merge) requires `name` (source branch)".to_string())?;
+                        let (src_canon, src_snap) =
+                            self.scenarios.branch_snapshot(source_name, &live_snap)?;
+                        let (merged, adopted) = crate::scenarios::merge_scenario_snapshots(
+                            &live_snap,
+                            &src_snap,
+                            &merge_kinds,
+                        );
+                        self.undo.push(
+                            format!("{actor}: merge {src_canon}->{}", self.scenarios.active_branch),
+                            None,
+                            live_snap,
+                        );
+                        self.restore_snapshot(merged);
+                        let after = self.snapshot();
+                        self.scenarios.sync_active(&after);
+                        flags.interp_changed = true;
+                        flags.geobodies_changed = true;
+                        flags.hypotheses_changed = true;
+                        flags.structures_changed = true;
+                        let summary = format!(
+                            "Merged scenario '{}' into '{}' ({})",
+                            src_canon,
+                            self.scenarios.active_branch,
+                            adopted.join(", ")
+                        );
+                        self.record_provenance(
+                            actor,
+                            "manage_scenarios",
+                            summary.clone(),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({
+                            "ok": true,
+                            "action": "merge",
+                            "source_branch": src_canon,
+                            "active_branch": self.scenarios.active_branch,
+                            "adopted": adopted,
+                            "summary": summary,
+                            "execution_mode": execution_mode,
+                        })
+                    }
+                    "delete" | "remove" => {
+                        let target = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "ManageScenarios(delete) requires `name`".to_string())?;
+                        self.scenarios.delete_branch(target)?;
+                        let summary = format!("Deleted scenario branch '{target}'");
+                        self.record_provenance(
+                            actor,
+                            "manage_scenarios",
+                            summary.clone(),
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                        );
+                        json!({
+                            "ok": true,
+                            "action": "delete",
+                            "deleted": target,
+                            "active_branch": self.scenarios.active_branch,
+                            "branches": self.scenarios.list_summaries(&live_snap),
+                            "execution_mode": execution_mode,
+                        })
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown ManageScenarios action '{other}'. Use: list, create, switch, compare, merge, delete"
+                        ));
+                    }
+                }
+            }
+
+            AgentCommand::ExportPlaybook {
+                name,
+                description,
+                output_path,
+                include_mojo_kernels,
+            } => {
+                let survey_name = self.volumes.active_store().survey().name.clone();
+                let pb = crate::scenarios::export_playbook_from_provenance(
+                    name.as_deref().unwrap_or("SeisTect Interpretation Playbook"),
+                    description.as_deref().unwrap_or(""),
+                    Some(&survey_name),
+                    self.provenance,
+                    self.saved_mojo_kernels,
+                    include_mojo_kernels,
+                );
+                let out_p = std::path::PathBuf::from(&output_path);
+                crate::scenarios::save_playbook_json(&out_p, &pb)?;
+                let summary = format!(
+                    "Exported Playbook '{}' ({} steps, {} Mojo kernel(s)) -> {}",
+                    pb.name,
+                    pb.steps.len(),
+                    pb.mojo_kernels.len(),
+                    out_p.display()
+                );
+                self.record_provenance(
+                    actor,
+                    "export_playbook",
+                    summary.clone(),
+                    t0.elapsed().as_secs_f32() * 1000.0,
+                );
+                json!({
+                    "ok": true,
+                    "path": out_p.to_string_lossy(),
+                    "name": pb.name,
+                    "step_count": pb.steps.len(),
+                    "mojo_kernel_count": pb.mojo_kernels.len(),
+                    "summary": summary,
+                    "execution_mode": execution_mode,
+                })
+            }
+
+            AgentCommand::RunPlaybook {
+                playbook_path,
+                playbook_json,
+            } => {
+                let pb: crate::scenarios::InterpretationPlaybook = if let Some(val) = playbook_json
+                {
+                    serde_json::from_value(val)
+                        .map_err(|e| format!("Invalid inline playbook JSON: {e}"))?
+                } else if let Some(ref p) = playbook_path {
+                    crate::scenarios::load_playbook_json(std::path::Path::new(p))?
+                } else {
+                    return Err("RunPlaybook requires `playbook_path` or `playbook_json`".into());
+                };
+
+                let mut mounted_kernels: Vec<String> = Vec::new();
+                for k in &pb.mojo_kernels {
+                    let already_has = self
+                        .catalog
+                        .resolve_operator(&k.operator_id, seis_ops::BackendPolicy::AutoFastest)
+                        .is_ok();
+                    if !already_has && !k.mojo_source.trim().is_empty() {
+                        let mount_cmd = AgentCommand::MojoCompileAndRun {
+                            source: k.mojo_source.clone(),
+                            scaffold: k.scaffold.clone(),
+                            action: "compile_and_verify".to_string(),
+                            volume_id: None,
+                            horizon_name: None,
+                            params: None,
+                            output_name: None,
+                            activate: false,
+                            preview_axis: None,
+                            preview_index: None,
+                            preview_output_path: None,
+                            save_to_project: true,
+                            skip_sandbox: false,
+                        };
+                        let (_, sub_flags) = self.execute(actor, mount_cmd, execution_mode)?;
+                        flags.volumes_changed |= sub_flags.volumes_changed;
+                        mounted_kernels.push(k.operator_id.clone());
+                    }
+                }
+
+                let mut step_results = Vec::with_capacity(pb.steps.len());
+                for (idx, step) in pb.steps.iter().enumerate() {
+                    let parsed_cmd: AgentCommand = serde_json::from_value(step.command.clone())
+                        .map_err(|e| {
+                            format!(
+                                "Playbook '{}' step #{} ({}) invalid command JSON: {e}",
+                                pb.name,
+                                idx + 1,
+                                step.command_name
+                            )
+                        })?;
+                    let (res_val, sub_flags) = self.execute(actor, parsed_cmd, execution_mode)?;
+                    flags.volumes_changed |= sub_flags.volumes_changed;
+                    flags.interp_changed |= sub_flags.interp_changed;
+                    flags.geobodies_changed |= sub_flags.geobodies_changed;
+                    flags.hypotheses_changed |= sub_flags.hypotheses_changed;
+                    flags.structures_changed |= sub_flags.structures_changed;
+                    flags.highlight_changed |= sub_flags.highlight_changed;
+                    flags.memory_changed |= sub_flags.memory_changed;
+                    step_results.push(json!({
+                        "step": idx + 1,
+                        "command_name": step.command_name,
+                        "ok": true,
+                        "result": res_val,
+                    }));
+                }
+
+                let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let summary = format!(
+                    "Replayed Playbook '{}' ({} steps, {} bundled Mojo kernel(s) mounted) in {:.0} ms",
+                    pb.name,
+                    step_results.len(),
+                    mounted_kernels.len(),
+                    elapsed_ms
+                );
+                self.record_provenance(actor, "run_playbook", summary.clone(), elapsed_ms);
+                json!({
+                    "ok": true,
+                    "playbook_name": pb.name,
+                    "mounted_kernels": mounted_kernels,
+                    "steps_executed": step_results.len(),
+                    "step_results": step_results,
+                    "elapsed_ms": elapsed_ms,
+                    "summary": summary,
+                    "execution_mode": execution_mode,
+                })
+            }
+
+            AgentCommand::WellTieStudio {
+                well_name,
+                volume_id,
+                wavelet_mode,
+                wavelet_hz,
+                max_bulk_shift_samples,
+                optimize_phase,
+                enable_stretch_squeeze,
+                max_stretch_pct,
+                apply_calibration,
+                output_path,
+            } => {
+                let target_vol = volume_id
+                    .and_then(|id| self.volumes.get(VolumeId(id)))
+                    .unwrap_or_else(|| self.volumes.active());
+                let survey = target_vol.store.survey().clone();
+                let well = if let Some(ref wn) = well_name {
+                    let q = wn.trim().to_ascii_lowercase();
+                    self.wells
+                        .iter()
+                        .find(|w| w.name.eq_ignore_ascii_case(wn.trim()))
+                        .or_else(|| {
+                            self.wells
+                                .iter()
+                                .find(|w| w.name.to_ascii_lowercase().contains(&q))
+                        })
+                        .cloned()
+                        .ok_or_else(|| format!("Well '{wn}' not found in workspace"))?
+                } else {
+                    self.wells
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "No wells loaded in workspace".to_string())?
+                };
+                let (n_il, n_xl, n_z) = (survey.n_il().max(1), survey.n_xl().max(1), survey.n_z().max(1));
+                let (mut il_min, mut il_max) = (n_il - 1, 0usize);
+                let (mut xl_min, mut xl_max) = (n_xl - 1, 0usize);
+                for &[fi, fx, _] in &well.trajectory {
+                    let i = (fi.round().max(0.0) as usize).min(n_il - 1);
+                    let x = (fx.round().max(0.0) as usize).min(n_xl - 1);
+                    il_min = il_min.min(i);
+                    il_max = il_max.max(i);
+                    xl_min = xl_min.min(x);
+                    xl_max = xl_max.max(x);
+                }
+                let pad = 4usize;
+                let il0 = il_min.saturating_sub(pad);
+                let il1 = (il_max + pad).min(n_il - 1);
+                let xl0 = xl_min.saturating_sub(pad);
+                let xl1 = (xl_max + pad).min(n_xl - 1);
+                let local_brick = target_vol.store.read_brick(seis_core::TrcKeyZSampling {
+                    il_start: il0,
+                    il_end: il1 + 1,
+                    xl_start: xl0,
+                    xl_end: xl1 + 1,
+                    z_start: 0,
+                    z_end: n_z,
+                });
+                let params = seis_interp::WellTieStudioParams {
+                    wavelet_mode: seis_interp::WaveletExtractionMode::parse(&wavelet_mode),
+                    wavelet_hz,
+                    wavelet_half_samples: 24,
+                    max_bulk_shift_samples,
+                    optimize_phase,
+                    enable_stretch_squeeze,
+                    max_stretch_pct,
+                    max_local_shift_samples: 6,
+                    apply_calibration,
+                };
+                let report = seis_interp::run_well_tie_studio(
+                    &well,
+                    &local_brick,
+                    il0,
+                    xl0,
+                    &survey,
+                    &params,
+                );
+                if apply_calibration && !report.total_shift_z.is_empty() {
+                    let before = self.snapshot();
+                    self.undo
+                        .push(format!("{actor}: well_tie_calibrate {}", well.name), None, before);
+                    let cal_well = seis_interp::apply_well_tie_calibration(&well, &report, &survey);
+                    if let Some(slot) = self
+                        .wells
+                        .iter_mut()
+                        .find(|w| w.name.eq_ignore_ascii_case(&cal_well.name))
+                    {
+                        *slot = cal_well;
+                    }
+                    flags.interp_changed = true;
+                }
+                let out_png = output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::env::temp_dir().join(format!(
+                        "seistect_well_tie_{}_{}.png",
+                        std::process::id(),
+                        seq
+                    ))
+                });
+                let probe_meta = if report.z_values_valid.len() >= 4 {
+                    Some(crate::render_well_tie_studio_png(&report, &out_png)?)
+                } else {
+                    None
+                };
+                let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let summary = format!(
+                    "Well-Tie '{}' ({}, {:.1} Hz): r {:.3} -> {:.3} (bulk {:+.1} {}, phase {:+.0}°)",
+                    report.well_name,
+                    report.wavelet_mode,
+                    report.wavelet_peak_hz,
+                    report.initial_corr,
+                    report.tied_corr,
+                    report.optimal_bulk_shift_z,
+                    report.z_unit,
+                    report.optimal_phase_deg,
+                );
+                self.record_provenance(actor, "well_tie_studio", summary.clone(), elapsed_ms);
+                let mut res = json!({
+                    "ok": true,
+                    "well_name": report.well_name,
+                    "wavelet_mode": report.wavelet_mode,
+                    "wavelet_peak_hz": report.wavelet_peak_hz,
+                    "initial_corr": report.initial_corr,
+                    "bulk_phase_corr": report.bulk_phase_corr,
+                    "tied_corr": report.tied_corr,
+                    "optimal_bulk_shift_samples": report.optimal_bulk_shift_samples,
+                    "optimal_bulk_shift_z": report.optimal_bulk_shift_z,
+                    "z_unit": report.z_unit,
+                    "optimal_phase_deg": report.optimal_phase_deg,
+                    "max_local_stretch_pct": report.max_local_stretch_pct,
+                    "applied_calibration": report.applied_calibration,
+                    "passed": report.passed,
+                    "calibrated_markers": report.calibrated_markers,
+                    "diagnostics": report.diagnostics,
+                    "summary": summary,
+                    "elapsed_ms": elapsed_ms,
+                    "execution_mode": execution_mode,
+                });
+                if let Some(pm) = probe_meta {
+                    res["path"] = json!(pm.path);
+                    res["probe"] = serde_json::to_value(&pm).unwrap_or(json!(null));
+                }
+                res
+            }
+
+            AgentCommand::ComputeAvo {
+                near_volume_id,
+                mid_volume_id,
+                far_volume_id,
+                theta_near_deg,
+                theta_mid_deg,
+                theta_far_deg,
+                fluid_factor_sigma,
+                synthesize_if_missing,
+                name_prefix,
+                activate,
+                output_path,
+            } => {
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let find_stack = |vid: Option<usize>, kw: &str| -> Option<Arc<dyn VolumeStore>> {
+                    if let Some(id) = vid {
+                        return self.volumes.get(VolumeId(id)).map(|e| Arc::clone(&e.store));
+                    }
+                    self.volumes
+                        .entries()
+                        .iter()
+                        .rev()
+                        .find(|e| e.meta.name.to_ascii_lowercase().contains(kw))
+                        .map(|e| Arc::clone(&e.store))
+                };
+                let (mut near_s, mut mid_s, mut far_s) = (
+                    find_stack(near_volume_id, "near"),
+                    find_stack(mid_volume_id, "mid"),
+                    find_stack(far_volume_id, "far"),
+                );
+                if (near_s.is_none() || far_s.is_none()) && synthesize_if_missing {
+                    let active_survey = self.volumes.active_store().survey().clone();
+                    let use_s = if active_survey.total_samples() <= 12_000_000 {
+                        Some(&active_survey)
+                    } else {
+                        None
+                    };
+                    let (sv, nb, mb, fb) = seis_attrib::generate_synthetic_avo_stacks(use_s, 64, 64, 128);
+                    let na: Arc<dyn VolumeStore> = Arc::new(InMemoryVolume::new(sv.clone(), nb));
+                    let ma: Arc<dyn VolumeStore> = Arc::new(InMemoryVolume::new(sv.clone(), mb));
+                    let fa: Arc<dyn VolumeStore> = Arc::new(InMemoryVolume::new(sv, fb));
+                    self.volumes.upsert(
+                        "Angle Stack Near (10°)",
+                        VolumeRole::SeismicRaw,
+                        "RAM Cube",
+                        "Shuey Synthetic Near",
+                        Arc::clone(&na),
+                    );
+                    self.volumes.upsert(
+                        "Angle Stack Mid (22°)",
+                        VolumeRole::SeismicRaw,
+                        "RAM Cube",
+                        "Shuey Synthetic Mid",
+                        Arc::clone(&ma),
+                    );
+                    self.volumes.upsert(
+                        "Angle Stack Far (35°)",
+                        VolumeRole::SeismicRaw,
+                        "RAM Cube",
+                        "Shuey Synthetic Far",
+                        Arc::clone(&fa),
+                    );
+                    flags.volumes_changed = true;
+                    near_s = Some(na);
+                    mid_s = Some(ma);
+                    far_s = Some(fa);
+                }
+                let near_store = near_s.ok_or_else(|| {
+                    "Near angle stack not found (supply `near_volume_id` or set `synthesize_if_missing: true`)".to_string()
+                })?;
+                let far_store = far_s.ok_or_else(|| {
+                    "Far angle stack not found (supply `far_volume_id` or set `synthesize_if_missing: true`)".to_string()
+                })?;
+                let params = seis_attrib::AvoShueyParams {
+                    theta_near_deg,
+                    theta_mid_deg: mid_s.as_ref().map(|_| theta_mid_deg.unwrap_or(22.0)),
+                    theta_far_deg,
+                    fluid_factor_sigma,
+                    background_slope_override: None,
+                };
+                let avo = seis_attrib::compute_avo_shuey_streaming(
+                    near_store.as_ref(),
+                    mid_s.as_deref(),
+                    far_store.as_ref(),
+                    &params,
+                    name_prefix.as_deref().unwrap_or(""),
+                    &ctx.storage,
+                    &ctx,
+                )
+                .map_err(|e| e.to_string())?;
+
+                let ff_store = Arc::clone(&avo.volumes[2].store);
+                let cls_store = Arc::clone(&avo.volumes[4].store);
+                let mut vol_ids = Vec::new();
+                let mut vol_names = Vec::new();
+                let prov = format!(
+                    "Shuey AVO ({:?}°, k_bg={:.2})",
+                    avo.summary.angles_deg, avo.summary.background_trend_slope
+                );
+                for v in avo.volumes {
+                    vol_names.push(v.name.clone());
+                    let id = if let Some(sbrk_p) = v.sbrk_path {
+                        self.volumes.upsert_with_backing(
+                            v.name,
+                            v.role,
+                            v.storage_label,
+                            prov.clone(),
+                            seis_io::VolumeBacking::LinkedBricked { path: sbrk_p },
+                            v.store,
+                        )
+                    } else {
+                        self.volumes.upsert(
+                            v.name,
+                            v.role,
+                            v.storage_label,
+                            prov.clone(),
+                            v.store,
+                        )
+                    };
+                    vol_ids.push(id.0);
+                }
+                if activate && let Some(&ff_id) = vol_ids.get(2) {
+                    self.volumes.set_active(VolumeId(ff_id));
+                }
+                flags.volumes_changed = true;
+
+                let out_png = output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::env::temp_dir().join(format!(
+                        "seistect_avo_crossplot_{}_{}.png",
+                        std::process::id(),
+                        seq
+                    ))
+                });
+                let probe_meta = crate::render_avo_crossplot_probe_png(
+                    &avo.summary,
+                    ff_store.as_ref(),
+                    cls_store.as_ref(),
+                    &out_png,
+                )?;
+                let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let summary = format!(
+                    "Shuey AVO ({:?}°): k_bg={:.2} | Class III={} ({:.2}%), Class I={} ({:.2}%), Class II={} ({:.2}%) in {:.0} ms",
+                    avo.summary.angles_deg,
+                    avo.summary.background_trend_slope,
+                    avo.summary.class_counts[3],
+                    avo.summary.class_pct[3],
+                    avo.summary.class_counts[1],
+                    avo.summary.class_pct[1],
+                    avo.summary.class_counts[2],
+                    avo.summary.class_pct[2],
+                    elapsed_ms
+                );
+                self.record_provenance(actor, "compute_avo", summary.clone(), elapsed_ms);
+                json!({
+                    "ok": true,
+                    "volume_ids": vol_ids,
+                    "volume_names": vol_names,
+                    "summary": avo.summary,
+                    "path": probe_meta.path,
+                    "probe": probe_meta,
+                    "focus_grid": avo.summary.top_class3_focus,
+                    "elapsed_ms": elapsed_ms,
+                    "execution_mode": execution_mode,
+                })
+            }
+
+            AgentCommand::ClassifyTerminations {
+                volume_id,
+                min_downlap_pct,
+                min_discordance_deg,
+                promote_sequence_boundaries,
+                emit_volume,
+                slice_axis,
+                slice_index,
+                output_path,
+            } => {
+                let mut pmap = seis_ops::ParamMap::new();
+                pmap.insert("min_downlap_pct", seis_ops::ParamValue::Float(min_downlap_pct));
+                pmap.insert("min_discordance_deg", seis_ops::ParamValue::Float(min_discordance_deg));
+                pmap.insert(
+                    "promote_sequence_boundaries",
+                    seis_ops::ParamValue::Bool(promote_sequence_boundaries),
+                );
+                pmap.insert("emit_volume", seis_ops::ParamValue::Bool(emit_volume));
+                let mut req =
+                    seis_runtime::OperatorRequest::new("seis.strat.termination_classify")
+                        .with_params(pmap);
+                if let Some(vid) = volume_id {
+                    req = req.with_input("seismic", seis_runtime::InputBinding::Volume { id: vid });
+                }
+                let op = self
+                    .catalog
+                    .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+                    .map_err(|e| e.to_string())?;
+                let ws = seis_runtime::WorkspaceReadView::from_registry_and_interp(
+                    self.volumes,
+                    self.horizons.clone(),
+                    self.faults.clone(),
+                    self.polygons.clone(),
+                    self.wells.clone(),
+                    self.geobodies.clone(),
+                    0,
+                    0,
+                );
+                let ctx = seis_ops::ExecContext {
+                    storage: self.output_storage.clone(),
+                    ..Default::default()
+                };
+                let mut delta = op.execute(&req, &ws, &ctx).map_err(|e| e.to_string())?;
+                let _ = self.commit_delta_in_view(&mut delta, false, &mut flags);
+
+                let profiles: Vec<seis_interp::HorizonTerminationProfile> = delta
+                    .report_json
+                    .get("profiles")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+
+                let raw_entry = volume_id
+                    .and_then(|id| self.volumes.get(VolumeId(id)))
+                    .unwrap_or_else(|| self.volumes.primary_raw());
+                let rgt_entry = self
+                    .volumes
+                    .paired_rgt_for(raw_entry.meta.id)
+                    .or_else(|| self.volumes.get_latest_by_role(VolumeRole::RelativeGeologicTime));
+                let ax = match slice_axis
+                    .as_deref()
+                    .unwrap_or("inline")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "crossline" | "xl" => SliceAxis::Crossline,
+                    _ => SliceAxis::Inline,
+                };
+                let survey = raw_entry.store.survey();
+                let default_idx = match ax {
+                    SliceAxis::Crossline => profiles
+                        .iter()
+                        .find_map(|p| p.focus_grid.map(|f| f[1]))
+                        .unwrap_or(survey.n_xl() / 2),
+                    _ => profiles
+                        .iter()
+                        .find_map(|p| p.focus_grid.map(|f| f[0]))
+                        .unwrap_or(survey.n_il() / 2),
+                };
+                let sidx = slice_index.unwrap_or(default_idx);
+                let out_png = output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::env::temp_dir().join(format!(
+                        "seistect_wheeler_term_{}_{}.png",
+                        std::process::id(),
+                        seq
+                    ))
+                });
+                let probe_meta = crate::render_wheeler_terminations_probe_png(
+                    raw_entry.store.as_ref(),
+                    rgt_entry.map(|r| r.store.as_ref()),
+                    ax,
+                    sidx,
+                    self.horizons,
+                    self.faults,
+                    &profiles,
+                    &out_png,
+                )?;
+                self.record_provenance(
+                    actor,
+                    "classify_terminations",
+                    delta.provenance_summary.clone(),
+                    delta.elapsed_ms,
+                );
+                if let Some(obj) = delta.report_json.as_object_mut() {
+                    obj.insert("path".into(), json!(probe_meta.path));
+                    obj.insert("probe".into(), serde_json::to_value(&probe_meta).unwrap_or(json!(null)));
+                    obj.insert("execution_mode".into(), json!(execution_mode));
+                }
+                delta.report_json
+            }
+
+            AgentCommand::VisualCritique {
+                volume_id,
+                output_path,
+            } => {
+                let raw_entry = volume_id
+                    .and_then(|id| self.volumes.get(VolumeId(id)))
+                    .unwrap_or_else(|| self.volumes.primary_raw());
+                let survey = raw_entry.store.survey();
+                let critique = seis_interp::run_visual_critique_audit(
+                    self.horizons,
+                    self.faults,
+                    self.polygons,
+                    self.geobodies,
+                    survey,
+                );
+                let out_png = output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::env::temp_dir().join(format!(
+                        "seistect_visual_critique_{}_{}.png",
+                        std::process::id(),
+                        seq
+                    ))
+                });
+                let probe_meta = crate::render_visual_critique_sheet_png(
+                    raw_entry.store.as_ref(),
+                    self.horizons,
+                    self.faults,
+                    self.geobodies,
+                    self.polygons,
+                    self.wells,
+                    self.structures,
+                    &critique,
+                    &out_png,
+                )?;
+                let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let summary = format!(
+                    "Visual Critique: {:.1}/100 ({} flaw(s), {} high-severity) in {:.0} ms",
+                    critique.visual_quality_score,
+                    critique.flaw_count,
+                    critique.high_severity_count,
+                    elapsed_ms
+                );
+                self.record_provenance(actor, "visual_critique", summary.clone(), elapsed_ms);
+                json!({
+                    "ok": true,
+                    "critique": critique,
+                    "path": probe_meta.path,
+                    "probe": probe_meta,
+                    "focus_grid": critique.primary_hotspot,
+                    "summary": summary,
+                    "elapsed_ms": elapsed_ms,
+                    "execution_mode": execution_mode,
+                })
+            }
         };
+        if let Some(cmd_json) = replay_cmd_json
+            && self.provenance.len() > prov_len_before
+            && let Some(last) = self.provenance.last_mut()
+            && last.command_json.is_none()
+        {
+            last.command_json = Some(cmd_json);
+        }
         Ok((val, flags))
     }
+
+    fn commit_delta_in_view(
+        &mut self,
+        delta: &mut seis_runtime::WorkspaceDelta,
+        activate: bool,
+        flags: &mut MutationFlags,
+    ) -> Vec<usize> {
+        if delta.needs_undo_snapshot() {
+            let snap = self.snapshot();
+            self.undo.push(&delta.operator_label, None, snap);
+        }
+        let mut vol_ids = Vec::new();
+        for out in delta.upsert_volumes.drain(..) {
+            let id = self.volumes.upsert(
+                out.name,
+                out.role,
+                out.storage_label,
+                out.provenance,
+                out.store,
+            );
+            vol_ids.push(id.0);
+            flags.volumes_changed = true;
+        }
+        if activate && let Some(&first_id) = vol_ids.first() {
+            self.volumes.set_active(VolumeId(first_id));
+        }
+        for mut hor in delta.upsert_horizons.drain(..) {
+            if let Some(slot) = self
+                .horizons
+                .iter_mut()
+                .find(|h| h.name.eq_ignore_ascii_case(&hor.name))
+            {
+                if hor.prev_z_grid.is_none()
+                    && slot.n_il == hor.n_il
+                    && slot.n_xl == hor.n_xl
+                    && !slot.z_grid.is_empty()
+                    && slot.z_grid.as_slice() != hor.z_grid.as_slice()
+                {
+                    hor.prev_z_grid = Some(slot.z_grid.clone());
+                }
+                *slot = hor;
+            } else {
+                self.horizons.push(hor);
+            }
+            flags.interp_changed = true;
+        }
+        for flt in delta.upsert_faults.drain(..) {
+            if let Some(slot) = self
+                .faults
+                .iter_mut()
+                .find(|f| f.name.eq_ignore_ascii_case(&flt.name))
+            {
+                *slot = flt;
+            } else {
+                self.faults.push(flt);
+            }
+            flags.interp_changed = true;
+        }
+        for poly in delta.upsert_polygons.drain(..) {
+            if let Some(slot) = self
+                .polygons
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&poly.name))
+            {
+                *slot = poly;
+            } else {
+                self.polygons.push(poly);
+            }
+            flags.interp_changed = true;
+        }
+        for ps in delta.upsert_point_sets.drain(..) {
+            if let Some(slot) = self
+                .point_sets
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&ps.name))
+            {
+                *slot = ps;
+            } else {
+                self.point_sets.push(ps);
+            }
+            flags.interp_changed = true;
+        }
+        for well in delta.upsert_wells.drain(..) {
+            if let Some(slot) = self
+                .wells
+                .iter_mut()
+                .find(|w| w.name.eq_ignore_ascii_case(&well.name))
+            {
+                *slot = well;
+            } else {
+                self.wells.push(well);
+            }
+            flags.interp_changed = true;
+        }
+        if let Some(bodies) = delta.replace_geobodies.take() {
+            *self.geobodies = bodies;
+            flags.geobodies_changed = true;
+        }
+        for gb in delta.upsert_geobodies.drain(..) {
+            if let Some(slot) = self
+                .geobodies
+                .iter_mut()
+                .find(|g| g.id == gb.id || g.name.eq_ignore_ascii_case(&gb.name))
+            {
+                *slot = gb;
+            } else {
+                self.geobodies.push(gb);
+            }
+            flags.geobodies_changed = true;
+        }
+        if let Some(hyps) = delta.replace_hypotheses.take() {
+            *self.hypotheses = hyps;
+            flags.hypotheses_changed = true;
+        }
+        for hyp in delta.upsert_hypotheses.drain(..) {
+            if let Some(slot) = self
+                .hypotheses
+                .iter_mut()
+                .find(|h| h.id == hyp.id || h.title.eq_ignore_ascii_case(&hyp.title))
+            {
+                *slot = hyp;
+            } else {
+                self.hypotheses.push(hyp);
+            }
+            flags.hypotheses_changed = true;
+        }
+        for st in delta.upsert_structures.drain(..) {
+            if let Some(slot) = self
+                .structures
+                .iter_mut()
+                .find(|s| s.id == st.id || s.name.eq_ignore_ascii_case(&st.name))
+            {
+                *slot = st;
+            } else {
+                self.structures.push(st);
+            }
+            flags.interp_changed = true;
+            flags.structures_changed = true;
+        }
+        if let Some(synth) = delta.update_synthesis.take() {
+            *self.synthesis = synth;
+            flags.interp_changed = true;
+            flags.structures_changed = true;
+        }
+        vol_ids
+    }
+}
+
+static AGENT_MOJO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn parse_preview_axis_and_index(
+    axis_str: Option<&str>,
+    index: Option<usize>,
+    survey: &seis_core::SurvInfo,
+) -> (SliceAxis, usize) {
+    let axis = match axis_str.unwrap_or("inline").trim().to_ascii_lowercase().as_str() {
+        "crossline" | "xl" => SliceAxis::Crossline,
+        "zslice" | "z" | "time" | "depth" => SliceAxis::ZSlice,
+        _ => SliceAxis::Inline,
+    };
+    let max_idx = match axis {
+        SliceAxis::Inline => survey.n_il().saturating_sub(1),
+        SliceAxis::Crossline => survey.n_xl().saturating_sub(1),
+        SliceAxis::ZSlice => survey.n_z().saturating_sub(1),
+    };
+    let idx = index.unwrap_or(max_idx / 2).min(max_idx);
+    (axis, idx)
+}
+
+fn parse_dag_nodes_json(
+    name: &str,
+    nodes_val: &[serde_json::Value],
+    output_node: usize,
+) -> Result<seis_ops::OperatorDag, String> {
+    let mut nodes = Vec::with_capacity(nodes_val.len());
+    for (idx, nv) in nodes_val.iter().enumerate() {
+        let kind = nv
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match kind.as_str() {
+            "input_volume" | "input" => {
+                let key = nv
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("seismic")
+                    .to_string();
+                nodes.push(seis_ops::OperatorDagNode::InputVolume { key });
+            }
+            "invoke" | "op" => {
+                let op_id = nv
+                    .get("operator_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("DAG node {idx} missing operator_id"))?;
+                let inputs: Vec<usize> = nv
+                    .get("inputs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as usize))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let output_port = nv
+                    .get("output_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let mut params = seis_ops::ParamMap::default();
+                if let Some(pobj) = nv.get("params").and_then(|v| v.as_object()) {
+                    for (k, v) in pobj {
+                        if let Some(b) = v.as_bool() {
+                            params.insert(k.clone(), seis_ops::ParamValue::Bool(b));
+                        } else if let Some(i) = v.as_i64() {
+                            params.insert(k.clone(), seis_ops::ParamValue::Int(i));
+                        } else if let Some(f) = v.as_f64() {
+                            params.insert(k.clone(), seis_ops::ParamValue::Float(f as f32));
+                        } else if let Some(s) = v.as_str() {
+                            params.insert(k.clone(), seis_ops::ParamValue::String(s.to_string()));
+                        }
+                    }
+                }
+                nodes.push(seis_ops::OperatorDagNode::Invoke {
+                    operator_id: seis_ops::OperatorId::new(op_id),
+                    inputs,
+                    output_port,
+                    params,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "DAG node {idx} has unsupported kind '{other}' (expected 'input_volume' or 'invoke')"
+                ));
+            }
+        }
+    }
+    Ok(seis_ops::OperatorDag {
+        name: name.to_string(),
+        nodes,
+        output_node,
+    })
+}
+
+/// Shared non-blocking worker helper for `AgentCommand::MojoCompileAndRun` used by BOTH
+/// headless `WorkspaceKernel` and live GPUI `JobManager` (`submit_closure_job`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mojo_compile_verify_and_run(
+    catalog: &seis_runtime::RuntimeCatalog,
+    ws: &seis_runtime::WorkspaceReadView,
+    ctx: &seis_ops::ExecContext,
+    source: &str,
+    scaffold: Option<&seis_ops::MojoKernelScaffold>,
+    action: &str,
+    volume_id: Option<usize>,
+    horizon_name: Option<&str>,
+    params: Option<&serde_json::Value>,
+    output_name: Option<&str>,
+    activate: bool,
+    preview_axis: Option<&str>,
+    preview_index: Option<usize>,
+    preview_output_path: Option<&str>,
+    save_to_project: bool,
+    skip_sandbox: bool,
+    kernels_dir: &Path,
+) -> Result<seis_runtime::WorkspaceDelta, String> {
+    let t0 = Instant::now();
+    ctx.check_cancelled().map_err(|e| e.to_string())?;
+
+    // 1. Resolve final ABI v3 Mojo source (raw or scaffolded).
+    let final_source = if seis_ops::is_full_abi_v3_mojo_source(source) {
+        source.to_string()
+    } else if let Some(sc) = scaffold {
+        seis_ops::generate_abi_v3_mojo_source(sc, source)?
+    } else {
+        return Err(
+            "Mojo source must either implement ABI v3 entrypoints (`seis_plugin_abi_version`, `seis_plugin_manifest_json`, `seis_op_execute`) OR supply a `scaffold` object with `compute_brick`/`compute_surface`.".into(),
+        );
+    };
+
+    let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base_stem = scaffold
+        .map(|s| seis_ops::sanitize_ident(&s.operator_id))
+        .unwrap_or_else(|| format!("agent_mojo_{seq}"));
+    let safe_file_stem = base_stem.replace('.', "_");
+    let build_dir = if save_to_project {
+        kernels_dir.to_path_buf()
+    } else {
+        std::env::temp_dir().join("seistect_agent_mojo")
+    };
+    let src_path = build_dir.join(format!("{safe_file_stem}.mojo"));
+    // Versioned .so filename guarantees dlopen loads freshly recompiled code on hot-reload.
+    let so_path = build_dir.join(format!(
+        "{safe_file_stem}_p{}_{}.so",
+        std::process::id(),
+        seq
+    ));
+
+    // 2. Compile with Mojo CLI.
+    let compile_scope = ctx.scope(0.0, 0.25, format!("Compiling Mojo kernel {base_stem}"));
+    let compiled = seis_ops::compile_mojo_plugin(&final_source, &src_path, &so_path, None)?;
+    compile_scope.finish();
+    ctx.check_cancelled().map_err(|e| e.to_string())?;
+
+    // 3. Read a tiny real sub-brick (<= 24x24x48) from the active/target volume for sandbox verification.
+    let target_vol = volume_id
+        .and_then(|id| ws.volume_by_id(VolumeId(id)))
+        .or_else(|| ws.active_volume())
+        .or_else(|| ws.volumes.first())
+        .ok_or_else(|| "No seismic volume available in workspace".to_string())?;
+    let survey = target_vol.store.survey();
+    let sub_il = survey.n_il().min(24);
+    let sub_xl = survey.n_xl().min(24);
+    let sub_z = survey.n_z().min(48);
+    let il0 = survey.n_il().saturating_sub(sub_il) / 2;
+    let xl0 = survey.n_xl().saturating_sub(sub_xl) / 2;
+    let z0 = survey.n_z().saturating_sub(sub_z) / 2;
+    let sample_brick = target_vol.store.read_brick(seis_core::TrcKeyZSampling {
+        il_start: il0,
+        il_end: il0 + sub_il,
+        xl_start: xl0,
+        xl_end: xl0 + sub_xl,
+        z_start: z0,
+        z_end: z0 + sub_z,
+    });
+    let spacing = survey.kernel_spacing();
+
+    // 4. Crash-safe isolated subprocess verification (keeps workstation alive on SIGSEGV/hang!).
+    let verify_scope = ctx.scope(0.25, 0.45, format!("Sandbox-verifying {base_stem}"));
+    let verify_report = if !skip_sandbox
+        && let Some(verifier_exe) = seis_ops::detect_verifier_executable(None)
+    {
+        seis_ops::verify_plugin_in_subprocess(&verifier_exe, &compiled.so_path, &sample_brick, spacing, 20)
+    } else {
+        seis_ops::verify_plugin_in_process(&compiled.so_path, &sample_brick, spacing)
+    };
+    verify_scope.finish();
+    ctx.check_cancelled().map_err(|e| e.to_string())?;
+
+    if !verify_report.ok {
+        return Err(format!(
+            "Mojo plugin FAILED safety verification ({}): {}",
+            verify_report.sandbox_mode,
+            serde_json::to_string_pretty(&verify_report).unwrap_or_default()
+        ));
+    }
+
+    // 5. Mount into OperatorRegistry without clobbering core built-in Mojo plugin!
+    let bundle = seis_ops::LoadedPlugin::load(&compiled.so_path)
+        .map_err(|e| format!("Failed to mount verified Mojo plugin: {e}"))?;
+    let primary_op_id = bundle
+        .brick_kernels
+        .first()
+        .map(|k| (k.descriptor().id.0.clone(), false))
+        .or_else(|| {
+            bundle
+                .grid_kernels
+                .first()
+                .map(|g| (g.descriptor().id.0.clone(), true))
+        })
+        .or_else(|| {
+            bundle
+                .global_ops
+                .first()
+                .map(|g| (g.descriptor.id.0.clone(), false))
+        })
+        .ok_or_else(|| "Verified plugin exported 0 operators".to_string())?;
+
+    let plugin_key = format!("agent:{}", primary_op_id.0);
+    let plugin_id = catalog
+        .ops
+        .mount_or_replace_named_plugin(&plugin_key, bundle);
+
+    // Save compact JSON metadata sidecar when persisting to project kernels/ dir.
+    if save_to_project {
+        let meta_path = build_dir.join(format!("{safe_file_stem}.json"));
+        let _ = std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&json!({
+                "operator_id": primary_op_id.0,
+                "source_path": compiled.source_path,
+                "so_path": compiled.so_path,
+                "abi_version": verify_report.abi_version,
+                "verify_report": verify_report,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
+    let action_lc = action.trim().to_ascii_lowercase();
+    let mut preview_meta: Option<crate::VisualProbeMeta> = None;
+
+    // 6. Optional fast single-slice preview + Before/After comparison PNG for 3D BrickKernels.
+    let should_preview = !primary_op_id.1
+        && (action_lc == "preview_slice" || preview_output_path.is_some());
+    if should_preview {
+        let (axis, slice_idx) = parse_preview_axis_and_index(preview_axis, preview_index, survey);
+        let mut pmap = seis_ops::ParamMap::default();
+        if let Some(pobj) = params.and_then(|v| v.as_object()) {
+            for (k, v) in pobj {
+                if let Some(b) = v.as_bool() {
+                    pmap.insert(k.clone(), seis_ops::ParamValue::Bool(b));
+                } else if let Some(i) = v.as_i64() {
+                    pmap.insert(k.clone(), seis_ops::ParamValue::Int(i));
+                } else if let Some(f) = v.as_f64() {
+                    pmap.insert(k.clone(), seis_ops::ParamValue::Float(f as f32));
+                } else if let Some(s) = v.as_str() {
+                    pmap.insert(k.clone(), seis_ops::ParamValue::String(s.to_string()));
+                }
+            }
+        }
+        let preview_dag = seis_ops::OperatorDag {
+            name: primary_op_id.0.clone(),
+            nodes: vec![
+                seis_ops::OperatorDagNode::InputVolume {
+                    key: "seismic".into(),
+                },
+                seis_ops::OperatorDagNode::Invoke {
+                    operator_id: seis_ops::OperatorId::new(primary_op_id.0.clone()),
+                    inputs: vec![0],
+                    output_port: 0,
+                    params: pmap,
+                },
+            ],
+            output_node: 1,
+        };
+        let mut dag_in = std::collections::HashMap::new();
+        dag_in.insert("seismic".to_string(), Arc::clone(&target_vol.store));
+        let (pw, ph, after_vals, cmap, sym) = preview_dag
+            .eval_slice_preview(
+                &catalog.ops,
+                &dag_in,
+                axis,
+                slice_idx,
+                seis_ops::BackendPolicy::PreferMojo,
+                ctx,
+            )
+            .map_err(|e| format!("Slice preview failed: {e}"))?;
+        let before_sl = target_vol.store.read_slice(axis, slice_idx);
+        let out_png = preview_output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "seistect_mojo_preview_{}_{}.png",
+                std::process::id(),
+                seq
+            ))
+        });
+        let title = format!("MOJO KERNEL PREVIEW: {}", primary_op_id.0);
+        let subtitle = format!(
+            "{:?} idx={} | Sandbox={} | Compile={:.0} ms | Target={}",
+            axis, slice_idx, verify_report.sandbox_mode, compiled.compile_ms, target_vol.meta.name
+        );
+        preview_meta = Some(crate::render_before_after_probe_png(
+            &before_sl.values,
+            &after_vals,
+            pw,
+            ph,
+            cmap,
+            sym,
+            &title,
+            &subtitle,
+            &out_png,
+        )?);
+    }
+
+    // 7. Full streaming execution (`action == "run_full"`).
+    let mut delta = if action_lc == "run_full" {
+        let mut inputs_obj = serde_json::Map::new();
+        if primary_op_id.1 {
+            if let Some(hn) = horizon_name {
+                inputs_obj.insert("horizon".into(), json!(hn));
+            }
+        } else {
+            inputs_obj.insert("seismic".into(), json!(target_vol.meta.id.0));
+        }
+        let inputs_val = serde_json::Value::Object(inputs_obj);
+        let req = build_operator_request_from_json(
+            catalog,
+            &primary_op_id.0,
+            Some(&inputs_val),
+            params,
+            output_name.map(ToOwned::to_owned),
+            activate,
+            Some("prefer_mojo"),
+        )?;
+        let op = catalog
+            .resolve_operator(req.operator_id.as_str(), req.backend_policy)
+            .map_err(|e| e.to_string())?;
+        op.validate(&req, ws).map_err(|e| e.to_string())?;
+        op.execute(&req, ws, ctx).map_err(|e| e.to_string())?
+    } else {
+        let mut d = seis_runtime::WorkspaceDelta::empty(
+            seis_ops::OperatorId::new(primary_op_id.0.clone()),
+            format!("Mojo Lab: {}", primary_op_id.0),
+            SafetyTier::InterpretationEdit,
+        );
+        d.provenance_summary = format!(
+            "Compiled, sandbox-verified ({}), and mounted Pure-Mojo ABI v{} kernel '{}' ({:.0} ms)",
+            verify_report.sandbox_mode,
+            verify_report.abi_version,
+            primary_op_id.0,
+            t0.elapsed().as_secs_f32() * 1000.0
+        );
+        d.ui_hints.toast_message = Some(d.provenance_summary.clone());
+        d
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    delta.elapsed_ms = elapsed_ms;
+    let mut rep = match delta.report_json {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    rep.insert("ok".into(), json!(true));
+    rep.insert("operator_id".into(), json!(primary_op_id.0));
+    rep.insert("action".into(), json!(action_lc));
+    rep.insert("plugin_id".into(), json!(plugin_id.0));
+    rep.insert("source_path".into(), json!(compiled.source_path));
+    rep.insert("so_path".into(), json!(compiled.so_path));
+    rep.insert("compile_ms".into(), json!(compiled.compile_ms));
+    rep.insert("verify_report".into(), serde_json::to_value(&verify_report).unwrap_or(json!(null)));
+    rep.insert("elapsed_ms".into(), json!(elapsed_ms));
+    if let Some(pm) = &preview_meta {
+        rep.insert("path".into(), json!(pm.path));
+        rep.insert("preview_probe".into(), serde_json::to_value(pm).unwrap_or(json!(null)));
+    }
+    delta.report_json = serde_json::Value::Object(rep);
+    Ok(delta)
+}
+
+/// Shared worker helper for `AgentCommand::RunOperatorDag` (slice preview or full `.sbrk` streaming).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_operator_dag_command(
+    catalog: &seis_runtime::RuntimeCatalog,
+    ws: &seis_runtime::WorkspaceReadView,
+    ctx: &seis_ops::ExecContext,
+    name: &str,
+    nodes_val: &[serde_json::Value],
+    output_node: usize,
+    volume_bindings: Option<&serde_json::Value>,
+    output_name: Option<&str>,
+    activate: bool,
+    backend_policy: Option<&str>,
+    preview_only: bool,
+    preview_axis: Option<&str>,
+    preview_index: Option<usize>,
+    preview_output_path: Option<&str>,
+) -> Result<seis_runtime::WorkspaceDelta, String> {
+    let t0 = Instant::now();
+    ctx.check_cancelled().map_err(|e| e.to_string())?;
+    let dag = parse_dag_nodes_json(name, nodes_val, output_node)?;
+    let policy = parse_backend_policy(backend_policy);
+    let default_vol = ws
+        .active_volume()
+        .or_else(|| ws.volumes.first())
+        .ok_or_else(|| "No seismic volume available".to_string())?;
+    let survey = default_vol.store.survey();
+
+    let mut dag_inputs: std::collections::HashMap<String, Arc<dyn VolumeStore>> =
+        std::collections::HashMap::new();
+    let bindings_obj = volume_bindings.and_then(|v| v.as_object());
+    for node in &dag.nodes {
+        if let seis_ops::OperatorDagNode::InputVolume { key } = node {
+            if dag_inputs.contains_key(key) {
+                continue;
+            }
+            let store = bindings_obj
+                .and_then(|m| m.get(key))
+                .and_then(|bv| {
+                    if let Some(id) = bv.as_u64() {
+                        ws.volume_by_id(VolumeId(id as usize))
+                            .map(|e| Arc::clone(&e.store))
+                    } else if let Some(nm) = bv.as_str() {
+                        ws.volumes
+                            .iter()
+                            .find(|e| e.meta.name.eq_ignore_ascii_case(nm))
+                            .map(|e| Arc::clone(&e.store))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| Arc::clone(&default_vol.store));
+            dag_inputs.insert(key.clone(), store);
+        }
+    }
+
+    let mut preview_meta: Option<crate::VisualProbeMeta> = None;
+    if preview_only || preview_output_path.is_some() {
+        let (axis, slice_idx) = parse_preview_axis_and_index(preview_axis, preview_index, survey);
+        let (pw, ph, after_vals, cmap, sym) = dag
+            .eval_slice_preview(&catalog.ops, &dag_inputs, axis, slice_idx, policy, ctx)
+            .map_err(|e| format!("DAG slice preview failed: {e}"))?;
+        let before_sl = default_vol.store.read_slice(axis, slice_idx);
+        let seq = AGENT_MOJO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out_png = preview_output_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "seistect_dag_preview_{}_{}.png",
+                std::process::id(),
+                seq
+            ))
+        });
+        preview_meta = Some(crate::render_before_after_probe_png(
+            &before_sl.values,
+            &after_vals,
+            pw,
+            ph,
+            cmap,
+            sym,
+            &format!("FUSED DAG PREVIEW: {}", dag.name),
+            &format!(
+                "{:?} idx={} | {} nodes | Policy={:?}",
+                axis,
+                slice_idx,
+                dag.nodes.len(),
+                policy
+            ),
+            &out_png,
+        )?);
+    }
+
+    let mut delta = if preview_only {
+        let mut d = seis_runtime::WorkspaceDelta::empty(
+            seis_ops::OperatorId::new("seis.dag.execute"),
+            format!("DAG Preview: {}", dag.name),
+            SafetyTier::ReadOnly,
+        );
+        d.elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        d.provenance_summary = format!(
+            "Previewed tile-fused DAG '{}' ({} nodes) in {:.0} ms",
+            dag.name,
+            dag.nodes.len(),
+            d.elapsed_ms
+        );
+        d.report_json = json!({
+            "ok": true,
+            "preview_only": true,
+            "dag_name": dag.name,
+            "node_count": dag.nodes.len(),
+            "elapsed_ms": d.elapsed_ms,
+        });
+        d
+    } else {
+        let dag_json = serde_json::to_string(&dag).map_err(|e| e.to_string())?;
+        let bindings_json = volume_bindings
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "{}".into());
+        let mut pmap = seis_ops::ParamMap::new();
+        pmap.insert("dag_spec", seis_ops::ParamValue::String(dag_json));
+        pmap.insert("volume_bindings", seis_ops::ParamValue::String(bindings_json));
+        let mut req = seis_runtime::OperatorRequest::new("seis.dag.execute")
+            .with_params(pmap)
+            .with_backend_policy(policy)
+            .activate(activate);
+        if let Some(oname) = output_name {
+            req = req.with_output_name(oname);
+        }
+        let op = catalog
+            .resolve_operator("seis.dag.execute", policy)
+            .map_err(|e| e.to_string())?;
+        op.execute(&req, ws, ctx).map_err(|e| e.to_string())?
+    };
+
+    if let Some(pm) = &preview_meta
+        && let Some(obj) = delta.report_json.as_object_mut()
+    {
+        obj.insert("path".into(), json!(pm.path));
+        obj.insert("preview_probe".into(), serde_json::to_value(pm).unwrap_or(json!(null)));
+    }
+    Ok(delta)
 }
 
 fn parse_hex_rgba(raw: &str) -> Option<[f32; 4]> {
@@ -7045,6 +9482,13 @@ mod memory_tests {
                     horizon_name: None,
                     x_curve: None,
                     y_curve: None,
+                    preset: None,
+                    view: None,
+                    yaw_deg: None,
+                    pitch_deg: None,
+                    distance: None,
+                    show_slices: None,
+                    show_horizon_diff: None,
                 },
             )
             .expect("SOF probe ok");
@@ -7065,6 +9509,13 @@ mod memory_tests {
                     horizon_name: None,
                     x_curve: None,
                     y_curve: None,
+                    preset: None,
+                    view: None,
+                    yaw_deg: None,
+                    pitch_deg: None,
+                    distance: None,
+                    show_slices: None,
+                    show_horizon_diff: None,
                 },
             )
             .expect("Flattened probe ok");

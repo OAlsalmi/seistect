@@ -692,6 +692,97 @@ pub fn builtin_algorithm_doc(op_id: &str) -> Option<AlgorithmDoc> {
                 "Bond, C. E., Gibbs, A. D., Shipton, Z. K., & Jones, S. (2007). What do you think this is? Conceptual uncertainty in geoscience interpretation. GSA Today, 17(11), 4–10.",
             ],
         ),
+        "seis.dag.execute" => doc(
+            "Executes an arbitrary Directed Acyclic Graph (DAG) of registered 3D BrickKernels (Rust CPU, wgpu GPU, built-in Mojo, and hot-loaded agent Mojo plugins) tile-fused in a single bounded-memory streaming pass.",
+            "Halo_total = Σ_k Halo(op_k);   Brick_out(b) = (op_m ∘ … ∘ op_1)(Read(b ⊕ Halo_total))[core]",
+            "Chains seismic conditioning, custom Mojo filters, and structural/stratigraphic attributes without writing intermediate full-volume cubes to RAM or disk, preserving exact stencil boundaries.",
+            &[
+                "Ragan-Kelley, J., et al. (2013). Halide: A language and compiler for optimizing parallelism, locality, and recomputation in image processing pipelines. ACM PLDI, 519–530.",
+                "SeisTect Unified Operator ABI v3 & Tile-Fused Streaming Engine.",
+            ],
+        ),
+        "seis.interp.extract_from_volume" => doc(
+            "Kernel-to-Interpretation bridge converting any computed 3D attribute, fused DAG volume, or agent-authored Mojo probability cube into ranked 3D Geobodies, closed horizontal perimeter polygons, GeologicalStructures, and a GeologicalHypothesis.",
+            "Score(x) = (v(x) − μ) / σ  (or raw threshold);   C_k = 6-connected components of {x : Score(x) ≥ τ};   GRV_k = |C_k| · Δx · Δy · Δz",
+            "Turns bespoke attribute filters or custom Mojo detectors directly into inspectable 3D geobodies, crisp perimeter-tube outlines, and oracle-trackable proposed interpretations.",
+            &[
+                "Chopra, S., & Marfurt, K. J. (2007). Seismic Attributes for Prospect Identification and Reservoir Characterization. SEG Geophysical Developments Series No. 11.",
+                "Hale, D. (2013). Methods to compute fault images, extract fault surfaces, and estimate fault throws from 3D seismic images. Geophysics, 78(2), O33–O43.",
+            ],
+        ),
+        "seis.qc.data_health_scan" => doc(
+            "Bounded-memory pre-interpretation Seismic Data Health & Conditioning Diagnostic scanning bandwidth, statistical phase rotation (kurtosis maximization), AGC vs. true-amplitude gain normalization, inline/crossline acquisition footprint striping, trace-to-trace SNR, and top/bottom mute bounds.",
+            "CV_RMS = σ(RMS_win) / μ(RMS_win);   φ* = argmax_φ Kurtosis(x·cos φ + H[x]·sin φ);   SNR_dB = 10·log₁₀(r̄ / (1 − r̄))",
+            "Run before full-survey interpretation to catch AGC-normalized cubes (preventing false uncalibrated bright-spot claims), diagnose phase rotation or acquisition footprint, and optionally launch an auto-selected tile-fused conditioning DAG.",
+            &[
+                "Levy, S., & Oldenburg, D. W. (1987). Automatic phase correction of common-midpoint stacked data. Geophysics, 52(1), 51–59.",
+                "Marfurt, K. J., Scheet, R. M., Sharp, J. A., & Harper, M. G. (1998). Suppression of the acquisition footprint for seismic sequence attribute mapping. Geophysics, 63(3), 1024–1035.",
+            ],
+        ),
+        "seis.interp.retrack_horizon_roi" => doc(
+            "Localized Surgical Horizon Re-Tracking: re-tracks a target horizon strictly inside a bounding box or polygon ROI by reading only the local .sbrk sub-brick, respecting 3D fault barriers, feathering open edges, and automatically recording a signed ΔZ surface diff snapshot.",
+            "z*(i, x) = argmax_{z ∈ [z_nb − d, z_nb + d]} NCC(T_{src}(z_nb), T_{i,x}(z))   subject to (i, x) ∈ ROI \\ FaultBarriers",
+            "Repairs localized cycle skips, noisy holes, or cross-fault misties in milliseconds without disturbing verified picks outside the ROI or re-running the full survey.",
+            &[
+                "Dorn, G. A. (1998). Modern 3-D seismic interpretation. The Leading Edge, 17(9), 1262–1272.",
+                "Wu, X., & Hale, D. (2015). Horizon volumes with interpreted constraints. Geophysics, 80(2), IM21–IM33.",
+            ],
+        ),
+        "seis.interp.refine_geobody_active_contour" => doc(
+            "3D Narrow-Band Core-to-Envelope Active-Contour Geobody Refinement: evolves a verified inner geobody core (e.g., an hourglass-pinched salt diapir core) outward toward the bright coherent boundary reflector envelope with 3D mean-curvature regularization and upper ceiling locks.",
+            "∂Ω/∂t = [Aff(coh, env) − κ_3D(nb < 2)] · n̂   with Dirichlet stop at Top-Salt reflector (coh ≥ τ_wall ∧ env ≥ E_wall) and z ≥ z_ceil",
+            "Lifts salt-flank and chaotic-geobody recall toward the true acoustic envelope without leaking back upward into severed gas chimneys or unilluminated lateral survey shadows.",
+            &[
+                "Chan, T. F., & Vese, L. A. (2001). Active contours without edges. IEEE Transactions on Image Processing, 10(2), 266–277.",
+                "Halpert, A., Clapp, R. G., & Biondi, B. (2014). Salt delineation via interpreter-guided 3D seismic image segmentation. Interpretation, 2(2), T79–T88.",
+            ],
+        ),
+        "seis.well.synthetic_tie" => doc(
+            "Interactive Well-Tie & Synthetic Seismogram Studio: extracts statistical (averaged local seismic spectrum), deterministic (regularized Wiener), or analytic Ricker wavelets, synthesizes acoustic-impedance reflectivity synthetics, jointly optimizes bulk shift and constant phase rotation via Hilbert analytic rotation, and performs strain-bounded smooth stretch/squeeze T-D calibration.",
+            "AI = V_p · ρ;   RC_i = (AI_{i+1} − AI_i)/(AI_{i+1} + AI_i);   s_φ(t) = (w * RC)(t) cos φ + H[w * RC](t) sin φ;   |d(Δt)/dt| ≤ ε_max",
+            "Establishes quantitative phase, polarity, and time-depth calibration between wireline wells and 3D seismic volumes before horizon picking or AVO fluid interpretation.",
+            &[
+                "White, R. E., & Simm, R. (2003). Tutorial: Good practice in well ties. First Break, 21(10), 75–83.",
+                "Herrera, R. H., Fomel, S., & van der Baan, M. (2014). Automatic approaches for seismic to well tying. Interpretation, 2(2), SD9–SD17.",
+            ],
+        ),
+        "seis.avo.shuey_attributes" => doc(
+            "Multi-Angle Stack Shuey 2-Term Linearized AVO Inversion: streams 2 or 3 co-registered angle stacks (Near, optional Mid, Far) in bounded 64×64 brick columns to solve Intercept (I), Gradient (G), auto-calibrated background wet-trend Fluid Factor (FF = G − k_bg·I), Scaled Poisson's Ratio Change (I+G), and AVO Class I–IV volumes.",
+            "R(θ) ≈ I + G · sin²(θ);   FF = G − k_bg · I;   PR = I + G;   Class III: I < −0.55σ_I ∧ G < −0.20σ_G ∧ |FF| ≥ τ·σ_FF",
+            "Separates genuine hydrocarbon fluid anomalies (Class II/III/IV sands) from high-impedance lithology/carbonate streaks (Class I) and uncalibrated AGC amplitude artifacts.",
+            &[
+                "Shuey, R. T. (1985). A simplification of the Zoeppritz equations. Geophysics, 50(4), 609–614.",
+                "Castagna, J. P., Swan, H. W., & Foster, D. J. (1998). Framework for AVO gradient and intercept interpretation. Geophysics, 63(3), 948–956.",
+                "Rutherford, S. R., & Williams, R. H. (1989). Amplitude-versus-offset variations in gas sands. Geophysics, 54(6), 680–688.",
+            ],
+        ),
+        "seis.avo.synthesize_angle_stacks" => doc(
+            "Generates a physically calibrated 3-angle synthetic seismic stack suite (Near 10°, Mid 22°, Far 35°) obeying Shuey's equation with a Castagna wet mudrock background trend plus embedded Class III gas sand, Class I tight carbonate, and Class II phase-reversal anomalies.",
+            "R(θ_k) = I(x,y,z) + G(x,y,z) · sin²(θ_k),   θ ∈ {10°, 22°, 35°},   G_bg ≈ −1.1 · I_bg",
+            "Provides a deterministic multi-angle benchmark suite for verifying AVO Intercept/Gradient inversion, Fluid Factor calibration, and Class I–IV discrimination.",
+            &[
+                "Shuey, R. T. (1985). A simplification of the Zoeppritz equations. Geophysics, 50(4), 609–614.",
+                "Castagna, J. P., & Swan, H. W. (1997). Principles of AVO crossplotting. The Leading Edge, 16(4), 337–344.",
+            ],
+        ),
+        "seis.strat.termination_classify" => doc(
+            "3D Seismic-Stratigraphic Termination & Paraconformity Classifier: computes angular convergence between bedding dip and interpreted horizons immediately above and below each surface to classify Onlap, Downlap, Erosional Truncation, and Toplap, generates a 3D signed Termination Density cube, and auto-promotes low-angle downlap/onlap paraconformities to sequence boundaries.",
+            "θ_above = arccos(|n_bed(z−δ) · n_hor|);   Downlap: θ_above ≥ θ_min ∧ |p_above| > |∇h|;   Onlap: θ_above ≥ θ_min ∧ |∇h| > |p_above|",
+            "Identifies prograding clinoform downlap surfaces (such as the Mid-Miocene Unconformity) and transgressive onlap bases purely from reflector geometry without hardcoding depths or basins.",
+            &[
+                "Mitchum, R. M., Vail, P. R., & Sangree, J. B. (1977). Seismic stratigraphy and global changes of sea level, Part 6. AAPG Memoir 26, 117–133.",
+                "Stark, T. J. (2004). Relative geologic time (age) volumes — Relating every seismic sample to a geologically reasonable horizon. The Leading Edge, 23(9), 928–932.",
+            ],
+        ),
+        "seis.qc.visual_critique" => doc(
+            "Automated Visual & Geometric Interpretation Critique Suite: audits all horizons, faults, polygons, and geobodies for visual/geometric defects (staircase roughness, localized cycle-jump spikes away from faults, detached orphan fault fragments, unclosed polygons) and emits ready-to-run surgical repair proposals plus VLM critique context.",
+            "∇²z(i,x) = z(i,x) − ¼[z(i±1,x) + z(i,x±1)];   CycleSkip: |∇²z| ≥ max(2.25, 5·μ_{|∇²z|}) away from faults",
+            "Closes the self-improving agent loop by turning geometric and visual inspection defects directly into localized surgical re-tracking or fault-aware smoothing actions.",
+            &[
+                "Bond, C. E., Gibbs, A. D., Shipton, Z. K., & Jones, S. (2007). Conceptual uncertainty in geoscience interpretation. GSA Today, 17(11), 4–10.",
+                "Dorn, G. A. (1998). Modern 3-D seismic interpretation. The Leading Edge, 17(9), 1262–1272.",
+            ],
+        ),
         _ => return None,
     };
     Some(entry)

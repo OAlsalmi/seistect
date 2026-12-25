@@ -939,6 +939,10 @@ fn main() {
     env_logger::init();
 
     let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.iter().skip(1).any(|a| a == "--verify-plugin") {
+        let code = seis_ops::run_verify_plugin_cli(&cli_args);
+        std::process::exit(code);
+    }
     if headless::should_run_headless_cli(&cli_args) {
         let code = headless::run_cli(&cli_args);
         std::process::exit(code);

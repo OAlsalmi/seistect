@@ -297,6 +297,27 @@ pub struct Horizon3D {
     /// Cached finite pick count retained while `z_grid` is paged out on disk.
     #[serde(skip)]
     pub cached_pick_count: Option<usize>,
+    /// Optional previous `z_grid` snapshot (O(1) CowVec clone) captured before edits/smoothing/re-tracking
+    /// to power live 3D/2D signed ΔZ visual surface diffs + ghost wireframes.
+    #[serde(skip)]
+    pub prev_z_grid: Option<CowVec<f32>>,
+}
+
+/// Quantitative before-vs-after surface difference summary for a modified [`Horizon3D`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonDiffStats {
+    pub horizon_name: String,
+    pub overlapping_cells: usize,
+    pub changed_cells: usize,
+    pub added_cells: usize,
+    pub removed_cells: usize,
+    pub mean_abs_dz_samples: f32,
+    pub max_abs_dz_samples: f32,
+    pub rms_dz_samples: f32,
+    pub signed_mean_dz_samples: f32,
+    pub mean_abs_dz_phys: f32,
+    pub max_abs_dz_phys: f32,
+    pub z_unit: String,
 }
 
 impl Horizon3D {
@@ -321,7 +342,75 @@ impl Horizon3D {
             termination_ref_ids: CowVec::new(),
             backing_z_path: None,
             cached_pick_count: None,
+            prev_z_grid: None,
         }
+    }
+
+    /// Snapshot the current `z_grid` in O(1) via Copy-on-Write before modifying this horizon
+    /// so visual ΔZ diff overlays and probes can show exact before/after changes.
+    pub fn snapshot_for_diff(&mut self) {
+        if !self.z_grid.is_empty() {
+            self.prev_z_grid = Some(self.z_grid.clone());
+        }
+    }
+
+    /// Clear any staged ΔZ visual diff baseline (e.g. after accepting edits).
+    pub fn clear_diff_snapshot(&mut self) {
+        self.prev_z_grid = None;
+    }
+
+    /// Compute quantitative before-vs-after ΔZ statistics if `prev_z_grid` is present.
+    pub fn diff_stats(&self, survey: &SurvInfo) -> Option<HorizonDiffStats> {
+        let prev = self.prev_z_grid.as_ref()?;
+        if prev.len() != self.z_grid.len() || self.z_grid.is_empty() {
+            return None;
+        }
+        let mut overlapping = 0usize;
+        let mut changed = 0usize;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut sum_abs = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut sum_signed = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&old_z, &new_z) in prev.iter().zip(self.z_grid.iter()) {
+            match (old_z.is_finite(), new_z.is_finite()) {
+                (true, true) => {
+                    overlapping += 1;
+                    let dz = new_z - old_z;
+                    let adz = dz.abs();
+                    if adz > 1e-4 {
+                        changed += 1;
+                    }
+                    sum_abs += adz as f64;
+                    sum_sq += (dz as f64) * (dz as f64);
+                    sum_signed += dz as f64;
+                    max_abs = max_abs.max(adz);
+                }
+                (false, true) => added += 1,
+                (true, false) => removed += 1,
+                (false, false) => {}
+            }
+        }
+        let denom = overlapping.max(1) as f64;
+        let mean_abs = (sum_abs / denom) as f32;
+        let rms = (sum_sq / denom).sqrt() as f32;
+        let signed_mean = (sum_signed / denom) as f32;
+        let step = survey.z.step.abs().max(1e-4);
+        Some(HorizonDiffStats {
+            horizon_name: self.name.clone(),
+            overlapping_cells: overlapping,
+            changed_cells: changed,
+            added_cells: added,
+            removed_cells: removed,
+            mean_abs_dz_samples: mean_abs,
+            max_abs_dz_samples: max_abs,
+            rms_dz_samples: rms,
+            signed_mean_dz_samples: signed_mean,
+            mean_abs_dz_phys: mean_abs * step,
+            max_abs_dz_phys: max_abs * step,
+            z_unit: survey.z_domain.unit_label().to_string(),
+        })
     }
 
     /// Returns `true` when this horizon's dense `z_grid` has been paged out to `backing_z_path`.
@@ -748,6 +837,7 @@ impl Horizon3D {
             termination_ref_ids: self.termination_ref_ids.clone(),
             backing_z_path: None,
             cached_pick_count: self.cached_pick_count,
+            prev_z_grid: Some(self.z_grid.clone()),
         }
     }
 
@@ -3432,4 +3522,441 @@ mod tests {
         }
         assert!(gridded.is_gridded_surface());
     }
+}
+
+/// Parameters for localized surgical horizon re-tracking strictly inside an ROI patch
+/// (fixing cycle skips, fault-block misties, or noisy dropouts in milliseconds without
+/// modifying any cell outside the target ROI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurgicalRetrackParams {
+    pub il_min: usize,
+    pub il_max: usize,
+    pub xl_min: usize,
+    pub xl_max: usize,
+    /// Optional explicit seed point `(il, xl, z)` inside the ROI; when `None`, highest-confidence
+    /// perimeter/interior picks of the existing horizon are automatically seeded.
+    pub seed: Option<[f32; 3]>,
+    pub event: TrackEvent,
+    pub min_correlation: f32,
+    pub max_dip_samples: usize,
+    pub corr_half_window: usize,
+    pub respect_faults: bool,
+    /// Border feathering width (cells) for smooth C0 transition to unchanged exterior picks (`2`).
+    pub feather_border: usize,
+}
+
+impl Default for SurgicalRetrackParams {
+    fn default() -> Self {
+        Self {
+            il_min: 0,
+            il_max: 0,
+            xl_min: 0,
+            xl_max: 0,
+            seed: None,
+            event: TrackEvent::Peak,
+            min_correlation: 0.55,
+            max_dip_samples: 4,
+            corr_half_window: 6,
+            respect_faults: true,
+            feather_border: 2,
+        }
+    }
+}
+
+/// Quantitative report returned by [`retrack_horizon_roi`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurgicalRetrackReport {
+    pub horizon_name: String,
+    pub roi_il: [usize; 2],
+    pub roi_xl: [usize; 2],
+    pub seeds_used: usize,
+    pub tracked_cells: usize,
+    pub before_mean_corr: f32,
+    pub after_mean_corr: f32,
+    pub diff_stats: Option<HorizonDiffStats>,
+}
+
+/// Re-track a [`Horizon3D`] strictly inside `[il_min..=il_max, xl_min..=xl_max]` using ONLY a
+/// local ROI seismic sub-brick (`roi_brick` covering `[brick_il0.., brick_xl0.., 0..n_z]`) so even
+/// multi-GB `.sbrk` cubes execute in milliseconds with < 5 MB RAM!
+///
+/// Automatically snapshots `horizon.prev_z_grid` before mutating so 2D/3D `ΔZ Diff` overlays
+/// immediately visualize the exact surgical change. Every cell outside the ROI is preserved bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn retrack_horizon_roi(
+    horizon: &mut Horizon3D,
+    roi_brick: &VolumeBrick,
+    brick_il0: usize,
+    brick_xl0: usize,
+    faults: &[crate::fault::FaultSurface],
+    polygon_mask: Option<&Polygon3D>,
+    survey: &SurvInfo,
+    params: &SurgicalRetrackParams,
+) -> Result<SurgicalRetrackReport, String> {
+    let n_il = horizon.n_il;
+    let n_xl = horizon.n_xl;
+    let n_z = roi_brick.layout.n_z;
+    if n_il == 0 || n_xl == 0 || n_z < 5 {
+        return Err("Empty horizon or seismic ROI brick".into());
+    }
+    let il_lo = params.il_min.min(params.il_max).min(n_il - 1);
+    let il_hi = params.il_min.max(params.il_max).min(n_il - 1);
+    let xl_lo = params.xl_min.min(params.xl_max).min(n_xl - 1);
+    let xl_hi = params.xl_min.max(params.xl_max).min(n_xl - 1);
+    let r_il = il_hi - il_lo + 1;
+    let r_xl = xl_hi - xl_lo + 1;
+    if il_lo < brick_il0
+        || il_hi >= brick_il0 + roi_brick.layout.n_il
+        || xl_lo < brick_xl0
+        || xl_hi >= brick_xl0 + roi_brick.layout.n_xl
+    {
+        return Err("ROI seismic brick does not cover requested [il_min..il_max, xl_min..xl_max]".into());
+    }
+
+    // Snapshot previous surface in O(1) via CowVec for instant 2D/3D ΔZ visual diff!
+    horizon.snapshot_for_diff();
+    horizon.ensure_metadata_grids();
+
+    // Helper: fetch seismic trace inside `roi_brick` at global (il, xl).
+    let trace_at = |il: usize, xl: usize| -> &[f32] {
+        roi_brick.trace(il - brick_il0, xl - brick_xl0)
+    };
+    let snap_local = |il: usize, xl: usize, z_est: f32, win: usize| -> f32 {
+        let trc = trace_at(il, xl);
+        let zc = (z_est.round() as isize).clamp(1, (n_z - 2) as isize) as usize;
+        let z0 = zc.saturating_sub(win).max(1);
+        let z1 = (zc + win).min(n_z - 2);
+        let mut best_z = zc as f32;
+        let mut best_score = f32::NEG_INFINITY;
+        for z in z0..=z1 {
+            let v0 = trc[z - 1];
+            let v1 = trc[z];
+            let v2 = trc[z + 1];
+            let ok = match params.event {
+                TrackEvent::Peak => v1 >= v0 && v1 >= v2,
+                TrackEvent::Trough => v1 <= v0 && v1 <= v2,
+                TrackEvent::ZeroCrossingPosNeg => v0 > 0.0 && v2 <= 0.0,
+                TrackEvent::ZeroCrossingNegPos => v0 < 0.0 && v2 >= 0.0,
+            };
+            let mag = match params.event {
+                TrackEvent::Peak => v1,
+                TrackEvent::Trough => -v1,
+                TrackEvent::ZeroCrossingPosNeg | TrackEvent::ZeroCrossingNegPos => (v2 - v0).abs(),
+            };
+            let dist_pen = 0.04 * (z as f32 - z_est).abs();
+            let score = if ok { mag - dist_pen } else { mag * 0.25 - 1e3 - dist_pen };
+            if score > best_score {
+                best_score = score;
+                best_z = z as f32;
+                if matches!(params.event, TrackEvent::Peak | TrackEvent::Trough) {
+                    let denom = v0 - 2.0 * v1 + v2;
+                    if denom.abs() > 1e-6 {
+                        let frac = (0.5 * (v0 - v2) / denom).clamp(-0.5, 0.5);
+                        best_z = (z as f32 + frac).clamp(0.0, (n_z - 1) as f32);
+                    }
+                }
+            }
+        }
+        best_z
+    };
+
+    let ncc_at = |il_a: usize, xl_a: usize, z_a: f32, il_b: usize, xl_b: usize, z_b: f32| -> f32 {
+        let ta = trace_at(il_a, xl_a);
+        let tb = trace_at(il_b, xl_b);
+        let hw = params.corr_half_window.max(2) as isize;
+        let za = z_a.round() as isize;
+        let zb = z_b.round() as isize;
+        let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+        for d in -hw..=hw {
+            let ia = za + d;
+            let ib = zb + d;
+            if ia >= 0 && ia < n_z as isize && ib >= 0 && ib < n_z as isize {
+                let va = ta[ia as usize] as f64;
+                let vb = tb[ib as usize] as f64;
+                ab += va * vb;
+                aa += va * va;
+                bb += vb * vb;
+            }
+        }
+        let den = (aa * bb).sqrt();
+        if den > 1e-9 { (ab / den) as f32 } else { 0.0 }
+    };
+
+    // Build optional polygon mask inside ROI.
+    let mut in_roi = vec![true; r_il * r_xl];
+    if let Some(poly) = polygon_mask
+        && poly.vertices.len() >= 3
+    {
+        for li in 0..r_il {
+            let il = (il_lo + li) as f32;
+            for lx in 0..r_xl {
+                let xl = (xl_lo + lx) as f32;
+                in_roi[li * r_xl + lx] = poly.contains_il_xl(il, xl);
+            }
+        }
+    }
+
+    // Build local fault barrier bitmap inside ROI when `respect_faults` is true.
+    let mut blocked = vec![false; r_il * r_xl];
+    if params.respect_faults && !faults.is_empty() {
+        let mut z_sum = 0.0f64;
+        let mut z_cnt = 0usize;
+        for li in 0..r_il {
+            for lx in 0..r_xl {
+                if let Some(z) = horizon.get(il_lo + li, xl_lo + lx) {
+                    z_sum += z as f64;
+                    z_cnt += 1;
+                }
+            }
+        }
+        let z_ref = params
+            .seed
+            .map(|s| s[2])
+            .unwrap_or_else(|| if z_cnt > 0 { (z_sum / z_cnt as f64) as f32 } else { n_z as f32 * 0.5 });
+        let z_tol = (n_z as f32 * 0.15).max(8.0);
+        for f in faults {
+            if !f.visible {
+                continue;
+            }
+            for st in &f.sticks {
+                for w in st.points.windows(2) {
+                    let p0 = w[0];
+                    let p1 = w[1];
+                    let zmin_s = p0[2].min(p1[2]);
+                    let zmax_s = p0[2].max(p1[2]);
+                    if z_ref + z_tol < zmin_s || z_ref - z_tol > zmax_s {
+                        continue;
+                    }
+                    let steps = ((p1[0] - p0[0]).abs().max((p1[1] - p0[1]).abs()).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let t = s as f32 / steps as f32;
+                        let fi = (p0[0] + (p1[0] - p0[0]) * t).round() as isize;
+                        let fx = (p0[1] + (p1[1] - p0[1]) * t).round() as isize;
+                        if fi >= il_lo as isize && fi <= il_hi as isize && fx >= xl_lo as isize && fx <= xl_hi as isize {
+                            blocked[(fi as usize - il_lo) * r_xl + (fx as usize - xl_lo)] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Measure pre-retrack waveform correlation inside ROI.
+    let mut pre_corr_sum = 0.0f64;
+    let mut pre_corr_n = 0usize;
+    for li in 0..r_il {
+        for lx in 0..r_xl {
+            if !in_roi[li * r_xl + lx] {
+                continue;
+            }
+            let il = il_lo + li;
+            let xl = xl_lo + lx;
+            if let Some(z0) = horizon.get(il, xl)
+                && lx + 1 < r_xl
+                && let Some(z1) = horizon.get(il, xl + 1)
+            {
+                pre_corr_sum += ncc_at(il, xl, z0, il, xl + 1, z1) as f64;
+                pre_corr_n += 1;
+            }
+        }
+    }
+    let before_mean_corr = if pre_corr_n > 0 {
+        (pre_corr_sum / pre_corr_n as f64) as f32
+    } else {
+        0.0
+    };
+
+    // Priority-queue wavefront tracking strictly inside the ROI.
+    #[derive(Clone, Copy)]
+    struct Node {
+        score: f32,
+        li: usize,
+        lx: usize,
+        z: f32,
+    }
+    impl PartialEq for Node {
+        fn eq(&self, other: &Self) -> bool {
+            self.score.to_bits() == other.score.to_bits()
+        }
+    }
+    impl Eq for Node {}
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Node {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.score.total_cmp(&other.score)
+        }
+    }
+
+    let mut visited = vec![false; r_il * r_xl];
+    let mut out_z = vec![f32::NAN; r_il * r_xl];
+    let mut out_corr = vec![f32::NAN; r_il * r_xl];
+    let mut heap: BinaryHeap<Node> = BinaryHeap::new();
+    let mut seeds_used = 0usize;
+
+    if let Some([si, sx, sz]) = params.seed {
+        let il_s = (si.round().max(0.0) as usize).clamp(il_lo, il_hi);
+        let xl_s = (sx.round().max(0.0) as usize).clamp(xl_lo, xl_hi);
+        let z_snap = snap_local(il_s, xl_s, sz, params.max_dip_samples.max(4));
+        let (li, lx) = (il_s - il_lo, xl_s - xl_lo);
+        visited[li * r_xl + lx] = true;
+        out_z[li * r_xl + lx] = z_snap;
+        out_corr[li * r_xl + lx] = 1.0;
+        heap.push(Node { score: 1.0, li, lx, z: z_snap });
+        seeds_used = 1;
+    } else {
+        // Auto-seed from top-correlated existing picks on the ROI perimeter (or interior).
+        let mut cands: Vec<(f32, usize, usize, f32)> = Vec::new();
+        for li in 0..r_il {
+            for lx in 0..r_xl {
+                let idx = li * r_xl + lx;
+                if !in_roi[idx] || blocked[idx] {
+                    continue;
+                }
+                let is_border = li == 0 || li + 1 == r_il || lx == 0 || lx + 1 == r_xl;
+                let il = il_lo + li;
+                let xl = xl_lo + lx;
+                if let Some(z0) = horizon.get(il, xl) {
+                    let c_nb = if xl + 1 < n_xl
+                        && let Some(zn) = horizon.get(il, xl + 1)
+                    {
+                        ncc_at(il, xl, z0, il, xl + 1, zn)
+                    } else {
+                        0.5
+                    };
+                    let bonus = if is_border { 0.15 } else { 0.0 };
+                    cands.push((c_nb + bonus, li, lx, z0));
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let take_n = (cands.len() / 16).clamp(1, 16).min(cands.len());
+        for &(sc, li, lx, z0) in cands.iter().take(take_n) {
+            let idx = li * r_xl + lx;
+            if visited[idx] {
+                continue;
+            }
+            let z_snap = snap_local(il_lo + li, xl_lo + lx, z0, 2);
+            visited[idx] = true;
+            out_z[idx] = z_snap;
+            out_corr[idx] = sc.clamp(0.0, 1.0);
+            heap.push(Node { score: sc, li, lx, z: z_snap });
+            seeds_used += 1;
+        }
+    }
+
+    if seeds_used == 0 {
+        return Err("No valid seed found inside target ROI; supply explicit seed [il, xl, z]".into());
+    }
+
+    let dirs: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    let mut tracked_cells = seeds_used;
+    while let Some(cur) = heap.pop() {
+        let il_c = il_lo + cur.li;
+        let xl_c = xl_lo + cur.lx;
+        for &(di, dx) in &dirs {
+            let ni = cur.li as isize + di;
+            let nx = cur.lx as isize + dx;
+            if ni < 0 || nx < 0 || ni >= r_il as isize || nx >= r_xl as isize {
+                continue;
+            }
+            let (niu, nxu) = (ni as usize, nx as usize);
+            let nidx = niu * r_xl + nxu;
+            if visited[nidx] || !in_roi[nidx] || blocked[nidx] {
+                continue;
+            }
+            let il_n = il_lo + niu;
+            let xl_n = xl_lo + nxu;
+            let z_cand = snap_local(il_n, xl_n, cur.z, params.max_dip_samples.max(1));
+            if (z_cand - cur.z).abs() > (params.max_dip_samples as f32 + 0.75) {
+                continue;
+            }
+            let corr = ncc_at(il_c, xl_c, cur.z, il_n, xl_n, z_cand);
+            if corr < params.min_correlation {
+                continue;
+            }
+            visited[nidx] = true;
+            out_z[nidx] = z_cand;
+            out_corr[nidx] = corr;
+            tracked_cells += 1;
+            heap.push(Node {
+                score: corr,
+                li: niu,
+                lx: nxu,
+                z: z_cand,
+            });
+        }
+    }
+
+    // Smooth C0 border feathering into unchanged exterior picks (never across fault barriers).
+    let fb = params.feather_border;
+    for li in 0..r_il {
+        for lx in 0..r_xl {
+            let idx = li * r_xl + lx;
+            let z_new = out_z[idx];
+            if !z_new.is_finite() || !in_roi[idx] || blocked[idx] {
+                continue;
+            }
+            let il = il_lo + li;
+            let xl = xl_lo + lx;
+            let mut z_final = z_new;
+            if fb > 0 && params.seed.is_none() {
+                let d_edge = li.min(r_il - 1 - li).min(lx).min(r_xl - 1 - lx);
+                if d_edge < fb
+                    && let Some(z_old) = horizon.get(il, xl)
+                    && (z_new - z_old).abs() <= params.max_dip_samples as f32
+                {
+                    let w_new = (d_edge + 1) as f32 / (fb + 1) as f32;
+                    z_final = z_old * (1.0 - w_new) + z_new * w_new;
+                }
+            }
+            horizon.set(il, xl, z_final);
+            let gidx = il * n_xl + xl;
+            if gidx < horizon.confidence_grid.len() {
+                horizon.confidence_grid.make_mut()[gidx] = out_corr[idx];
+            }
+            if gidx < horizon.provenance_grid.len() {
+                horizon.provenance_grid.make_mut()[gidx] = PickProvenance::Tracked;
+            }
+        }
+    }
+
+    let mut post_corr_sum = 0.0f64;
+    let mut post_corr_n = 0usize;
+    for li in 0..r_il {
+        for lx in 0..r_xl {
+            if !in_roi[li * r_xl + lx] {
+                continue;
+            }
+            let il = il_lo + li;
+            let xl = xl_lo + lx;
+            if let Some(z0) = horizon.get(il, xl)
+                && lx + 1 < r_xl
+                && let Some(z1) = horizon.get(il, xl + 1)
+            {
+                post_corr_sum += ncc_at(il, xl, z0, il, xl + 1, z1) as f64;
+                post_corr_n += 1;
+            }
+        }
+    }
+    let after_mean_corr = if post_corr_n > 0 {
+        (post_corr_sum / post_corr_n as f64) as f32
+    } else {
+        0.0
+    };
+    let diff_stats = horizon.diff_stats(survey);
+
+    Ok(SurgicalRetrackReport {
+        horizon_name: horizon.name.clone(),
+        roi_il: [il_lo, il_hi],
+        roi_xl: [xl_lo, xl_hi],
+        seeds_used,
+        tracked_cells,
+        before_mean_corr,
+        after_mean_corr,
+        diff_stats,
+    })
 }

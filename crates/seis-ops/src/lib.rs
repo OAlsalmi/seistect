@@ -4,6 +4,7 @@ pub mod dag;
 pub mod docs;
 pub mod error;
 pub mod kernel;
+pub mod mojo_lab;
 pub mod registry;
 pub mod schema;
 
@@ -26,6 +27,13 @@ pub use kernel::{
     BrickKernel, BrickView, BrickViewMut, DynBrickKernel, DynGridKernel2D, GridKernel2D,
     KernelMeta, KernelVerificationReport, ParallelismHint, SbrkOutputGuard, StreamedVolumeOutput,
     TiledBrickExecutor, TilePattern, verify_brick_kernel,
+};
+pub use mojo_lab::{
+    MojoCompileResult, MojoKernelScaffold, MojoParamScaffold, OperatorSmokeResult,
+    PluginVerifyReport, compile_mojo_plugin, configure_mojo_env, detect_mojo_cli,
+    detect_verifier_executable, generate_abi_v3_mojo_source, is_full_abi_v3_mojo_source,
+    resolve_mojo_sdk_dir, run_verify_plugin_cli, sanitize_ident, verify_plugin_in_process,
+    verify_plugin_in_subprocess,
 };
 pub use registry::{
     BackendImpl, BackendPolicy, CatalogEntry, OperatorRegistry, PluginId,

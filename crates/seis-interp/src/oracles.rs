@@ -2844,11 +2844,383 @@ pub fn verify_stratigraphic_framework_oracle(
     }
 }
 
+// =================================================================================================
+// Automated Visual & Geometric Critique Suite (VLM-Ready Flaw Detector + Surgical Fix Proposals)
+// =================================================================================================
+
+/// Per-horizon geometric smoothness & cycle-skip spike audit metric.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonRoughnessMetric {
+    pub horizon_name: String,
+    pub pick_count: usize,
+    pub mean_abs_laplacian_samples: f32,
+    pub p95_abs_step_samples: f32,
+    pub cycle_jump_spike_cells: usize,
+    pub staircase_index: f32,
+}
+
+/// Actionable surgical repair proposal emitted by [`run_visual_critique_audit`], ready for either
+/// autonomous agent execution or human/VLM visual verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurgicalFixProposal {
+    pub flaw_kind: String,
+    pub severity: String,
+    pub object_name: String,
+    pub description: String,
+    pub focus_grid: [usize; 3],
+    pub roi_bounds: Option<[usize; 6]>,
+    pub recommended_tool: String,
+    pub recommended_args: serde_json::Value,
+}
+
+/// Structured visual-geometric interpretation critique report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualCritiqueReport {
+    pub visual_quality_score: f32,
+    pub passed: bool,
+    pub flaw_count: usize,
+    pub high_severity_count: usize,
+    pub horizon_metrics: Vec<HorizonRoughnessMetric>,
+    pub proposals: Vec<SurgicalFixProposal>,
+    pub primary_hotspot: Option<[usize; 3]>,
+    pub vlm_prompt_context: String,
+}
+
+/// Audit interpreted horizons, faults, polygons, and geobodies for subtle visual/geometric flaws
+/// missed by global scalar metrics (horizon staircases, localized cycle-jump spikes away from
+/// faults, detached tiny fault fragments, unclosed/degenerate polygons) and emit ready-to-run
+/// [`SurgicalFixProposal`] actions + a structured VLM visual critique context brief.
+pub fn run_visual_critique_audit(
+    horizons: &[Horizon3D],
+    faults: &[crate::fault::FaultSurface],
+    polygons: &[crate::polygon::Polygon3D],
+    geobodies: &[crate::geobody::Geobody3D],
+    survey: &SurvInfo,
+) -> VisualCritiqueReport {
+    let (n_il, n_xl, n_z) = (survey.n_il().max(1), survey.n_xl().max(1), survey.n_z().max(1));
+    let mut horizon_metrics = Vec::with_capacity(horizons.len());
+    let mut proposals = Vec::new();
+    let mut penalties = 0.0f32;
+
+    // Build a quick 2D fault proximity mask (radius 2 cells) so genuine fault throws are NEVER
+    // misflagged as horizon cycle-skip spikes!
+    let mut near_fault = vec![false; n_il * n_xl];
+    for flt in faults {
+        for st in &flt.sticks {
+            for pt in &st.points {
+                let ci = (pt[0].round() as isize).clamp(0, n_il as isize - 1);
+                let cx = (pt[1].round() as isize).clamp(0, n_xl as isize - 1);
+                for di in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let ii = (ci + di).clamp(0, n_il as isize - 1) as usize;
+                        let xx = (cx + dx).clamp(0, n_xl as isize - 1) as usize;
+                        near_fault[ii * n_xl + xx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for h in horizons {
+        let picks = h.pick_count();
+        if picks < 16 || h.n_il < 4 || h.n_xl < 4 {
+            continue;
+        }
+        let mut laps: Vec<f32> = Vec::with_capacity(picks);
+        let mut steps: Vec<f32> = Vec::with_capacity(picks);
+        let mut spike_coords: Vec<(usize, usize, usize, f32)> = Vec::new();
+        let mut sum_lap = 0.0f64;
+
+        let margin_i = if h.n_il >= 16 { 3 } else { 1 };
+        let margin_x = if h.n_xl >= 16 { 3 } else { 1 };
+        for il in margin_i..(h.n_il - margin_i) {
+            for xl in margin_x..(h.n_xl - margin_x) {
+                let Some(z0) = h.get(il, xl) else { continue };
+                let (Some(zm_i), Some(zp_i), Some(zm_x), Some(zp_x)) = (
+                    h.get(il - 1, xl),
+                    h.get(il + 1, xl),
+                    h.get(il, xl - 1),
+                    h.get(il, xl + 1),
+                ) else {
+                    continue;
+                };
+                if il < n_il && xl < n_xl && near_fault[il * n_xl + xl] {
+                    continue;
+                }
+                let nb_mean = 0.25 * (zm_i + zp_i + zm_x + zp_x);
+                let lap = (z0 - nb_mean).abs();
+                let max_step = (z0 - zm_i)
+                    .abs()
+                    .max((z0 - zp_i).abs())
+                    .max((z0 - zm_x).abs())
+                    .max((z0 - zp_x).abs());
+                laps.push(lap);
+                steps.push(max_step);
+                sum_lap += lap as f64;
+                if lap > 2.25 {
+                    spike_coords.push((il, xl, z0.round().clamp(0.0, (n_z - 1) as f32) as usize, lap));
+                }
+            }
+        }
+
+        let mean_lap = if !laps.is_empty() {
+            (sum_lap / laps.len() as f64) as f32
+        } else {
+            0.0
+        };
+        let p95_step = if !steps.is_empty() {
+            steps.sort_by(|a, b| a.total_cmp(b));
+            steps[((steps.len() as f32 * 0.95) as usize).min(steps.len() - 1)]
+        } else {
+            0.0
+        };
+        // Adaptive spike check: also catch isolated > max(2.25, 5*mean_lap) spikes
+        let spike_thr = (mean_lap * 5.0).max(2.25);
+        spike_coords.retain(|s| s.3 >= spike_thr);
+        let spike_cells = spike_coords.len();
+        let staircase_index = (mean_lap * 2.5 + (p95_step - 1.5).max(0.0) * 0.35).clamp(0.0, 10.0);
+
+        if !spike_coords.is_empty() {
+            // Cluster around worst spike for tight surgical ROI re-tracking proposal
+            spike_coords.sort_by(|a, b| b.3.total_cmp(&a.3));
+            let (wi, wx, wz, worst_lap) = spike_coords[0];
+            let pad_i = (h.n_il / 10).clamp(6, 24);
+            let pad_x = (h.n_xl / 10).clamp(6, 24);
+            let il_min = wi.saturating_sub(pad_i);
+            let il_max = (wi + pad_i).min(h.n_il - 1);
+            let xl_min = wx.saturating_sub(pad_x);
+            let xl_max = (wx + pad_x).min(h.n_xl - 1);
+            let severity = if worst_lap >= 4.0 || spike_cells >= 20 {
+                penalties += 12.0;
+                "high"
+            } else {
+                penalties += 6.0;
+                "medium"
+            };
+            proposals.push(SurgicalFixProposal {
+                flaw_kind: "cycle_jump_spike".into(),
+                severity: severity.into(),
+                object_name: h.name.clone(),
+                description: format!(
+                    "Detected {} localized cycle-jump spike cell(s) away from faults on '{}' (peak |∇²z|={:.1} samp at IL {}, XL {})",
+                    spike_cells,
+                    h.name,
+                    worst_lap,
+                    survey.inline.value_at(wi),
+                    survey.crossline.value_at(wx)
+                ),
+                focus_grid: [wi, wx, wz],
+                roi_bounds: Some([
+                    il_min,
+                    il_max,
+                    xl_min,
+                    xl_max,
+                    wz.saturating_sub(12),
+                    (wz + 12).min(n_z - 1),
+                ]),
+                recommended_tool: "seistect_retrack_horizon_roi".into(),
+                recommended_args: serde_json::json!({
+                    "horizon_name": h.name,
+                    "il_min": il_min,
+                    "il_max": il_max,
+                    "xl_min": xl_min,
+                    "xl_max": xl_max,
+                    "respect_faults": true,
+                    "feather_border": 3
+                }),
+            });
+        } else if staircase_index >= 1.35 {
+            penalties += 7.0;
+            let ci = h.n_il / 2;
+            let cx = h.n_xl / 2;
+            let cz = h.get(ci, cx).unwrap_or((n_z / 2) as f32).round() as usize;
+            proposals.push(SurgicalFixProposal {
+                flaw_kind: "horizon_staircase".into(),
+                severity: "medium".into(),
+                object_name: h.name.clone(),
+                description: format!(
+                    "Elevated staircase roughness on '{}' (staircase_index={:.2}, mean |∇²z|={:.2} samp) — fault-aware smoothing recommended",
+                    h.name, staircase_index, mean_lap
+                ),
+                focus_grid: [ci, cx, cz.min(n_z - 1)],
+                roi_bounds: None,
+                recommended_tool: "seistect_run_operator".into(),
+                recommended_args: serde_json::json!({
+                    "operator_id": "seis.surface.fault_smooth",
+                    "horizon_name": h.name,
+                    "params": { "iterations": 16, "alpha": 0.25 }
+                }),
+            });
+        }
+
+        horizon_metrics.push(HorizonRoughnessMetric {
+            horizon_name: h.name.clone(),
+            pick_count: picks,
+            mean_abs_laplacian_samples: mean_lap,
+            p95_abs_step_samples: p95_step,
+            cycle_jump_spike_cells: spike_cells,
+            staircase_index,
+        });
+    }
+
+    // Audit faults for tiny detached/orphan fragments (< 2 sticks or < 4 total picks)
+    for flt in faults {
+        let total_pts: usize = flt.sticks.iter().map(|s| s.points.len()).sum();
+        if flt.sticks.len() < 2 || total_pts < 4 {
+            penalties += 5.0;
+            let focus = flt
+                .sticks
+                .first()
+                .and_then(|s| s.points.first())
+                .map(|p| {
+                    [
+                        (p[0].round() as usize).min(n_il - 1),
+                        (p[1].round() as usize).min(n_xl - 1),
+                        (p[2].round() as usize).min(n_z - 1),
+                    ]
+                })
+                .unwrap_or([n_il / 2, n_xl / 2, n_z / 2]);
+            proposals.push(SurgicalFixProposal {
+                flaw_kind: "orphan_fault_fragment".into(),
+                severity: "low".into(),
+                object_name: flt.name.clone(),
+                description: format!(
+                    "Fault '{}' has only {} stick(s) / {} point(s) — verify whether real fault tip or noise fragment",
+                    flt.name,
+                    flt.sticks.len(),
+                    total_pts
+                ),
+                focus_grid: focus,
+                roi_bounds: None,
+                recommended_tool: "seistect_highlight_structures".into(),
+                recommended_args: serde_json::json!({
+                    "structure_names": [flt.name],
+                    "focus": true
+                }),
+            });
+        }
+    }
+
+    // Audit polygons for unclosed channel margins or degenerate < 3 vertex polygons
+    // (open channel centerlines / thalwegs are intentionally open polylines!)
+    for poly in polygons {
+        let name_lc = poly.name.to_ascii_lowercase();
+        let is_centerline = name_lc.contains("thalweg")
+            || name_lc.contains("axis")
+            || name_lc.contains("centerline");
+        if poly.vertices.len() < 3
+            || (!poly.closed
+                && !is_centerline
+                && poly.category.to_ascii_lowercase().contains("channel"))
+        {
+            penalties += 6.0;
+            let focus = poly
+                .vertices
+                .first()
+                .map(|p| {
+                    [
+                        (p[0].round() as usize).min(n_il - 1),
+                        (p[1].round() as usize).min(n_xl - 1),
+                        (p[2].round() as usize).min(n_z - 1),
+                    ]
+                })
+                .unwrap_or([n_il / 2, n_xl / 2, n_z / 2]);
+            proposals.push(SurgicalFixProposal {
+                flaw_kind: "degenerate_or_open_polygon".into(),
+                severity: "medium".into(),
+                object_name: poly.name.clone(),
+                description: format!(
+                    "Polygon '{}' ({}, {} vertices, closed={}) is open or degenerate",
+                    poly.name,
+                    poly.category,
+                    poly.vertices.len(),
+                    poly.closed
+                ),
+                focus_grid: focus,
+                roi_bounds: None,
+                recommended_tool: "seistect_manage_polygon".into(),
+                recommended_args: serde_json::json!({
+                    "action": "close",
+                    "name": poly.name
+                }),
+            });
+        }
+    }
+
+    let high_severity_count = proposals.iter().filter(|p| p.severity == "high").count();
+    let visual_quality_score = (100.0 - penalties).clamp(0.0, 100.0);
+    let passed = high_severity_count == 0 && visual_quality_score >= 70.0;
+    let primary_hotspot = proposals
+        .iter()
+        .find(|p| p.severity == "high")
+        .or_else(|| proposals.first())
+        .map(|p| p.focus_grid);
+
+    let vlm_prompt_context = format!(
+        "Visual Critique Dossier for '{}' ({}x{}x{}): {} horizons, {} faults, {} polygons, {} geobodies. \
+         Geometric Visual Score = {:.1}/100 ({} flaw(s), {} high-severity). \
+         Inspect the attached 2x2 contact sheet (Inline hotspot, Crossline hotspot, 3D Clean, 3D Structural) \
+         for staircase horizons, cycle skips, detached fault tips, or geobody leakage, then execute any confirmed surgical fixes.",
+        survey.name,
+        n_il,
+        n_xl,
+        n_z,
+        horizons.len(),
+        faults.len(),
+        polygons.len(),
+        geobodies.len(),
+        visual_quality_score,
+        proposals.len(),
+        high_severity_count
+    );
+
+    VisualCritiqueReport {
+        visual_quality_score,
+        passed,
+        flaw_count: proposals.len(),
+        high_severity_count,
+        horizon_metrics,
+        proposals,
+        primary_hotspot,
+        vlm_prompt_context,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::well::generate_synthetic_well;
     use seis_core::{RangeStep, ZDomain, ZRange};
+
+    #[test]
+    fn visual_critique_audit_pinpoints_cycle_jump_spike_with_surgical_retrack_proposal() {
+        let survey = SurvInfo {
+            name: "CritiqueTest".into(),
+            inline: RangeStep::new(100, 131, 1),
+            crossline: RangeStep::new(200, 231, 1),
+            z: ZRange::new(0.0, 4.0, 64),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let mut h = Horizon3D::new("Target_Horizon", 32, 32, [1.0, 0.8, 0.2, 1.0]);
+        for il in 0..32 {
+            for xl in 0..32 {
+                h.set(il, xl, 30.0 + 0.05 * il as f32);
+            }
+        }
+        // Inject a localized 6-sample cycle-skip spike at (16, 18)
+        h.set(16, 18, 37.0);
+        let rep = run_visual_critique_audit(&[h], &[], &[], &[], &survey);
+        assert_eq!(rep.high_severity_count, 1);
+        assert!(!rep.passed);
+        assert_eq!(rep.proposals[0].flaw_kind, "cycle_jump_spike");
+        assert_eq!(rep.proposals[0].recommended_tool, "seistect_retrack_horizon_roi");
+        assert_eq!(rep.proposals[0].focus_grid[0], 16);
+        assert_eq!(rep.proposals[0].focus_grid[1], 18);
+    }
 
     #[test]
     fn oracles_verify_horizon_well_tie_and_rgt() {

@@ -38,6 +38,7 @@ pub struct InterpBuildRequest {
     pub agent_scan_roi: Option<([usize; 3], [usize; 3])>,
     pub polygon_style_3d: PolygonStyle3D,
     pub horizon_opacity: f32,
+    pub show_horizon_diff: Option<String>,
 }
 
 /// Ultra-lightweight (`Copy`, zero-allocation) off-UI-thread request to rebuild ONLY dynamic
@@ -449,6 +450,7 @@ impl RenderWorker {
                                     polygon_style_3d: req.polygon_style_3d,
                                     horizon_opacity: req.horizon_opacity,
                                     show_roi_brackets: false,
+                                    show_horizon_diff: req.show_horizon_diff,
                                 },
                             );
                             let (mesh_verts, mesh_indices, line_verts) =

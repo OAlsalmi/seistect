@@ -2069,6 +2069,382 @@ fn trace_cell_region_outline(cells: &[(usize, usize)], n_il: usize, n_xl: usize)
     corners
 }
 
+/// Parameters controlling 3D Narrow-Band Core-to-Envelope Active-Contour Geobody Refinement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveContourParams {
+    /// Maximum narrow-band outward evolution iterations (default `10`).
+    pub max_iters: usize,
+    /// Hard safety multiplier capping expanded volume relative to initial core (default `3.2`).
+    pub max_expansion_ratio: f32,
+    /// Lock the upper ceiling at the core's `bbox_min[2]` (prevents salt flanks from re-entering
+    /// a severed crestal gas chimney above an hourglass pinch-off).
+    pub respect_ceiling: bool,
+    /// Prevent unbracketed lateral expansion flush into survey boundaries.
+    pub avoid_lateral_edges: bool,
+    /// Minimum lateral border margin in cells when `avoid_lateral_edges == true`.
+    pub border_margin: usize,
+    /// Minimum 6-connected interior neighbor support for curvature-regularized expansion (`2`).
+    pub min_neighbor_support: u8,
+    /// Maximum coherence allowed inside an expanded low-coherence flank (`0.42`).
+    pub max_flank_coherence: f32,
+}
+
+impl Default for ActiveContourParams {
+    fn default() -> Self {
+        Self {
+            max_iters: 10,
+            max_expansion_ratio: 3.2,
+            respect_ceiling: true,
+            avoid_lateral_edges: true,
+            border_margin: 1,
+            min_neighbor_support: 2,
+            max_flank_coherence: 0.42,
+        }
+    }
+}
+
+/// Quantitative summary emitted by [`refine_geobody_active_contour`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveContourReport {
+    pub initial_voxels: usize,
+    pub final_voxels: usize,
+    pub added_voxels: usize,
+    pub iterations_run: usize,
+    pub core_mean_coherence: f32,
+    pub expansion_ratio: f32,
+}
+
+/// General, volume-agnostic **3D Narrow-Band Core-to-Envelope Active-Contour Geobody Refinement**:
+/// evolves a verified inner geobody core (such as an hourglass-pinched salt diapir core or chaotic
+/// mound) outward toward the bright coherent boundary reflector envelope (e.g., Top-Salt / Chalk cap)
+/// using Chan-Vese acoustic affinity + bright-reflector Dirichlet stopping + 3D mean-curvature
+/// regularization (`nb_inside >= min_neighbor_support`), while respecting upper ceiling locks and
+/// lateral survey/mute illumination boundaries.
+pub fn refine_geobody_active_contour(
+    body: &mut Geobody3D,
+    raw_seismic: &VolumeBrick,
+    coherence: Option<&VolumeBrick>,
+    survey: &SurvInfo,
+    params: &ActiveContourParams,
+) -> ActiveContourReport {
+    let (n_il, n_xl, n_z) = (
+        raw_seismic.layout.n_il,
+        raw_seismic.layout.n_xl,
+        raw_seismic.layout.n_z,
+    );
+    let init_vox = body.voxels.len();
+    if init_vox == 0 || n_il < 3 || n_xl < 3 || n_z < 3 || params.max_iters == 0 {
+        return ActiveContourReport {
+            initial_voxels: init_vox,
+            final_voxels: init_vox,
+            added_voxels: 0,
+            iterations_run: 0,
+            core_mean_coherence: 0.0,
+            expansion_ratio: 1.0,
+        };
+    }
+
+    let coh_opt = coherence.filter(|c| {
+        c.layout.n_il == n_il && c.layout.n_xl == n_xl && c.layout.n_z == n_z
+    });
+    let idx3 = |i: usize, x: usize, z: usize| -> usize { (i * n_xl + x) * n_z + z };
+
+    // Estimate global live RMS amplitude & background coherence from strided samples (O(1) fast).
+    let step_i = (n_il / 24).max(1);
+    let step_x = (n_xl / 24).max(1);
+    let step_z = (n_z / 32).max(1);
+    let mut ss = 0.0f64;
+    let mut live_n = 0usize;
+    let mut bg_coh_sum = 0.0f64;
+    let mut bg_coh_n = 0usize;
+    for i in (0..n_il).step_by(step_i) {
+        for x in (0..n_xl).step_by(step_x) {
+            for z in (0..n_z).step_by(step_z) {
+                let id = idx3(i, x, z);
+                let v = raw_seismic.data[id];
+                if v.is_finite() && v.abs() > 1e-6 {
+                    ss += (v as f64) * (v as f64);
+                    live_n += 1;
+                    if let Some(c) = coh_opt {
+                        let cv = c.data[id];
+                        if cv.is_finite() {
+                            bg_coh_sum += cv.clamp(0.0, 1.0) as f64;
+                            bg_coh_n += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let survey_rms = if live_n > 0 {
+        (ss / live_n as f64).sqrt().max(1e-5) as f32
+    } else {
+        1.0
+    };
+    let coh_bg = if bg_coh_n > 0 {
+        (bg_coh_sum / bg_coh_n as f64) as f32
+    } else {
+        0.60
+    };
+
+    // Helper: local vertical 5-sample RMS envelope around (i, x, z).
+    let local_env = |i: usize, x: usize, z: usize| -> f32 {
+        let z0 = z.saturating_sub(2);
+        let z1 = (z + 2).min(n_z - 1);
+        let base = (i * n_xl + x) * n_z;
+        let mut s2 = 0.0f32;
+        let mut c = 0usize;
+        for zz in z0..=z1 {
+            let v = raw_seismic.data[base + zz];
+            if v.is_finite() {
+                s2 += v * v;
+                c += 1;
+            }
+        }
+        if c > 0 { (s2 / c as f32).sqrt() } else { 0.0 }
+    };
+
+    // Measure core acoustic statistics (core coherence & core envelope).
+    let mut core_coh_sum = 0.0f64;
+    let mut core_env_sum = 0.0f64;
+    let mut vox_vec: Vec<[u32; 3]> = Vec::with_capacity((init_vox as f32 * 1.8) as usize);
+    let mut body_set: HashSet<(usize, usize, usize)> = HashSet::with_capacity(init_vox * 2);
+    for [vi, vx, vz] in &body.voxels {
+        let (i, x, z) = (vi as usize, vx as usize, vz as usize);
+        if i < n_il && x < n_xl && z < n_z {
+            body_set.insert((i, x, z));
+            vox_vec.push([vi, vx, vz]);
+            if let Some(c) = coh_opt {
+                core_coh_sum += c.data[idx3(i, x, z)].clamp(0.0, 1.0) as f64;
+            }
+            core_env_sum += local_env(i, x, z) as f64;
+        }
+    }
+    let core_n = vox_vec.len().max(1);
+    let coh_core = if coh_opt.is_some() {
+        (core_coh_sum / core_n as f64) as f32
+    } else {
+        0.25
+    };
+    let env_core = (core_env_sum / core_n as f64) as f32;
+
+    let z_ceil = if params.respect_ceiling {
+        body.bbox_min[2]
+    } else {
+        0
+    };
+    let z_mid = (body.bbox_min[2] + body.bbox_max[2]) / 2;
+    let bmargin = if params.avoid_lateral_edges {
+        params.border_margin.max(1)
+    } else {
+        0
+    };
+    let max_total_vox = ((core_n as f32) * params.max_expansion_ratio.max(1.0)).ceil() as usize;
+    let coh_accept_max = (coh_core + 0.16)
+        .min(params.max_flank_coherence)
+        .min(coh_bg * 0.84);
+    let coh_wall = (coh_bg * 0.78).max(0.42);
+    let env_wall = (env_core * 1.45).max(0.58 * survey_rms);
+    let env_accept_max = (env_core * 1.65).max(0.68 * survey_rms);
+    let env_mute_floor = 0.045 * survey_rms;
+
+    let nbs6: [(isize, isize, isize); 6] = [
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ];
+    let mut frontier: Vec<(usize, usize, usize)> = Vec::new();
+    for &(i, x, z) in &body_set {
+        let on_boundary = nbs6.iter().any(|&(di, dx, dz)| {
+            let ni = i as isize + di;
+            let nx = x as isize + dx;
+            let nz = z as isize + dz;
+            ni >= 0
+                && nx >= 0
+                && nz >= 0
+                && (ni as usize) < n_il
+                && (nx as usize) < n_xl
+                && (nz as usize) < n_z
+                && !body_set.contains(&(ni as usize, nx as usize, nz as usize))
+        });
+        if on_boundary {
+            frontier.push((i, x, z));
+        }
+    }
+
+    let mut iters_run = 0usize;
+    for _iter in 0..params.max_iters {
+        if vox_vec.len() >= max_total_vox || frontier.is_empty() {
+            break;
+        }
+        iters_run += 1;
+        let mut candidates: HashSet<(usize, usize, usize)> = HashSet::new();
+        for &(ci, cx, cz) in &frontier {
+            for &(di, dx, dz) in &nbs6 {
+                let ni_s = ci as isize + di;
+                let nx_s = cx as isize + dx;
+                let nz_s = cz as isize + dz;
+                if ni_s < bmargin as isize
+                    || ni_s + bmargin as isize >= n_il as isize
+                    || nx_s < bmargin as isize
+                    || nx_s + bmargin as isize >= n_xl as isize
+                    || nz_s < z_ceil as isize
+                    || nz_s >= n_z as isize
+                {
+                    continue;
+                }
+                let key = (ni_s as usize, nx_s as usize, nz_s as usize);
+                if !body_set.contains(&key) {
+                    candidates.insert(key);
+                }
+            }
+        }
+
+        let mut accepted_this_iter: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, x, z) in &candidates {
+            let env = local_env(i, x, z);
+            if env < env_mute_floor {
+                continue;
+            }
+            let mut nb_in = 0u8;
+            for &(di, dx, dz) in &nbs6 {
+                let ni = i as isize + di;
+                let nx = x as isize + dx;
+                let nz = z as isize + dz;
+                if ni >= 0
+                    && nx >= 0
+                    && nz >= 0
+                    && (ni as usize) < n_il
+                    && (nx as usize) < n_xl
+                    && (nz as usize) < n_z
+                    && body_set.contains(&(ni as usize, nx as usize, nz as usize))
+                {
+                    nb_in += 1;
+                }
+            }
+
+            if let Some(c) = coh_opt {
+                let cv = c.data[idx3(i, x, z)].clamp(0.0, 1.0);
+                // Bright coherent Top-Salt / Chalk reflector envelope = hard Dirichlet boundary stop!
+                if cv >= coh_wall && env >= env_wall {
+                    continue;
+                }
+                if cv > coh_accept_max || env > env_accept_max {
+                    continue;
+                }
+                let req_nb = if z >= z_mid && cv <= (coh_core + 0.05).min(0.28) {
+                    1
+                } else {
+                    params.min_neighbor_support.max(1)
+                };
+                if nb_in < req_nb {
+                    continue;
+                }
+            } else if env > env_core * 1.30 || nb_in < params.min_neighbor_support.max(2) {
+                continue;
+            }
+            accepted_this_iter.push((i, x, z));
+        }
+
+        if accepted_this_iter.is_empty() {
+            break;
+        }
+        accepted_this_iter.sort_unstable();
+        let remaining = max_total_vox.saturating_sub(vox_vec.len());
+        if accepted_this_iter.len() > remaining {
+            accepted_this_iter.truncate(remaining);
+        }
+        for &(i, x, z) in &accepted_this_iter {
+            body_set.insert((i, x, z));
+            vox_vec.push([i as u32, x as u32, z as u32]);
+        }
+        frontier = accepted_this_iter;
+    }
+
+    // Final 1-voxel interior cavity closing (surrounded on >= 5 of 6 faces)
+    let mut bmin = [usize::MAX; 3];
+    let mut bmax = [0usize; 3];
+    for &[vi, vx, vz] in &vox_vec {
+        let (i, x, z) = (vi as usize, vx as usize, vz as usize);
+        bmin[0] = bmin[0].min(i);
+        bmin[1] = bmin[1].min(x);
+        bmin[2] = bmin[2].min(z);
+        bmax[0] = bmax[0].max(i);
+        bmax[1] = bmax[1].max(x);
+        bmax[2] = bmax[2].max(z);
+    }
+    let (si, sx, sz) = (
+        bmax[0] - bmin[0] + 1,
+        bmax[1] - bmin[1] + 1,
+        bmax[2] - bmin[2] + 1,
+    );
+    let mut closed_extra = Vec::new();
+    if si >= 3 && sx >= 3 && sz >= 3 && si * sx * sz <= 4_000_000 {
+        let lidx = |li: usize, lx: usize, lz: usize| -> usize { (li * sx + lx) * sz + lz };
+        let mut occ = vec![false; si * sx * sz];
+        for &[vi, vx, vz] in &vox_vec {
+            occ[lidx(
+                vi as usize - bmin[0],
+                vx as usize - bmin[1],
+                vz as usize - bmin[2],
+            )] = true;
+        }
+        for li in 1..si - 1 {
+            for lx in 1..sx - 1 {
+                for lz in 1..sz - 1 {
+                    if occ[lidx(li, lx, lz)] {
+                        continue;
+                    }
+                    let mut nb = 0u8;
+                    if occ[lidx(li - 1, lx, lz)] { nb += 1; }
+                    if occ[lidx(li + 1, lx, lz)] { nb += 1; }
+                    if occ[lidx(li, lx - 1, lz)] { nb += 1; }
+                    if occ[lidx(li, lx + 1, lz)] { nb += 1; }
+                    if occ[lidx(li, lx, lz - 1)] { nb += 1; }
+                    if occ[lidx(li, lx, lz + 1)] { nb += 1; }
+                    if nb >= 5 {
+                        closed_extra.push([
+                            (bmin[0] + li) as u32,
+                            (bmin[1] + lx) as u32,
+                            (bmin[2] + lz) as u32,
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    vox_vec.extend_from_slice(&closed_extra);
+
+    let final_vox = vox_vec.len();
+    if final_vox > init_vox {
+        let n = final_vox as f64;
+        let (mut ci, mut cx, mut cz) = (0.0f64, 0.0f64, 0.0f64);
+        for &[vi, vx, vz] in &vox_vec {
+            ci += vi as f64;
+            cx += vx as f64;
+            cz += vz as f64;
+        }
+        let voxel_vol_m3 = survey.voxel_volume_m3();
+        body.bbox_min = bmin;
+        body.bbox_max = bmax;
+        body.centroid_grid = [(ci / n) as f32, (cx / n) as f32, (cz / n) as f32];
+        body.gross_rock_volume_m3 = n * voxel_vol_m3;
+        body.voxels = vox_vec.into();
+    }
+
+    ActiveContourReport {
+        initial_voxels: init_vox,
+        final_voxels: final_vox,
+        added_voxels: final_vox.saturating_sub(init_vox),
+        iterations_run: iters_run,
+        core_mean_coherence: coh_core,
+        expansion_ratio: final_vox as f32 / init_vox.max(1) as f32,
+    }
+}
+
 /// Multi-attribute seismic-only **Salt Diapir** detector combining:
 /// 1. Low internal coherence / chaotic reflection disorder,
 /// 2. Low internal reflectivity (seismic transparency),
@@ -2917,98 +3293,26 @@ pub fn detect_salt_diapirs(
             }
         }
 
-        // Conservative 2-ring coherence-wall-bounded core refinement:
-        // expand ONLY into adjacent interior voxels (strictly `z >= orig_z_min`, non-mute,
-        // non-lateral-border) with BOTH very low coherence (`coh < 0.30`) AND low relative
-        // amplitude (`rms_ratio_local < 0.50`), stopping immediately at stratified host walls
-        // (`coh >= 0.38`).
-        if let Some(coh) = coh_opt {
-            let orig_z_min = body.bbox_min[2];
-            let mut body_set: HashSet<(usize, usize, usize)> =
-                HashSet::with_capacity(body.voxels.len());
-            let mut vox_vec: Vec<[u32; 3]> = Vec::with_capacity(body.voxels.len());
-            for [vi, vx, vz] in &body.voxels {
-                body_set.insert((vi as usize, vx as usize, vz as usize));
-                vox_vec.push([vi, vx, vz]);
-            }
-            let mut frontier: Vec<(usize, usize, usize)> = body_set.iter().copied().collect();
-            let mut refined_any = false;
-
-            for _ring in 0..2 {
-                let mut next_ring: Vec<(usize, usize, usize)> = Vec::new();
-                for &(ci, cx, cz) in &frontier {
-                    for (di, dx, dz) in [
-                        (-1isize, 0isize, 0isize),
-                        (1, 0, 0),
-                        (0, -1, 0),
-                        (0, 1, 0),
-                        (0, 0, -1),
-                        (0, 0, 1),
-                    ] {
-                        let ni_s = ci as isize + di;
-                        let nx_s = cx as isize + dx;
-                        let nz_s = cz as isize + dz;
-                        if ni_s < border_margin as isize
-                            || ni_s + border_margin as isize >= n_il as isize
-                            || nx_s < border_margin as isize
-                            || nx_s + border_margin as isize >= n_xl as isize
-                            || nz_s < orig_z_min as isize
-                            || nz_s >= n_z as isize
-                        {
-                            continue;
-                        }
-                        let key = (ni_s as usize, nx_s as usize, nz_s as usize);
-                        if body_set.contains(&key) {
-                            continue;
-                        }
-                        let nid = idx3(key.0, key.1, key.2);
-                        if near_mute[nid] || raw_mute[nid] {
-                            continue;
-                        }
-                        let c_val = coh.data[nid].clamp(0.0, 1.0);
-                        if c_val >= 0.38 || c_val >= 0.30 {
-                            continue;
-                        }
-                        let rms_ratio_local = local_env[nid] / rms.max(1e-5);
-                        if !(0.045..0.50).contains(&rms_ratio_local) {
-                            continue;
-                        }
-                        body_set.insert(key);
-                        next_ring.push(key);
-                        vox_vec.push([key.0 as u32, key.1 as u32, key.2 as u32]);
-                        refined_any = true;
-                    }
-                }
-                if next_ring.is_empty() {
-                    break;
-                }
-                frontier = next_ring;
-            }
-
-            if refined_any {
-                let n = vox_vec.len() as f64;
-                let (mut ci, mut cx, mut cz) = (0.0f64, 0.0f64, 0.0f64);
-                let mut nbmin = [usize::MAX, usize::MAX, usize::MAX];
-                let mut nbmax = [0usize, 0, 0];
-                for &[vi, vx, vz] in &vox_vec {
-                    let (ui, ux, uz) = (vi as usize, vx as usize, vz as usize);
-                    nbmin[0] = nbmin[0].min(ui);
-                    nbmin[1] = nbmin[1].min(ux);
-                    nbmin[2] = nbmin[2].min(uz);
-                    nbmax[0] = nbmax[0].max(ui);
-                    nbmax[1] = nbmax[1].max(ux);
-                    nbmax[2] = nbmax[2].max(uz);
-                    ci += ui as f64;
-                    cx += ux as f64;
-                    cz += uz as f64;
-                }
-                body.bbox_min = nbmin;
-                body.bbox_max = nbmax;
-                body.centroid_grid = [(ci / n) as f32, (cx / n) as f32, (cz / n) as f32];
-                body.gross_rock_volume_m3 = n * voxel_vol_m3;
-                body.voxels = vox_vec.into();
-            }
-        }
+        // 3D Narrow-Band Core-to-Envelope Active-Contour Flank Refinement:
+        // evolves verified hourglass-pinched salt cores outward toward the bright Top-Salt
+        // reflector envelope with 3D curvature regularization (`nb >= 2`), ceiling lock
+        // (`z >= orig_z_min`), and lateral illumination guards.
+        let ac_params = ActiveContourParams {
+            max_iters: 10,
+            max_expansion_ratio: 3.2,
+            respect_ceiling: true,
+            avoid_lateral_edges: true,
+            border_margin,
+            min_neighbor_support: 2,
+            ..ActiveContourParams::default()
+        };
+        let _ = refine_geobody_active_contour(
+            body,
+            raw_seismic,
+            coh_opt,
+            survey,
+            &ac_params,
+        );
     }
 
     let unit = survey.z_domain.unit_label();

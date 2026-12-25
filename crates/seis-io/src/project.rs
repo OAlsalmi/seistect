@@ -198,13 +198,14 @@ impl ProjectWorkspace {
             "interp/wells",
             "agent",
             "agent/probes",
+            "kernels",
             "exports",
             "cache",
         ] {
             fs::create_dir_all(dest_root.join(sub))?;
         }
         if !self.is_unassigned() && canonical_or_raw(&self.root) != canonical_or_raw(&dest_root) {
-            for sub in ["volumes", "interp", "agent", "exports"] {
+            for sub in ["volumes", "interp", "agent", "kernels", "exports"] {
                 let src = self.root.join(sub);
                 let dst = dest_root.join(sub);
                 if src.is_dir() {
@@ -251,6 +252,7 @@ impl ProjectWorkspace {
             self.wells_dir(),
             self.agent_dir(),
             self.probes_dir(),
+            self.kernels_dir(),
             self.exports_dir(),
             self.cache_dir(),
         ] {
@@ -349,6 +351,10 @@ impl ProjectWorkspace {
 
     pub fn probes_dir(&self) -> PathBuf {
         self.agent_dir().join("probes")
+    }
+
+    pub fn kernels_dir(&self) -> PathBuf {
+        self.root.join("kernels")
     }
 
     pub fn exports_dir(&self) -> PathBuf {

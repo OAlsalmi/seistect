@@ -171,7 +171,7 @@ impl PolygonStyle3D {
 }
 
 /// Visual quality & slice-clipping options for [`build_interp_geometry_studio`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MeshBuildOptions {
     /// Active `(il_idx, xl_idx, z_idx)` and `(show_il, show_xl, show_z)` for crisp 3D intersection curves.
     pub active_slices: Option<([usize; 3], [bool; 3])>,
@@ -188,6 +188,10 @@ pub struct MeshBuildOptions {
     /// Show subtle corner ROI brackets on unhighlighted ROI-only local structures (regional full-cube
     /// zone boxes are always suppressed unless explicitly spotlighted).
     pub show_roi_brackets: bool,
+    /// Optional horizon name (or `"*"` for any horizon with `prev_z_grid`) to render in live
+    /// signed ΔZ surface diff mode (blue = pulled shallower, silver = unchanged, red = deeper)
+    /// overlaid with a crisp translucent ghost wireframe of the previous surface.
+    pub show_horizon_diff: Option<String>,
 }
 
 impl Default for MeshBuildOptions {
@@ -200,6 +204,7 @@ impl Default for MeshBuildOptions {
             polygon_style_3d: PolygonStyle3D::SubtleTint,
             horizon_opacity: 1.0,
             show_roi_brackets: false,
+            show_horizon_diff: None,
         }
     }
 }
@@ -458,6 +463,25 @@ impl InterpMeshCache {
 
         let hor_op = opts.horizon_opacity.clamp(0.18, 1.0);
         for (h, key_opt) in horizons.iter().zip(h_keys.iter()) {
+            let diff_requested = opts.show_horizon_diff.as_deref().is_some_and(|target| {
+                target == "*" || target.eq_ignore_ascii_case(&h.name)
+            });
+            if diff_requested
+                && h.visible
+                && let Some(prev_z) = h.prev_z_grid.as_ref()
+                && prev_z.len() == h.z_grid.len()
+            {
+                append_horizon_diff_geometry(
+                    survey,
+                    z_exaggeration,
+                    h,
+                    prev_z,
+                    max_fault_tear,
+                    hor_op,
+                    &mut out,
+                );
+                continue;
+            }
             if let Some(key) = key_opt
                 && let Some(cached) = self.horizons.get(key)
             {
@@ -896,6 +920,185 @@ fn apply_structure_style_to_range(
             }
             for v in &mut out.mesh_vertices[mesh_v0..] {
                 v.color[3] = (v.color[3] * 0.12).clamp(0.05, 0.16);
+            }
+        }
+    }
+
+    // Blueprint / Draft Staging Visual Language for Proposed (unaccepted) Agent Findings:
+    // Keep dense horizons & faults 100% free of interior triangle confetti; give compact Proposed
+    // geobodies/anomalies a clean translucent blueprint-glass finish + luminous outline tint.
+    if st.status == crate::structure::StructureStatus::Proposed {
+        match member {
+            GeometryRef::Geobody(_) => {
+                for v in &mut out.mesh_vertices[mesh_v0..] {
+                    v.color[3] = v.color[3].min(0.46 * op).clamp(0.16, 0.46);
+                }
+            }
+            GeometryRef::Polygon(_) => {
+                // Luminous cyan-tinted draft perimeter collar for unaccepted proposed outlines
+                for v in &mut out.mesh_vertices[mesh_v0..] {
+                    v.color[0] = (v.color[0] * 0.72 + 0.14).min(1.0);
+                    v.color[1] = (v.color[1] * 0.72 + 0.24).min(1.0);
+                    v.color[2] = (v.color[2] * 0.72 + 0.28).min(1.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Render a modified [`Horizon3D`] in diverging signed ΔZ visual surface diff mode
+/// (cyan-blue = pulled shallower, neutral silver = unchanged, red-amber = pushed deeper)
+/// paired with a subtle translucent ghost wireframe of `prev_z_grid`.
+#[allow(clippy::too_many_arguments)]
+fn append_horizon_diff_geometry(
+    survey: &SurvInfo,
+    z_exag: f32,
+    h: &Horizon3D,
+    prev_z: &[f32],
+    max_tear: f32,
+    horizon_opacity: f32,
+    out: &mut InterpSceneGeometry,
+) {
+    let n_il = h.n_il.min(survey.n_il());
+    let n_xl = h.n_xl.min(survey.n_xl());
+    if n_il < 2 || n_xl < 2 || h.z_grid.len() < n_il * n_xl || prev_z.len() < n_il * n_xl {
+        return;
+    }
+
+    // Calibrate symmetric ΔZ color clip at p98 of |ΔZ| (min 0.5 samples).
+    let mut abs_diffs = Vec::new();
+    for i in 0..n_il {
+        for x in 0..n_xl {
+            let idx = i * h.n_xl + x;
+            let nz = h.z_grid[idx];
+            let oz = prev_z[idx];
+            if nz.is_finite() && oz.is_finite() {
+                let d = (nz - oz).abs();
+                if d > 1e-4 {
+                    abs_diffs.push(d);
+                }
+            }
+        }
+    }
+    let clip_dz = if abs_diffs.is_empty() {
+        1.0f32
+    } else {
+        abs_diffs.sort_by(|a, b| a.total_cmp(b));
+        abs_diffs[((abs_diffs.len() as f32 * 0.98) as usize).min(abs_diffs.len() - 1)].max(0.5)
+    };
+
+    let dz_color = |dz: f32, alpha: f32| -> [f32; 4] {
+        let t = (dz / clip_dz).clamp(-1.0, 1.0);
+        if t.abs() < 0.04 {
+            [0.72, 0.76, 0.82, alpha]
+        } else if t > 0.0 {
+            // Deeper (+ΔZ): silver -> vivid coral/red-orange
+            let s = t;
+            [
+                0.76 + 0.22 * s,
+                0.76 - 0.52 * s,
+                0.78 - 0.62 * s,
+                alpha,
+            ]
+        } else {
+            // Shallower (-ΔZ): silver -> vivid electric cyan-blue
+            let s = -t;
+            [
+                0.74 - 0.60 * s,
+                0.78 + 0.14 * s,
+                0.84 + 0.16 * s,
+                alpha,
+            ]
+        }
+    };
+
+    let stride = ((n_il.max(n_xl)) / 180).max(1);
+    let g_il = n_il.div_ceil(stride);
+    let g_xl = n_xl.div_ceil(stride);
+    let mut vmap = vec![u32::MAX; g_il * g_xl];
+    let surf_alpha = (0.86 * horizon_opacity).clamp(0.32, 0.94);
+
+    for gi in 0..g_il {
+        let il = (gi * stride).min(n_il - 1);
+        for gx in 0..g_xl {
+            let xl = (gx * stride).min(n_xl - 1);
+            let idx = il * h.n_xl + xl;
+            let nz = h.z_grid[idx];
+            if !nz.is_finite() {
+                continue;
+            }
+            let oz = prev_z[idx];
+            let dz = if oz.is_finite() { nz - oz } else { 0.0 };
+            let pos = grid_to_scene(survey, il as f32, xl as f32, nz, z_exag_val(z_exag));
+            let col = if oz.is_finite() {
+                dz_color(dz, surf_alpha)
+            } else {
+                // Newly added cell: vivid emerald green
+                [0.18, 0.90, 0.55, surf_alpha]
+            };
+            let vid = out.mesh_vertices.len() as u32;
+            out.mesh_vertices.push(InterpMeshVertex {
+                pos: pos.to_array(),
+                normal: [0.0, 1.0, 0.0],
+                color: col,
+            });
+            vmap[gi * g_xl + gx] = vid;
+        }
+    }
+
+    let tear = max_tear.max(1.0) * stride as f32;
+    for gi in 0..(g_il - 1) {
+        let il0 = (gi * stride).min(n_il - 1);
+        let il1 = ((gi + 1) * stride).min(n_il - 1);
+        for gx in 0..(g_xl - 1) {
+            let xl0 = (gx * stride).min(n_xl - 1);
+            let xl1 = ((gx + 1) * stride).min(n_xl - 1);
+            let a = vmap[gi * g_xl + gx];
+            let b = vmap[gi * g_xl + (gx + 1)];
+            let c = vmap[(gi + 1) * g_xl + gx];
+            let d = vmap[(gi + 1) * g_xl + (gx + 1)];
+            if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
+                continue;
+            }
+            let za = h.z_grid[il0 * h.n_xl + xl0];
+            let zb = h.z_grid[il0 * h.n_xl + xl1];
+            let zc = h.z_grid[il1 * h.n_xl + xl0];
+            let zd = h.z_grid[il1 * h.n_xl + xl1];
+            let z_lo = za.min(zb).min(zc).min(zd);
+            let z_hi = za.max(zb).max(zc).max(zd);
+            if (z_hi - z_lo) > tear {
+                continue;
+            }
+            out.mesh_indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+
+    // Translucent ghost wireframe of previous horizon (`prev_z_grid`) on a crisp coarse lattice.
+    let w_stride = (n_il.max(n_xl) / 28).max(1);
+    let ghost_col = [0.92, 0.96, 1.0, 0.45];
+    let lift = Vec3::Y * 0.0014;
+    for il in (0..n_il).step_by(w_stride) {
+        for xl in 0..(n_xl - 1) {
+            let z0 = prev_z[il * h.n_xl + xl];
+            let z1 = prev_z[il * h.n_xl + (xl + 1)];
+            if z0.is_finite() && z1.is_finite() && (z1 - z0).abs() <= max_tear.max(1.5) {
+                let p0 = grid_to_scene(survey, il as f32, xl as f32, z0, z_exag_val(z_exag)) + lift;
+                let p1 = grid_to_scene(survey, il as f32, (xl + 1) as f32, z1, z_exag_val(z_exag)) + lift;
+                out.line_vertices.push(InterpLineVertex { pos: p0.to_array(), color: ghost_col });
+                out.line_vertices.push(InterpLineVertex { pos: p1.to_array(), color: ghost_col });
+            }
+        }
+    }
+    for xl in (0..n_xl).step_by(w_stride) {
+        for il in 0..(n_il - 1) {
+            let z0 = prev_z[il * h.n_xl + xl];
+            let z1 = prev_z[(il + 1) * h.n_xl + xl];
+            if z0.is_finite() && z1.is_finite() && (z1 - z0).abs() <= max_tear.max(1.5) {
+                let p0 = grid_to_scene(survey, il as f32, xl as f32, z0, z_exag_val(z_exag)) + lift;
+                let p1 = grid_to_scene(survey, (il + 1) as f32, xl as f32, z1, z_exag_val(z_exag)) + lift;
+                out.line_vertices.push(InterpLineVertex { pos: p0.to_array(), color: ghost_col });
+                out.line_vertices.push(InterpLineVertex { pos: p1.to_array(), color: ghost_col });
             }
         }
     }
@@ -3079,7 +3282,7 @@ mod tests {
             None,
             &[],
             &HighlightState::default(),
-            static_opts,
+            static_opts.clone(),
         );
         assert!(!g1.mesh_vertices.is_empty());
         assert_eq!(cache.horizons.len(), 1);
@@ -3119,7 +3322,7 @@ mod tests {
         let slice_g_b = cache.build_slice_intersections(
             &survey,
             1.0,
-            &[hor],
+            &[hor.clone()],
             &[fault],
             &[body],
             5.0,
@@ -3131,6 +3334,39 @@ mod tests {
         assert_eq!(cache.horizons.len(), 1);
         assert_eq!(cache.faults.len(), 1);
         assert_eq!(cache.geobodies.len(), 1);
+
+        // Horizon ΔZ visual diff mode emits both diverging ΔZ surface + ghost wireframe lines
+        let mut hor_mod = hor;
+        hor_mod.snapshot_for_diff();
+        for il in 4..12 {
+            for xl in 4..12 {
+                if let Some(z) = hor_mod.get(il, xl) {
+                    hor_mod.set(il, xl, z + 1.5);
+                }
+            }
+        }
+        let stats = hor_mod.diff_stats(&survey).expect("diff stats");
+        assert!(stats.changed_cells >= 64);
+        let diff_geom = cache.build_studio_geometry(
+            &survey,
+            1.0,
+            &[hor_mod],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &HighlightState::default(),
+            MeshBuildOptions {
+                show_horizon_diff: Some("*".into()),
+                ..MeshBuildOptions::default()
+            },
+        );
+        assert!(!diff_geom.mesh_vertices.is_empty());
+        assert!(!diff_geom.line_vertices.is_empty(), "ghost wireframe missing");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod advanced_structural;
 pub mod advanced_trace;
+pub mod avo;
 pub mod backend;
 pub mod dip;
 pub mod engine;
@@ -25,6 +26,10 @@ pub use advanced_trace::{
     CosinePhaseKernel, PhaseRotateKernel, PseudoReliefKernel, SpectralWhiteningKernel,
     ThinBedIndicatorKernel, TraceAgcKernel, WeightedFreqBandwidthKernel,
     register_phase1_trace_kernels,
+};
+pub use avo::{
+    AvoAnalysisSummary, AvoOutputVolume, AvoShueyParams, AvoShueyResult,
+    compute_avo_shuey_streaming, generate_synthetic_avo_stacks,
 };
 pub use backend::{
     CBrickView, CBrickViewMut, ComputeBackend, CustomKernelInfo, CustomKernelParam, RustCpuBackend,

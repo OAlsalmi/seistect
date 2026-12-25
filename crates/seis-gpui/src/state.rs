@@ -1056,6 +1056,10 @@ pub struct SeisWorkstation {
     pub grid_follow_seismic_trend: bool,
     pub grid_snap_to_seismic: bool,
     pub grid_drag_start: Option<(SliceAxis, f32, f32, f32)>,
+    /// Live 2D "Draw-to-Ask" ROI drag `(tab_idx, axis, start[il,xl,z], end[il,xl,z])`.
+    pub roi_ask_drag: Option<(usize, SliceAxis, [f32; 3], [f32; 3])>,
+    /// Toggle signed ΔZ surface diff + ghost wireframe overlay in 3D for edited horizons.
+    pub show_horizon_diff_3d: bool,
     pub wells: Vec<WellBore>,
     pub active_well: usize,
     pub geobodies: Vec<Geobody3D>,
@@ -1066,6 +1070,10 @@ pub struct SeisWorkstation {
     pub synthesis: GeologicalSynthesis,
     /// Persistent project-scoped geological memory (`agent/geology_memory.json`) auto-injected into chat.
     pub geology_memory: seis_agent::ProjectGeologicalMemory,
+    /// Geological scenario branches ("Git for Subsurface Models") sharing immutable `.sbrk` volumes in O(1).
+    pub scenarios: seis_agent::ScenarioStore,
+    /// Project Mojo Kernel Library (`.seistect/kernels/`) persisted & auto-mounted on reload.
+    pub saved_mojo_kernels: Vec<seis_agent::SavedMojoKernel>,
     pub highlight: HighlightState,
     /// Unified transaction undo/redo stack covering both manual canvas edits and AI agent turns.
     pub undo_stack: WorkspaceUndoStack,
@@ -1558,6 +1566,8 @@ impl SeisWorkstation {
             grid_follow_seismic_trend: true,
             grid_snap_to_seismic: true,
             grid_drag_start: None,
+            roi_ask_drag: None,
+            show_horizon_diff_3d: false,
             wells,
             active_well: 0,
             geobodies: Vec::new(),
@@ -1565,6 +1575,8 @@ impl SeisWorkstation {
             structures,
             synthesis,
             geology_memory: seis_agent::ProjectGeologicalMemory::default(),
+            scenarios: seis_agent::ScenarioStore::new(),
+            saved_mojo_kernels: Vec::new(),
             highlight: HighlightState::default(),
             undo_stack: WorkspaceUndoStack::new(seis_agent::DEFAULT_MAX_UNDO_STEPS),
             recent_canvas_pins: Vec::new(),
@@ -2241,7 +2253,8 @@ impl SeisWorkstation {
             || self.pan_2d_last_pos.is_some()
             || self.xplot_dragging
             || self.log_scrubbing
-            || self.grid_drag_start.is_some();
+            || self.grid_drag_start.is_some()
+            || self.roi_ask_drag.is_some();
         self.drag_action = None;
         self.colorbar_dragging = false;
         self.pending_pick_down = None;
@@ -2252,6 +2265,7 @@ impl SeisWorkstation {
         self.xplot_dragging = false;
         self.log_scrubbing = false;
         self.grid_drag_start = None;
+        self.roi_ask_drag = None;
         self.last_interact_at = None;
         was_active
     }
@@ -2411,6 +2425,7 @@ impl SeisWorkstation {
             agent_scan_roi: self.active_agent_scan_roi(),
             polygon_style_3d: self.polygon_style_3d,
             horizon_opacity: effective_hor_op,
+            show_horizon_diff: self.show_horizon_diff_3d.then(|| "*".to_string()),
         }
     }
 

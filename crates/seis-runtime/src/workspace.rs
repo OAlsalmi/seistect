@@ -212,9 +212,11 @@ pub struct WorkspaceDelta {
     pub upsert_faults: Vec<FaultSurface>,
     pub upsert_polygons: Vec<Polygon3D>,
     pub upsert_point_sets: Vec<PointSet3D>,
+    pub upsert_wells: Vec<WellBore>,
     pub replace_geobodies: Option<Vec<Geobody3D>>,
     pub upsert_geobodies: Vec<Geobody3D>,
     pub replace_hypotheses: Option<Vec<GeologicalHypothesis>>,
+    pub upsert_hypotheses: Vec<GeologicalHypothesis>,
     pub upsert_structures: Vec<GeologicalStructure>,
     pub update_synthesis: Option<GeologicalSynthesis>,
     pub horizon_oracle: Option<HorizonOracleReport>,
@@ -241,9 +243,11 @@ impl WorkspaceDelta {
             upsert_faults: Vec::new(),
             upsert_polygons: Vec::new(),
             upsert_point_sets: Vec::new(),
+            upsert_wells: Vec::new(),
             replace_geobodies: None,
             upsert_geobodies: Vec::new(),
             replace_hypotheses: None,
+            upsert_hypotheses: Vec::new(),
             upsert_structures: Vec::new(),
             update_synthesis: None,
             horizon_oracle: None,
@@ -276,12 +280,16 @@ impl WorkspaceDelta {
         !self.upsert_point_sets.is_empty()
     }
 
+    pub fn has_well_changes(&self) -> bool {
+        !self.upsert_wells.is_empty()
+    }
+
     pub fn has_geobody_changes(&self) -> bool {
         self.replace_geobodies.is_some() || !self.upsert_geobodies.is_empty()
     }
 
     pub fn has_hypothesis_changes(&self) -> bool {
-        self.replace_hypotheses.is_some()
+        self.replace_hypotheses.is_some() || !self.upsert_hypotheses.is_empty()
     }
 
     pub fn has_structure_changes(&self) -> bool {
@@ -294,6 +302,7 @@ impl WorkspaceDelta {
             || self.has_fault_changes()
             || self.has_polygon_changes()
             || self.has_point_set_changes()
+            || self.has_well_changes()
             || self.has_geobody_changes()
             || self.has_hypothesis_changes()
             || self.has_structure_changes()
@@ -307,6 +316,7 @@ impl WorkspaceDelta {
             || self.has_fault_changes()
             || self.has_polygon_changes()
             || self.has_point_set_changes()
+            || self.has_well_changes()
             || self.has_geobody_changes()
             || self.has_hypothesis_changes()
             || self.has_structure_changes())

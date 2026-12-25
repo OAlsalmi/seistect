@@ -3296,6 +3296,299 @@ pub fn promote_facies_sequence_boundaries(
     reports
 }
 
+// =================================================================================================
+// 3D Stratal Termination Density & Low-Angle Paraconformity / Sequence-Boundary Classifier
+// =================================================================================================
+
+/// Quantitative seismic-stratigraphic termination profile for one interpreted horizon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonTerminationProfile {
+    pub horizon_name: String,
+    pub surface_kind_before: String,
+    pub surface_kind_after: String,
+    pub upgraded_to_sequence_boundary: bool,
+    pub valid_cells: usize,
+    pub onlap_cells: usize,
+    pub downlap_cells: usize,
+    pub truncation_cells: usize,
+    pub toplap_cells: usize,
+    pub onlap_pct: f32,
+    pub downlap_pct: f32,
+    pub truncation_pct: f32,
+    pub toplap_pct: f32,
+    pub mean_above_discordance_deg: f32,
+    pub mean_below_discordance_deg: f32,
+    pub dominant_termination_style: String,
+    pub focus_grid: Option<[usize; 3]>,
+}
+
+/// Combined output of [`classify_stratal_terminations_and_paraconformities`].
+#[derive(Debug, Clone)]
+pub struct TerminationClassifyResult {
+    pub profiles: Vec<HorizonTerminationProfile>,
+    /// Signed 3D voxel termination density (`> 0` above-surface onlap/downlap convergence,
+    /// `< 0` below-surface erosional truncation/toplap).
+    pub termination_volume: VolumeBrick,
+    pub upgraded_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+/// Classify 3D reflection terminations (**Onlap**, **Downlap**, **Erosional Truncation**, **Toplap**)
+/// across all interpreted horizons using physical bedding-dip convergence above and below each
+/// surface, generate a 3D signed Termination Density volume, and automatically promote low-angle
+/// sequence boundaries / paraconformities (e.g. downlap surfaces beneath prograding clinoforms
+/// like F3's Mid-Miocene Unconformity) purely from reflection-termination physics.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_stratal_terminations_and_paraconformities(
+    dip_il: &VolumeBrick,
+    dip_xl: &VolumeBrick,
+    horizons: &mut [Horizon3D],
+    survey: &SurvInfo,
+    min_downlap_pct: f32,
+    min_discordance_deg: f32,
+    promote_sequence_boundaries: bool,
+) -> TerminationClassifyResult {
+    let (n_il, n_xl, n_z) = (dip_il.layout.n_il, dip_il.layout.n_xl, dip_il.layout.n_z);
+    let mut term_vol = VolumeBrick::zeros(n_il, n_xl, n_z);
+    let d_il = survey.il_step_meters().max(1.0);
+    let d_xl = survey.xl_step_meters().max(1.0);
+    let dz_m = dz_meters(survey).max(0.5);
+
+    if n_z >= 10 {
+        for il in 0..n_il {
+            for xl in 0..n_xl {
+                for z in 4..(n_z - 4) {
+                    let pi_a = 0.5 * (dip_il.get(il, xl, z - 2) + dip_il.get(il, xl, z - 4));
+                    let px_a = 0.5 * (dip_xl.get(il, xl, z - 2) + dip_xl.get(il, xl, z - 4));
+                    let pi_b = 0.5 * (dip_il.get(il, xl, z + 2) + dip_il.get(il, xl, z + 4));
+                    let px_b = 0.5 * (dip_xl.get(il, xl, z + 2) + dip_xl.get(il, xl, z + 4));
+                    if !pi_a.is_finite()
+                        || !px_a.is_finite()
+                        || !pi_b.is_finite()
+                        || !px_b.is_finite()
+                    {
+                        continue;
+                    }
+                    let na = bedding_normal(pi_a, px_a, d_il, d_xl, dz_m);
+                    let nb = bedding_normal(pi_b, px_b, d_il, d_xl, dz_m);
+                    let dot = (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2])
+                        .abs()
+                        .clamp(0.0, 1.0);
+                    let disc_deg = dot.acos().to_degrees() as f32;
+                    if disc_deg < 1.2 {
+                        continue;
+                    }
+                    let mag_a = pi_a.hypot(px_a);
+                    let mag_b = pi_b.hypot(px_b);
+                    let sign = if mag_a >= mag_b { 1.0 } else { -1.0 };
+                    term_vol.set(il, xl, z, sign * (disc_deg / 12.0).clamp(0.0, 1.5));
+                }
+            }
+        }
+    }
+
+    let angle_deg_between = |p1_i: f32, p1_x: f32, p2_i: f32, p2_x: f32| -> f32 {
+        let n1 = bedding_normal(p1_i, p1_x, d_il, d_xl, dz_m);
+        let n2 = bedding_normal(p2_i, p2_x, d_il, d_xl, dz_m);
+        let dot = (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2])
+            .abs()
+            .clamp(0.0, 1.0);
+        dot.acos().to_degrees() as f32
+    };
+
+    let min_disc = min_discordance_deg.clamp(1.2, 12.0);
+    let min_pct = min_downlap_pct.clamp(3.0, 60.0);
+    let mut profiles = Vec::with_capacity(horizons.len());
+    let mut upgraded_count = 0usize;
+    let mut diagnostics = Vec::new();
+
+    for h in horizons.iter_mut() {
+        let before_str = format!("{:?}", h.surface_kind);
+        let mut valid_cells = 0usize;
+        let mut onlap_cells = 0usize;
+        let mut downlap_cells = 0usize;
+        let mut truncation_cells = 0usize;
+        let mut toplap_cells = 0usize;
+        let mut sum_above_deg = 0.0f64;
+        let mut sum_below_deg = 0.0f64;
+        let mut best_focus: Option<[usize; 3]> = None;
+        let mut best_score = 0.0f32;
+
+        if h.n_il == n_il && h.n_xl == n_xl && n_il >= 3 && n_xl >= 3 && n_z >= 10 {
+            for il in 1..(n_il - 1) {
+                for xl in 1..(n_xl - 1) {
+                    let Some(hz) = h.get(il, xl) else { continue };
+                    let zi = hz.round() as isize;
+                    if zi < 5 || zi + 5 >= n_z as isize {
+                        continue;
+                    }
+                    let z = zi as usize;
+                    let h_il = match (h.get(il - 1, xl), h.get(il + 1, xl)) {
+                        (Some(zm), Some(zp)) => 0.5 * (zp - zm),
+                        (Some(zm), None) => hz - zm,
+                        (None, Some(zp)) => zp - hz,
+                        (None, None) => 0.0,
+                    };
+                    let h_xl = match (h.get(il, xl - 1), h.get(il, xl + 1)) {
+                        (Some(zm), Some(zp)) => 0.5 * (zp - zm),
+                        (Some(zm), None) => hz - zm,
+                        (None, Some(zp)) => zp - hz,
+                        (None, None) => 0.0,
+                    };
+
+                    let (mut ai, mut ax, mut na) = (0.0f32, 0.0f32, 0.0f32);
+                    let (mut bi, mut bx, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+                    for off in 2usize..=5 {
+                        let vi_a = dip_il.get(il, xl, z - off);
+                        let vx_a = dip_xl.get(il, xl, z - off);
+                        if vi_a.is_finite() && vx_a.is_finite() {
+                            ai += vi_a;
+                            ax += vx_a;
+                            na += 1.0;
+                        }
+                        let vi_b = dip_il.get(il, xl, z + off);
+                        let vx_b = dip_xl.get(il, xl, z + off);
+                        if vi_b.is_finite() && vx_b.is_finite() {
+                            bi += vi_b;
+                            bx += vx_b;
+                            nb += 1.0;
+                        }
+                    }
+                    if na < 1.0 || nb < 1.0 {
+                        continue;
+                    }
+                    ai /= na;
+                    ax /= na;
+                    bi /= nb;
+                    bx /= nb;
+
+                    let above_deg = angle_deg_between(ai, ax, h_il, h_xl);
+                    let below_deg = angle_deg_between(bi, bx, h_il, h_xl);
+                    let mag_h = h_il.hypot(h_xl);
+                    let mag_a = ai.hypot(ax);
+                    let mag_b = bi.hypot(bx);
+                    valid_cells += 1;
+                    sum_above_deg += above_deg as f64;
+                    sum_below_deg += below_deg as f64;
+
+                    let mut cell_score = 0.0f32;
+                    if above_deg >= min_disc {
+                        if mag_a > mag_h + 0.06 {
+                            downlap_cells += 1;
+                            cell_score = cell_score.max(above_deg);
+                        } else if mag_h > mag_a + 0.06 {
+                            onlap_cells += 1;
+                            cell_score = cell_score.max(above_deg);
+                        } else {
+                            downlap_cells += 1;
+                            cell_score = cell_score.max(above_deg * 0.85);
+                        }
+                    }
+                    if below_deg >= min_disc * 1.25 {
+                        if mag_b > mag_h + 0.08 {
+                            truncation_cells += 1;
+                            cell_score = cell_score.max(below_deg);
+                        } else {
+                            toplap_cells += 1;
+                            cell_score = cell_score.max(below_deg * 0.85);
+                        }
+                    }
+                    if cell_score > best_score {
+                        best_score = cell_score;
+                        best_focus = Some([il, xl, z]);
+                    }
+                }
+            }
+        }
+
+        let denom = valid_cells.max(1) as f32;
+        let onlap_pct = (onlap_cells as f32 / denom) * 100.0;
+        let downlap_pct = (downlap_cells as f32 / denom) * 100.0;
+        let truncation_pct = (truncation_cells as f32 / denom) * 100.0;
+        let toplap_pct = (toplap_cells as f32 / denom) * 100.0;
+        let mean_above = if valid_cells > 0 {
+            (sum_above_deg / valid_cells as f64) as f32
+        } else {
+            0.0
+        };
+        let mean_below = if valid_cells > 0 {
+            (sum_below_deg / valid_cells as f64) as f32
+        } else {
+            0.0
+        };
+
+        let mut upgraded = false;
+        if promote_sequence_boundaries && !h.surface_kind.is_unconformity() && valid_cells >= 25 {
+            if truncation_pct >= (min_pct * 1.2).max(12.0) && mean_below >= min_disc * 1.1 {
+                h.surface_kind = SurfaceKind::ErosionalUnconformity;
+                upgraded = true;
+            } else if (downlap_pct + onlap_pct) >= min_pct && mean_above >= min_disc * 0.75 {
+                h.surface_kind = SurfaceKind::OnlapBase;
+                upgraded = true;
+            }
+        }
+        if upgraded {
+            upgraded_count += 1;
+        }
+
+        let dominant = if truncation_pct >= downlap_pct
+            && truncation_pct >= onlap_pct
+            && truncation_pct >= min_pct
+        {
+            "Erosional Truncation Unconformity".to_string()
+        } else if downlap_pct >= onlap_pct && downlap_pct >= min_pct * 0.75 {
+            "Downlap Surface (Condensed / Paraconformity)".to_string()
+        } else if onlap_pct >= min_pct * 0.75 {
+            "Onlap Base (Transgressive Sequence Boundary)".to_string()
+        } else if toplap_pct >= min_pct {
+            "Toplap / Offlap Surface".to_string()
+        } else {
+            "Conformable Reflector".to_string()
+        };
+
+        if upgraded {
+            diagnostics.push(format!(
+                "Promoted '{}' ({} -> {:?}): {} (downlap {:.1}%, onlap {:.1}%, trunc {:.1}%, above {:.1}°)",
+                h.name, before_str, h.surface_kind, dominant, downlap_pct, onlap_pct, truncation_pct, mean_above
+            ));
+        }
+
+        profiles.push(HorizonTerminationProfile {
+            horizon_name: h.name.clone(),
+            surface_kind_before: before_str,
+            surface_kind_after: format!("{:?}", h.surface_kind),
+            upgraded_to_sequence_boundary: upgraded,
+            valid_cells,
+            onlap_cells,
+            downlap_cells,
+            truncation_cells,
+            toplap_cells,
+            onlap_pct,
+            downlap_pct,
+            truncation_pct,
+            toplap_pct,
+            mean_above_discordance_deg: mean_above,
+            mean_below_discordance_deg: mean_below,
+            dominant_termination_style: dominant,
+            focus_grid: best_focus,
+        });
+    }
+
+    if diagnostics.is_empty() {
+        diagnostics.push(format!(
+            "Audited {} horizon(s) for stratal terminations (0 new sequence-boundary promotions)",
+            profiles.len()
+        ));
+    }
+
+    TerminationClassifyResult {
+        profiles,
+        termination_volume: term_vol,
+        upgraded_count,
+        diagnostics,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4332,5 +4625,59 @@ mod tests {
         assert!(promoted[0].passed);
         assert_eq!(promoted[0].suggested_kind, "OnlapBase");
         assert!(promoted[0].p75_discordance_deg >= 2.2);
+    }
+
+    #[test]
+    fn termination_classifier_promotes_downlap_paraconformity_and_keeps_conformable_flat() {
+        let survey = SurvInfo {
+            name: "TermTest".into(),
+            inline: seis_core::RangeStep::new(100, 123, 1),
+            crossline: seis_core::RangeStep::new(200, 223, 1),
+            z: seis_core::ZRange::new(0.0, 4.0, 48),
+            z_domain: ZDomain::TimeMs,
+            origin_xy: [0.0, 0.0],
+            inline_bin_size: 25.0,
+            crossline_bin_size: 25.0,
+            azimuth_deg: 0.0,
+        };
+        let (ni, nx, nz) = (24, 24, 48);
+        let mut dip_il = VolumeBrick::zeros(ni, nx, nz);
+        let mut dip_xl = VolumeBrick::zeros(ni, nx, nz);
+        for il in 0..ni {
+            for xl in 0..nx {
+                for z in 0..nz {
+                    if z < 24 {
+                        dip_xl.set(il, xl, z, 0.45);
+                        dip_il.set(il, xl, z, 0.05);
+                    } else {
+                        dip_xl.set(il, xl, z, 0.0);
+                        dip_il.set(il, xl, z, 0.0);
+                    }
+                }
+            }
+        }
+        let mut h_mmu = Horizon3D::new("Paraconformity_MMU", ni, nx, [1.0, 0.8, 0.2, 1.0]);
+        let mut h_flat = Horizon3D::new("Deep_Conformable", ni, nx, [0.3, 0.8, 1.0, 1.0]);
+        for il in 0..ni {
+            for xl in 0..nx {
+                h_mmu.set(il, xl, 24.0);
+                h_flat.set(il, xl, 36.0);
+            }
+        }
+        let mut horizons = vec![h_mmu, h_flat];
+        let res = classify_stratal_terminations_and_paraconformities(
+            &dip_il,
+            &dip_xl,
+            &mut horizons,
+            &survey,
+            10.0,
+            2.0,
+            true,
+        );
+        assert_eq!(res.upgraded_count, 1);
+        assert_eq!(horizons[0].surface_kind, SurfaceKind::OnlapBase);
+        assert_eq!(horizons[1].surface_kind, SurfaceKind::Conformable);
+        assert!(res.profiles[0].downlap_pct > 80.0);
+        assert!(res.profiles[1].downlap_pct < 5.0);
     }
 }

@@ -801,15 +801,94 @@ impl SeisWorkstation {
                                         }
                                         let b = b_down.get();
                                         let bw = f32::from(b.size.width).max(1.0);
+                                        let bh = f32::from(b.size.height).max(1.0);
                                         let ru = ((f32::from(ev.position.x - b.origin.x)) / bw)
                                             .clamp(0.0, 1.0);
+                                        let rv = ((f32::from(ev.position.y - b.origin.y)) / bh)
+                                            .clamp(0.0, 1.0);
                                         let u = (u0 + ru * (u1 - u0)).clamp(0.0, 1.0);
+                                        let v = (v0 + rv * (v1 - v0)).clamp(0.0, 1.0);
                                         let orth = match axis {
                                             SliceAxis::Crossline => SliceAxis::Inline,
                                             _ => SliceAxis::Crossline,
                                         };
                                         let max_o = this.slice_max_index(orth) as f32;
-                                        this.set_slice_index(orth, (u * max_o).round() as usize);
+                                        let orth_idx = (u * max_o).round() as usize;
+                                        this.set_slice_index(orth, orth_idx);
+
+                                        // Bi-directional Wheeler -> 3D/2D structural linking:
+                                        // invert clicked Geologic Time (RGT) back to structural Z & highlight hiatus/termination ROI!
+                                        if let Some((_w, _ngt, _, rmin, rmax)) = this.wheeler_values {
+                                            let rgt_clicked = rmin + v * (rmax - rmin);
+                                            let rgt_entry = this
+                                                .active_rgt_volume_id
+                                                .and_then(|id| this.volumes.get(id))
+                                                .or_else(|| {
+                                                    this.volumes.get_latest_by_role(
+                                                        seis_io::VolumeRole::RelativeGeologicTime,
+                                                    )
+                                                });
+                                            if let Some(re) = rgt_entry {
+                                                let survey_now = this.volume.survey().clone();
+                                                let rsl = re.store.read_slice(axis, slice_idx);
+                                                let xi = orth_idx.min(rsl.width.saturating_sub(1));
+                                                let mut best_z = this.z_idx;
+                                                let mut best_d = f32::INFINITY;
+                                                for z in 0..rsl.height {
+                                                    let rv_s = rsl.values[z * rsl.width + xi];
+                                                    if rv_s.is_finite() {
+                                                        let d = (rv_s - rgt_clicked).abs();
+                                                        if d < best_d {
+                                                            best_d = d;
+                                                            best_z = z;
+                                                        }
+                                                    }
+                                                }
+                                                let (il_hit, xl_hit) = match axis {
+                                                    SliceAxis::Crossline => (orth_idx, slice_idx),
+                                                    _ => (slice_idx, orth_idx),
+                                                };
+                                                let pt = [
+                                                    il_hit.min(survey_now.n_il().saturating_sub(1)),
+                                                    xl_hit.min(survey_now.n_xl().saturating_sub(1)),
+                                                    best_z.min(survey_now.n_z().saturating_sub(1)),
+                                                ];
+                                                this.focus_grid_point(pt);
+                                                this.camera.target = seis_interp::grid_to_scene(
+                                                    &survey_now,
+                                                    pt[0] as f32,
+                                                    pt[1] as f32,
+                                                    pt[2] as f32,
+                                                    this.z_exaggeration,
+                                                );
+                                                this.sync_camera_to_3d_tabs();
+                                                let roi_lo = [
+                                                    pt[0].saturating_sub(8),
+                                                    pt[1].saturating_sub(8),
+                                                    pt[2].saturating_sub(6),
+                                                ];
+                                                let roi_hi = [
+                                                    (pt[0] + 8).min(survey_now.n_il().saturating_sub(1)),
+                                                    (pt[1] + 8).min(survey_now.n_xl().saturating_sub(1)),
+                                                    (pt[2] + 6).min(survey_now.n_z().saturating_sub(1)),
+                                                ];
+                                                this.set_agent_canvas_activity(
+                                                    "wheeler_link",
+                                                    format!(
+                                                        "Wheeler → IL {} · XL {} · {:.0} {} (RGT {:.0})",
+                                                        survey_now.inline.value_at(pt[0]),
+                                                        survey_now.crossline.value_at(pt[1]),
+                                                        survey_now.z.value_at(pt[2]),
+                                                        survey_now.z_domain.unit_label(),
+                                                        rgt_clicked
+                                                    ),
+                                                    Some(pt),
+                                                    Some((roi_lo, roi_hi)),
+                                                    false,
+                                                );
+                                                this.mark_frame_dirty();
+                                            }
+                                        }
                                         cx.notify();
                                     }),
                                 )

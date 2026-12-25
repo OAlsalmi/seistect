@@ -2098,7 +2098,7 @@ pub fn run_self_improving_recipe_with_wells(
         let score_after = cache.composite_q;
         let base_faults = best_snapshot.accepted_faults.len();
         let cand_faults = cache.accepted_faults.as_ref().map_or(0, Vec::len);
-        let fault_collapsed = base_faults >= 4 && cand_faults * 2 < base_faults;
+        let fault_collapsed = base_faults >= 4 && cand_faults * 2 <= base_faults;
         let improved = score_after > best_q + 0.25 && !fault_collapsed;
         tune_history.push(SelfTuneRecord {
             pass_idx,

@@ -472,7 +472,9 @@ impl Operator for RegistryGridOperator {
                 "elapsed_ms": elapsed_ms,
             });
         } else {
+            horizon.snapshot_for_diff();
             horizon.z_grid = out_grid.values.into();
+            let diff_stats = horizon.diff_stats(&ws.survey);
             let pick_count = horizon.pick_count();
             delta.upsert_horizons.push(horizon);
             delta.provenance_summary = format!(
@@ -491,6 +493,7 @@ impl Operator for RegistryGridOperator {
                 "horizon": h_name,
                 "backend": self.kernel.backend_label(),
                 "pick_count": pick_count,
+                "diff_stats": diff_stats,
                 "elapsed_ms": elapsed_ms,
             });
         }

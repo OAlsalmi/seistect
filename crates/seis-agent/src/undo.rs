@@ -2,6 +2,7 @@ use seis_interp::{
     FaultSurface, Geobody3D, GeologicalHypothesis, GeologicalStructure, GeologicalSynthesis,
     Horizon3D, PointSet3D, Polygon3D,
 };
+use serde::{Deserialize, Serialize};
 
 /// Default maximum number of Undo/Redo checkpoints retained in memory.
 /// Combined with Copy-on-Write (`CowVec`) sharing inside `Horizon3D` and `Geobody3D`,
@@ -14,7 +15,7 @@ pub const DEFAULT_MAX_UNDO_STEPS: usize = 5;
 /// Heavy arrays (`Horizon3D::z_grid`, `draped_attr`, `confidence_grid`, `provenance_grid`,
 /// `termination_grid`, `termination_ref_ids`, and `Geobody3D::voxels`) are `CowVec`-backed,
 /// so cloning a snapshot shares all unchanged buffers in O(1) with zero extra heap allocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub horizons: Vec<Horizon3D>,
     pub faults: Vec<FaultSurface>,
